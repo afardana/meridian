@@ -21,9 +21,12 @@
  * (hold-thin-limit.js youngTokenStatus, holdThinPoolYoungTokenHours, 2026-11-28).
  * The TVL exit never opens for a streak its distress gate held back (tvl-floor-distress.js,
  * tvlFloorExitDistressMode=enforce, 2026-11-28) — the rule also drops its stamp when it holds back.
+ * Likewise for a streak its liquidity gate held back (tvl-floor-liquidity.js,
+ * tvlFloorExitLiquidityMode=enforce, 2026-11-29).
  */
 import { tvlFloorExitConfig, TVL_FLOOR_CONFIRM_TTL_MS, TVL_FLOOR_HOLD_OVERRIDE } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
+import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { holdThinLimitConfig, HOLD_LIMIT_HOLD_OVERRIDE, youngTokenStatus } from "./hold-thin-limit.js";
 import { handsOffActive } from "./hands-off.js";
 import { FLOW_GUARD_HOLD_OVERRIDE, flowGuardMode } from "./flow-guard.js";
@@ -39,7 +42,9 @@ export const HOLD_OVERRIDE_RULES = Object.freeze({
     enforcing: (mgmt) => tvlFloorExitConfig(mgmt).mode === "enforce",
     // Distress gate (tvl-floor-distress.js, 2026-11-28): a streak the gate held back never opens,
     // whatever stamp it carries (the rule drops the stamp when it holds back; belt and braces).
-    blocked: (tracked, mgmt) => tvlFloorDistressConfig(mgmt).mode === "enforce" && tracked?.tvl_floor_exit?.distress?.held_back === true,
+    // Liquidity gate (tvl-floor-liquidity.js, 2026-11-29): the same for a streak it held back.
+    blocked: (tracked, mgmt) => (tvlFloorDistressConfig(mgmt).mode === "enforce" && tracked?.tvl_floor_exit?.distress?.held_back === true)
+      || (tvlFloorLiquidityConfig(mgmt, { warn: null }).mode === "enforce" && tracked?.tvl_floor_exit?.liquidity?.held_back === true),
   }),
   [HOLD_LIMIT_HOLD_OVERRIDE]: Object.freeze({
     label: "thin-pool hold limit",

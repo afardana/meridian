@@ -17,6 +17,8 @@ import { nonSolQuotedReason } from "./close-audit.js"; // SOL-quote test on stor
 import { tvlFloorDistressConfig, readPoolVolumeUsd, evaluateTvlFloorDistress, distressPnlFromReading, distressRefBin, tvlFloorDistressGate, distressEvidenceText, distressHeldBackText, distressHeldBackAlertText, distressTriggerText } from "./tvl-floor-distress.js";
 import { tvlRelativeExitConfig, ownValueForTvl, advanceTvlRelativeExit, crossCheckTvlRelative, applyTvlRelativeCrossCheck, noteOldReady, noteNewWouldFire, tvlRelativeReferenceLine, tvlRelativeWouldCloseLine } from "./tvl-relative-exit.js";
 import { updateTvlRelativeShadow } from "./state.js";
+import { tvlFloorLiquidityConfig, ownAmountsFromRows, refRetakeKind, refIdentity, retakeTvlLiquidityRef, buildTvlLiquidityRef, evaluateTvlFloorLiquidity, tvlFloorLiquidityGate, liquidityWithdrawnText, combineTvlExitEvidence, liquidityHeldBackText, liquidityHeldBackAlertText, liquidityTriggerText, TVL_LIQUIDITY_REFS_PER_CYCLE } from "./tvl-floor-liquidity.js";
+import { noteTvlLiquidityRef, noteTvlLiquidityRefReplace, noteTvlFloorLiquidityReading, noteTvlFloorLiquidityHeldBack, noteTvlFloorLiquidityFired } from "./state.js";
 import { runGraceReleaseShadow } from "./grace-release-shadow.js";
 import { fetchPoolCandles } from "./tools/rebalance-trend.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
@@ -1477,13 +1479,18 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Flow guard (flow-guard.js): ARMED positions only — one Jupiter read per base mint + one active-bin
     // read each, bounded at 4 s in total; nothing armed (or flowGuardMode=off) → no request, no wait.
     const flowInputs = await prefetchArmedFlowGuardInputs(positionData, flowGuardDeps()).catch(() => null);
+    // Liquidity gate of the TVL exit (tvl-floor-liquidity.js): up to 2 new liquidity references / re-takes
+    // per cycle, detached (each on-chain read capped at 5 s) — never delays the cycle or any rule. The
+    // reserve reads of readings under the minimum are prefetched in parallel (one 5 s bound in all).
+    startTvlLiquidityRefCaptures(positionData);
+    const tvlLiqReads = await prefetchTvlLiquidityReads(positionData);
     for (const p of positionData) {
       const heldRow = getTrackedPosition(p.position);
       const operatorHold = heldRow?.hold_mode === true;
       const valuationUnsafe = p.pnl_management_ready === false;
       // TVL-floor exit — the one rule that also runs on HOLD (and on an unsafe valuation: it
       // reads pool TVL, not PnL). Evaluated before, and independent of, the hold skip below.
-      const tvlFloorExit = await checkTvlFloorExit(p, tvlFloorCfg, operatorHold);
+      const tvlFloorExit = await checkTvlFloorExit(p, tvlFloorCfg, operatorHold, { prefetched: tvlLiqReads, cycleRows: positionData });
       if (tvlFloorExit) {
         exitMap.set(p.position, tvlFloorExit);
         log("state", `Exit alert for ${p.pair}: ${tvlFloorExit.reason}`);
@@ -3981,7 +3988,9 @@ async function buildExitAction(p, exit, extra = {}) {
  * also below (getPoolOnChainTvlUsd) → (2026-11-28) the distress gate (tvl-floor-distress.js,
  * tvlFloorExitDistressMode): a loss ≤ −10 % or heavy selling with the price falling on N readings
  * over M minutes of its own; in enforce a proof without it is held back (no exit, no HOLD-override
- * stamp, one log line per streak, one Telegram line per position). Hands-off wins over all of it.
+ * stamp, one log line per streak, one Telegram line per position) → (2026-11-29) the liquidity gate
+ * (tvl-floor-liquidity.js, tvlFloorExitLiquidityMode): ≥ 50 % of the pool's other-LP liquidity at the
+ * reference price withdrawn, on 2 readings ≥ 60 s apart; held back the same way. Hands-off wins over all of it.
  * Any failure on the way returns null — nothing closes. shadow: logs `[TVL_FLOOR_EXIT_SHADOW]
  * would-close` once per streak. Returns an exit object (enforce + confirmed) or null.
  */
@@ -4005,7 +4014,7 @@ export async function readChainTvlCapped(chainTvl, pool, timeoutMs = TVL_RELATIV
   }
 }
 
-export async function checkTvlFloorExit(p, cfg, held, { chainTvl = getPoolOnChainTvlUsd, nowMs = Date.now(), chainTimeoutMs = TVL_RELATIVE_CHAIN_TIMEOUT_MS } = {}) {
+export async function checkTvlFloorExit(p, cfg, held, { chainTvl = getPoolOnChainTvlUsd, nowMs = Date.now(), chainTimeoutMs = TVL_RELATIVE_CHAIN_TIMEOUT_MS, prefetched = null, cycleRows = null, clock = Date.now } = {}) {
   try {
     // Distress gate (tvl-floor-distress.js, 2026-11-28): this reading's verdict, fed with the TVL
     // reading so both streaks advance together. Never throws (undefined → not fed → cannot close).
@@ -4021,13 +4030,32 @@ export async function checkTvlFloorExit(p, cfg, held, { chainTvl = getPoolOnChai
     } else if (res.event === "ignored" && s) {
       log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: no usable TVL reading this cycle (${p.tvl_floor_reading?.reason || "unknown"}) — streak ${s.count}/${cfg.minReadings} kept, not advanced`);
     }
+    // Liquidity gate (tvl-floor-liquidity.js, 2026-11-29): with it on, the chain is read on EVERY
+    // usable below-minimum reading (capped like the ready read below, which reuses it) and the
+    // liquidity streak advances with the TVL streak. Off: nothing tracked, no extra read.
+    const lcfg = tvlFloorLiquidityConfig(config.management);
+    const liqOn = lcfg.mode !== "off";
+    let chainEarly = null, chainEarlyAt = null, liqState = null;
+    if (liqOn && s && ["started", "restarted", "counted", "merged"].includes(res.event)) {
+      // the cycle prefetched it (prefetchTvlLiquidityReads, in parallel before the loop); a caller
+      // without a prefetch (tests, a pool missing from it) reads here, capped as before
+      if (prefetched instanceof Map && prefetched.has(p.pool)) {
+        const e = prefetched.get(p.pool);
+        chainEarly = e?.chain ?? null; chainEarlyAt = Number.isFinite(e?.read_at) ? e.read_at : null;
+      } else {
+        chainEarly = await readChainTvlCapped(chainTvl, p.pool, chainTimeoutMs); chainEarlyAt = clock();
+      }
+      liqState = tvlLiquidityReading(p, chainEarly, res.event, nowMs, lcfg, cfg, cycleRows);
+    }
     // Only a fresh below-floor reading of THIS cycle can complete the proof.
     if (!res.ready || (res.event !== "counted" && res.event !== "merged")) return null;
 
     // Capped (2026-11-28): a held-back streak now reads the chain every ready cycle, so a slow RPC
     // must not stall the management loop. The read is never skipped (a "disagree" must still be
     // able to clear the streak); a read slower than the cap is "unavailable" (nothing closes).
-    const chain = await readChainTvlCapped(chainTvl, p.pool, chainTimeoutMs);
+    // a prefetched answer older than 10 s is not used for the on-chain cross-check: re-read (capped)
+    const earlyFresh = chainEarly != null && chainEarlyAt != null && clock() - chainEarlyAt <= TVL_LIQUIDITY_CROSSCHECK_MAX_AGE_MS;
+    const chain = earlyFresh ? chainEarly : await readChainTvlCapped(chainTvl, p.pool, chainTimeoutMs);
     const check = crossCheckTvlFloor(chain, cfg);
     if (check.verdict === "unavailable") {
       log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: API streak complete (${s.count} readings, last $${Math.round(s.last_tvl_usd)}) but the on-chain figure is unavailable (${check.reason}) — nothing closed, retried next cycle`);
@@ -4065,18 +4093,42 @@ export async function checkTvlFloorExit(p, cfg, held, { chainTvl = getPoolOnChai
       if (info?.first_alert) {
         sendHTML(distressHeldBackAlertText({
           pairHtml: tagPair(escapeHTML(p.pair), ownerOf(p)), poolTvlUsd: s.last_tvl_usd, chainTvlUsd: check.chain_tvl_usd,
-          floorUsd: cfg.floorUsd, gate, cfg: dcfg, tvlCfg: cfg,
+          floorUsd: cfg.floorUsd, gate, cfg: dcfg, tvlCfg: cfg, liquidityText: lcfg.mode === "enforce" ? liquidityTriggerText(lcfg) : "",
         })).catch(() => {});
       }
       return null;
     }
-    const evidence = gateOn && gate.ok ? distressEvidenceText(gate.current, dcfg) : "";
+    // Liquidity gate (tvl-floor-liquidity.js, 2026-11-29): the TVL proof and the distress gate stand;
+    // has the pool's liquidity actually left? off → not consulted (the rule above alone).
+    const lgate = liqOn ? tvlFloorLiquidityGate(liqState, nowMs, s.count, refIdentity(getTrackedPosition(p.position)?.tvl_floor_liquidity_ref ?? null)) : null;
+    if (liqOn && !lgate.ok && lcfg.mode === "enforce") {
+      // Held back: no exit, no HOLD-override stamp, one log line per streak, one Telegram line per
+      // position (enforce only). Hands-off already returned above.
+      const info = cfg.mode === "enforce"
+        ? noteTvlFloorLiquidityHeldBack(p.position, { current: lgate.current, pnlPct: tvlLiquidityRecordPnl(p), poolTvlUsd: s.last_tvl_usd, chainTvlUsd: check.chain_tvl_usd, nowMs })
+        : null;
+      if (!s.liquidity_held_back_logged_at) {
+        noteTvlFloorCrossCheck(p.position, "held_back", null, { liquidity_held_back_logged_at: new Date(nowMs).toISOString() });
+        log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: under the minimum (pool TVL $${Math.round(s.last_tvl_usd).toLocaleString("en-US")}, on-chain $${Math.round(check.chain_tvl_usd).toLocaleString("en-US")}, ${s.count} readings)${gateOn && gate.ok ? " and distress shown" : ""}, but ${liquidityHeldBackText(lgate, lcfg)} — not closing (tvlFloorExitLiquidityMode=${lcfg.mode}${cfg.mode !== "enforce" ? `, tvlFloorExitMode=${cfg.mode}` : ""})`);
+      }
+      if (info?.first_alert) {
+        sendHTML(liquidityHeldBackAlertText({
+          pairHtml: tagPair(escapeHTML(p.pair), ownerOf(p)), poolTvlUsd: s.last_tvl_usd, chainTvlUsd: check.chain_tvl_usd,
+          floorUsd: cfg.floorUsd, gate: lgate, distressShown: gateOn && gate.ok, cfg: lcfg,
+        })).catch(() => {});
+      }
+      return null;
+    }
+    const distressEv = gateOn && gate.ok ? distressEvidenceText(gate.current, dcfg) : "";
+    const liquidityEv = liqOn && lgate.ok ? liquidityWithdrawnText(lgate.current, tvlLiquidityRefLabel(p)) : "";
+    const evidence = combineTvlExitEvidence(distressEv, liquidityEv);
     const exit = buildTvlFloorExit({ streak: s, chainTvlUsd: check.chain_tvl_usd, cfg, held, evidence });
     const wouldHoldBack = gateOn && !gate.ok; // distress mode shadow: TVL alone still closes
+    const liqWouldHoldBack = liqOn && !lgate.ok; // liquidity mode shadow: closes without the liquidity proof
     if (cfg.mode !== "enforce") {
       if (!s.shadow_logged_at) {
         noteTvlFloorCrossCheck(p.position, "shadow", null, { shadow_logged_at: new Date().toISOString(), chain_tvl_usd: check.chain_tvl_usd });
-        log("tvl_floor", `[TVL_FLOOR_EXIT_SHADOW] would-close ${p.pair}: ${exit.reason} — pnl ${fmtPct(p.pnl_pct)}, nothing closed (tvlFloorExitMode=${cfg.mode})${wouldHoldBack ? ` — the distress gate would hold it back: ${distressHeldBackText(gate, dcfg, cfg)} (tvlFloorExitDistressMode=${dcfg.mode})` : ""}`);
+        log("tvl_floor", `[TVL_FLOOR_EXIT_SHADOW] would-close ${p.pair}: ${exit.reason} — pnl ${fmtPct(p.pnl_pct)}, nothing closed (tvlFloorExitMode=${cfg.mode})${wouldHoldBack ? ` — the distress gate would hold it back: ${distressHeldBackText(gate, dcfg, cfg)} (tvlFloorExitDistressMode=${dcfg.mode})` : ""}${liqWouldHoldBack ? ` — the liquidity gate would hold it back: ${liquidityHeldBackText(lgate, lcfg)} (tvlFloorExitLiquidityMode=${lcfg.mode})` : ""}`);
       }
       return null;
     }
@@ -4085,12 +4137,16 @@ export async function checkTvlFloorExit(p, cfg, held, { chainTvl = getPoolOnChai
       noteTvlFloorDistressFired(p.position, { current: gate.current, wouldHoldBack, mode: dcfg.mode, nowMs });
       if (wouldHoldBack) log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: the distress gate would have held this close back — ${distressHeldBackText(gate, dcfg, cfg)} — closing on TVL alone (tvlFloorExitDistressMode=${dcfg.mode})`);
     }
+    if (liqOn) {
+      noteTvlFloorLiquidityFired(p.position, { current: lgate.current, wouldHoldBack: liqWouldHoldBack, mode: lcfg.mode, nowMs });
+      if (liqWouldHoldBack) log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: the liquidity gate would have held this close back — ${liquidityHeldBackText(lgate, lcfg)} — closing anyway (tvlFloorExitLiquidityMode=${lcfg.mode})`);
+    }
     noteTvlFloorCrossCheck(p.position, "confirmed", check.chain_tvl_usd, firstAlert ? { alerted_at: new Date().toISOString() } : {});
     log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: ${exit.reason} — pnl ${fmtPct(p.pnl_pct)}; closing${held ? " a HELD position" : ""}`);
     if (firstAlert) {
       sendHTML(tvlFloorExitAlertText({
         pairHtml: tagPair(escapeHTML(p.pair), ownerOf(p)), held, streak: s, spanMin: res.span_min,
-        chainTvlUsd: check.chain_tvl_usd, floorUsd: cfg.floorUsd, pnlPct: p.pnl_pct, evidence,
+        chainTvlUsd: check.chain_tvl_usd, floorUsd: cfg.floorUsd, pnlPct: p.pnl_pct, evidence: distressEv, liquidity: liquidityEv,
       })).catch(() => {});
     }
     return exit;
@@ -4104,10 +4160,12 @@ export async function checkTvlFloorExit(p, cfg, held, { chainTvl = getPoolOnChai
  * The `🚨 TVL floor exit` Telegram text (once per streak, on a close). With no `evidence` (distress
  * gate off, or shadow without the gate) it is exactly the pre-2026-11-28 text.
  */
-export function tvlFloorExitAlertText({ pairHtml, held, streak, spanMin, chainTvlUsd, floorUsd, pnlPct, evidence = "" }) {
+export function tvlFloorExitAlertText({ pairHtml, held, streak, spanMin, chainTvlUsd, floorUsd, pnlPct, evidence = "", liquidity = "" }) {
   return `🚨 <b>TVL floor exit${held ? " — HOLD overridden" : ""}</b>\n${pairHtml}: pool TVL $${Math.round(streak.last_tvl_usd).toLocaleString("en-US")} is below the $${floorUsd.toLocaleString("en-US")} floor ` +
     `(${streak.count} readings over ${Math.round(spanMin)}m; on-chain reserves $${Math.round(chainTvlUsd).toLocaleString("en-US")}). PnL ${fmtPct(pnlPct)}.\n` +
     (evidence ? `Pool distress: ${escapeHTML(evidence.replace(/^with /, ""))}.\n` : "") +
+    // liquidity gate (2026-11-29): "Liquidity: 62% of the pool's liquidity withdrawn since entry (valued at the entry price)."
+    (liquidity ? `Liquidity: ${escapeHTML(liquidity)} (valued at the entry price).\n` : "") +
     (held
       ? "This position was On Hold. The TVL floor is the one rule that closes a held position; closing now and selling the remainder to SOL."
       : "Closing now and selling the remainder to SOL.") +
@@ -4149,10 +4207,200 @@ function tvlFloorDistressInput(p, dcfg) {
   }
 }
 
+/**
+ * The wallet's own share of the pool for the liquidity gate (review 2026-11-29): liquidity + unclaimed
+ * fees of EVERY scan row of this cycle in the same pool (the position and its siblings — operator
+ * positions often share a pool). A tracked open position in the pool that is missing from the rows,
+ * or a row without usable amounts → not ok (its liquidity would otherwise count as other LPs').
+ * `cycleRows` null → only `p` (tests / a caller without the cycle's rows).
+ */
+function tvlLiquidityOwn(p, cycleRows = null) {
+  try {
+    const rows = (Array.isArray(cycleRows) && cycleRows.length ? cycleRows : [p]).filter((r) => r && r.pool === p.pool);
+    if (!rows.some((r) => r.position === p.position)) rows.push(p);
+    const inRows = new Set(rows.map((r) => r.position));
+    const missing = getTrackedPositions(true).find((t) => t && t.pool === p.pool && !inRows.has(t.position));
+    if (missing) return { ok: false, reason: `sibling position ${String(missing.position).slice(0, 8)} in this pool is not in this cycle's scan` };
+    return ownAmountsFromRows(rows);
+  } catch (e) {
+    return { ok: false, reason: `own amounts unreadable (${e?.message || e})` };
+  }
+}
+
+/**
+ * Liquidity gate input for one usable below-minimum reading (tvl-floor-liquidity.js): takes the
+ * position's liquidity reference from this read when it has none yet (written once), evaluates the
+ * reading against it and advances the liquidity streak inside the TVL streak. Never throws (null →
+ * the gate is not satisfied on this reading).
+ */
+function tvlLiquidityReading(p, chain, event, nowMs, lcfg, cfg, cycleRows = null) {
+  try {
+    const tracked = getTrackedPosition(p.position);
+    if (!tracked) return null;
+    const own = tvlLiquidityOwn(p, cycleRows);
+    let ref = tracked.tvl_floor_liquidity_ref ?? null;
+    if (!ref) {
+      const b = buildTvlLiquidityRef({ chain, own, poolTvlUsd: p.tvl_floor_reading?.ok === true ? p.tvl_floor_reading.tvl_usd : null, nowMs });
+      if (b.ok && noteTvlLiquidityRef(p.position, b.ref)) logTvlLiquidityRef(p, b.ref);
+      ref = getTrackedPosition(p.position)?.tvl_floor_liquidity_ref ?? null;
+    }
+    const verdict = evaluateTvlFloorLiquidity({ ref, chain, own }, lcfg);
+    return noteTvlFloorLiquidityReading(p.position, verdict, event, nowMs, { mgmtConfig: config.management, pnlPct: tvlLiquidityRecordPnl(p), record: cfg.mode === "enforce" });
+  } catch {
+    return null;
+  }
+}
+
+/** The usable PnL figure for the liquidity record (the distress gate's: thin-limit figure, no re-base pending), or null. */
+function tvlLiquidityRecordPnl(p) {
+  try {
+    const tracked = getTrackedPosition(p.position);
+    return distressPnlFromReading(holdThinLimitReading(p, tracked, config.management), tracked).pnl_pct;
+  } catch {
+    return null;
+  }
+}
+
+/** null ("since entry") when the reference was taken within 30 min of the position's entry, else its WIB time. */
+function tvlLiquidityRefLabel(p) {
+  try {
+    const t = getTrackedPosition(p.position);
+    const refAt = Date.parse(t?.tvl_floor_liquidity_ref?.at ?? "");
+    const entryAt = Date.parse(t?.adopted_at || t?.deployed_at || "");
+    if (Number.isFinite(refAt) && Number.isFinite(entryAt) && refAt - entryAt <= 30 * 60_000) return null;
+    return Number.isFinite(refAt) ? fmtWib(refAt, "datetime") : null;
+  } catch {
+    return null;
+  }
+}
+
+function logTvlLiquidityRef(p, ref, how = "taken") {
+  log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: liquidity reference ${how} — other LPs' liquidity ◎${Number(ref.liquidity).toFixed(4)} at the reference price (bin ${ref.active_bin ?? "?"})` +
+    `${ref.pool_tvl_usd != null ? `, pool TVL $${Math.round(ref.pool_tvl_usd).toLocaleString("en-US")}` : ""}${ref.degenerate ? " — this wallet's positions dominate the pool: the liquidity gate reads it as unknown until a later reference clears the bound" : ""}`);
+}
+
+/**
+ * Liquidity gate (review 2026-11-29): the reserve reads of this cycle's usable below-minimum
+ * readings, in parallel before the exit loop — one read per pool, each capped at 5 s and all started
+ * together, so the whole prefetch waits at most one cap (the 5 s PnL poller is paused while the
+ * management cycle runs). Liquidity gate or TVL exit off, or no reading under the minimum → no read,
+ * no wait. Returns Map(pool → { chain: the reader's answer, read_at: ms when it arrived }); never
+ * throws (empty map on error). The READY reading's on-chain cross-check re-reads when its answer is
+ * older than TVL_LIQUIDITY_CROSSCHECK_MAX_AGE_MS (10 s).
+ */
+export const TVL_LIQUIDITY_CROSSCHECK_MAX_AGE_MS = 10_000;
+export async function prefetchTvlLiquidityReads(rows, { chainTvl = getPoolOnChainTvlUsd, chainTimeoutMs = TVL_RELATIVE_CHAIN_TIMEOUT_MS, clock = Date.now } = {}) {
+  const out = new Map();
+  try {
+    const cfg = tvlFloorExitConfig(config.management);
+    if (tvlFloorLiquidityConfig(config.management).mode === "off" || cfg.mode === "off") return out;
+    const pools = new Set();
+    for (const p of Array.isArray(rows) ? rows : []) {
+      const r = p?.tvl_floor_reading;
+      if (p?.pool && r?.ok === true && typeof r.tvl_usd === "number" && Number.isFinite(r.tvl_usd) && r.tvl_usd >= 0 && r.tvl_usd < cfg.floorUsd) pools.add(p.pool);
+    }
+    if (!pools.size) return out;
+    const res = await Promise.all([...pools].map(async (pool) => { const chain = await readChainTvlCapped(chainTvl, pool, chainTimeoutMs); return [pool, { chain, read_at: clock() }]; }));
+    for (const [pool, v] of res) out.set(pool, v);
+  } catch { /* nothing prefetched: checkTvlFloorExit reads for itself */ }
+  return out;
+}
+
+const _tvlLiqRefInFlight = new Set();
+const _tvlLiqRefLastTry = new Map();
+const _tvlLiqRefLastFail = new Map();
+const _tvlLiqRefNextTry = new Map();
+/** Test hook: does the reference capture still remember this position (last try / failure / back-off)? */
+export function tvlLiquidityRefMemoryHas(position) {
+  return _tvlLiqRefLastTry.has(position) || _tvlLiqRefLastFail.has(position) || _tvlLiqRefNextTry.has(position);
+}
+/** A reference that cannot be taken for a lasting reason is retried at most this often (review 2026-11-29). */
+export const TVL_LIQUIDITY_REF_BACKOFF_MS = 10 * 60_000;
+const TVL_LIQUIDITY_LASTING_FAIL = /quote token is not SOL|SOL price missing or stale/;
+/**
+ * Liquidity references (tvl-floor-liquidity.js): for every open position without one, read the pool
+ * on chain (capped like the TVL exit's read) and store the reference ONCE; a reference taken once is
+ * re-taken once ≥ 60 s later (the lower L0 kept), a degenerate one afresh until it clears the bound.
+ * At most TVL_LIQUIDITY_REFS_PER_CYCLE (2) reads per call, least recently tried first, never two for
+ * one position at a time; a lasting failure (pool not SOL-quoted, SOL price stale) backs off 10 min.
+ * The own share sums every row of the call in the same pool (the position's siblings). Detached: the
+ * caller does not await it. Off (liquidity gate or TVL exit) → no read. Returns the started promises
+ * (tests await them); none of them rejects; never throws.
+ */
+export function startTvlLiquidityRefCaptures(rows, { chainTvl = getPoolOnChainTvlUsd, nowMs = Date.now(), chainTimeoutMs = TVL_RELATIVE_CHAIN_TIMEOUT_MS } = {}) {
+  try {
+    if (tvlFloorLiquidityConfig(config.management).mode === "off" || tvlFloorExitConfig(config.management).mode === "off") return [];
+    const list = Array.isArray(rows) ? rows : [];
+    // prune the per-position memory of positions no longer open
+    for (const m of [_tvlLiqRefLastTry, _tvlLiqRefLastFail, _tvlLiqRefNextTry]) {
+      for (const k of [...m.keys()]) { const t = getTrackedPosition(k); if (!t || t.closed) m.delete(k); }
+    }
+    const cands = [];
+    for (const p of list) {
+      try {
+        if (!p?.position || !p.pool || _tvlLiqRefInFlight.has(p.position)) continue;
+        const tr = getTrackedPosition(p.position);
+        if (!tr || tr.closed) continue;
+        const kind = tr.tvl_floor_liquidity_ref ? refRetakeKind(tr.tvl_floor_liquidity_ref, nowMs) : "new";
+        if (!kind) continue;
+        if ((_tvlLiqRefNextTry.get(p.position) ?? 0) > nowMs) continue;
+        if (!tvlLiquidityOwn(p, list).ok) continue; // the reference needs the own amounts (never guessed)
+        cands.push({ p, kind });
+      } catch { /* skip this row */ }
+    }
+    cands.sort((a, b) => (_tvlLiqRefLastTry.get(a.p.position) ?? 0) - (_tvlLiqRefLastTry.get(b.p.position) ?? 0));
+    const reads = new Map(); // one read per pool within a call
+    return cands.slice(0, TVL_LIQUIDITY_REFS_PER_CYCLE).map(({ p, kind }) => {
+      _tvlLiqRefInFlight.add(p.position);
+      _tvlLiqRefLastTry.set(p.position, nowMs);
+      if (!reads.has(p.pool)) reads.set(p.pool, readChainTvlCapped(chainTvl, p.pool, chainTimeoutMs));
+      const read = reads.get(p.pool);
+      return (async () => {
+        try {
+          const chain = await read;
+          const own = tvlLiquidityOwn(p, list);
+          const poolTvlUsd = p.tvl_floor_reading?.ok === true ? p.tvl_floor_reading.tvl_usd : null;
+          const prev = getTrackedPosition(p.position)?.tvl_floor_liquidity_ref ?? null;
+          const b = kind === "new"
+            ? buildTvlLiquidityRef({ chain, own, poolTvlUsd, nowMs })
+            : retakeTvlLiquidityRef(prev, { chain, own, poolTvlUsd, nowMs });
+          if (!b.ok) {
+            if (TVL_LIQUIDITY_LASTING_FAIL.test(b.reason)) _tvlLiqRefNextTry.set(p.position, nowMs + TVL_LIQUIDITY_REF_BACKOFF_MS);
+            if (_tvlLiqRefLastFail.get(p.position) !== b.reason && b.reason !== "still degenerate") {
+              _tvlLiqRefLastFail.set(p.position, b.reason);
+              log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: no liquidity reference ${kind === "new" ? "" : "re-take "}this cycle (${b.reason}) — retried ${TVL_LIQUIDITY_LASTING_FAIL.test(b.reason) ? "in 10 min" : "next cycle"}`);
+            }
+            return { ok: false, reason: b.reason };
+          }
+          _tvlLiqRefLastFail.delete(p.position);
+          _tvlLiqRefNextTry.delete(p.position);
+          if (kind === "new") {
+            if (noteTvlLiquidityRef(p.position, b.ref)) logTvlLiquidityRef(p, b.ref);
+          } else if (noteTvlLiquidityRefReplace(p.position, prev?.at ?? null, b.ref)) {
+            if (b.replaced) logTvlLiquidityRef(p, b.ref, "replaced (the earlier one was degenerate)");
+            else if (b.lowered) log("tvl_floor", `[TVL_FLOOR_EXIT] ${p.pair}: liquidity reference re-taken — lowered ◎${Number(b.ref.first_liquidity).toFixed(4)} → ◎${Number(b.ref.liquidity).toFixed(4)} at the first reference price${b.ref.degenerate ? " — this wallet's positions dominate the pool: unknown until a later reference clears the bound" : ""}`);
+          }
+          return { ok: true, kind };
+        } catch (e) {
+          return { ok: false, reason: e?.message || String(e) };
+        } finally {
+          _tvlLiqRefInFlight.delete(p.position);
+        }
+      })();
+    });
+  } catch {
+    return [];
+  }
+}
+
 /** Alert-text fragment (distress gate in enforce): what besides TVL closes a position, or "" when TVL alone does. */
 function tvlExitDistressClause(mgmt) {
   const d = tvlFloorDistressConfig(mgmt);
-  return d.mode === "enforce" ? ` with a loss at or under ${d.lossPct}% or heavy selling with the price falling` : "";
+  const l = tvlFloorLiquidityConfig(mgmt, { warn: null });
+  const dist = d.mode === "enforce" ? ` with a loss at or under ${d.lossPct}% or heavy selling with the price falling` : "";
+  // liquidity gate (2026-11-29): enforce adds its own condition
+  if (l.mode !== "enforce") return dist;
+  return dist ? `${dist}, and at least ${l.leftPct}% of its liquidity withdrawn` : ` with at least ${l.leftPct}% of its liquidity withdrawn`;
 }
 
 /**
@@ -4387,6 +4635,12 @@ export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, 
   const urgent = underFloor && tvlExit.mode === "enforce";
   // Distress gate (2026-11-28): in enforce TVL alone no longer closes; off / shadow keep the old text.
   const distressOn = tvlFloorDistressConfig(mgmt).mode === "enforce";
+  // Liquidity gate (2026-11-29): in enforce the pool's liquidity must also have left.
+  const liqCfg = tvlFloorLiquidityConfig(mgmt, { warn: null });
+  const liquidityOn = liqCfg.mode === "enforce";
+  const conds = [...(distressOn ? [distressTriggerText(tvlFloorDistressConfig(mgmt))] : []), ...(liquidityOn ? [liquidityTriggerText(liqCfg)] : [])];
+  const gateKeys = ["tvlFloorExitMode", ...(distressOn ? ["tvlFloorExitDistressMode"] : []), ...(liquidityOn ? ["tvlFloorExitLiquidityMode"] : [])];
+  const keyList = gateKeys.length === 2 ? gateKeys.join(" and ") : `${gateKeys.slice(0, -1).join(", ")} and ${gateKeys[gateKeys.length - 1]}`;
   const title = urgent
     ? "🚨 <b>Pool already under the TVL-exit minimum — adopted position</b>"
     : "⚠️ <b>Thin pool — adopted position</b>";
@@ -4396,11 +4650,11 @@ export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, 
   ];
   if (tvlExit.mode === "enforce") {
     lines.push(underFloor
-      ? (distressOn
-        ? `It is already under the ${floor} TVL-exit minimum: the bot closes this position only if, on about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min while pool TVL stays under ${floor} (one per management cycle, checked against the on-chain reserves), ${distressTriggerText(tvlFloorDistressConfig(mgmt))}. HOLD does not prevent that close, and there is no per-position exemption — the switches are the tvlFloorExitMode and tvlFloorExitDistressMode config keys.`
+      ? (conds.length
+        ? `It is already under the ${floor} TVL-exit minimum: the bot closes this position only if, on about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min while pool TVL stays under ${floor} (one per management cycle, checked against the on-chain reserves), ${conds.join(", and ")}. HOLD does not prevent that close, and there is no per-position exemption — the switches are the ${keyList} config keys.`
         : `It is already under the ${floor} TVL-exit minimum: the bot will close this position after about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min (one per management cycle, checked against the on-chain reserves) unless pool TVL rises back above ${floor}. HOLD does not prevent this, and there is no per-position exemption — the only switch is the tvlFloorExitMode config key.`)
-      : (distressOn
-        ? `Held or not (HOLD does not prevent it), the TVL exit closes it if pool TVL falls under ${floor} and ${distressTriggerText(tvlFloorDistressConfig(mgmt))}.`
+      : (conds.length
+        ? `Held or not (HOLD does not prevent it), the TVL exit closes it if pool TVL falls under ${floor} and ${conds.join(", and ")}.`
         : `Held or not, the TVL exit closes it if pool TVL falls under ${floor} (HOLD does not prevent it).`));
   } else if (tvlExit.mode === "shadow") {
     lines.push(underFloor
@@ -4416,7 +4670,7 @@ export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, 
         : `If you put it on hold: the thin-pool limit closes it at ${cfg.limitPct}% PnL (you can exempt it from the dashboard card).`)
       : `If you put it on hold: the thin-pool limit (${cfg.limitPct}%) is NOT closing anything (holdThinPoolLimitMode=${cfg.mode}${cfg.mode === "shadow" ? " — it only logs a would-close" : ""}).`);
   }
-  const switches = [...(thin ? ["holdThinPoolLimitMode"] : []), ...(youngHere ? ["holdThinPoolYoungTokenHours"] : []), ...(tvlExit.mode !== "off" ? ["tvlFloorExitMode"] : []), ...(tvlExit.mode === "enforce" && distressOn ? ["tvlFloorExitDistressMode"] : []), "adoptThinPoolWarnEnabled"];
+  const switches = [...(thin ? ["holdThinPoolLimitMode"] : []), ...(youngHere ? ["holdThinPoolYoungTokenHours"] : []), ...(tvlExit.mode !== "off" ? ["tvlFloorExitMode"] : []), ...(tvlExit.mode === "enforce" && distressOn ? ["tvlFloorExitDistressMode"] : []), ...(tvlExit.mode === "enforce" && liquidityOn ? ["tvlFloorExitLiquidityMode"] : []), "adoptThinPoolWarnEnabled"];
   return `${title}\n${lines.join("\n")}\n<i>Switches: ${switches.join(", ")}.</i>`;
 }
 

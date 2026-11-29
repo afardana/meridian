@@ -27,6 +27,7 @@
  */
 
 import { tvlDistressRangeText } from "./tvl-floor-distress.js";
+import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
 
 const distressAccepts = (key, unit) => {
   const range = tvlDistressRangeText(key); // the validator's own wording, e.g. "−95 … −1"
@@ -235,7 +236,7 @@ export const SETTINGS_HELP = Object.freeze({
   // ─── TVL exit ───────────────────────────────────────────────────────────
   tvlFloorExitMode: {
     label: "TVL exit", page: "tvl", kind: "choice", choices: ["off", "shadow", "enforce"], button: "Exit",
-    help: "Closes a position and sells the remainder when its pool's TVL stays under TVL min on Min readings over Min minutes, the on-chain reserves agree and (with the distress gate on enforce) the pool also shows distress. Bot and operator positions; overrides HOLD, but not hands-off. shadow = only logs a would-close; off = never.",
+    help: "Closes a position and sells the remainder when its pool's TVL stays under TVL min on Min readings over Min minutes, the on-chain reserves agree, (with the distress gate on enforce) the pool also shows distress and (with the liquidity gate on enforce) at least Liquidity left % of the pool's liquidity at entry has been withdrawn. Bot and operator positions; overrides HOLD, but not hands-off. shadow = only logs a would-close; off = never.",
     accepts: "off, shadow or enforce",
   },
   tvlFloorExitDistressMode: {
@@ -280,6 +281,16 @@ export const SETTINGS_HELP = Object.freeze({
     label: "Dump price ≤ %", page: "tvl", kind: "number", unit: "%", digits: 1,
     help: "The price fall since entry (%) the dump test needs together with Dump turnover. Lower needs a bigger fall; no effect on closes unless the distress gate is enforce. With no recorded entry bin, \"since entry\" means since the first reading under the minimum.",
     accepts: distressAccepts("tvlFloorExitDumpPricePct", "%"),
+  },
+  tvlFloorExitLiquidityMode: {
+    label: "Liquidity gate", page: "tvl", kind: "choice", choices: ["off", "shadow", "enforce"], button: "Liquidity",
+    help: "enforce (the default since 2026-11-29): the TVL exit closes only when the pool's liquidity has really left — at least Liquidity left % of the other LPs' liquidity at entry withdrawn on 2 readings at least 1 min apart. Measured as the pool's reserves valued at the entry price, which a price fall cannot lower, so a dump alone never closes. shadow: closes without it and only logs; off: not checked. It changes closes only while TVL exit is enforce.",
+    accepts: "off, shadow or enforce",
+  },
+  tvlFloorExitLiquidityLeftPct: {
+    label: "Liquidity left %", page: "tvl", kind: "number", unit: "%", digits: 0,
+    help: "How much of the pool's liquidity at entry (other LPs only, valued at the entry price) must have been withdrawn before the TVL exit may close. Higher waits for a bigger withdrawal. No effect on closes unless the liquidity gate is enforce.",
+    accepts: `a number in the range ${tvlLiquidityRangeText("tvlFloorExitLiquidityLeftPct")} (% withdrawn)`,
   },
 });
 

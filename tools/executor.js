@@ -19,6 +19,7 @@ import { countPositionsTowardCap } from "../position-cap.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
 import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor-distress.js";
+import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
 import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES } from "../state.js";
 import { PROFIT_GRACE_RUG_MODES } from "../grace-rug-pause.js";
@@ -838,6 +839,9 @@ const toolMap = {
       tvlFloorExitPriceDropPct: ["management", "tvlFloorExitPriceDropPct"], // −99 … −5
       tvlFloorExitDumpTurnover: ["management", "tvlFloorExitDumpTurnover"], // 0.25 … 100 (1h volume ÷ pool TVL)
       tvlFloorExitDumpPricePct: ["management", "tvlFloorExitDumpPricePct"], // −99 … −1
+      // Liquidity gate on the TVL exit (tvl-floor-liquidity.js, 2026-11-29): off | shadow | enforce + the withdrawn share.
+      tvlFloorExitLiquidityMode: ["management", "tvlFloorExitLiquidityMode"],
+      tvlFloorExitLiquidityLeftPct: ["management", "tvlFloorExitLiquidityLeftPct"], // 10 … 90 (% of the reference liquidity withdrawn)
       // Relative TVL exit (tvl-relative-exit.js) — LOG ONLY. off | shadow (no enforce).
       tvlRelativeExitMode: ["management", "tvlRelativeExitMode"],
       tvlRelativeExitPct: ["management", "tvlRelativeExitPct"], // 10–90 (% of the position's TVL reference)
@@ -1162,6 +1166,11 @@ const toolMap = {
       if (match[0] === "tvlFloorExitDistressMode" && !isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
       if (TVL_DISTRESS_NUMERIC_KEYS.includes(match[0])) {
         if (!isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
+        normalizedVal = Number(val);
+      }
+      if (match[0] === "tvlFloorExitLiquidityMode" && !isValidTvlLiquidityValue(match[0], val)) { unknown.push(key); continue; }
+      if (TVL_LIQUIDITY_NUMERIC_KEYS.includes(match[0])) {
+        if (!isValidTvlLiquidityValue(match[0], val)) { unknown.push(key); continue; }
         normalizedVal = Number(val);
       }
       if (match[0] === "tvlRelativeExitPct") {

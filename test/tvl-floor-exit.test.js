@@ -200,14 +200,17 @@ const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8
 // evaluated in the management cycle before the hold skip, for every position
 // (the relative-TVL shadow, log only, runs detached between the decision and the continue; then the
 // operator-armed flow guard, flow-guard.js, sits between the TVL exit and the hold branch)
-assert.match(idx, /const tvlFloorExit = await checkTvlFloorExit\(p, tvlFloorCfg, operatorHold\);\s*if \(tvlFloorExit\) \{\s*exitMap\.set\(p\.position, tvlFloorExit\);[\s\S]{0,500}if \(tvlFloorExit\) continue;\s*(?:\/\/[^\n]*\n\s*)*const flowGuardExit = [^\n]*\n[\s\S]{0,260}continue;\s*\}\s*if \(operatorHold\) \{/);
+assert.match(idx, /const tvlFloorExit = await checkTvlFloorExit\(p, tvlFloorCfg, operatorHold(?:, \{ prefetched: tvlLiqReads, cycleRows: positionData \})?\);\s*if \(tvlFloorExit\) \{\s*exitMap\.set\(p\.position, tvlFloorExit\);[\s\S]{0,500}if \(tvlFloorExit\) continue;\s*(?:\/\/[^\n]*\n\s*)*const flowGuardExit = [^\n]*\n[\s\S]{0,260}continue;\s*\}\s*if \(operatorHold\) \{/);
 // the reading is the raw field of a successful fetch, and a thrown fetch is a failed reading
 assert.match(idx, /tvlFloorReading = readPoolTvlUsd\(detail, p\.pool\);/);
 assert.match(idx, /tvlFloorReading = \{ ok: false, reason: `fetch failed:/);
 // the on-chain check runs only on a streak completed by this cycle's reading; shadow and failures return null
 // (the reader is injectable for tests — hands-off.test.js — and defaults to getPoolOnChainTvlUsd)
-assert.match(idx, /if \(!res\.ready \|\| \(res\.event !== "counted" && res\.event !== "merged"\)\) return null;\s*(?:\/\/[^\n]*\n\s*)*const chain = await readChainTvlCapped\(chainTvl, p\.pool, chainTimeoutMs\);/);
-assert.match(idx, /async function checkTvlFloorExit\(p, cfg, held, \{ chainTvl = getPoolOnChainTvlUsd, nowMs = Date\.now\(\), chainTimeoutMs = TVL_RELATIVE_CHAIN_TIMEOUT_MS \} = \{\}\)/);
+// (liquidity gate, 2026-11-29: with it on, the read happened just above on every usable below-minimum
+// reading and is reused here; with it off chainEarly is null and the read happens here only)
+assert.match(idx, /if \(!res\.ready \|\| \(res\.event !== "counted" && res\.event !== "merged"\)\) return null;\s*(?:\/\/[^\n]*\n\s*)*const earlyFresh = [^\n]*\n\s*const chain = earlyFresh \? chainEarly : await readChainTvlCapped\(chainTvl, p\.pool, chainTimeoutMs\);/);
+assert.match(idx, /let chainEarly = null, chainEarlyAt = null, liqState = null;\s*if \(liqOn && s && \["started", "restarted", "counted", "merged"\]\.includes\(res\.event\)\) \{\s*(?:\/\/[^\n]*\n\s*)*if \(prefetched instanceof Map && prefetched\.has\(p\.pool\)\) \{[\s\S]{0,200}\} else \{\s*chainEarly = await readChainTvlCapped\(chainTvl, p\.pool, chainTimeoutMs\); chainEarlyAt = clock\(\);/);
+assert.match(idx, /async function checkTvlFloorExit\(p, cfg, held, \{ chainTvl = getPoolOnChainTvlUsd, nowMs = Date\.now\(\), chainTimeoutMs = TVL_RELATIVE_CHAIN_TIMEOUT_MS, prefetched = null, cycleRows = null, clock = Date\.now \} = \{\}\)/);
 assert.match(idx, /\[TVL_FLOOR_EXIT_SHADOW\] would-close/);
 assert.match(idx, /if \(cfg\.mode !== "enforce"\) \{[\s\S]{0,700}return null;\s*\}\s*const firstAlert/);
 // all three HOLD guards take the same narrow override

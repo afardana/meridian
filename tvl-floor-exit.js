@@ -18,6 +18,9 @@
  *   4. (2026-11-28) the distress gate (tvl-floor-distress.js, tvlFloorExitDistressMode, default
  *      enforce): the pool must also show distress — a loss ≤ −10 % or heavy selling with the
  *      price falling — on N readings over M minutes of its own. TVL alone no longer closes.
+ *   5. (2026-11-29) the liquidity gate (tvl-floor-liquidity.js, tvlFloorExitLiquidityMode, default
+ *      enforce): ≥ 50 % of the other LPs' liquidity at the reference, valued at the reference price
+ *      (which trading cannot lower), must have been withdrawn, on 2 readings ≥ 60 s apart.
  */
 
 import { modeFor } from "./rule-mode.js";
@@ -110,13 +113,37 @@ export function advanceTvlFloorStreak(prev, reading, cfg, nowMs = Date.now()) {
  * SOL-quoted pools only; anything missing → null (the caller treats that as "unavailable").
  */
 export function onChainTvlUsd({ xUi, yUi, activeId, binStep, decX, decY, solUsd } = {}) {
-  const x = num(xUi), y = num(yUi), a = num(activeId), bs = num(binStep), dx = num(decX), dy = num(decY), px = num(solUsd);
-  if (x == null || y == null || a == null || bs == null || dx == null || dy == null || px == null) return null;
-  if (x < 0 || y < 0 || !(bs > 0) || !(px > 0)) return null;
-  const solPerBase = Math.pow(1 + bs / 1e4, a) * Math.pow(10, dx - dy);
-  if (!Number.isFinite(solPerBase) || !(solPerBase > 0)) return null;
+  const x = num(xUi), y = num(yUi), px = num(solUsd);
+  if (x == null || y == null || px == null) return null;
+  if (x < 0 || y < 0 || !(px > 0)) return null;
+  const solPerBase = binPriceWhole(activeId, binStep, decX, decY);
+  if (solPerBase == null) return null;
   const usd = (x * solPerBase + y) * px;
   return Number.isFinite(usd) ? usd : null;
+}
+
+/**
+ * The bin's price in WHOLE-token units (quote per base): (1 + binStep/1e4)^bin × 10^(decX − decY).
+ * null when anything is missing or the result is not a positive finite number.
+ */
+export function binPriceWhole(activeId, binStep, decX, decY) {
+  const a = num(activeId), bs = num(binStep), dx = num(decX), dy = num(decY);
+  if (a == null || bs == null || dx == null || dy == null || !(bs > 0)) return null;
+  const v = Math.pow(1 + bs / 1e4, a) * Math.pow(10, dx - dy);
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * One reserve token account from a jsonParsed getMultipleAccounts answer (SPL Token or
+ * Token-2022): { ui, decimals, amount } — `amount` the raw integer string, `ui` = amount ÷
+ * 10^decimals (the same figure getTokenAccountBalance gives) — or null when it is not a parsed
+ * token account.
+ */
+export function parsedTokenAmount(info) {
+  const ta = info?.data?.parsed?.info?.tokenAmount;
+  if (!ta || typeof ta.amount !== "string" || !/^\d+$/.test(ta.amount) || !Number.isInteger(ta.decimals) || ta.decimals < 0) return null;
+  const ui = Number(ta.amount) / 10 ** ta.decimals;
+  return Number.isFinite(ui) ? { ui, decimals: ta.decimals, amount: ta.amount } : null;
 }
 
 /**
