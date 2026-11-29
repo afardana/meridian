@@ -847,6 +847,8 @@ const toolMap = {
       tvlRelativeExitPct: ["management", "tvlRelativeExitPct"], // 10–90 (% of the position's TVL reference)
       tvlRelativeExitMinReadings: ["management", "tvlRelativeExitMinReadings"], // integer >= 2
       tvlRelativeExitMinMinutes: ["management", "tvlRelativeExitMinMinutes"], // >= 5
+      // Hold-limit bounce exit (hold-limit-bounce-shadow.js) — LOG ONLY. off | shadow (no enforce).
+      holdLimitBounceMode: ["management", "holdLimitBounceMode"],
       burnMaxUsd: ["management", "burnMaxUsd"],
       crashRegimeMode: ["management", "crashRegimeMode"],
       crashRegimeBelowMode: ["management", "crashRegimeBelowMode"],
@@ -1163,6 +1165,7 @@ const toolMap = {
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
+      if (match[0] === "holdLimitBounceMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlFloorExitDistressMode" && !isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
       if (TVL_DISTRESS_NUMERIC_KEYS.includes(match[0])) {
         if (!isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }

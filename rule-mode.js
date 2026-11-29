@@ -64,6 +64,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   // reading-guard-shadow.js readingGuardMode() + config.js load (2026-11-25; no earlier parse).
   // Log only: enforce is not built, so anything but "off" reads as shadow.
   readingGuardMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
+  // hold-limit-bounce-shadow.js holdLimitBounceConfig() + config.js load (2026-11-29; no earlier
+  // parse). Log only: enforce is not built, so "enforce" and any unknown value read as shadow
+  // (config.js keeps a stored "enforce" so index.js can log it once).
+  holdLimitBounceMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
   // fresh-lane.js freshLaneConfig() + config.js load (2026-11-27; no earlier parse). Capture
   // only: enforce is not built, so anything but "off" reads as shadow.
   freshLaneMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),

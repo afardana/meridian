@@ -88,7 +88,7 @@ import { flushHistoryArchive } from "./db/history-archive.js";
 import { createCrashRegimeState, evaluateCrashRegime, formatCrashRegimeReason } from "./crash-regime.js";
 import { inRangeRugHit, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -103,6 +103,8 @@ import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handl
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
+import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
+import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
@@ -451,8 +453,10 @@ function holdObserverDeps() {
     noteHoldCapitalReading: (address, row) => noteHoldCapitalReading(address, row, config.management), // the poller passes no cfg
     evaluateHoldGiveBack, noteHoldGiveBackAlert, evaluateHoldDownside, noteHoldDownsideShadow,
     getTrackedPosition, holdDownsideAlertText, sendHTML, log, tagPair, escapeHTML, fmtPct,
+    noteHoldLimitBounceReading: feedHoldLimitBounceShadow, // log only (hold-limit-bounce-shadow.js)
   };
 }
+export { holdObserverDeps as _holdObserverDepsForTest };
 
 /** Clear price history for a closed position. */
 function clearPriceHistory(positionAddress) {
@@ -3867,6 +3871,7 @@ async function shutdown(signal) {
   stopPolling();
   stopCronJobs();
   _commandServer?.close();
+  try { stopAllBounceFollowers("shutdown"); } catch { /* log only */ } // hold-limit bounce shadow: record the followers unresolved before the flush
 
   const positions = await withTimeout(
     getMyPositions({ force: true, silent: true }).catch((error) => {
@@ -4473,6 +4478,52 @@ export async function checkTvlRelativeShadow(p, held, { chainTvl = getPoolOnChai
   }
 }
 
+/**
+ * Hold-limit bounce shadow, LOG ONLY (hold-limit-bounce-shadow.js; docs/experiments/
+ * hold-limit-bounce-exit.md, 2026-11-29): the thin-pool hold limit's proof just completed on a
+ * held thin-pool position (enforce close, young-token would-close, limit shadow) → start the
+ * position's one simulation of "close on the first 5 % bounce instead". Changes no exit, stamp or
+ * text; never throws. Mode off → nothing is tracked.
+ */
+let _holdLimitBounceEnforceWarned = false;
+function noteHoldLimitBounceProof(p, tracked, reading) {
+  try {
+    const cfg = holdLimitBounceConfig(config.management);
+    if (cfg.mode === "off" || !tracked || tracked.hold_limit_bounce_shadow != null) return;
+    if (cfg.enforceRequested && !_holdLimitBounceEnforceWarned) {
+      _holdLimitBounceEnforceWarned = true;
+      log("hold_limit_bounce", "[HOLD_LIMIT_BOUNCE_SHADOW] holdLimitBounceMode=enforce is not built — running as shadow (log only)");
+    }
+    startHoldLimitBounceShadow(p.position, {
+      pnl_f: reading?.pnl_pct, bin_f: reading?.bin, bin_step: p.bin_step ?? tracked.bin_step ?? null,
+      // The base the percent is on at the fire: the cost basis when the limit's figure is the cost-basis one.
+      capital_sol: reading?.adjusted === true && Number(reading.basis_sol) > 0 ? Number(reading.basis_sol) : (tracked.amount_sol ?? null),
+      lower_bin: tracked.bin_range?.min ?? null, pair: p.pair, mode: cfg.mode,
+    });
+  } catch (e) {
+    log("hold_limit_bounce_warn", `[HOLD_LIMIT_BOUNCE_SHADOW] ${p?.pair}: start failed (${e.message}) — log only, nothing changed`);
+  }
+}
+
+/**
+ * Hold-limit bounce shadow, LOG ONLY: one held reading for an open simulation (hold-observer.js,
+ * right after the hold limit's check). Same usable-reading test as the limit
+ * (holdThinLimitReading: management-ready, not suspicious, SOL basis, finite pnl, no pending
+ * flow) plus no capital re-base pending; the PnL is the limit's own figure. Never throws.
+ */
+function feedHoldLimitBounceShadow(p) {
+  try {
+    if (holdLimitBounceConfig(config.management).mode === "off") return;
+    const tracked = getTrackedPosition(p.position);
+    const st = tracked?.hold_limit_bounce_shadow;
+    if (!tracked || tracked.closed || st == null || st.pnl_fill != null || st.ended_by === "closed" || st.ended_by === "unresolved") return;
+    if (tracked.capital_rebase_pending) return;
+    const reading = holdThinLimitReading(p, tracked, config.management);
+    if (!reading.ok || reading.bin == null) return;
+    noteHoldLimitBounceReading(p.position, { pnl_pct: reading.pnl_pct, bin: reading.bin, source: "own" });
+  } catch { /* log only */ }
+}
+
 const usdInt = (v) => `$${Math.round(Number(v)).toLocaleString("en-US")}`;
 /** The limit's figure for a log line; the plain percent in brackets when the cost basis was used. */
 const limitFigure = (reading) => (reading?.adjusted === true
@@ -4548,6 +4599,7 @@ export function checkHoldThinLimit(p) {
     // Only a usable at/under-limit reading of THIS tick can complete the proof (both machines
     // when a cost basis applies — res.ready is their AND).
     if (!res.ready || !s || (res.event !== "counted" && res.event !== "repeat")) return null;
+    noteHoldLimitBounceProof(p, tracked, reading); // log only (hold-limit-bounce-shadow.js); never throws
     // Young token: the proof completed, nothing is stamped, closed or alerted — one line per position.
     if (young) {
       if (res.young_would_fire_first) {

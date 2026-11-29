@@ -69,6 +69,8 @@ export function observeHeldPosition(p, tracked, { source, deps, cfg = {}, confir
   // writes (hold-override.js).
   const holdLimitExit = checkHoldThinLimit(p);
   if (holdLimitExit) return holdLimitExit;
+  // Hold-limit bounce shadow, log only: an open simulation takes this reading (index.js).
+  try { deps.noteHoldLimitBounceReading?.(p); } catch { /* log only */ }
 
   if (management) {
     // Give-back alert only on a reading the held-high tracker would also take (2026-11-26):

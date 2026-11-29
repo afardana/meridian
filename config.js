@@ -9,6 +9,7 @@ import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js
 import { modeFor } from "./rule-mode.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
+import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { log } from "./logger.js";
@@ -453,6 +454,10 @@ export const config = {
     tvlRelativeExitPct:         tvlRelativeExitConfig(u).pct,          // 10–90
     tvlRelativeExitMinReadings: tvlRelativeExitConfig(u).minReadings,  // min 2
     tvlRelativeExitMinMinutes:  tvlRelativeExitConfig(u).minMinutes,   // min 5
+    // Hold-limit bounce exit, LOG ONLY (hold-limit-bounce-shadow.js, 2026-11-29): at the thin-pool
+    // hold limit's proof, simulate closing on the first 5 % bounce (30 min limit, −15 pp floor)
+    // instead; one record on the perf record. off | shadow; "enforce" reads as shadow (logged once).
+    holdLimitBounceMode:        HOLD_LIMIT_BOUNCE_STORED_MODES.includes(u.holdLimitBounceMode) ? u.holdLimitBounceMode : "shadow",
     // /burn Telegram menu (2026-09-26): a wallet token may be burned only when it is worth
     // at most this many USD (and is not SOL/USDC or an open position's base token).
     burnMaxUsd:            u.burnMaxUsd            ?? 1,
@@ -1169,6 +1174,8 @@ export function reloadScreeningThresholds(overrides = null) {
       if (overrides == null || fresh.tvlFloorExitLiquidityLeftPct !== undefined) config.management.tvlFloorExitLiquidityLeftPct = l.leftPct;
     }
     if (TVL_RELATIVE_STORED_MODES.includes(fresh.tvlRelativeExitMode)) config.management.tvlRelativeExitMode = fresh.tvlRelativeExitMode;
+    // Same parse as the startup load: a stored value outside off | shadow | enforce (garbage included) → shadow.
+    if (overrides == null || fresh.holdLimitBounceMode !== undefined) config.management.holdLimitBounceMode = HOLD_LIMIT_BOUNCE_STORED_MODES.includes(fresh.holdLimitBounceMode) ? fresh.holdLimitBounceMode : "shadow";
     if (fresh.tvlRelativeExitPct != null) config.management.tvlRelativeExitPct = tvlRelativeExitConfig(fresh).pct;
     if (fresh.tvlRelativeExitMinReadings != null) config.management.tvlRelativeExitMinReadings = tvlRelativeExitConfig(fresh).minReadings;
     if (fresh.tvlRelativeExitMinMinutes != null) config.management.tvlRelativeExitMinMinutes = tvlRelativeExitConfig(fresh).minMinutes;

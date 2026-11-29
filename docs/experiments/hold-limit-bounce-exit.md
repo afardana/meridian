@@ -1,8 +1,8 @@
 ---
 id: hold-limit-bounce-exit
-config_key: none (replay only; nothing is built)
-status: registered (replay; pass rule written before any data was cut)
-mode: none (replay only)
+config_key: holdLimitBounceMode (off | shadow; no enforce exists)
+status: replay graded 2026-11-29 (met, fragile); forward shadow capture registered 2026-11-29
+mode: shadow (capture from the ship date)
 registered_at: 2026-11-29
 enforce_built: false
 ---
@@ -67,6 +67,53 @@ bounce.
 
 `met` → a proposal to the operator to build it as a mode of the hold limit (shadow first; it
 changes exit timing). `not_met` → rejected list. Nothing is built from this file.
+
+## Shadow stage (forward capture) — registered 2026-11-29, before any forward record exists
+Operator, 2026-11-29: "Log only trial for the bounce execution." Key `holdLimitBounceMode` off | **shadow** (no enforce
+exists). The capture changes no exit, no timing and no HOLD-override stamp.
+- **Start:** the thin-pool hold limit's proof completes on a held thin-pool position — whether the live rule then closes
+  it (enforce, not exempt) or not (young-token log-only, operator exemption, hands-off, mode shadow). One simulation per
+  position (its first proof after this ships).
+- **Simulated rule (same as the replay's primary):** bounce = price ≥ 5 % above the lowest active bin since the fire
+  (ceil(5 % ÷ bin step) bins); time limit 30 min; hard floor PnL_f − 15 pp.
+- **Readings:** the position's own PnL readings while it is open; after a live close at the fire, the pool's active bin
+  read from chain about every 10 s for at most 31 min, valued as (100 + PnL_f) × P ÷ P_f − 100 while the price is under
+  the closed position's range (a reading at or inside the range ends the simulation as `in_range`, valued at the range's
+  lower edge — conservative).
+- **Fill latency:** the graded figure is `pnl_fill` = the first reading at least 10 s AFTER the reading that triggered the
+  simulated close (the replay filled at the trigger; several bounces reversed within a minute). `pnl_trigger` is kept too.
+- **Record** `hold_limit_bounce_shadow` on the perf record: { fired_at, pnl_f, bin_f, capital_sol, live_closed, low_bin,
+  ended_by (bounce | time | floor | in_range | closed | unresolved), trigger_at, pnl_trigger, fill_at, pnl_fill, wait_s,
+  source (own | pool), readings }.
+- **Measure:** Δ◎ = (pnl_fill − pnl_f) ÷ 100 × capital_sol. `closed` (the position was closed by something else before an
+  end) and `unresolved` (no reading for 3 min, restart) count as Δ = 0 and are reported.
+
+### Amendment 2026-11-29 (after the independent review of the capture, before any forward record exists)
+- **Not covered:** positions the operator exempted from the limit and hands-off positions — the limit's proof is not
+  computed for them, and no extra work is added to the live path. Covered: enforce closes, young-token would-closes,
+  limit mode shadow.
+- **Own exit swap:** after a live close the pool readings of the first 60 s after the follower starts are ignored and the
+  low starts from the first reading after them (the bot's own exit swap dips a thin pool and the rebound would read as
+  a bounce; the swap can land up to ~40 s after the close). A real bounce inside that minute is missed — against the
+  hypothesis.
+- **Proof inside the range:** a live-closed proof whose active bin is at or inside the closed position's range ends
+  `unresolved` ("in range at the fire"); the under-range valuation does not apply to it.
+- **Forced ends:** a hold release, a capital change, a re-range, a shutdown or the follower limit ends the simulation
+  `unresolved`; another rule's close ends it `closed`. A trigger whose fill reading had not arrived by then has no
+  `pnl_fill` (Δ 0), it does not take the trigger's own figure.
+- **Capital:** `capital_sol` is the base the limit's percent is on at the fire (the cost basis when that figure applies,
+  else the tracked capital); a record without it counts as Δ 0 and is listed.
+- The record also carries `fill_late` (no reading within 60 s of the trigger) and `end_reason`.
+
+### Forward pass rule
+`insufficient` under 12 forward proofs (the 16 replay cases are not counted). Then `met` only if ALL hold:
+1. Σ Δ◎ > 0.
+2. Σ Δ◎ > 0 without the single largest Δ.
+3. cases better ≥ 1.5 × cases worse (|Δ| ≤ ◎0.0005 is a tie).
+4. the worst single Δ is no larger in size than ½ of Σ Δ◎.
+5. both halves by fire time have Σ Δ◎ > 0.
+`met` → a proposal to the operator to build the enforce mode (it changes exit timing on HOLD-overriding closes; never
+automatic). `not_met` → rejected list, mode off. Count reported 2027-03-31 if 12 are not reached.
 
 ## Not covered
 Slippage differences between selling into a falling and a rising candle (EvilPanda's stated
