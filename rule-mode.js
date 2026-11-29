@@ -101,6 +101,9 @@ export const RULE_MODE_SPECS = Object.freeze({
   // The distress gate on the TVL exit: absent and any unknown value → enforce (the gate only ever
   // REMOVES closes, so a typo falls on the side that closes less — the operator's instruction).
   tvlFloorExitDistressMode: spec({ allowed: OSE, fallback: "enforce", normalize: "strict", missing: "nullish" }),
+  // tvl-floor-liquidity.js tvlFloorLiquidityConfig() + config.js load (2026-11-29; no earlier parse).
+  // The liquidity gate on the TVL exit: absent and any unknown value → enforce (it only REMOVES closes).
+  tvlFloorExitLiquidityMode: spec({ allowed: OSE, fallback: "enforce", normalize: "strict", missing: "nullish" }),
   // hold-thin-limit.js holdThinLimitConfig(). Same rule as the TVL exit.
   holdThinPoolLimitMode: spec({ allowed: OSE, fallback: "enforce", unknown: "shadow", normalize: "strict", missing: "nullish" }),
   // tools/screening.js + tools/executor.js. Was: String(x ?? "shadow"), then !== "off" / === "enforce".

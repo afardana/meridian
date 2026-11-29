@@ -10,6 +10,7 @@ import { modeFor } from "./rule-mode.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
+import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
@@ -21,6 +22,7 @@ const USER_CONFIG_PATH = dataPath("user-config.json");
 /** One-line config warning (invalid stored values); logging never breaks the config load. */
 function warnConfig(msg) { try { log("config_warn", msg); } catch { /* ignore */ } }
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
+setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
 const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
@@ -437,6 +439,13 @@ export const config = {
     tvlFloorExitPriceDropPct:  tvlFloorDistressConfig(u).priceDropPct,  // −99 … −5
     tvlFloorExitDumpTurnover:  tvlFloorDistressConfig(u).dumpTurnover,  // 0.25 … 100
     tvlFloorExitDumpPricePct:  tvlFloorDistressConfig(u).dumpPricePct,  // −99 … −1
+    // Liquidity gate on the TVL exit (tvl-floor-liquidity.js, 2026-11-29, operator): the TVL proof (and
+    // the distress gate, as configured) may close only once at least LeftPct % of the pool's other-LP
+    // liquidity at the reference — its reserves valued at the reference price, which trading cannot
+    // lower — has been withdrawn, on 2 readings ≥ 60 s apart. off | shadow | enforce (absent / unknown
+    // → enforce). LeftPct 10 … 90 (invalid → 50, one warning; same reader on reload).
+    tvlFloorExitLiquidityMode:    tvlFloorLiquidityConfig(u).mode,
+    tvlFloorExitLiquidityLeftPct: tvlFloorLiquidityConfig(u).leftPct,  // 10 … 90
     // Relative TVL exit, LOG ONLY (tvl-relative-exit.js, 2026-11-27): pool TVL under tvlFloorExitUsd
     // AND at or under Pct % of the position's TVL reference, MinReadings over MinMinutes, on-chain
     // confirmed → one [TVL_RELATIVE_SHADOW] would-close line. off | shadow; "enforce" reads as shadow.
@@ -1152,6 +1161,12 @@ export function reloadScreeningThresholds(overrides = null) {
       if (overrides == null || fresh.tvlFloorExitPriceDropPct !== undefined) config.management.tvlFloorExitPriceDropPct = d.priceDropPct;
       if (overrides == null || fresh.tvlFloorExitDumpTurnover !== undefined) config.management.tvlFloorExitDumpTurnover = d.dumpTurnover;
       if (overrides == null || fresh.tvlFloorExitDumpPricePct !== undefined) config.management.tvlFloorExitDumpPricePct = d.dumpPricePct;
+    }
+    // Liquidity gate: same reader as the startup load (absent → default, invalid → default + one warning).
+    {
+      const l = tvlFloorLiquidityConfig(fresh);
+      if (overrides == null || fresh.tvlFloorExitLiquidityMode !== undefined) config.management.tvlFloorExitLiquidityMode = l.mode;
+      if (overrides == null || fresh.tvlFloorExitLiquidityLeftPct !== undefined) config.management.tvlFloorExitLiquidityLeftPct = l.leftPct;
     }
     if (TVL_RELATIVE_STORED_MODES.includes(fresh.tvlRelativeExitMode)) config.management.tvlRelativeExitMode = fresh.tvlRelativeExitMode;
     if (fresh.tvlRelativeExitPct != null) config.management.tvlRelativeExitPct = tvlRelativeExitConfig(fresh).pct;

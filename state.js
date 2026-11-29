@@ -17,6 +17,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { usePg, query, withTransaction } from "./db/pool.js";
 import { advanceTvlFloorStreak, tvlFloorExitConfig } from "./tvl-floor-exit.js";
 import { advanceTvlFloorDistress, tvlFloorDistressConfig } from "./tvl-floor-distress.js";
+import { advanceTvlFloorLiquidity, tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { handsOffActive, handsOffRefusal, validateHandsOffUntil, handsOffUntilLabel } from "./hands-off.js";
 import { advanceHoldThinLimitDual, holdThinLimitConfig, thinPoolEntry, shouldWarnThinPoolAdoption, holdThinLimitPnl, avgCostBasisEnabled, youngTokenStatus, holdThinYoungTokenHours, advanceYoungTokenRecord, tokenCreatedFromPoolRow, validTokenCreatedMs } from "./hold-thin-limit.js";
 import { mergeEntryCost } from "./net-cost.js";
@@ -1354,6 +1355,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     if (existing.flow_guard_at_close != null) existing.flow_guard_at_close = null; // a flow guard is never restored: the operator re-arms
     existing.flow_guard = null; existing.flow_guard_shadow = null; existing.flow_guard_shadow_state = null; // nor its shadow (a later record must carry only its own)
     existing.tvl_floor_exit = null; existing.tvl_floor_distress = null; // TVL streak + distress gate / record start over (tvl-floor-distress.js)
+    existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.adopted = true;
     existing.adopted_at = new Date().toISOString(); // anchor the post-adoption exit grace
     existing.valuation_valid_ticks = 0;
@@ -2584,6 +2586,131 @@ export function noteTvlFloorDistressFired(position_address, { current = null, wo
     ...(fin(current?.raw_pnl_pct) != null && fin(current?.raw_pnl_pct) !== fin(current?.pnl_pct) ? { fired_raw_pnl_pct: fin(current.raw_pnl_pct) } : {}),
     fired_price_pct: fin(current?.price_pct),
     fired_turnover: fin(current?.turnover),
+    fired_mode: mode,
+    would_hold_back: wouldHoldBack === true,
+  };
+  save(state);
+  return true;
+}
+
+/**
+ * Liquidity gate (tvl-floor-liquidity.js, 2026-11-29): store the position's liquidity reference
+ * when it has none (re-takes go through noteTvlLiquidityRefReplace; cleared only when
+ * adoptOrphanPosition reopens a row; kept on close for the perf record). Returns true when written.
+ */
+export function noteTvlLiquidityRef(position_address, ref) {
+  const state = load();
+  const pos = state.positions[position_address];
+  if (!pos || pos.closed || !ref || typeof ref !== "object") return false;
+  if (pos.tvl_floor_liquidity_ref && typeof pos.tvl_floor_liquidity_ref === "object") return false;
+  pos.tvl_floor_liquidity_ref = { ...ref };
+  if (pos.tvl_floor_exit && typeof pos.tvl_floor_exit === "object" && pos.tvl_floor_exit.liquidity != null) pos.tvl_floor_exit = { ...pos.tvl_floor_exit, liquidity: null }; // any write to the reference starts the liquidity streak over
+  save(state);
+  return true;
+}
+
+/**
+ * Liquidity gate re-take (review 2026-11-29): replace the stored reference with `next` only when the
+ * stored one is still the one the re-take started from (`expectedAt` = its `at`). Returns true when written.
+ */
+export function noteTvlLiquidityRefReplace(position_address, expectedAt, next) {
+  const state = load();
+  const pos = state.positions[position_address];
+  if (!pos || pos.closed || !next || typeof next !== "object") return false;
+  const cur = pos.tvl_floor_liquidity_ref;
+  if (!cur || typeof cur !== "object" || (cur.at ?? null) !== expectedAt) return false;
+  pos.tvl_floor_liquidity_ref = { ...next };
+  // a streak counted against the old reference must not continue against this one (review round 3)
+  if (pos.tvl_floor_exit && typeof pos.tvl_floor_exit === "object" && pos.tvl_floor_exit.liquidity != null) pos.tvl_floor_exit = { ...pos.tvl_floor_exit, liquidity: null };
+  save(state);
+  return true;
+}
+
+/**
+ * Liquidity gate: feed this reading's verdict into the liquidity streak, which lives INSIDE the TVL
+ * streak (`tvl_floor_exit.liquidity`), so it is cleared wherever the TVL streak is. Only for the TVL
+ * streak's own usable below-minimum events. `record` (tvlFloorExitMode=enforce): after a first
+ * hold-back the record's min_ratio / worst_pnl_pct follow later readings. Returns the new liquidity
+ * state, or null (untracked / no streak / mode off).
+ */
+export function noteTvlFloorLiquidityReading(position_address, verdict, event, nowMs = Date.now(), { mgmtConfig = {}, pnlPct = null, record = false } = {}) {
+  const state = load();
+  const pos = state.positions[position_address];
+  if (!pos || pos.closed || !pos.tvl_floor_exit || typeof pos.tvl_floor_exit !== "object") return null;
+  if (tvlFloorLiquidityConfig(mgmtConfig, { warn: null }).mode === "off") return null;
+  const fresh = event === "started" || event === "restarted";
+  const next = advanceTvlFloorLiquidity(fresh ? null : (pos.tvl_floor_exit.liquidity ?? null), verdict, event, nowMs, pos.tvl_floor_exit.count);
+  pos.tvl_floor_exit = { ...pos.tvl_floor_exit, liquidity: next };
+  const rec = pos.tvl_floor_liquidity;
+  if (record && rec && typeof rec === "object" && rec.first_held_back_at) {
+    const fin = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const ratio = fin(next?.last?.ratio), pnl = fin(pnlPct);
+    const upd = { ...rec };
+    if (ratio != null && (fin(upd.min_ratio) == null || ratio < upd.min_ratio)) upd.min_ratio = ratio;
+    if (pnl != null && (fin(upd.worst_pnl_pct) == null || pnl < upd.worst_pnl_pct)) upd.worst_pnl_pct = pnl;
+    pos.tvl_floor_liquidity = upd;
+  }
+  save(state);
+  return next;
+}
+
+/**
+ * The TVL proof (and the distress gate, as configured) stand, but the liquidity gate holds the close
+ * back (tvlFloorExitLiquidityMode=enforce, tvlFloorExitMode=enforce). Drops any HOLD-override stamp
+ * and marks the streak held back (hold-override.js refuses it as well). Records the first hold-back
+ * of this streak on `tvl_floor_liquidity`. Returns { first_this_streak, first_alert } or null.
+ */
+export function noteTvlFloorLiquidityHeldBack(position_address, { current = null, pnlPct = null, poolTvlUsd = null, chainTvlUsd = null, nowMs = Date.now() } = {}) {
+  const state = load();
+  const pos = state.positions[position_address];
+  if (!pos || pos.closed || !pos.tvl_floor_exit) return null;
+  const nowIso = new Date(nowMs).toISOString();
+  const streak = pos.tvl_floor_exit;
+  const firstThisStreak = !streak.liquidity_held_back_at;
+  pos.tvl_floor_exit = {
+    ...streak,
+    confirmed_at: null,
+    chain_tvl_usd: chainTvlUsd ?? streak.chain_tvl_usd ?? null,
+    liquidity_held_back_at: streak.liquidity_held_back_at || nowIso,
+    liquidity: { ...(streak.liquidity && typeof streak.liquidity === "object" ? streak.liquidity : {}), held_back: true },
+  };
+  const rec = pos.tvl_floor_liquidity && typeof pos.tvl_floor_liquidity === "object" ? pos.tvl_floor_liquidity : {};
+  const fin = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const ratio = fin(current?.ratio), pnl = fin(pnlPct);
+  const next = {
+    ...rec,
+    held_back_count: (Number(rec.held_back_count) || 0) + (firstThisStreak ? 1 : 0),
+    last_held_back_at: nowIso,
+  };
+  if (!rec.first_held_back_at) {
+    Object.assign(next, { first_held_back_at: nowIso, ratio_at_first: ratio, pnl_pct_at_first: pnl, pool_tvl_at_first: fin(poolTvlUsd), min_ratio: ratio, worst_pnl_pct: pnl });
+  } else {
+    if (ratio != null && (fin(next.min_ratio) == null || ratio < next.min_ratio)) next.min_ratio = ratio;
+    if (pnl != null && (fin(next.worst_pnl_pct) == null || pnl < next.worst_pnl_pct)) next.worst_pnl_pct = pnl;
+  }
+  const firstAlert = !rec.alerted_at;
+  if (firstAlert) next.alerted_at = nowIso;
+  pos.tvl_floor_liquidity = next;
+  save(state);
+  return { first_this_streak: firstThisStreak, first_alert: firstAlert };
+}
+
+/**
+ * The TVL exit closes this position (enforce) with the liquidity gate on: record the liquidity
+ * evidence of the close and — in tvlFloorExitLiquidityMode=shadow — whether the gate would have
+ * held it back. Clears the streak's held-back mark before the caller writes the HOLD-override stamp.
+ */
+export function noteTvlFloorLiquidityFired(position_address, { current = null, wouldHoldBack = false, mode = null, nowMs = Date.now() } = {}) {
+  const state = load();
+  const pos = state.positions[position_address];
+  if (!pos || pos.closed) return false;
+  if (pos.tvl_floor_exit?.liquidity?.held_back) pos.tvl_floor_exit = { ...pos.tvl_floor_exit, liquidity: { ...pos.tvl_floor_exit.liquidity, held_back: false } };
+  const rec = pos.tvl_floor_liquidity && typeof pos.tvl_floor_liquidity === "object" ? pos.tvl_floor_liquidity : {};
+  const fin = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  pos.tvl_floor_liquidity = {
+    ...rec,
+    fired_at: new Date(nowMs).toISOString(),
+    fired_ratio: fin(current?.ratio),
     fired_mode: mode,
     would_hold_back: wouldHoldBack === true,
   };

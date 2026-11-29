@@ -12,7 +12,10 @@ const H = await import("../hold-thin-limit.js");
 const I = await import("../index.js");
 const { sanitizeTelegramHTML } = await import("../telegram.js");
 
-const text = (tvl, mgmt = {}, owner = { adopted: true }) => I.thinPoolAdoptionAlertText({ pair: "SNOW-SOL", amountSol: 1, entryTvlUsd: tvl, mgmt, owner });
+// The liquidity gate (tvl-floor-liquidity.js, 2026-11-29) is off here unless a test names it: these
+// texts describe the TVL exit and the distress gate; the liquidity wording is pinned in
+// test/tvl-floor-liquidity.test.js.
+const text = (tvl, mgmt = {}, owner = { adopted: true }) => I.thinPoolAdoptionAlertText({ pair: "SNOW-SOL", amountSol: 1, entryTvlUsd: tvl, mgmt: { tvlFloorExitLiquidityMode: "off", ...mgmt }, owner });
 
 test("under the floor, TVL exit enforce: the plain warning (HOLD does not prevent it, the only switch)", () => {
   for (const hold of ["enforce", "shadow", "off"]) {

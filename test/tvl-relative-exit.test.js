@@ -251,9 +251,10 @@ const pos = (a) => S.getTrackedPosition(a);
 // TVL path of one position: 3-min management cycles. Values = Meteora `tvl`; null = a failed reading.
 const PATH = [42000, 30000, 12000, 9969, 9050, null, 8591, 15000, 9800, 9500, 9300, 9100, 9000, 8800, 8700, 8600, 8500, 8400, 8300, 8200, 8100, 8000];
 async function drive(mode, tag, { tvlFloorMode = "enforce", hold = false } = {}) {
-  const prev = { rel: config.management.tvlRelativeExitMode, floor: config.management.tvlFloorExitMode };
+  const prev = { rel: config.management.tvlRelativeExitMode, floor: config.management.tvlFloorExitMode, liq: config.management.tvlFloorExitLiquidityMode };
   config.management.tvlRelativeExitMode = mode;
   config.management.tvlFloorExitMode = tvlFloorMode;
+  config.management.tvlFloorExitLiquidityMode = "off"; // the liquidity gate (2026-11-29) has its own test
   const cfgFloor = tvlFloorExitConfig(config.management);
   mock.timers.enable({ apis: ["Date"], now: T0 });
   const a = mk(tag, { hold });
@@ -275,6 +276,7 @@ async function drive(mode, tag, { tvlFloorMode = "enforce", hold = false } = {})
     mock.timers.reset();
     config.management.tvlRelativeExitMode = prev.rel;
     config.management.tvlFloorExitMode = prev.floor;
+    config.management.tvlFloorExitLiquidityMode = prev.liq;
   }
   return { a, trace };
 }
@@ -368,7 +370,7 @@ test("index wiring: FACTORY-like path would-fires once, held and hands-off posit
 
 test("index.js: the shadow runs AFTER the fixed rule's decision is recorded, detached; the live rule only gains a record-only hook", () => {
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.match(idx, /const tvlFloorExit = await checkTvlFloorExit\(p, tvlFloorCfg, operatorHold\);\s*if \(tvlFloorExit\) \{\s*exitMap\.set\(p\.position, tvlFloorExit\);\s*log\([^\n]*\n\s*\}\s*(\/\/[^\n]*\n\s*)*void checkTvlRelativeShadow\(p, operatorHold\);\s*if \(tvlFloorExit\) continue;/);
+  assert.match(idx, /const tvlFloorExit = await checkTvlFloorExit\(p, tvlFloorCfg, operatorHold(?:, \{ prefetched: tvlLiqReads, cycleRows: positionData \})?\);\s*if \(tvlFloorExit\) \{\s*exitMap\.set\(p\.position, tvlFloorExit\);\s*log\([^\n]*\n\s*\}\s*(\/\/[^\n]*\n\s*)*void checkTvlRelativeShadow\(p, operatorHold\);\s*if \(tvlFloorExit\) continue;/);
   assert.equal((idx.match(/checkTvlRelativeShadow\(p, operatorHold\)/g) || []).length, 1); // one call site, never awaited
   assert.doesNotMatch(idx, /await checkTvlRelativeShadow\(p/);
   assert.match(idx, /return null;\s*\}\s*noteTvlFloorReadyForShadow\(p\);[^\n]*\n\s*\/\/ Operator hands-off/);

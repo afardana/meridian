@@ -21,6 +21,7 @@ const TVL_KEYS = [
   "tvlFloorExitMode", "tvlFloorExitDistressMode", "tvlFloorExitUsd", "tvlFloorExitMinReadings",
   "tvlFloorExitMinMinutes", "tvlFloorExitLossPct", "tvlFloorExitPriceDropPct",
   "tvlFloorExitDumpTurnover", "tvlFloorExitDumpPricePct",
+  "tvlFloorExitLiquidityMode", "tvlFloorExitLiquidityLeftPct",
 ];
 
 let _nextMsgId = 1000;

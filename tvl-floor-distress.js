@@ -324,7 +324,7 @@ function unknownText(cur) {
  * Telegram text, once per position, when the distress gate holds a TVL exit back. `pairHtml` is
  * the escaped, owner-tagged pair. HTML (<b>, <i> only); the caller sends it through the sanitised sender.
  */
-export function distressHeldBackAlertText({ pairHtml, poolTvlUsd, chainTvlUsd, floorUsd, gate, cfg = TVL_DISTRESS_DEFAULTS, tvlCfg = { minReadings: 3, minMinutes: 5 } }) {
+export function distressHeldBackAlertText({ pairHtml, poolTvlUsd, chainTvlUsd, floorUsd, gate, cfg = TVL_DISTRESS_DEFAULTS, tvlCfg = { minReadings: 3, minMinutes: 5 }, liquidityText = "" }) {
   const c = { ...TVL_DISTRESS_DEFAULTS, ...(cfg || {}) };
   const cur = gate?.current || {};
   const pnlTxt = cur.pnl_pct == null ? "PnL unknown" : `PnL ${pct(cur.pnl_pct)}`;
@@ -338,7 +338,7 @@ export function distressHeldBackAlertText({ pairHtml, poolTvlUsd, chainTvlUsd, f
     why = `Not closing: no loss at or under ${c.lossPct}% and no heavy selling (${turn}, ${priceOf(cur)}).`;
   }
   return `ℹ️ <b>Pool under the TVL minimum — not closing</b>\n${pairHtml}: pool TVL ${usdTxt(poolTvlUsd)} (on-chain ${usdTxt(chainTvlUsd)}) is under the ${usdTxt(floorUsd)} minimum; ${pnlTxt}.\n` +
-    `${why}\nIt closes if, on ${tvlCfg.minReadings} readings over at least ${tvlCfg.minMinutes} min while pool TVL stays under ${usdTxt(floorUsd)}, ${distressTriggerText(c)}.` +
+    `${why}\nIt closes if, on ${tvlCfg.minReadings} readings over at least ${tvlCfg.minMinutes} min while pool TVL stays under ${usdTxt(floorUsd)}, ${distressTriggerText(c)}${liquidityText ? `, and ${liquidityText}` : ""}.` +
     "\n<i>tvlFloorExitDistressMode=off restores the old rule (TVL alone closes).</i>";
 }
 

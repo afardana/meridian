@@ -197,6 +197,12 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     tvl_floor_distress: tracked.tvl_floor_distress && typeof tracked.tvl_floor_distress === "object"
       ? { ...tracked.tvl_floor_distress, ...(Array.isArray(tracked.tvl_floor_distress.fired_legs) ? { fired_legs: [...tracked.tvl_floor_distress.fired_legs] } : {}) }
       : null, // distress gate on the TVL exit: hold-backs / fire evidence (tvl-floor-distress.js) — record only
+    tvl_floor_liquidity: tracked.tvl_floor_liquidity && typeof tracked.tvl_floor_liquidity === "object"
+      ? { ...tracked.tvl_floor_liquidity }
+      : null, // liquidity gate on the TVL exit: hold-backs / fire evidence (tvl-floor-liquidity.js) — record only
+    tvl_floor_liquidity_ref: tracked.tvl_floor_liquidity_ref && typeof tracked.tvl_floor_liquidity_ref === "object"
+      ? { at: tracked.tvl_floor_liquidity_ref.at ?? null, price: tracked.tvl_floor_liquidity_ref.price ?? null, liquidity: tracked.tvl_floor_liquidity_ref.liquidity ?? null, pool_tvl_usd: tracked.tvl_floor_liquidity_ref.pool_tvl_usd ?? null }
+      : null, // the liquidity gate's reference, trimmed (tvl-floor-liquidity.js) — record only
     // Lifetime TWAP wick-guard deferrals (shadow or enforced). Makes the guard's
     // real cost measurable per close instead of inferable only from log grepping.
     twap_guard_deferrals_total: tracked.twap_guard_deferrals_total ?? null,

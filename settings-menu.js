@@ -20,6 +20,7 @@ import { config } from "./config.js";
 import { escapeHTML } from "./telegram.js";
 import { tvlFloorExitConfig } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
+import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { SETTINGS_HELP, SETTINGS_PAGES, settingHelp } from "./settings-help.js";
 
 export const MENU_OUTDATED = "Menu outdated — reopen /settings";
@@ -52,6 +53,8 @@ export function settingValue(key, cfg = config) {
     case "tvlFloorExitPriceDropPct": return tvlFloorDistressConfig(m, { warn: null }).priceDropPct;
     case "tvlFloorExitDumpTurnover": return tvlFloorDistressConfig(m, { warn: null }).dumpTurnover;
     case "tvlFloorExitDumpPricePct": return tvlFloorDistressConfig(m, { warn: null }).dumpPricePct;
+    case "tvlFloorExitLiquidityMode": return tvlFloorLiquidityConfig(m, { warn: null }).mode;
+    case "tvlFloorExitLiquidityLeftPct": return tvlFloorLiquidityConfig(m, { warn: null }).leftPct;
     default: break;
   }
   const values = {
@@ -218,6 +221,8 @@ function pageRows(page, cfg) {
         i("tvlFloorExitLossPct"),
         i("tvlFloorExitPriceDropPct"),
         [inputButton("tvlFloorExitDumpTurnover", cfg), inputButton("tvlFloorExitDumpPricePct", cfg)],
+        choiceRow("tvlFloorExitLiquidityMode", cfg),
+        i("tvlFloorExitLiquidityLeftPct"),
       ];
     default:
       return [

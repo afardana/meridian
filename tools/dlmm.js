@@ -58,7 +58,7 @@ import {
   RPC_CONNECTION_OPTIONS,
 } from "./rpc.js";
 import { getSolPriceUsd, isSolPriceStale } from "../sol-price.js";
-import { onChainTvlUsd } from "../tvl-floor-exit.js";
+import { onChainTvlUsd, binPriceWhole, parsedTokenAmount } from "../tvl-floor-exit.js";
 import { holdOverrideActive } from "../hold-override.js";
 import {
   closeScoringStamp,
@@ -652,9 +652,13 @@ export async function getActiveBin({ pool_address }) {
 /**
  * Pool TVL from the chain, for the TVL-floor exit's cross-check (tvl-floor-exit.js): the two
  * reserve token accounts read over RPC, the base side valued at the active-bin price — the
- * definition Meteora's `tvl` uses, from a source that shares nothing with its API. Read-only,
- * 3 RPC reads; called only when the API streak is complete. SOL-quoted pools only.
- * Never throws: { ok:false, reason } on anything missing, stale or unreadable.
+ * definition Meteora's `tvl` uses, from a source that shares nothing with its API. Read-only:
+ * the two reserves in one getMultipleParsedAccounts read; the active bin separately (the SDK's own
+ * getActiveBin read, which can answer from a different slot than the reserves). Called when the API streak is
+ * complete, and — with the liquidity gate on (tvl-floor-liquidity.js) — on every usable
+ * below-minimum reading and once per position for the liquidity reference. SOL-quoted pools only.
+ * Also returns the reserves (x, y, whole tokens), `price` (SOL per base, whole tokens, active bin)
+ * and `bin_step`. Never throws: { ok:false, reason } on anything missing, stale or unreadable.
  */
 export async function getPoolOnChainTvlUsd(poolAddress) {
   try {
@@ -663,19 +667,30 @@ export async function getPoolOnChainTvlUsd(poolAddress) {
     if (quoteMint !== config.tokens.SOL) return { ok: false, reason: "quote token is not SOL" };
     const solUsd = getSolPriceUsd();
     if (!(solUsd > 0) || isSolPriceStale()) return { ok: false, reason: "SOL price missing or stale" };
-    const [active, balX, balY] = await Promise.all([
+    // Both reserves in ONE getMultipleAccounts call (2026-11-29, liquidity gate): one answer = one
+    // slot, so a trade between two separate reads (or two endpoints at different slots) cannot
+    // pair a stale X with a fresh Y. Same figures as getTokenAccountBalance (raw amount ÷ 10^decimals).
+    // The active bin (price) comes from the SDK's own read and can be from another slot. The call
+    // shares the "getMultipleAccounts" method label / endpoint capability state with tools/pnl.js and
+    // tools/wallet.js; an endpoint that cannot return jsonParsed → "reserve balance unreadable".
+    const [active, resv] = await Promise.all([
       pool.getActiveBin(), // fetches the pair account, not the 5-minute pool cache
-      callRpc((c) => c.getTokenAccountBalance(pool.lbPair.reserveX), { method: "getTokenAccountBalance" }),
-      callRpc((c) => c.getTokenAccountBalance(pool.lbPair.reserveY), { method: "getTokenAccountBalance" }),
+      callRpc((c) => c.getMultipleParsedAccounts([pool.lbPair.reserveX, pool.lbPair.reserveY], { commitment: "confirmed" }), { method: "getMultipleAccounts" }),
     ]);
-    const amt = (b) => (b?.value?.amount != null && Number.isInteger(b.value.decimals) ? Number(b.value.amount) / 10 ** b.value.decimals : null);
-    const xUi = amt(balX), yUi = amt(balY);
+    const ax = parsedTokenAmount(resv?.value?.[0]), ay = parsedTokenAmount(resv?.value?.[1]);
+    const xUi = ax?.ui ?? null, yUi = ay?.ui ?? null;
     const activeId = Number(active?.binId);
     const binStep = Number(pool.lbPair.binStep);
     if (xUi == null || yUi == null || !Number.isFinite(xUi) || !Number.isFinite(yUi)) return { ok: false, reason: "reserve balance unreadable" };
-    const tvl = onChainTvlUsd({ xUi, yUi, activeId, binStep, decX: balX.value.decimals, decY: balY.value.decimals, solUsd });
+    const tvl = onChainTvlUsd({ xUi, yUi, activeId, binStep, decX: ax.decimals, decY: ay.decimals, solUsd });
     if (tvl == null) return { ok: false, reason: "on-chain valuation incomplete" };
-    return { ok: true, tvl_usd: tvl, x: xUi, y: yUi, active_bin: activeId, sol_usd: solUsd };
+    // price = quote (SOL) per base in whole tokens at the active bin — the liquidity gate's P0
+    // (tvl-floor-liquidity.js); no SOL/USD price enters that measure.
+    return {
+      ok: true, tvl_usd: tvl, x: xUi, y: yUi, active_bin: activeId, sol_usd: solUsd,
+      price: binPriceWhole(activeId, binStep, ax.decimals, ay.decimals), bin_step: binStep,
+      dec_x: ax.decimals, dec_y: ay.decimals, slot: Number.isInteger(resv?.context?.slot) ? resv.context.slot : null,
+    };
   } catch (e) {
     return { ok: false, reason: `on-chain read failed: ${e.message}` };
   }

@@ -179,7 +179,9 @@ const inH = (h) => new Date(Date.now() + h * HOUR).toISOString();
   const { config } = await import("../config.js");
   const { tvlFloorExitConfig } = await import("../tvl-floor-exit.js");
   const prevMode = config.management.tvlFloorExitMode;
+  const prevLiq = config.management.tvlFloorExitLiquidityMode;
   config.management.tvlFloorExitMode = "enforce";
+  config.management.tvlFloorExitLiquidityMode = "off"; // the liquidity gate (2026-11-29) is tested in tvl-floor-liquidity.test.js
   const cfg = tvlFloorExitConfig(config.management);
   const below = (tvl) => ({ ok: true, tvl_usd: tvl });
   const chainLow = async () => ({ ok: true, tvl_usd: 5000 });
@@ -227,6 +229,7 @@ const inH = (h) => new Date(Date.now() + h * HOUR).toISOString();
   assert.equal(ex3?.action, "TVL_FLOOR");
   S.recordClose(b, "test cleanup");
   config.management.tvlFloorExitMode = prevMode;
+  config.management.tvlFloorExitLiquidityMode = prevLiq;
 }
 
 // ── Wiring ────────────────────────────────────────────────────────────────────────────

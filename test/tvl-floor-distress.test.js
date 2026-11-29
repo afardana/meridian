@@ -381,7 +381,10 @@ const mk = (tag, { hold = false, activeBin = -557, binStep = 100 } = {}) => {
 const pos = (a) => S.getTrackedPosition(a);
 const row = (a, { tvl, vol, pnl, bin }) => ({ position: a, pool: pos(a).pool, pair: pos(a).pool_name, pnl_pct: pnl, active_bin: bin, bin_step: 100, tvl_floor_reading: { ok: true, tvl_usd: tvl }, tvl_floor_volume_usd: vol });
 const chainLow = async () => ({ ok: true, tvl_usd: 8100 });
-function withMgmt(patch, fn) {
+// The liquidity gate (tvl-floor-liquidity.js, 2026-11-29) is off here unless a test names it: these
+// tests pin the distress gate against the pre-liquidity rule (its own tests: tvl-floor-liquidity.test.js).
+function withMgmt(patch0, fn) {
+  const patch = { tvlFloorExitLiquidityMode: "off", ...patch0 };
   const saved = {}, savedTf = config.screening.timeframe;
   for (const k of Object.keys(patch)) saved[k] = config.management[k];
   Object.assign(config.management, patch);
