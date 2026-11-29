@@ -52,5 +52,11 @@
     "at": "2026-11-27",
     "summary": "Not met on 353 bot deploys: entries after a 0.382-0.786 retracement netted -0.18 pp vs the rest (need +1.0), disasters 11.2 % vs 10.0 %.",
     "note": "Registered and graded 2026-11-27 (X post 'Dip Hunter Strategy'). Zone n=134 mean -0.21 % vs rest n=219 -0.03 %; difference -0.18 pp, 90 % CI -1.65..+1.25; halves +0.72 / -1.52 pp; all four checks fail. Entry timing only: the post's narrow range (ours is >= 35 bins) and a range pre-placed under the price are untested. A new look needs a new registration."
+  },
+  "reading-guard": {
+    "decision": "closed_not_met",
+    "at": "2026-11-29",
+    "summary": "Not met at 16 episodes on 13 positions: 69 % ended reverted or capital re-base (need 80 %), 5 were cut off by a HOLD; no enforce path built.",
+    "note": "Threshold reached 2026-11-29 (16 episodes on 13 operator positions, need 12 on 6). Check 2 FAIL: 11/16 = 68.75 % ended reverted (4) or capital_rebase (7), need >= 80 %; the other 5 ended `hold` (HOLD set within 0-24 s of an unindexed top-up), which the registration counts against. Check 3 pass (0 persisted episodes, 0 stop-class signals). Check 4 pass (6 episodes the live guards trusted on which a peak was confirmed; no exit signal or fire on a flagged reading). No drop clause applies (check 2 not under 50 %, check 4 passes): do not enforce, mode stays shadow (capture only). All 16 episodes were upward readings around operator top-ups. A new look (e.g. episodes cut off by a HOLD excluded) needs a new forward registration."
   }
 }

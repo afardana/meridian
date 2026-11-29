@@ -1,7 +1,7 @@
 ---
 id: reading-guard
 config_key: readingGuardMode
-status: registered
+status: closed: not met 2026-11-29
 mode: shadow (capture from the ship date)
 registered_at: 2026-11-25
 enforce_built: false
@@ -55,3 +55,21 @@ At the threshold with check 2 under 50 %, or check 4 failing → **drop** (mode 
 None yet — no enforce path exists.
 
 ## Grading log
+
+### 2026-11-29 (1,522-record export) — **not_met** (threshold reached by n)
+- sample: 16 episodes on 13 positions (need 12 on 6), all on operator positions, all upward
+  readings around a top-up Meteora had not indexed yet (excess 5.6 – 50 pp at 0 – 14 bins).
+- check 2 FAIL: 11 / 16 = 68.75 % ended `reverted` (4) or `capital_rebase` (7); need ≥ 80 %. The
+  other 5 ended `hold` — the operator set HOLD 0 – 24 s into the episode (JIMMY CV7AUcQh, Snowball
+  6hQDTzte, WINSTON 2MFT8j5w, MoonBoy EbcXot25, WLFI Czjm1Xz4) — which the registration counts
+  against. No episode ended `persisted`, `closed` or `unresolved`.
+- check 3 pass: 0 persisted episodes, 0 stop-class signals or fires on a flagged reading.
+- check 4 pass: 6 episodes the live guards trusted on which a peak was confirmed (Pompom 5P3jAEQo
+  34.86 %, Pompom A1BM9YU7 24.1 % and 48.05 %, Snowball 6f27z4B8 5.88 %, MoonBoy 3rXTa5L6 26.13 %,
+  MoonBoy Bx7KXFBw 39.74 %); no exit signal started and no exit fired on a flagged reading.
+- Verdict: **not_met**. The drop clause does not apply (check 2 is not under 50 %, check 4
+  passes), so `readingGuardMode` stays `shadow` (capture only, no behaviour). No enforce path is
+  built. Recorded in `decisions.json`; a later `met` on this registration would be a second look.
+- For a new registration (not done): the 11 episodes that ran to an end all ended reverted or
+  capital re-base; whether an episode cut off by a HOLD should count against the guard is the
+  question a second, forward-only registration would have to settle before any new data.

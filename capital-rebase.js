@@ -27,6 +27,19 @@ const round = (v, dp) => {
   return Math.round(Number(v) * m) / m;
 };
 const finite = (v) => v != null && Number.isFinite(Number(v));
+const timeMs = (v) => (v == null || v === "" ? NaN : new Date(v).getTime());
+
+/**
+ * A held high (`hold_peak_pnl_pct`) set at most this long BEFORE a booked capital INCREASE is
+ * treated like the confirmed peak of a non-held position: rescaled at the change, then settled at
+ * the lower of the rescaled value and the first trusted reading on the new capital (2026-11-29).
+ * Snowball-SOL 6JRgq7JA 2026-11-28: adopted with ◎1 tracked while the account held ◎1.3911, HOLD
+ * set 3 s later, so the held high was seeded from a peak confirmed on the unindexed deposit
+ * (20.09 %); the reconciler rescaled it to 14.44 %, the first reading on the new capital was
+ * 0.39 %, and four give-back alerts measured from 14.44 %. An older held high is only rescaled.
+ * Known residual: mfe_pnl_pct / mae_pnl_pct carry no timestamp and are only rescaled.
+ */
+export const HELD_HIGH_RECENT_MS = 15 * 60_000;
 
 /**
  * Move a position's %-references from capital `fromSol` to `toSol` and mark the re-base pending.
@@ -52,6 +65,10 @@ export function rescaleCapitalReferences(pos, { fromSol, toSol, triggerPct = nul
   const factor = from > 0 && to > 0 ? from / to : null;
   const prev = pos.capital_rebase_pending && typeof pos.capital_rebase_pending === "object" ? pos.capital_rebase_pending : null;
   const peakBefore = finite(pos.peak_pnl_pct) ? Number(pos.peak_pnl_pct) : null;
+  // Held high set ≤ HELD_HIGH_RECENT_MS before a capital INCREASE: settled like the peak (below).
+  const heldAgeMs = timeMs(at) - timeMs(pos.hold_peak_at);
+  const heldHighRecent = from > 0 && to > from && finite(pos.hold_peak_pnl_pct)
+    && Number.isFinite(heldAgeMs) && heldAgeMs >= 0 && heldAgeMs <= HELD_HIGH_RECENT_MS;
 
   const scale = (v, dp) => (factor != null && finite(v) ? round(Number(v) * factor, dp) : v);
   pos.peak_pnl_pct = factor != null && finite(pos.peak_pnl_pct) ? round(Number(pos.peak_pnl_pct) * factor, 4) : pos.peak_pnl_pct;
@@ -86,6 +103,12 @@ export function rescaleCapitalReferences(pos, { fromSol, toSol, triggerPct = nul
     peak_rescaled: finite(pos.peak_pnl_pct) ? Number(pos.peak_pnl_pct) : null,
   };
   marker.delta_sol = finite(marker.from_sol) && finite(marker.to_sol) ? round(marker.to_sol - marker.from_sol, 4) : null;
+  // Only when it applies, so every other marker is exactly as before. A second change before the
+  // settle keeps the first change's flag; the rescaled value is always the current one.
+  if (heldHighRecent || prev?.hold_peak_recent === true) {
+    marker.hold_peak_recent = true;
+    marker.hold_peak_rescaled = finite(pos.hold_peak_pnl_pct) ? Number(pos.hold_peak_pnl_pct) : null;
+  }
   pos.capital_rebase_pending = marker;
   return marker;
 }
@@ -118,7 +141,24 @@ export function settleCapitalRebase(pos, readingPct) {
     peak_before: marker.peak_before ?? null,
     peak_after: pos.peak_pnl_pct,
   };
-  return { ...marker, peak_after: pos.peak_pnl_pct, reading };
+  // Held high set shortly before a top-up (marker.hold_peak_recent, see HELD_HIGH_RECENT_MS): the
+  // lower of it and this reading, as for the peak above. Skipped when the hold was released
+  // meanwhile (no held high). The give-back step latch is relative to the reference, so it is
+  // reset when the reference moves. mfe / mae are not settled (no timestamp): known residual.
+  let held = null;
+  if (marker.hold_peak_recent === true && finite(pos.hold_peak_pnl_pct)) {
+    const before = Number(pos.hold_peak_pnl_pct);
+    const after = Math.min(before, reading);
+    if (after < before) {
+      pos.hold_peak_pnl_pct = after;
+      pos.hold_peak_at = new Date().toISOString();
+      pos.hold_peak_pending = null;
+      pos.hold_giveback_alert_pp = 0;
+      pos.hold_giveback_alert_at = null;
+      held = { hold_peak_before: before, hold_peak_after: after };
+    }
+  }
+  return { ...marker, peak_after: pos.peak_pnl_pct, reading, ...(held || {}) };
 }
 
 /** A basis below this is treated as absent (rounding residue, never a real position). */
