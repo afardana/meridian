@@ -4302,11 +4302,17 @@ export function noteHoldCapitalReading(position_address, positionData, mgmtConfi
       pos.hold_giveback_alert_pp = Math.floor((latch * sync.fromSol / sync.toSol) / step) * step;
     }
   } else if (pos.capital_rebase_pending && !suspect && p.pnl_pct != null && Number.isFinite(Number(p.pnl_pct))) {
+    const heldAtBefore = pos.hold_peak_at; // the settle may re-stamp it (held high set shortly before a top-up)
     const done = settleCapitalRebase(pos, Number(p.pnl_pct));
     if (done) {
       settled = true;
       changed = true;
-      log("state", `${capitalRebaseLine(pos.pool_name || position_address, done)} (position on HOLD: held high now ${pos.hold_peak_pnl_pct != null ? `${Number(pos.hold_peak_pnl_pct).toFixed(2)} %` : "n/a"})`);
+      let heldNote = "";
+      if (done.hold_peak_after != null) {
+        const ageMin = heldAtBefore == null ? NaN : Math.round((new Date(done.at).getTime() - new Date(heldAtBefore).getTime()) / 60_000);
+        heldNote = `; held high ${Number(done.hold_peak_before).toFixed(2)} % was set ${Number.isFinite(ageMin) ? `${ageMin} min` : "shortly"} before the top-up was booked — re-based to the first reading on the new capital`;
+      }
+      log("state", `${capitalRebaseLine(pos.pool_name || position_address, done)} (position on HOLD: held high now ${pos.hold_peak_pnl_pct != null ? `${Number(pos.hold_peak_pnl_pct).toFixed(2)} %` : "n/a"}${heldNote})`);
     }
   }
   if (!sync.capitalChanged) {

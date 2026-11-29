@@ -159,12 +159,15 @@ test("C: JIMMY replay — seeded from the trusted valuation, the fake 50 % never
   } finally { done(P); }
 });
 
-test("C control: no trusted valuation reference (restart / hold at deploy) — behaves as before", () => {
+test("C control: no trusted valuation reference (restart / hold at deploy) — the held high settles on the top-up (2026-11-29)", () => {
   const { P, sent, pos, beforeCapital } = jimmy({ seed: false });
   try {
     assert.ok(beforeCapital.hold_peak_pnl_pct > 50, `the first held reading starts the reference (held high ${beforeCapital.hold_peak_pnl_pct})`);
-    assert.ok(pos.hold_peak_pnl_pct > 30, "rescaled fake held high, as before");
-    assert.equal(sent.length, 1, "the false give-back alert of before");
+    // Until 2026-11-29 the fake held high was only rescaled (> 30 %) and one false give-back alert
+    // went out; a held high set ≤ 15 min before a booked top-up now settles at the first trusted
+    // reading on the new capital (capital-rebase.js HELD_HIGH_RECENT_MS).
+    assert.ok(pos.hold_peak_pnl_pct <= 1.5, `held high settled on the new capital (${pos.hold_peak_pnl_pct})`);
+    assert.equal(sent.length, 0, "no false give-back alert");
   } finally { done(P); }
 });
 

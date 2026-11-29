@@ -26,6 +26,10 @@ A calm reading (both legs evaluated, both false) resets the distress streak; a r
 unknown leg and no true leg neither counts nor resets. A TVL proof without the gate is held back:
 no exit, no HOLD-override stamp, one log line per streak, one Telegram line per position.
 
+Note 2026-11-28 22:12 WIB (operator, same evening, before any record counted here closed): prod
+`tvlFloorExitLossPct` is **−20** (code default −10); either leg still satisfies the gate
+("keep either one"). The measure and the report rule below are unchanged.
+
 This file does not test whether to switch the gate on — the operator decided that. It registers,
 before any forward record exists, how its cost or gain will be reported.
 
@@ -85,4 +89,12 @@ since entry (`active_bin_at_deploy`, or the first evaluation's bin), not over th
 Turnover is one window of one API field (`volume` at the screening timeframe).
 
 ## Grading log
-(none yet)
+
+### 2026-11-29 (1,522-record export) — count 2 / 10, nothing to report yet
+- WLFI-SOL HpYh2EHa (operator, ◎0.10): first held back 22:27 WIB 11-28 at −3.48 % (turnover 1.41×,
+  price −7.65 %, pool $3,927), worst −5.59 %, closed by hand 22:46 at −3.00 % → Δ ◎+0.0005.
+- Snowball-SOL 6JRgq7JA (operator, held, ◎1.39): first held back 22:27 WIB 11-28 at −15.09 %
+  (turnover 0.32×, price −27.29 %, pool $6,389), worst −15.71 %, closed by hand 08:30 WIB 11-29 at
+  −10.84 % → Δ ◎+0.0591.
+- Σ Δ ◎+0.0596, 2 better / 0 worse, none ended ≤ −30 %. Both were closed by the operator, not by a
+  rule.
