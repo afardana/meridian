@@ -32,7 +32,10 @@ import {
   recordReconciledClose,
   pendingFlowFor,
 } from "../state.js";
-import { recordPerformance, getAllPerformance, recordExitBaseline } from "../lessons.js";
+import { recordPerformance, getAllPerformance, recordExitBaseline, amendHoldLimitBounceShadow } from "../lessons.js";
+import { holdLimitBounceConfig, isBounceShadowOpen, endBounceShadow, bounceShadowEndLine } from "../hold-limit-bounce-shadow.js";
+import { startBounceFollower } from "../hold-limit-bounce-follower.js";
+import { exitFamilyFromReason } from "../exit-family.js";
 import { exitMarketFromPoolRow, markExitBaselinePending, clearExitBaselinePending } from "../exit-baseline.js";
 import { getFeeEfficiencyForPool } from "../fee-efficiency.js";
 import { getOrganicMomentumForPool } from "../organic-momentum.js";
@@ -2616,6 +2619,40 @@ function logExitTelemetry(exitContext, phase, fields = {}) {
 // position address, across all callers.
 const _closesInFlight = new Set();
 
+/**
+ * Hold-limit bounce shadow, LOG ONLY (hold-limit-bounce-shadow.js, 2026-11-29): the thin-pool
+ * hold limit just closed a position whose bounce simulation is open (the live close at the fire)
+ * → follow the pool's active bin for the rest of the simulation (hold-limit-bounce-follower.js)
+ * and amend the perf record written above. Called after the record is written; only schedules a
+ * timer (nothing is awaited); never throws. Mode off → nothing is read.
+ */
+function startHoldLimitBounceFollowerAfterClose(tracked, position_address, poolAddress, reason, followerOpts = {}) {
+  try {
+    const st = tracked?.hold_limit_bounce_shadow;
+    if (!isBounceShadowOpen(st)) return;
+    const family = exitFamilyFromReason(reason);
+    if (family !== "hold_limit") {
+      // Closed by something else before an end: the record carries `closed` (perf-record.js).
+      log("hold_limit_bounce", bounceShadowEndLine(tracked.pool_name || position_address.slice(0, 8), endBounceShadow(st, "closed", `closed by ${family}`)));
+      return;
+    }
+    if (holdLimitBounceConfig(config.management).mode === "off") return;
+    startBounceFollower({
+      position: position_address,
+      pool: poolAddress,
+      pair: tracked.pool_name || position_address.slice(0, 8),
+      state: st,
+      readBin: (pool) => getPoolActiveBinFresh(pool),
+      amend: amendHoldLimitBounceShadow,
+      log,
+      ...followerOpts, // tests only: an injected bin reader / clock
+    });
+  } catch (e) {
+    log("hold_limit_bounce_warn", `[HOLD_LIMIT_BOUNCE_SHADOW] ${position_address.slice(0, 8)}: follower not started (${e.message})`);
+  }
+}
+export { startHoldLimitBounceFollowerAfterClose as _startHoldLimitBounceFollowerAfterCloseForTest };
+
 export async function closePosition(args) {
   const addr = normalizeMint(args.position_address);
   if (_closesInFlight.has(addr)) {
@@ -3129,6 +3166,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
         feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol,
         exitMarket,
       }));
+      startHoldLimitBounceFollowerAfterClose(tracked, position_address, poolAddress, reason); // log only; schedules a timer, never awaited
 
       appendDecision({
         type: "close",

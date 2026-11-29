@@ -833,6 +833,26 @@ export function recordExitBaseline(position, market, opts = {}) {
   return true;
 }
 
+/**
+ * Hold-limit bounce shadow, LOG ONLY (hold-limit-bounce-follower.js, 2026-11-29): the pool
+ * follower's final simulation after a live close at the fire replaces the record's pending field
+ * — write-once: only when the record carries the same fire (`fired_at`) and that field is not
+ * final yet (no fill, not closed / unresolved). Returns true when the record changed.
+ */
+export function amendHoldLimitBounceShadow(position, field) {
+  try {
+    if (!position || !field || typeof field !== "object" || field.fired_at == null) return false;
+    const data = load();
+    const rec = findPerfByPosition(data, position);
+    const cur = rec?.hold_limit_bounce_shadow;
+    if (!cur || typeof cur !== "object" || cur.fired_at !== field.fired_at) return false;
+    if (cur.pnl_fill != null || cur.ended_by === "closed" || cur.ended_by === "unresolved") return false;
+    rec.hold_limit_bounce_shadow = { ...field };
+    save(data);
+    return true;
+  } catch { return false; /* log only: never throws into the follower */ }
+}
+
 /** No exit_mcap baseline → mark done immediately so the scan never re-visits it. */
 export function markPostCloseUnprobeable(position) {
   const data = load();

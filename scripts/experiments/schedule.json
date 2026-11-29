@@ -89,13 +89,12 @@
       "on_met_kind": "operator_decision", "operator_question": null
     },
     "hold-limit-bounce-exit": {
-      "by": "replay", "recheck_days": 30,
-      "how": "tick replay per docs/experiments/hold-limit-bounce-exit.md (16 cases graded 2026-11-29: met, fragile)",
-      "need": { "metric": "hold-limit proofs on held thin-pool positions", "target": 10 },
-      "time_arm": null, "report_by": null,
-      "on_met": "proposal to the operator: a shadow mode of the hold limit that executes on a bounce",
+      "by": "grader", "recheck_days": 1,
+      "need": { "metric": "forward hold-limit proofs (holdLimitBounceMode shadow capture; the 16 replay cases are not counted)", "target": 12 },
+      "time_arm": null, "report_by": "2027-03-31",
+      "on_met": "build_enforce proposal (it changes exit timing on HOLD-overriding closes; never automatic)",
       "on_met_kind": "proposal",
-      "operator_question": "The replay passed its rule (16 cases, +0.65 SOL, 13 better / 3 worse) but depends on one glitchy early reading. Build it as a log-only mode of the hold limit, or leave it?"
+      "operator_question": null
     },
     "fresh-top-lane": {
       "by": "replay", "recheck_days": 1,

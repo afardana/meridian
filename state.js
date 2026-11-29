@@ -29,6 +29,7 @@ import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailSt
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
+import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
@@ -1356,6 +1357,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.flow_guard = null; existing.flow_guard_shadow = null; existing.flow_guard_shadow_state = null; // nor its shadow (a later record must carry only its own)
     existing.tvl_floor_exit = null; existing.tvl_floor_distress = null; // TVL streak + distress gate / record start over (tvl-floor-distress.js)
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
+    existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
     existing.adopted = true;
     existing.adopted_at = new Date().toISOString(); // anchor the post-adoption exit grace
     existing.valuation_valid_ticks = 0;
@@ -2217,6 +2219,61 @@ export function noteReadingGuardReading(position_address, row, { before = null, 
   if (r.changed) save(state);
   for (const line of r.lines) log("reading_guard", line);
   return r;
+}
+
+/**
+ * Hold-limit bounce shadow, LOG ONLY (hold-limit-bounce-shadow.js, 2026-11-29): the thin-pool
+ * hold limit's proof completed on this held position — start its one simulation (first proof
+ * only). `fire` = { pnl_f, bin_f, bin_step, capital_sol, lower_bin, pair, mode }. Writes
+ * the bounce-shadow field only; logs one [HOLD_LIMIT_BOUNCE_SHADOW] line. Returns the state or null.
+ */
+export function startHoldLimitBounceShadow(position_address, fire = {}, nowMs = Date.now()) {
+  try {
+    const state = load();
+    const pos = state.positions[position_address];
+    if (!pos || pos.closed || pos.hold_limit_bounce_shadow != null) return null;
+    const st = startBounceShadow({ ...fire, at: nowMs });
+    if (!st) return null;
+    st.sim_saved_at = nowMs;
+    pos.hold_limit_bounce_shadow = st;
+    save(state);
+    log("hold_limit_bounce", bounceShadowFireLine(fire.pair || pos.pool_name || position_address, st, fire.mode || "shadow"));
+    return st;
+  } catch { return null; /* log only */ }
+}
+
+/**
+ * Hold-limit bounce shadow, LOG ONLY: one usable own reading of a held position with an open
+ * simulation ({ pnl_pct: the limit's figure, bin, source: "own" }). Saves on a material change
+ * (low, trigger, fill, end) and otherwise at most every 60 s; logs one line at the end.
+ */
+export function noteHoldLimitBounceReading(position_address, reading, nowMs = Date.now()) {
+  try {
+    const state = load();
+    const pos = state.positions[position_address];
+    if (!pos || pos.closed) return null;
+    const cur = pos.hold_limit_bounce_shadow;
+    if (!isBounceShadowOpen(cur)) return null;
+    const r = advanceBounceShadow(cur, { ...reading, at: reading?.at ?? nowMs }, {}, nowMs);
+    if (r.state === cur) return r;
+    pos.hold_limit_bounce_shadow = r.state;
+    if (r.changed || nowMs - (Number(cur.sim_saved_at) || 0) >= BOUNCE_SAVE_EVERY_MS) {
+      r.state.sim_saved_at = nowMs;
+      save(state);
+    }
+    if (r.finished) log("hold_limit_bounce", bounceShadowEndLine(pos.pool_name || position_address, r.state));
+    return r;
+  } catch { return null; /* log only */ }
+}
+
+/** End an open bounce simulation on the position object (caller saves). Returns true when ended. */
+function endOpenBounceShadow(pos, position_address, endedBy, reason, nowMs = Date.now()) {
+  try {
+    if (!isBounceShadowOpen(pos?.hold_limit_bounce_shadow)) return false;
+    pos.hold_limit_bounce_shadow = endBounceShadow(pos.hold_limit_bounce_shadow, endedBy, reason, nowMs);
+    log("hold_limit_bounce", bounceShadowEndLine(pos.pool_name || position_address, pos.hold_limit_bounce_shadow));
+    return true;
+  } catch { return false; /* log only */ }
 }
 
 /** Reading guard, LOG ONLY: an episode still open when the position closed ends `closed`. */
@@ -3216,6 +3273,8 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     pos.pending_exit_count = 0;
     pos.pending_exit_started_at = null;
     pos.pending_exit_context = null;
+    // Hold-limit bounce shadow, LOG ONLY: a release ends an open simulation `unresolved`.
+    endOpenBounceShadow(pos, position_address, "unresolved", "hold released");
   }
 
   pushEvent(state, {
@@ -4423,6 +4482,7 @@ export function noteHoldCapitalReading(position_address, positionData, mgmtConfi
   let settled = false;
   if (sync.capitalChanged) {
     if (pos.hold_thin_limit != null) pos.hold_thin_limit = null;
+    endOpenBounceShadow(pos, position_address, "unresolved", "capital change on HOLD", nowMs); // log only
     const step = Number(mgmtConfig.holdGiveBackAlertPp ?? 10);
     const latch = Number(pos.hold_giveback_alert_pp ?? 0);
     if (latch > 0 && step > 0 && sync.fromSol > 0 && sync.toSol > 0) {
@@ -4560,7 +4620,8 @@ export function noteHoldRangeReading(position_address, positionData, mgmtConfig 
     mgmtConfig,
     held: true,
   });
-  if (sync.changed) save(state);
+  const bounceEnded = sync.rangeChanged ? endOpenBounceShadow(pos, position_address, "unresolved", "re-range on HOLD") : false; // log only
+  if (sync.changed || bounceEnded) save(state);
   return { rangeChanged: sync.rangeChanged };
 }
 

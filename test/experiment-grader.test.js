@@ -456,6 +456,91 @@ test("grace-profit-lock: met → build_enforce (never promote); each check can f
   assert.equal(ties.metrics.fires.ties, 15);
 });
 
+// ── hold-limit-bounce-exit (forward stage, registered 2026-11-29) ────────────────────────────
+let bseq = 0;
+const blf = (pnlF, fill, o = {}) => {
+  bseq++;
+  return rec({
+    at: new Date(Date.parse("2026-12-01T00:00:00Z") + bseq * 3_600_000).toISOString(),
+    adopted: o.adopted, amount_sol: 9,
+    hold_limit_bounce_shadow: {
+      fired_at: o.firedAt ?? new Date(Date.parse("2026-12-01T00:00:00Z") + bseq * 3_600_000 - 600_000).toISOString(),
+      pnl_f: pnlF, bin_f: -500, capital_sol: o.capital ?? 1, live_closed: !!o.live, low_bin: -505,
+      ended_by: o.ended ?? "bounce", trigger_at: null, pnl_trigger: fill, fill_at: null, pnl_fill: o.ended === "closed" || o.ended === "unresolved" ? null : fill,
+      wait_s: 180, source: o.live ? "pool" : "own", readings: 30, fill_late: false, end_reason: null,
+    },
+    ...(o.extra || {}),
+  });
+};
+const NOW_BX = Date.parse("2027-01-15T00:00:00Z");
+
+test("hold-limit-bounce-exit: definition, Δ◎ from pnl_fill on the capital at the fire; closed / unresolved / no fill count as 0", () => {
+  const d = def("hold-limit-bounce-exit");
+  assert.equal(d.configKey, "holdLimitBounceMode");
+  assert.equal(d.population, "bot_and_operator");
+  assert.equal(d.tagField, "hold_limit_bounce_shadow");
+  assert.equal(d.minTagged, 12);
+  assert.equal(d.enforceBuilt, false);
+  assert.equal(lib.bounceExitDelta(blf(-30, -25, { capital: 2 })), 0.1);
+  assert.equal(lib.bounceExitDelta(blf(-30, -25, { capital: 2, ended: "closed" })), 0);
+  assert.equal(lib.bounceExitDelta(blf(-30, -25, { capital: 2, ended: "unresolved" })), 0);
+  assert.equal(lib.bounceExitDelta(blf(-30, null, { ended: null, live: true })), 0, "follower lost on a restart");
+  assert.equal(resolveMode(d, {}).mode, "shadow");
+  assert.equal(resolveMode(d, { holdLimitBounceMode: "enforce" }).mode, "shadow", "no enforce exists");
+});
+
+test("hold-limit-bounce-exit: insufficient under 12 proofs (closed / unresolved count toward the 12); legs and pre-capture fires excluded", () => {
+  const d = def("hold-limit-bounce-exit");
+  const recs = [
+    ...Array.from({ length: 9 }, (_, i) => blf(-28, -24, { adopted: i % 2 === 0 })),
+    blf(-28, null, { ended: "closed" }),
+    blf(-28, null, { ended: "unresolved" }),
+    blf(-28, -24, { extra: { rebalance_leg: true } }),
+    blf(-28, -24, { firedAt: "2026-11-20T00:00:00Z" }),
+  ];
+  const r = gradeExperiment(d, recs, { now: NOW_BX });
+  assert.equal(r.sample.n_tagged, 11);
+  assert.equal(r.verdict, "insufficient");
+  assert.match(r.reason, /1 more tagged closes/);
+  assert.equal(r.metrics.counted_as_zero, 2);
+  assert.equal(r.metrics.ended_by.closed, 1);
+  assert.ok(r.metrics.by_owner.operator.n > 0 && r.metrics.by_owner.bot.n > 0);
+  assert.equal(actionFor(r), "wait");
+});
+
+test("hold-limit-bounce-exit: met → build_enforce (never promote); each check can fail on its own", () => {
+  const d = def("hold-limit-bounce-exit");
+  // 12 proofs: 9 better (+0.04 each), 3 worse (−0.01 each), interleaved so both halves are positive
+  const good = () => Array.from({ length: 12 }, (_, i) => (i % 4 === 3 ? blf(-28, -29) : blf(-28, -24, { adopted: i % 2 === 1 })));
+  const met = gradeExperiment(d, good(), { now: NOW_BX });
+  assert.equal(met.verdict, "met", met.reason);
+  assert.equal(actionFor(met), "build_enforce");
+  assert.equal(actionFor({ ...met, robust: { all_pass: true } }), "build_enforce");
+  assert.ok(Math.abs(met.metrics.proofs.sum_delta_sol - 0.33) < 1e-9);
+  const check = (r, re) => r.checks.find((c) => re.test(c.name));
+  // 1: Σ ≤ 0
+  const neg = gradeExperiment(d, Array.from({ length: 12 }, () => blf(-28, -29)), { now: NOW_BX });
+  assert.equal(check(neg, /^1\./).pass, false);
+  assert.equal(neg.verdict, "not_met");
+  assert.equal(actionFor(neg), "none");
+  // 2: carried by one large Δ
+  const one = gradeExperiment(d, [blf(-28, 20), ...Array.from({ length: 11 }, () => blf(-28, -28.2))], { now: NOW_BX });
+  assert.equal(check(one, /^1\./).pass, true);
+  assert.equal(check(one, /^2\./).pass, false);
+  // 3: better ≥ 1.5 × worse — 7 / 5 fails (7 < 7.5)
+  const bw = gradeExperiment(d, Array.from({ length: 12 }, (_, i) => (i % 12 < 7 ? blf(-28, -20) : blf(-28, -29))), { now: NOW_BX });
+  assert.equal(check(bw, /^3\./).pass, false);
+  // 4: a single loss larger than ½ Σ
+  const tr = gradeExperiment(d, [...Array.from({ length: 11 }, () => blf(-28, -27)), blf(-28, -35)], { now: NOW_BX });
+  assert.equal(check(tr, /^4\./).pass, false);
+  // 5: halves by FIRE time — the first six lose
+  const hv = gradeExperiment(d, [...Array.from({ length: 6 }, () => blf(-28, -28.4)), ...Array.from({ length: 6 }, () => blf(-28, -20))], { now: NOW_BX });
+  assert.equal(check(hv, /^5\./).pass, false);
+  // ties: |Δ| ≤ ◎0.0005
+  const ties = gradeExperiment(d, Array.from({ length: 12 }, () => blf(-28, -27.97)), { now: NOW_BX });
+  assert.equal(ties.metrics.proofs.ties, 12);
+});
+
 // ── reading-guard (registered 2026-11-25; episodes pooled across records) ────────────────────
 const rgc = (o = {}) => ({ reverted: 0, capital_rebase: 0, persisted: 0, closed: 0, hold: 0, unresolved: 0, trusted: 0, trusted_effect: 0, persisted_stop_class: 0, ...o });
 const rgr = (episodes, counts, o = {}) => rec({

@@ -2,7 +2,7 @@
  * Perf-record assembly for the three close sites in tools/dlmm.js (2026-11-05).
  *
  * Leaf module: imports only state.js / rug-latch.js / first-entry-probation.js /
- * grace-lock-shadow.js / reading-guard-shadow.js / tvl-relative-exit.js
+ * grace-lock-shadow.js / reading-guard-shadow.js / tvl-relative-exit.js / hold-limit-bounce-shadow.js
  * (no RPC, no SDK), so the record shape can be tested without a chain.
  *
  * ONE builder, buildPerfRecord(), assembles every field the three records share from the
@@ -34,6 +34,7 @@ import { rugLatchRecordFields } from "./rug-latch.js";
 import { firstEntryRecordFields } from "./first-entry-probation.js";
 import { graceLockShadowRecordField } from "./grace-lock-shadow.js";
 import { readingGuardRecordField } from "./reading-guard-shadow.js";
+import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
@@ -81,6 +82,11 @@ export function avgCostBasisRecordField(tracked) {
   const b = tracked?.avg_cost_basis && typeof tracked.avg_cost_basis === "object" ? tracked.avg_cost_basis : tracked?.avg_cost_basis_at_close;
   if (!b || typeof b !== "object" || !(Number(b.basis_sol) > 0)) return null;
   return { basis_sol: Number(b.basis_sol), changes: Number(b.changes) || 1, at: b.at ?? null };
+}
+
+/** The bounce shadow's record field; a corrupt stored value can never throw into a close (→ null). */
+function safeBounceRecordField(tracked, closeReason) {
+  try { return holdLimitBounceRecordField(tracked, closeReason); } catch { return null; }
 }
 
 /** Bins in the recorded range (inclusive), null when either edge is unknown. */
@@ -184,6 +190,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     ...profitShadowRecordFields(tracked), // grace_shadow (no-grace counterfactual), trail_straddle_shadow (3 % trigger verdict) — log only
     grace_lock_shadow: graceLockShadowRecordField(tracked), // grace profit lock would-close (grace-lock-shadow.js) — log only
     reading_guard_shadow: readingGuardRecordField(tracked), // reading-guard-shadow.js: unexplained-PnL episodes on non-held readings — log only
+    hold_limit_bounce_shadow: safeBounceRecordField(tracked, close.close_reason), // hold-limit-bounce-shadow.js: close on the first bounce after the hold-limit proof — log only
     flow_guard: flowGuardRecordField(tracked), // flow-guard.js: operator-armed flow stop (params, references, fire details) or null
     flow_guard_shadow: tracked.flow_guard_shadow ?? null, // flow-guard.js shadow: first would-fire of the default thresholds — log only
     grace_stop_paused: tracked.grace_stop_paused ?? null, // a stop that a profit grace held back (profitGraceStopLossMode=paused)

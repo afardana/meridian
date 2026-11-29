@@ -658,6 +658,105 @@ function gradeGraceLock(def, records, { now }) {
   };
 }
 
+// ── Hold-limit bounce exit (forward stage, registered 2026-11-29) ────────────────────────────
+
+/** A forward proof: the record carries hold_limit_bounce_shadow with a fire time. */
+export const isBounceProof = (r) => {
+  const g = r?.hold_limit_bounce_shadow;
+  return !!g && typeof g === "object" && g.fired_at != null;
+};
+
+/**
+ * Δ◎ of one forward proof = (pnl_fill − pnl_f) / 100 × capital_sol (the base the percent was on at
+ * the fire — never the record's amount_sol). `closed` / `unresolved` / no fill (a follower lost on
+ * a restart: ended_by null) / a figure missing → 0 (counted, reported).
+ */
+export function bounceExitDelta(r) {
+  const g = r?.hold_limit_bounce_shadow;
+  if (!g || g.ended_by === "closed" || g.ended_by === "unresolved") return 0;
+  const fill = num(g.pnl_fill), f = num(g.pnl_f), cap = num(g.capital_sol);
+  if (fill == null || f == null || cap == null) return 0;
+  return ((fill - f) / 100) * cap;
+}
+/** A simulated close with a fill but a figure the Δ needs (pnl_f, capital_sol) missing. */
+const bounceWithoutFigures = (r) => {
+  const g = r.hold_limit_bounce_shadow;
+  return num(g.pnl_fill) != null && !["closed", "unresolved"].includes(g.ended_by) && (num(g.pnl_f) == null || num(g.capital_sol) == null);
+};
+const bounceFiredMs = (r) => Date.parse(r?.hold_limit_bounce_shadow?.fired_at);
+const byFireTime = (a, b) => bounceFiredMs(a) - bounceFiredMs(b);
+
+/** The registered checks 1–5 over the proofs (sorted by fire time). The threshold is separate. */
+export function bounceExitChecks(proofs, def) {
+  const tie = def.tieSol ?? 0.0005;
+  const d = proofs.map(bounceExitDelta);
+  const n = d.length;
+  const total = d.reduce((a, x) => a + x, 0);
+  const largest = n ? Math.max(...d) : null;
+  const woLargest = n ? total - largest : null;
+  const better = d.filter((x) => x > tie).length, worse = d.filter((x) => x < -tie).length;
+  const worst = n ? Math.min(0, ...d) : null;
+  const h = Math.floor(n / 2);
+  const half1 = d.slice(0, h).reduce((a, x) => a + x, 0), half2 = d.slice(h).reduce((a, x) => a + x, 0);
+  const ratio = def.betterWorseRatio ?? 1.5;
+  return {
+    stats: { n, sum_delta_sol: r6(total), largest_delta_sol: r6(largest), sum_wo_largest_sol: r6(woLargest), better, worse, ties: n - better - worse, worst_delta_sol: r6(worst), half1_sol: r6(half1), half2_sol: r6(half2) },
+    checks: [
+      { name: "1. Σ Δ◎ > 0", value: r6(total), need: "> 0", pass: n > 0 && total > 0 },
+      { name: "2. Σ Δ◎ > 0 without the single largest Δ", value: r6(woLargest), need: "> 0", pass: n > 0 && woLargest > 0, detail: `largest Δ ${fmtSol(largest)}` },
+      { name: `3. better ≥ ${ratio} × worse`, value: `${better}/${worse}`, need: `better ≥ ${ratio} × worse`, pass: n > 0 && better >= ratio * worse, detail: `|Δ| ≤ ◎${tie} is a tie (${n - better - worse})` },
+      { name: "4. worst single Δ no larger in size than ½ Σ Δ◎", value: r6(worst), need: n ? `≥ −${r6(0.5 * total)}` : "≤ ½ Σ", pass: n > 0 && !(worst < 0 && -worst > 0.5 * total) },
+      { name: "5. both halves by fire time Σ Δ◎ > 0", value: `${r6(half1)} / ${r6(half2)}`, need: "> 0 / > 0", pass: n > 1 && half1 > 0 && half2 > 0 },
+    ],
+  };
+}
+
+function gradeBounceExit(def, records, { now }) {
+  const since = Date.parse(def.shadowSince);
+  // One proof per (position, fired_at): a resurrected row's later record repeats nothing.
+  const seen = new Set();
+  const proofs = records
+    .filter((r) => inPopulation(def, r) && isBounceProof(r) && !(bounceFiredMs(r) < since))
+    .filter((r) => { const k = `${r.position}|${r.hold_limit_bounce_shadow.fired_at}`; if (seen.has(k)) return false; seen.add(k); return true; })
+    .sort(byFireTime);
+  const { stats, checks } = bounceExitChecks(proofs, def);
+  const th = thresholdState(def, proofs.length, now);
+  let removed = null;
+  for (const r of proofs) if (!removed || bounceExitDelta(r) > bounceExitDelta(removed)) removed = r;
+  const rob = bounceExitChecks(proofs.filter((r) => r !== removed), def).checks;
+  const endedBy = proofs.reduce((o, r) => { const k = r.hold_limit_bounce_shadow.ended_by ?? "pending"; o[k] = (o[k] || 0) + 1; return o; }, {});
+  const byOwner = {};
+  for (const r of proofs) {
+    const g = (byOwner[ownerOf(r)] ||= { n: 0, sum_delta_sol: 0 });
+    g.n++; g.sum_delta_sol += bounceExitDelta(r);
+  }
+  for (const g of Object.values(byOwner)) g.sum_delta_sol = r6(g.sum_delta_sol);
+  const ref = (r) => {
+    const g = r.hold_limit_bounce_shadow;
+    return { ...recordRef(r), owner: ownerOf(r), fired_at: g.fired_at, pnl_f: num(g.pnl_f), ended_by: g.ended_by ?? null, pnl_fill: num(g.pnl_fill), fill_late: g.fill_late === true, live_closed: g.live_closed === true, source: g.source ?? null, wait_s: num(g.wait_s), capital_sol: num(g.capital_sol), delta_sol: r6(bounceExitDelta(r)) };
+  };
+  return {
+    sample: sampleInfo(def, proofs, proofs, [], now),
+    metrics: {
+      proofs: stats,
+      proof_records: proofs.map(ref),
+      ended_by: endedBy,
+      counted_as_zero: proofs.filter((r) => num(r.hold_limit_bounce_shadow.pnl_fill) == null || ["closed", "unresolved"].includes(r.hold_limit_bounce_shadow.ended_by)).length,
+      fill_late: proofs.filter((r) => r.hold_limit_bounce_shadow.fill_late === true).length,
+      without_figures: proofs.filter(bounceWithoutFigures).map(ref),
+      live_closed: proofs.filter((r) => r.hold_limit_bounce_shadow.live_closed === true).length,
+      by_owner: byOwner,
+      ci90_sum_delta_sol: bootstrapSumCI(proofs.map(bounceExitDelta)),
+      largest_delta: removed ? ref(removed) : null,
+      decision_point: null,
+    },
+    checks,
+    robust: { removed: removed ? ref(removed) : null, removed_by: "largest Δ◎", checks: rob.map(({ name, value, pass }) => ({ name, value, pass })), all_pass: rob.every((c) => c.pass === true) },
+    threshold: th,
+    allPass: checks.every((c) => c.pass === true),
+  };
+}
+
 // ── Reading guard (episodes pooled across records; registered 2026-11-25) ─────────────────────
 
 const RG_ENDS = ["reverted", "capital_rebase", "persisted", "closed", "hold", "unresolved"];
@@ -1040,6 +1139,7 @@ const PROMOTABLE = {
   max_hold: gradeMaxHold,
   trail_straddle: gradeTrailStraddle,
   grace_lock: gradeGraceLock,
+  bounce_exit: gradeBounceExit,
   reading_guard: gradeReadingGuard,
   tvl_relative: gradeTvlRelative,
   flow_guard: gradeFlowGuard,
