@@ -1,0 +1,25 @@
+/**
+ * Command-server token check (2026-11-30, dashboard API-key / Settings work, step 2; closes the
+ * security audit's "the token compare uses !==, not constant time" item).
+ *
+ * Every /command/* handler that needs the token calls commandTokenMatches(sent, expected).
+ * Both sides are hashed with SHA-256 first, so the comparison is over two equal-length buffers
+ * (crypto.timingSafeEqual) and its time does not depend on where the strings differ or on the
+ * length of what was sent. Equal SHA-256 ⇔ equal strings (collisions aside), so the accepted
+ * set is exactly the old `sent === expected`.
+ *
+ * Fails closed: an empty / missing expected token never matches (the handlers answer 503 for
+ * that case before calling this), a missing or non-string header never matches.
+ *
+ * Leaf module: node:crypto only.
+ */
+import { createHash, timingSafeEqual } from "node:crypto";
+
+const digest = (s) => createHash("sha256").update(s, "utf8").digest();
+
+/** true only when `sent` (the x-meridian-token header) equals the configured token. */
+export function commandTokenMatches(sent, expected) {
+  if (typeof expected !== "string" || expected === "") return false;
+  if (typeof sent !== "string" || sent === "") return false;
+  return timingSafeEqual(digest(sent), digest(expected));
+}
