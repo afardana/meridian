@@ -62,6 +62,8 @@ test("commandTokenMatches: accepts exactly the configured token, fails closed ot
   assert.equal(commandTokenMatches("", ""), false);
   assert.equal(commandTokenMatches(undefined, undefined), false);
   assert.equal(commandTokenMatches(` ${TOKEN}`, TOKEN), false, "no trimming");
+  assert.equal(commandTokenMatches("\uD800", "\uDBFF"), false, "ill-formed strings never match");
+  assert.equal(commandTokenMatches("\uD800", "\uD800"), false);
 });
 
 test("command-auth.js compares in constant time (sha256 + timingSafeEqual), no early string compare", () => {
@@ -199,17 +201,42 @@ test("buildSettingsDoc: values are numbers / booleans / null / short labels, any
   assert.equal(SC.servableSettingValue({ a: 1 }), undefined);
   assert.equal(SC.servableSettingValue([1, 2]), undefined);
 
+  // Per kind: a value must have the item's own shape, else it is hidden.
+  const num = { kind: "number" }, tog = { kind: "toggle" }, cho = { kind: "choice", choices: ["off", "shadow", "enforce"] };
+  assert.equal(SC.valueForKind(num, 2.5), 2.5);
+  assert.equal(SC.valueForKind(num, null), null);
+  assert.equal(SC.valueForKind(num, undefined), null);
+  assert.equal(SC.valueForKind(num, "bid_ask"), undefined, "a label for a number item");
+  assert.equal(SC.valueForKind(num, true), undefined);
+  assert.equal(SC.valueForKind(tog, false), false);
+  assert.equal(SC.valueForKind(tog, 1), undefined);
+  assert.equal(SC.valueForKind(cho, "shadow"), "shadow");
+  assert.equal(SC.valueForKind(cho, "enforced"), undefined, "not one of the choices");
+  assert.equal(SC.valueForKind({ kind: "text" }, "abc"), undefined, "an unknown kind serves nothing");
+  assert.equal(SC.valueForKind(cho, "4Nd1mYhHkY4w7dHzWm5yQyQ8h6L2rB4b"), undefined, "an address-shaped value");
+
   const cfg = structuredClone(config);
   cfg.strategy.strategy = "https://evil.example/key=abc";
-  const doc = SC.buildSettingsDoc(cfg, { configText: "{}", draining: true });
-  const s = doc.items.find((i) => i.key === "strategy");
-  assert.equal(s.value, null);
-  assert.equal(s.hidden, true);
+  cfg.risk.maxPositions = "0123456789abcdef0123456789abcdef"; // key-shaped text in a number item
+  const doc = SC.buildSettingsDoc(cfg, { draining: true });
+  for (const k of ["strategy", "maxPositions"]) {
+    const it = doc.items.find((i) => i.key === k);
+    assert.equal(it.value, null, k);
+    assert.equal(it.hidden, true, k);
+  }
   assert.equal(doc.draining, true);
-  assert.equal(doc.config_version, SC.configVersion("{}"));
   assert.match(doc.config_version, /^[0-9a-f]{16}$/);
-  assert.equal(SC.configVersion(null), null);
   assert.ok(!JSON.stringify(doc).includes("evil.example"));
+  assert.ok(!JSON.stringify(doc).includes("0123456789abcdef0123456789abcdef"));
+  // config_version follows the served stored values only.
+  const base = SC.buildSettingsDoc(config);
+  const cfg2 = structuredClone(config);
+  cfg2.flowGuardMode = "off"; cfg2.management.autoSkimSomething = 1; // not served → no change
+  assert.equal(SC.buildSettingsDoc(cfg2).config_version, base.config_version);
+  const cfg3 = structuredClone(config);
+  cfg3.risk.maxPositions = (Number(config.risk.maxPositions) || 0) + 1;
+  assert.notEqual(SC.buildSettingsDoc(cfg3).config_version, base.config_version);
+  assert.equal(SC.configVersion([]), null);
 });
 
 test("settings-command.js writes nothing and calls no tool", () => {
