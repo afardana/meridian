@@ -242,6 +242,10 @@ import { postStopVerdict } from "./post-stop-cooldown.js";
 const _eld = monitorEventLoopDelay({ resolution: 20 });
 _eld.enable();
 const HEARTBEAT_FILE = repoPath(".heartbeat");
+// Written first, then renamed over .heartbeat (same directory, so the rename is atomic): a plain
+// writeFileSync truncates before it writes, and the watchdog read the empty file as stale and
+// restarted a healthy bot (2026-08-27, 10-20, 11-22, 11-30). The bot is the only writer.
+const HEARTBEAT_TMP_FILE = repoPath(".heartbeat.tmp");
 
 function writeHeartbeat(cycle) {
   try {
@@ -253,7 +257,8 @@ function writeHeartbeat(cycle) {
       heap_mb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
       event_loop_lag_ms: Math.round(_eld.mean / 1e6 * 100) / 100,
     });
-    fs.writeFileSync(HEARTBEAT_FILE, data);
+    fs.writeFileSync(HEARTBEAT_TMP_FILE, data);
+    fs.renameSync(HEARTBEAT_TMP_FILE, HEARTBEAT_FILE);
   } catch { /* non-blocking — watchdog is best-effort */ }
 }
 
