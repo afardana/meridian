@@ -644,7 +644,7 @@ test("closing a limit order is operator-only: not an LLM tool, no auto-swap", ()
 test("index.js: the endpoint, the shared close slot and the confirm-gated /orders menu", () => {
   const index = read("../index.js");
   assert.match(index, /url === "\/command\/close-limit-order"[\s\S]{0,200}handleCommandCloseLimitOrder\(req, res\)/);
-  const handler = index.slice(index.indexOf("async function handleCommandCloseLimitOrder"), index.indexOf("function startCommandServer"));
+  const handler = index.slice(index.indexOf("async function handleCommandCloseLimitOrder"), index.indexOf("export async function handleCommandSettings"));
   assert.match(handler, /if \(!commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)\)[\s\S]{0,120}401/);
   assert.match(handler, /parseCloseLimitOrderBody\(body\)[\s\S]{0,120}commandJson\(res, 400/);
   assert.match(handler, /httpStatusForCloseResult\(result\)/);

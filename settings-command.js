@@ -15,9 +15,15 @@
  * table entry named one. These are operator-only in the bot (Telegram /skim, POST
  * /command/set-flow-guard, /command/set-hands-off, /command/set-hold).
  *
- * Values are served only as a finite number, a boolean, null or a short plain label; anything
- * else is replaced by null with `hidden: true` (the table holds numbers, toggles and choices,
- * so this never fires today).
+ * Values are served only in the shape the item's kind allows — toggle: boolean; number: a
+ * finite number (null only where the item is nullable); choice: one of the item's own choices —
+ * and only as a finite number, boolean, null or short plain label in any case. Anything else
+ * is replaced by null with `hidden: true`, so a later free-text item could not leak a value
+ * (the table holds numbers, toggles and choices, so this never fires today).
+ *
+ * config_version fingerprints only the served items' stored values (not the whole
+ * user-config.json, which also holds operator-only settings): it changes when, and only when,
+ * a value this document serves changes.
  */
 import { createHash } from "node:crypto";
 import { SETTINGS_PAGES, settingHelp } from "./settings-help.js";
@@ -56,19 +62,30 @@ function plainCheck(check) {
   return out;
 }
 
-/** Short, non-reversible fingerprint of user-config.json's text (null when unreadable). */
-export function configVersion(text) {
-  if (typeof text !== "string") return null;
-  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+/** A served value in the shape its help entry's kind allows, else undefined. */
+export function valueForKind(entry, v) {
+  if (v === null || v === undefined) return null; // unset / "off": null reveals nothing
+  const base = servableSettingValue(v);
+  if (base === undefined) return undefined;
+  if (entry.kind === "toggle") return typeof base === "boolean" ? base : undefined;
+  if (entry.kind === "number") return typeof base === "number" ? base : undefined;
+  if (entry.kind === "choice") return Array.isArray(entry.choices) && entry.choices.includes(base) ? base : undefined;
+  return undefined; // an unknown kind serves nothing
+}
+
+/** Short fingerprint of the served items' stored values (null when there are none). */
+export function configVersion(items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  const basis = JSON.stringify(items.map((i) => [i.key, i.stored]));
+  return createHash("sha256").update(basis, "utf8").digest("hex").slice(0, 16);
 }
 
 /**
  * The document served by GET /command/settings.
  * @param cfg        the live config object (settings-menu.js reads it)
- * @param opts.configText  user-config.json's text, for config_version (optional)
  * @param opts.draining    true once the bot is shutting down
  */
-export function buildSettingsDoc(cfg, { configText = null, draining = false } = {}) {
+export function buildSettingsDoc(cfg, { draining = false } = {}) {
   const items = [];
   for (const key of allMenuKeys(cfg)) {
     if (isExcludedSettingKey(key)) continue;
@@ -87,8 +104,8 @@ export function buildSettingsDoc(cfg, { configText = null, draining = false } = 
       help: String(h.help ?? ""),
       accepts: String(h.accepts ?? ""),
     };
-    const value = servableSettingValue(settingValue(key, cfg));
-    const stored = servableSettingValue(storedSettingValue(key, cfg));
+    const value = valueForKind(h, settingValue(key, cfg));
+    const stored = valueForKind(h, storedSettingValue(key, cfg));
     item.value = value === undefined ? null : value;
     item.stored = stored === undefined ? null : stored;
     if (value === undefined || stored === undefined) item.hidden = true;
@@ -97,7 +114,7 @@ export function buildSettingsDoc(cfg, { configText = null, draining = false } = 
   return {
     pages: { ...SETTINGS_PAGES },
     items,
-    config_version: configVersion(configText),
+    config_version: configVersion(items),
     draining: draining === true,
   };
 }

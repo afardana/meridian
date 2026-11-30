@@ -5633,9 +5633,7 @@ export async function handleCommandSettings(req, res) {
   if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
-  let configText = null;
-  try { configText = fs.readFileSync(dataPath("user-config.json"), "utf8"); } catch { /* version stays null */ }
-  return commandJson(res, 200, { success: true, ...buildSettingsDoc(config, { configText, draining: isDraining() }) });
+  return commandJson(res, 200, { success: true, ...buildSettingsDoc(config, { draining: isDraining() }) });
 }
 
 // The command server's request handler (exported for tests; startCommandServer binds it).

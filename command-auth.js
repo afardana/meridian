@@ -21,5 +21,8 @@ const digest = (s) => createHash("sha256").update(s, "utf8").digest();
 export function commandTokenMatches(sent, expected) {
   if (typeof expected !== "string" || expected === "") return false;
   if (typeof sent !== "string" || sent === "") return false;
+  // UTF-8 encoding would turn lone surrogates into U+FFFD (two different ill-formed strings
+  // could then hash alike). HTTP headers and process.env never carry them; refuse anyway.
+  if (!sent.isWellFormed() || !expected.isWellFormed()) return false;
   return timingSafeEqual(digest(sent), digest(expected));
 }
