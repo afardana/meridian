@@ -78,6 +78,11 @@ test("expect must equal the stored value (a change made meanwhile is never overw
   assert.match(r.json.error, /changed since the page loaded it/);
   assert.equal(r.json.stored, cur);
   assert.equal(stored("maxPositions"), cur);
+  // Strict: same type and value only ("5", [5], "0x5", "" never stand in for a number).
+  for (const loose of [String(cur), [cur], `0x${Number(cur).toString(16)}`, "", false]) {
+    const l = await post({ key: "maxPositions", value: Number(cur) + 1, expect: loose, actor: "op" });
+    assert.equal(l.status, 409, JSON.stringify(loose));
+  }
 });
 
 test("values go through the menu's own parser: wrong type, out of range, nullable", async () => {
@@ -144,7 +149,7 @@ test("toggles, choices, a nullable number and an interval (cron restart flagged)
   const nv = iv === 5 ? 4 : 5;
   const i = await post({ key: "managementIntervalMin", value: nv, expect: iv, actor: "op" });
   assert.equal(i.status, 200, i.text);
-  assert.equal(i.json.cron_restarted, true);
+  assert.equal(i.json.cron_restarted, false, "no cron jobs run in a test process; reported as they are");
   assert.equal(config.schedule.managementIntervalMin, nv);
 });
 
@@ -158,6 +163,49 @@ test("update_config's own validator has the last word (verbatim refusal, nothing
   assert.equal(r.json.update_config.success, false);
   assert.equal(fs.readFileSync(USER_CONFIG, "utf8"), before);
   assert.equal(backups().length, nb + 1, "the backup was taken before update_config refused (harmless)");
+});
+
+test("the operator's name never goes into a lesson (model prompts / the hive); it stays in the log and Telegram", () => {
+  const lessons = fs.readFileSync(dataPath("lessons.json"), "utf8");
+  assert.match(lessons, /dashboard settings page/);
+  assert.doesNotMatch(lessons, /operator@example/);
+});
+
+test("a backup that cannot be written changes nothing (500)", async () => {
+  const before = fs.readFileSync(USER_CONFIG, "utf8");
+  const cur = Number(stored("maxPositions"));
+  const moved = `${BACKUPS}.moved`;
+  fs.renameSync(BACKUPS, moved);
+  fs.writeFileSync(BACKUPS, "a file where the backup directory should be");
+  try {
+    const r = await post({ key: "maxPositions", value: cur + 1, expect: cur, actor: "op" });
+    assert.equal(r.status, 500);
+    assert.match(r.json.error, /backup could not be written — nothing changed/);
+    assert.equal(Number(stored("maxPositions")), cur);
+    assert.equal(fs.readFileSync(USER_CONFIG, "utf8"), before);
+  } finally {
+    fs.unlinkSync(BACKUPS);
+    fs.renameSync(moved, BACKUPS);
+  }
+});
+
+test("applied in memory but not saved is reported as such (500 applied_not_saved), never as 'not changed'", { skip: process.getuid?.() === 0 && "root ignores directory permissions" }, async () => {
+  const dir = path.dirname(USER_CONFIG);
+  const cur = Number(stored("maxPositions"));
+  // The backup directory stays writable; the data dir (temp file for user-config.json) is not.
+  fs.chmodSync(dir, 0o500);
+  try {
+    const r = await post({ key: "maxPositions", value: cur + 1, expect: cur, actor: "op" });
+    assert.equal(r.status, 500, r.text);
+    assert.equal(r.json.outcome, "applied_not_saved");
+    assert.equal(r.json.to, cur + 1);
+    assert.equal(Number(config.risk.maxPositions), cur + 1, "the running bot uses it");
+  } finally {
+    fs.chmodSync(dir, 0o700);
+  }
+  // Put it back the normal way.
+  const back = await post({ key: "maxPositions", value: cur, expect: cur + 1, actor: "op" }); // the running value
+  assert.equal(back.status, 200, back.text);
 });
 
 test("one change at a time; refused while the bot shuts down", async () => {
@@ -186,6 +234,8 @@ test("source: the handler goes through parseSettingsChange → backup → update
   const order = ["commandTokenMatches", "readCommandBody", "isDraining()", "_settingsChangeInFlight", "parseSettingsChange(body, config)", "backupUserConfig(", "executeTool(\"update_config\""].map((s) => h.indexOf(s));
   assert.ok(order.every((x, i) => x > 0 && (i === 0 || x > order[i - 1])), `order ${order}`);
   assert.doesNotMatch(h, /writeFileSync|writeUserConfigAtomic|config\.\w+\s*=[^=]/, "no direct write; update_config persists");
+  assert.match(h, /reason: "dashboard settings page"/);
+  assert.match(h, /cron_restarted: SETTINGS_INTERVAL_KEYS\.has\(p\.key\) && cronStarted/);
   const ex = read("../tools/executor.js");
   assert.doesNotMatch(ex, /fs\.writeFileSync\(USER_CONFIG_PATH/);
   assert.match(ex, /writeUserConfigAtomic\(USER_CONFIG_PATH, userConfig\)/);
@@ -194,6 +244,7 @@ test("source: the handler goes through parseSettingsChange → backup → update
 // ── user-config-io.js ─────────────────────────────────────────────────────────────────
 test("writeUserConfigAtomic: keeps the mode, leaves no temp file, replaces a symlink instead of writing through it", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ucio-"));
+  test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const f = path.join(dir, "user-config.json");
   io.writeUserConfigAtomic(f, { a: 1 });
   assert.equal(fs.statSync(f).mode & 0o777, 0o600, "a new file is 0600");
@@ -213,17 +264,26 @@ test("writeUserConfigAtomic: keeps the mode, leaves no temp file, replaces a sym
 
 test("backupUserConfig: 0600 copies, newest 50 kept, null without a file, throws when it cannot write", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ucbk-"));
+  test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const f = path.join(dir, "user-config.json");
   const bdir = path.join(dir, "config-backups");
   assert.equal(io.backupUserConfig(f, bdir), null);
   fs.writeFileSync(f, '{"x":1}');
   const t0 = Date.parse("2026-12-01T00:00:00Z");
-  for (let i = 0; i < 55; i++) io.backupUserConfig(f, bdir, { now: new Date(t0 + i * 1000) });
+  for (let i = 0; i < 55; i++) {
+    fs.writeFileSync(f, JSON.stringify({ x: i })); // a new content each time (identical copies are not repeated)
+    io.backupUserConfig(f, bdir, { now: new Date(t0 + i * 1000) });
+  }
   const left = fs.readdirSync(bdir).sort();
   assert.equal(left.length, 50);
   assert.match(left[0], /^user-config\.20261201T000005000Z\./, "the 5 oldest were pruned");
   assert.equal(fs.statSync(bdir).mode & 0o777, 0o700);
   assert.equal(fs.statSync(path.join(bdir, left[0])).mode & 0o777, 0o600);
+  // The same content as the newest backup: no new file.
+  const n = fs.readdirSync(bdir).length;
+  const again = io.backupUserConfig(f, bdir, { now: new Date(t0 + 99_000) });
+  assert.equal(fs.readdirSync(bdir).length, n);
+  assert.equal(path.basename(again), left.at(-1));
   fs.writeFileSync(path.join(dir, "file-not-dir"), "");
   assert.throws(() => io.backupUserConfig(f, path.join(dir, "file-not-dir", "sub")));
 });

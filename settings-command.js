@@ -187,7 +187,9 @@ export function parseSettingsChange(body, cfg) {
     return { ok: false, status: 409, error: `${entry.label}: the stored value has an unexpected type; change it in Telegram /settings`, label: entry.label };
   }
   const expect = body.expect;
-  if (!(sameValue(expect, stored) || (expect === null && stored === null))) {
+  // Strict: the exact served value (same type), so "", [], "0x5" or "5" never pass for a stored 5 or 0.
+  const sameExpect = (expect === null && stored === null) || (typeof expect === typeof stored && expect === stored);
+  if (!sameExpect) {
     return { ok: false, status: 409, error: `${entry.label} changed since the page loaded it`, label: entry.label, stored };
   }
 

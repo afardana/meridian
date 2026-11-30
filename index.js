@@ -5683,19 +5683,28 @@ export async function handleCommandSettingsChange(req, res) {
       log("command_error", `settings change ${p.key}: backup failed (${err.code || err.message}) — nothing changed`);
       return commandJson(res, 500, { success: false, error: "The config backup could not be written — nothing changed" });
     }
-    const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: `dashboard: ${p.actor}` });
+    // A fixed reason: it becomes a [SELF-TUNED] lesson (model prompts; the hive when enabled),
+    // so the operator's name stays out of it — it goes only to the local log and Telegram.
+    const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: "dashboard settings page" });
+    const nowRaw = valueForKind(p.entry, settingValue(p.key, config));
+    const to = nowRaw === undefined ? null : nowRaw;
     if (!result?.success) {
+      // update_config changes the live config before it persists: an error after that point
+      // (disk full on the file or the lesson) leaves the new value running. Say so.
+      if (!(to === p.from || (to !== null && p.from !== null && Number(to) === Number(p.from) && typeof to === "number"))) {
+        log("command_error", `settings change ${p.key}: update_config errored AFTER applying it in memory (${result?.error || "no detail"}) — now ${JSON.stringify(to)} (dashboard: ${p.actor})`);
+        sendHTML(`⚠️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> from the dashboard (${escapeHTML(p.actor)}) is running, but saving it failed — it may not survive a restart. Check the bot log.`).catch(() => {});
+        return commandJson(res, 500, { success: false, outcome: "applied_not_saved", key: p.key, from: p.from, to, error: `${p.entry.label} is now ${JSON.stringify(to)} in the running bot, but saving it failed (${result?.error || "update_config error"}); it may not survive a restart`, update_config: result ?? null });
+      }
       const detail = result?.error ? `update_config refused it (${result.error})` : `update_config refused ${p.key} = ${JSON.stringify(p.value)}`;
       log("command", `settings change ${p.key} refused by update_config (dashboard: ${p.actor})`);
       return commandJson(res, 400, { success: false, error: `${p.entry.label} not changed: ${detail}`, accepts: p.entry.accepts, update_config: result ?? null });
     }
-    const toRaw = valueForKind(p.entry, settingValue(p.key, config));
-    const to = toRaw === undefined ? null : toRaw;
     log("command", `settings change ${p.key}: ${JSON.stringify(p.from)} → ${JSON.stringify(to)} (dashboard: ${p.actor})${backup ? "" : " (no user-config.json to back up)"}`);
     sendHTML(`⚙️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> — changed on the dashboard by ${escapeHTML(p.actor)}`).catch(() => {});
     return commandJson(res, 200, {
       success: true, key: p.key, from: p.from, to,
-      cron_restarted: SETTINGS_INTERVAL_KEYS.has(p.key),
+      cron_restarted: SETTINGS_INTERVAL_KEYS.has(p.key) && cronStarted, // update_config restarts the cron jobs only once they run
       backup: backup ? "written" : "none (no user-config.json yet)",
       update_config: result,
     });
