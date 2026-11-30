@@ -1,4 +1,4 @@
-import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import {
   Connection,
   PublicKey,
@@ -1167,6 +1167,7 @@ export async function listEmptyTokenAccounts() {
  * (rebate-eligible). Caps per run to keep the tx within size limits.
  */
 export async function sweepEmptyTokenAccounts(...args) {
+  if (isDraining()) return { closed: 0, reclaimed_sol: 0, found: 0 }; // D2: no new sweep during shutdown
   return withActivity("token_account_sweep", () => sweepEmptyTokenAccountsInner(...args));
 }
 

@@ -69,6 +69,17 @@ export async function waitForTxIdle(maxMs, { isBusy = () => false, pollMs = 250,
   }
 }
 
+/**
+ * How long shutdown may wait for operations in flight, given PM2's kill_timeout (ms, from the
+ * environment; absent → maxMs): at most maxMs, and always leaving `reserveMs` for the position
+ * snapshot and the final flushes before PM2 kills the process.
+ */
+export function shutdownWaitMs(killTimeout, { maxMs = 40_000, reserveMs = 8_000 } = {}) {
+  const k = Number(killTimeout);
+  if (killTimeout == null || killTimeout === "" || !Number.isFinite(k) || k <= 0) return maxMs;
+  return Math.max(0, Math.min(maxMs, k - reserveMs));
+}
+
 /** Shutdown has begun: no NEW top-level transaction is started (executeTool refuses). */
 export function startDraining() {
   _draining = true;

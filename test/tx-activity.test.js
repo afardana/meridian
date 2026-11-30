@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { execFileSync } from "child_process";
 import {
   beginActivity,
   withActivity,
@@ -11,6 +12,7 @@ import {
   waitForTxIdle,
   startDraining,
   isDraining,
+  shutdownWaitMs,
   _resetTxActivityForTests,
 } from "../tx-activity.js";
 
@@ -101,23 +103,53 @@ test("the real entry points count while they run (DRY_RUN, offline) and draining
   _resetTxActivityForTests();
 });
 
+test("shutdownWaitMs: 40 s, or less when PM2's kill_timeout would cut the final flushes", () => {
+  assert.equal(shutdownWaitMs(undefined), 40_000);
+  assert.equal(shutdownWaitMs(""), 40_000);
+  assert.equal(shutdownWaitMs("90000"), 40_000);
+  assert.equal(shutdownWaitMs("10000"), 2_000, "an entry still on the old 10 s");
+  assert.equal(shutdownWaitMs("5000"), 0);
+  assert.equal(shutdownWaitMs("garbage"), 40_000);
+});
+
+test("draining: the sweepers start nothing new, self_update goes through shutdown under PM2", async () => {
+  _resetTxActivityForTests();
+  startDraining();
+  const { sweepWalletDust } = await import("../tools/executor.js");
+  const { sweepEmptyTokenAccounts } = await import("../tools/wallet.js");
+  assert.deepEqual(await sweepWalletDust(), { swept: [], skipped_large: [], reclaimed_atas: 0 });
+  assert.deepEqual(await sweepEmptyTokenAccounts(), { closed: 0, reclaimed_sol: 0, found: 0 });
+  assert.equal(txInFlight(), false);
+  _resetTxActivityForTests();
+  const ex = read("tools/executor.js");
+  assert.match(ex, /self_update: async \(\) => \{\n    if \(isDraining\(\)\) return/);
+  assert.match(ex, /process\.kill\(process\.pid, "SIGTERM"\);/);
+  const idx = read("index.js");
+  const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
+  assert.ok(sd.indexOf("flushState()") < sd.indexOf("waitForTxIdle("), "a flush before the wait (short kill_timeout)");
+  assert.match(sd, /shutdownWaitMs\(process\.env\.kill_timeout/);
+});
+
 test("wiring: every wallet primitive and operation goes through withActivity", () => {
   const dlmm = read("tools/dlmm.js");
   assert.match(dlmm, /async function sendAndConfirmWithRetry\(conn, tx, signers, label, maxRetries\) \{\n  return withActivity\("dlmm_tx", \(\) => sendAndConfirmWithRetryInner\(/);
   const wallet = read("tools/wallet.js");
   for (const [fn, kind] of [["swapToken", "swap"], ["closeEmptyTokenAccount", "token_account_close"], ["burnAndCloseTokenAccount", "token_account_burn"], ["sweepEmptyTokenAccounts", "token_account_sweep"]]) {
-    assert.match(wallet, new RegExp(`export async function ${fn}\\([^)]*\\) \\{\\n  return withActivity\\("${kind}", \\(\\) => ${fn}Inner\\(`), fn);
+    assert.match(wallet, new RegExp(`export async function ${fn}\\([^)]*\\) \\{\\n(?:  if \\(isDraining\\(\\)\\) return [^\\n]+\\n)?  return withActivity\\("${kind}", \\(\\) => ${fn}Inner\\(`), fn);
   }
   assert.match(read("tools/transfer.js"), /export async function sendSkim\(\.\.\.args\) \{\n  return withActivity\("skim_send"/);
   assert.match(read("tools/limit-order-close.js"), /export async function closeLimitOrder\(\.\.\.args\) \{\n  return withActivity\("limit_order_close"/);
   const ex = read("tools/executor.js");
-  assert.match(ex, /export async function sweepWalletDust\(\.\.\.args\) \{\n  return withActivity\("dust_sweep"/);
+  assert.match(ex, /export async function sweepWalletDust\(\.\.\.args\) \{\n  if \(isDraining\(\)\) return [^\n]+\n  return withActivity\("dust_sweep"/);
   assert.match(ex, /return withActivity\(`tool:\$\{tool\}`, \(\) => executeToolInner\(name, args, opts\)\);/);
   // No other code path sends a transaction directly (a new one must be wrapped too).
   const sends = [];
-  for (const f of ["index.js", "agent.js", ...fs.readdirSync(path.join(REPO, "tools")).map((x) => `tools/${x}`)].filter((f) => f.endsWith(".js"))) {
+  const tracked = execFileSync("git", ["ls-files", "*.js", "*.mjs", "*.cjs"], { cwd: REPO, encoding: "utf8" }).split("\n")
+    .filter((f) => f && !f.startsWith("test/") && f !== "tx-activity.js");
+  for (const f of tracked) {
     read(f).split("\n").forEach((line, i) => {
-      if (/sendAndConfirmTransaction\(|sendRawTransaction\(|\.sendTransaction\(|\/execute`/.test(line)) sends.push(`${f}:${i + 1}`);
+      if (/^\s*(\/\/|\*)/.test(line)) return;
+      if (/\bsend\w*Transaction\w*\(|sendBundle\b|["'`]sendTransaction["'`]|\/execute\b/.test(line)) sends.push(`${f}:${i + 1}`);
     });
   }
   assert.deepEqual(sends.map((s) => s.replace(/:\d+$/, "")).sort(), [
@@ -132,7 +164,8 @@ test("health and shutdown: tx_in_flight reported, new tx refused, in-flight work
   assert.match(idx, /tx_in_flight: txInFlightNow\(\),\n\s+in_flight: inFlightKinds\(\),/);
   assert.match(idx, /function txInFlightNow\(\) \{\n  return txInFlight\(\) \|\| engineBusy\(\) \|\| _commandCloseInFlight \|\| _skimSendInFlight;\n\}/);
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
-  const order = ["startDraining();", "stopPolling();", "stopCronJobs();", "waitForTxIdle(SHUTDOWN_TX_WAIT_MS", "flushState()"].map((x) => sd.indexOf(x));
+  const order = ["startDraining();", "stopPolling();", "stopCronJobs();", "waitForTxIdle(waitMs"].map((x) => sd.indexOf(x));
+  order.push(sd.lastIndexOf("flushState()")); // the final flush comes after the wait
   assert.ok(order.every((v) => v > 0) && order.every((v, i) => i === 0 || v > order[i - 1]), `order ${order}`);
   const waitMs = Number(/const SHUTDOWN_TX_WAIT_MS = ([\d_]+);/.exec(idx)[1].replace(/_/g, ""));
   const killMs = Number(/kill_timeout: (\d+)/.exec(read("ecosystem.config.cjs"))[1]);

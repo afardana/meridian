@@ -1,7 +1,7 @@
 // Sync Node.js process timezone with the VM's local system timezone
 process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta";
 
-import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
+import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import "./envcrypt.js";
 import cron from "node-cron";
 import readline from "readline";
@@ -3883,8 +3883,14 @@ async function shutdown(signal) {
   // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
   // back to SOL). PM2's kill_timeout (ecosystem.config.cjs) must stay above this + the flushes.
   if (txInFlightNow()) {
-    log("shutdown", `Waiting up to ${SHUTDOWN_TX_WAIT_MS / 1000}s for operations in flight: ${inFlightKinds().join(", ")}`);
-    const w = await waitForTxIdle(SHUTDOWN_TX_WAIT_MS, { isBusy: () => engineBusy() || _commandCloseInFlight || _skimSendInFlight });
+    // Save what we have first: if PM2's kill_timeout is shorter than the wait (an entry started
+    // before this change keeps 10 s until it is recreated), the flushes still happen.
+    await withTimeout(flushState().catch(() => {}), 5000);
+    await withTimeout(flushAllDocStores().catch(() => {}), 5000);
+    // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
+    const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS });
+    log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
+    const w = await waitForTxIdle(waitMs, { isBusy: () => engineBusy() || _commandCloseInFlight || _skimSendInFlight });
     if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
     else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
   }
