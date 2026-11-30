@@ -56,9 +56,9 @@ export function activitiesInFlight() {
 
 /**
  * Wait until nothing is in flight, at most `maxMs`. Resolves { idle, waited_ms, still }.
- * `isBusy` adds other busy signals (the engine flags of index.js).
+ * `isBusy` adds the index.js flags that hold a multi-step wallet flow (close slot, skim broadcast).
  */
-export async function waitForTxIdle(maxMs, { isBusy = () => false, pollMs = 250, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export async function waitForTxIdle(maxMs, { isBusy = () => false, pollMs = 100, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const start = now();
   for (;;) {
     const busy = _total > 0 || isBusy();

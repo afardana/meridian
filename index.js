@@ -3883,7 +3883,8 @@ async function shutdown(signal) {
   // D2: let a close / deploy / swap / skim that is already running finish (time-boxed), so a
   // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
   // back to SOL). PM2's kill_timeout (ecosystem.config.cjs) must stay above this + the flushes.
-  if (txInFlightNow()) {
+  // Skipped entirely (no early flush, no wait) when no wallet operation is in flight.
+  if (walletOpInFlight()) {
     // Save what we have first: if PM2's kill_timeout is shorter than the wait (an entry started
     // before this change keeps 10 s until it is recreated), the flushes still happen.
     await withTimeout(flushState().catch(() => {}), 5000);
@@ -3891,7 +3892,7 @@ async function shutdown(signal) {
     // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
     const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
     log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
-    const w = await waitForTxIdle(waitMs, { isBusy: () => engineBusy() || _commandCloseInFlight || _skimSendInFlight });
+    const w = await waitForTxIdle(waitMs, { isBusy: () => _commandCloseInFlight || _skimSendInFlight, pollMs: 100 });
     if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
     else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
   }
@@ -5132,11 +5133,14 @@ function engineBusy() {
   return busy || _managementBusy || _screeningBusy;
 }
 
-// D2: any wallet operation in flight — the tx-activity counter plus the flags that guard
-// multi-step flows (a close slot held by the dashboard / Telegram limit-order close / skimmer,
-// a skim broadcast, an engine cycle).
-function txInFlightNow() {
-  return txInFlight() || engineBusy() || _commandCloseInFlight || _skimSendInFlight;
+// D2: a real wallet operation in flight — the tx-activity counter plus the flags that hold a
+// multi-step flow (a close slot held by a dashboard close / limit-order close / the skimmer, a
+// skim broadcast). NOT engineBusy() alone: a management / screening cycle or the agent between
+// transactions sends nothing, and once draining is on it cannot start a new one (every
+// transaction of a cycle goes through executeTool, which is counted and refused while draining).
+// The cycle state stays visible in /command/health `busy` and the `in_flight` kinds.
+function walletOpInFlight() {
+  return txInFlight() || _commandCloseInFlight || _skimSendInFlight;
 }
 
 function inFlightKinds() {
@@ -5629,7 +5633,7 @@ function startCommandServer() {
           // D2: true while ANY wallet operation runs (Telegram / dashboard / poller / management
           // closes, deploys, swaps, skim sends, limit-order closes, the dust sweeper). The dashboard
           // refuses to restart the bot while it is true.
-          tx_in_flight: txInFlightNow(),
+          tx_in_flight: walletOpInFlight(),
           in_flight: inFlightKinds(),
           auth_configured: !!COMMAND_TOKEN,
         });

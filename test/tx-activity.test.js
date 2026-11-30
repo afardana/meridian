@@ -51,7 +51,7 @@ test("waitForTxIdle: returns at once when idle, waits for the end, gives up at t
   let polls = 0;
   const r1 = await waitForTxIdle(40_000, { now, sleep: async (ms) => { t += ms; if (++polls === 8) end(); } });
   assert.equal(r1.idle, true);
-  assert.equal(r1.waited_ms, 2000);
+  assert.equal(r1.waited_ms, 800, "default poll 100 ms: returns within one poll of the end");
 
   t = 0;
   const stuck = beginActivity("skim_send");
@@ -138,6 +138,10 @@ test("draining: the sweepers start nothing new, self_update goes through shutdow
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
   assert.ok(sd.indexOf("flushState()") < sd.indexOf("waitForTxIdle("), "a flush before the wait (short kill_timeout)");
   assert.match(sd, /shutdownWaitMs\(process\.env\.kill_timeout/);
+  // Nothing in flight → no early flush and no wait (the restart is not slowed by an idle cycle).
+  assert.match(sd, /if \(walletOpInFlight\(\)\) \{\n[\s\S]*?await withTimeout\(flushState\(\)/);
+  assert.doesNotMatch(sd, /engineBusy\(\)/, "an engine cycle alone does not hold the shutdown");
+  assert.match(sd, /isBusy: \(\) => _commandCloseInFlight \|\| _skimSendInFlight, pollMs: 100/);
 });
 
 test("wiring: every wallet primitive and operation goes through withActivity", () => {
@@ -171,8 +175,12 @@ test("wiring: every wallet primitive and operation goes through withActivity", (
 
 test("health and shutdown: tx_in_flight reported, new tx refused, in-flight work awaited before the flush, kill_timeout above it", () => {
   const idx = read("index.js");
-  assert.match(idx, /tx_in_flight: txInFlightNow\(\),\n\s+in_flight: inFlightKinds\(\),/);
-  assert.match(idx, /function txInFlightNow\(\) \{\n  return txInFlight\(\) \|\| engineBusy\(\) \|\| _commandCloseInFlight \|\| _skimSendInFlight;\n\}/);
+  assert.match(idx, /tx_in_flight: walletOpInFlight\(\),\n\s+in_flight: inFlightKinds\(\),/);
+  // tx_in_flight = real wallet operations only; the cycle state stays in `busy` (the dashboard's
+  // F4 guard refuses a restart on busy OR tx_in_flight) and in the in_flight kinds.
+  assert.match(idx, /function walletOpInFlight\(\) \{\n  return txInFlight\(\) \|\| _commandCloseInFlight \|\| _skimSendInFlight;\n\}/);
+  assert.match(idx, /busy: engineBusy\(\),/);
+  assert.match(idx, /if \(_managementBusy\) kinds\.push\("management_cycle"\);/);
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
   const order = ["startDraining();", "stopPolling();", "stopCronJobs();", "waitForTxIdle(waitMs"].map((x) => sd.indexOf(x));
   order.push(sd.lastIndexOf("flushState()")); // the final flush comes after the wait
