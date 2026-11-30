@@ -21,8 +21,9 @@ import { config } from "../config.js";
 import { getSolPriceUsd, setSolPriceUsd } from "../sol-price.js";
 import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot } from "./pnl.js";
 import { getTrackedPosition, getTrackedPositions } from "../state.js";
-import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, initTokenSwapEvictedTotal, trimTokenSwapRing } from "../baseline-classify.js";
-import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS } from "./rpc.js";
+import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, initTokenSwapEvictedTotal, trimTokenSwapRing, accountKeyString } from "../baseline-classify.js";
+import { unsupportedTxVersion, readHigherVersionTransaction } from "../tx-version.js";
+import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
 import { closedAccounts } from "../ata-close-ledger.js";
 
 let _connection = null;
@@ -780,23 +781,49 @@ export async function getBaselineDeposits({ fullRescan = false, conn: scanConn =
       // Process new signatures oldest to newest
       const sortedSignatures = [...signatures].reverse();
 
+      // A version-1 transaction is refused at maxSupportedTransactionVersion 0 (-32015) and web3.js
+      // cannot validate it at 1, so it is read once more with a raw jsonParsed request at the
+      // version the node reported and checked for completeness (tx-version.js, 2026-11-30).
+      const rawRequest = (method, params) => callRpc((conn) => rawRpcRequest(conn, method, params), { method });
+      let fetchFailure = null; // { signature, reason } of the last signature that could not be read
       const fetchTx = async (sigInfo) => {
+        let versionRefusal = null; // the v0 refusal, once seen: later attempts go straight to the higher version
+        let reason = null;
         for (let attempt = 0; attempt < 3; attempt++) {
           // 150ms between calls respects Helius free-tier rate limits (10 RPS)
           await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 150 : 1500));
-          const tx = await callRpc(
-            (conn) => conn.getParsedTransaction(sigInfo.signature, {
-              maxSupportedTransactionVersion: 0,
-              commitment: "confirmed"
-            }),
-            { method: "getTransaction" },
-          ).catch(() => null);
-          if (tx) return tx;
+          if (!versionRefusal) {
+            let v0Err = null;
+            const tx = await callRpc(
+              (conn) => conn.getParsedTransaction(sigInfo.signature, {
+                maxSupportedTransactionVersion: 0,
+                commitment: "confirmed"
+              }),
+              { method: "getTransaction" },
+            ).catch((e) => { v0Err = e; return null; });
+            if (tx) return tx;
+            if (!unsupportedTxVersion(v0Err)) continue;
+            versionRefusal = v0Err;
+          }
+          let r;
+          try {
+            r = await readHigherVersionTransaction(versionRefusal, sigInfo.signature, rawRequest);
+          } catch (e) {
+            reason = `version-${unsupportedTxVersion(versionRefusal)?.version ?? "?"} read failed: ${e.message}`;
+            continue;
+          }
+          if (r.tx) {
+            log("wallet", `[BASELINE] ${sigInfo.signature.slice(0, 8)} is a version-${r.version} transaction — read with maxSupportedTransactionVersion ${r.version}`);
+            return r.tx;
+          }
+          reason = r.reason;
+          if (r.deterministic) break; // asking again gives the same answer
         }
+        fetchFailure = { signature: sigInfo.signature, reason };
         // Stuck on the same signature for too many scans: skip it (loudly) so it
         // cannot block detection forever. Returning a stub advances past it.
         if (baseline.stuck_signature === sigInfo.signature && (baseline.stuck_scans || 0) + 1 >= BASELINE_STUCK_MAX_SCANS) {
-          log("wallet_warn", `[BASELINE] ${sigInfo.signature} unfetchable for ${BASELINE_STUCK_MAX_SCANS} scans — skipping it; check it by hand for a deposit/withdrawal`);
+          log("wallet_warn", `[BASELINE] ${sigInfo.signature} unfetchable for ${BASELINE_STUCK_MAX_SCANS} scans${reason ? ` (${reason})` : ""} — skipping it; check it by hand for a deposit/withdrawal`);
           return { skipped: true };
         }
         return null;
@@ -806,7 +833,7 @@ export async function getBaselineDeposits({ fullRescan = false, conn: scanConn =
         if (tx.skipped) return;
         // Check if the wallet is a signer (trades, claims, and manual sends)
         const isSigner = tx.transaction.message.accountKeys.some(
-          (acc) => acc.pubkey.toBase58() === walletStr && acc.signer
+          (acc) => accountKeyString(acc) === walletStr && acc.signer
         );
 
         if (isSigner) {
@@ -841,7 +868,7 @@ export async function getBaselineDeposits({ fullRescan = false, conn: scanConn =
 
         // Find balance change for our wallet
         const accountIndex = tx.transaction.message.accountKeys.findIndex(
-          (acc) => acc.pubkey.toBase58() === walletStr
+          (acc) => accountKeyString(acc) === walletStr
         );
         if (accountIndex === -1) return;
 
@@ -872,7 +899,8 @@ export async function getBaselineDeposits({ fullRescan = false, conn: scanConn =
       } else if (walk.stoppedAt) {
         baseline.stuck_scans = baseline.stuck_signature === walk.stoppedAt ? (baseline.stuck_scans || 0) + 1 : 1;
         baseline.stuck_signature = walk.stoppedAt;
-        log("wallet_warn", `[BASELINE] could not fetch ${walk.stoppedAt} (scan ${baseline.stuck_scans}/${BASELINE_STUCK_MAX_SCANS}) — stopped after ${walk.handled}/${sortedSignatures.length} signatures; it is retried next scan`);
+        const why = fetchFailure?.signature === walk.stoppedAt && fetchFailure.reason ? `: ${fetchFailure.reason}` : "";
+        log("wallet_warn", `[BASELINE] could not fetch ${walk.stoppedAt} (scan ${baseline.stuck_scans}/${BASELINE_STUCK_MAX_SCANS})${why} — stopped after ${walk.handled}/${sortedSignatures.length} signatures; it is retried next scan`);
       } else {
         baseline.stuck_signature = null;
         baseline.stuck_scans = 0;
