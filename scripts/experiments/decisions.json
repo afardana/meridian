@@ -58,5 +58,11 @@
     "at": "2026-11-29",
     "summary": "Not met at 16 episodes on 13 positions: 69 % ended reverted or capital re-base (need 80 %), 5 were cut off by a HOLD; no enforce path built.",
     "note": "Threshold reached 2026-11-29 (16 episodes on 13 operator positions, need 12 on 6). Check 2 FAIL: 11/16 = 68.75 % ended reverted (4) or capital_rebase (7), need >= 80 %; the other 5 ended `hold` (HOLD set within 0-24 s of an unindexed top-up), which the registration counts against. Check 3 pass (0 persisted episodes, 0 stop-class signals). Check 4 pass (6 episodes the live guards trusted on which a peak was confirmed; no exit signal or fire on a flagged reading). No drop clause applies (check 2 not under 50 %, check 4 passes): do not enforce, mode stays shadow (capture only). All 16 episodes were upward readings around operator top-ups. A new look (e.g. episodes cut off by a HOLD excluded) needs a new forward registration."
+  },
+  "operator-trailing-young": {
+    "decision": "closed_not_met",
+    "at": "2026-11-30",
+    "summary": "Not met: a wider trailing for operator positions in young tokens loses (primary 2.1 / 3: Σ Δ −◎0.250, 90 % CI −0.46…−0.04, 3 better / 15 worse; 122 positions, decided by 18 replayed trailing closes). 2.1 / 1.0 stays.",
+    "note": "Replay scripts/replay/operator_trailing_replay.js, registration db31873 before the run. Every wider drop (2, 3, 5 pp) and the +8 % arm variant is negative; today's 2.1 / 1.0 reproduces at +◎0.033. Post-close probes: token mcap a median −17 % three hours after operator trailing closes in young tokens (8 of 28 up). Held-then-released positions (Fortnite2 9jwRof7U, +29 %) end the replay at the first HOLD by the registered rule; studying them needs a new registration."
   }
 }
