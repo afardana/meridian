@@ -969,6 +969,7 @@ async function tokenAccountIsGone(conn, account) {
 }
 
 export async function closeEmptyTokenAccount(mintAddress) {
+  if (isDraining()) return { success: false, reason: "The bot is shutting down: no new transaction is started" }; // D2
   return withActivity("token_account_close", () => closeEmptyTokenAccountInner(mintAddress));
 }
 
@@ -1054,6 +1055,7 @@ async function closeEmptyTokenAccountInner(mintAddress) {
  * (~0.002 SOL) back to the wallet. Supports both classic SPL Token and Token-2022.
  */
 export async function burnAndCloseTokenAccount(mintAddress) {
+  if (isDraining()) return { success: false, reason: "The bot is shutting down: no new transaction is started" }; // D2
   return withActivity("token_account_burn", () => burnAndCloseTokenAccountInner(mintAddress));
 }
 
