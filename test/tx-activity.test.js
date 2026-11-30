@@ -110,6 +110,14 @@ test("shutdownWaitMs: 40 s, or less when PM2's kill_timeout would cut the final 
   assert.equal(shutdownWaitMs("10000"), 2_000, "an entry still on the old 10 s");
   assert.equal(shutdownWaitMs("5000"), 0);
   assert.equal(shutdownWaitMs("garbage"), 40_000);
+  assert.equal(shutdownWaitMs("10000", { elapsedMs: 1500 }), 500, "time already spent counts");
+  assert.equal(shutdownWaitMs("90000", { elapsedMs: 3000 }), 40_000);
+  assert.equal(shutdownWaitMs("10000", { elapsedMs: 9000 }), 0);
+  const wd = read("scripts/watchdog.js");
+  const killMs = Number(/kill_timeout: (\d+)/.exec(read("ecosystem.config.cjs"))[1]);
+  const wdMs = Number(/execSync\('pm2 restart meridian', \{ timeout: ([\d_]+)/.exec(wd)[1].replace(/_/g, ""));
+  assert.ok(wdMs > killMs, `the watchdog waits for pm2 (${wdMs}) longer than kill_timeout (${killMs})`);
+  assert.match(wd, /if \(e\.code === 'ETIMEDOUT' \|\| e\.signal === 'SIGTERM'\) \{\n(?:\s+\/\/[^\n]*\n)+\s+restartTimestamps\.push\(now\);/);
 });
 
 test("draining: the sweepers start nothing new, self_update goes through shutdown under PM2", async () => {
@@ -123,7 +131,7 @@ test("draining: the sweepers start nothing new, self_update goes through shutdow
   _resetTxActivityForTests();
   const ex = read("tools/executor.js");
   assert.match(ex, /self_update: async \(\) => \{\n    if \(isDraining\(\)\) return/);
-  assert.match(ex, /process\.kill\(process\.pid, "SIGTERM"\);/);
+  assert.match(ex, /process\.kill\(process\.pid, "SIGTERM"\);\n\s+setTimeout\(\(\) => process\.exit\(0\), 120_000\)\.unref\(\);/);
   const idx = read("index.js");
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
   assert.ok(sd.indexOf("flushState()") < sd.indexOf("waitForTxIdle("), "a flush before the wait (short kill_timeout)");

@@ -690,11 +690,13 @@ const toolMap = {
           process.exit(0);
         }
         // D2: under PM2, go through the normal shutdown (waits for operations in flight, flushes
-        // state) instead of exiting at once; PM2 restarts the process when it exits.
+        // state) instead of exiting at once; PM2 restarts the process when it exits. Backstop:
+        // exit anyway after 120 s (every step of shutdown() is time-boxed, this is only a guard).
         process.kill(process.pid, "SIGTERM");
+        setTimeout(() => process.exit(0), 120_000).unref();
       }, 3000);
       const restartMode = process.env.pm_id
-        ? "PM2 detected — exiting in 3s so PM2 can restart the managed process."
+        ? "PM2 detected — shutting down in 3s (finishing any operation in flight first, up to ~50s) so PM2 can restart the managed process."
         : "Restarting in 3s...";
       return { success: true, updated: true, message: `Updated! ${restartMode}\n${result}` };
     } catch (e) {
