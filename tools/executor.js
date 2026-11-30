@@ -696,7 +696,7 @@ const toolMap = {
         setTimeout(() => process.exit(0), 120_000).unref();
       }, 3000);
       const restartMode = process.env.pm_id
-        ? "PM2 detected — shutting down in 3s (finishing any operation in flight first, up to ~50s) so PM2 can restart the managed process."
+        ? "PM2 detected — shutting down in 3s (finishing any operation in flight first, up to ~90s) so PM2 can restart the managed process."
         : "Restarting in 3s...";
       return { success: true, updated: true, message: `Updated! ${restartMode}\n${result}` };
     } catch (e) {

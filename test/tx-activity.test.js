@@ -117,6 +117,8 @@ test("shutdownWaitMs: 40 s, or less when PM2's kill_timeout would cut the final 
   const killMs = Number(/kill_timeout: (\d+)/.exec(read("ecosystem.config.cjs"))[1]);
   const wdMs = Number(/execSync\('pm2 restart meridian', \{ timeout: ([\d_]+)/.exec(wd)[1].replace(/_/g, ""));
   assert.ok(wdMs > killMs, `the watchdog waits for pm2 (${wdMs}) longer than kill_timeout (${killMs})`);
+  assert.match(wd, /if \(lastRestartAt && now - lastRestartAt < STALE_THRESHOLD_MS\) return;/, "no second restart while the new process boots");
+  assert.equal((wd.match(/lastRestartAt = Date\.now\(\);/g) || []).length, 2, "set after a restart and after a timed-out one");
   assert.match(wd, /if \(e\.code === 'ETIMEDOUT' \|\| e\.signal === 'SIGTERM'\) \{\n(?:\s+\/\/[^\n]*\n)+\s+restartTimestamps\.push\(now\);/);
 });
 

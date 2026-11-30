@@ -29,6 +29,7 @@ const LOOP_LAG_WARN_MS = Number(process.env.LOOP_LAG_WARN_MS) || 500;
 // --- State ---
 let consecutiveMissing = 0;
 const restartTimestamps = [];          // tracks restart times for loop detection
+let lastRestartAt = 0; // D2: a just-restarted bot gets STALE_THRESHOLD_MS to write its first heartbeat
 let restartLoopLocked = false;         // true = stop auto-restarting
 let restartLoopLockedAt = 0;           // when the lock was taken (for expiry)
 let lastAliveLogAt = Date.now();       // last liveness line
@@ -126,6 +127,10 @@ function handleStale(ageMs) {
   const ageSec = Math.round(ageMs / 1000);
   const now = Date.now();
 
+  // D2: a restart can take up to kill_timeout (90 s); the new process has not written a heartbeat
+  // yet, so the old, stale file must not trigger a second restart while it boots.
+  if (lastRestartAt && now - lastRestartAt < STALE_THRESHOLD_MS) return;
+
   // Prune restart timestamps older than 30 min
   while (restartTimestamps.length && now - restartTimestamps[0] > DEDUP_MS) restartTimestamps.shift();
 
@@ -158,12 +163,14 @@ function handleStale(ageMs) {
     // flight is not reported as a failed restart.
     execSync('pm2 restart meridian', { timeout: 120_000, stdio: 'pipe' });
     restartTimestamps.push(now);
+    lastRestartAt = Date.now();
     sendTelegram(`🐕 <b>Watchdog Alert</b>\nMeridian heartbeat stale (${ageSec}s). Restarted PM2 process successfully.`);
   } catch (e) {
     if (e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM') {
       // pm2 did not answer in time; PM2 itself most likely still completes the restart. Count it,
       // so the 3-in-30-min lock is not undercounted, and say what is known.
       restartTimestamps.push(now);
+      lastRestartAt = Date.now();
       log('pm2 restart did not answer within 120 s (restart requested)');
       sendTelegram(`🐕 <b>Watchdog Alert</b>\nMeridian heartbeat stale (${ageSec}s). Restart requested; pm2 did not answer within 120 s — check <code>pm2 list</code>.`);
       return;
