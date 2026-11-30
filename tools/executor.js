@@ -672,6 +672,7 @@ const toolMap = {
     return { saved: true, position: position_address, instruction: instruction || null };
   },
   self_update: async () => {
+    if (isDraining()) return { success: false, error: "The bot is already shutting down." }; // D2
     try {
       const result = execSync("git pull", { cwd: REPO_ROOT, encoding: "utf8" }).trim();
       if (result.includes("Already up to date")) {
@@ -686,8 +687,11 @@ const toolMap = {
             cwd: REPO_ROOT,
           });
           child.unref();
+          process.exit(0);
         }
-        process.exit(0);
+        // D2: under PM2, go through the normal shutdown (waits for operations in flight, flushes
+        // state) instead of exiting at once; PM2 restarts the process when it exits.
+        process.kill(process.pid, "SIGTERM");
       }, 3000);
       const restartMode = process.env.pm_id
         ? "PM2 detected — exiting in 3s so PM2 can restart the managed process."
@@ -1649,6 +1653,7 @@ async function checkExitRemainder({ baseMint, label, pair, symbol, minContextSlo
  */
 // D2: the dust sweeper (deferred exit swaps included) counts as in flight while it runs.
 export async function sweepWalletDust(...args) {
+  if (isDraining()) return { swept: [], skipped_large: [], reclaimed_atas: 0 }; // D2: no new sweep during shutdown
   return withActivity("dust_sweep", () => sweepWalletDustInner(...args));
 }
 
@@ -1748,12 +1753,12 @@ async function sweepWalletDustInner() {
 // includes its after-close swap — and none is started once shutdown has begun.
 export const TX_TOOLS = new Set(["deploy_position", "claim_fees", "close_position", "rebalance_position", "swap_token"]);
 
-export function executeTool(name, args = {}, opts = {}) {
+export async function executeTool(name, args = {}, opts = {}) {
   const tool = String(name || "").replace(/<.*$/, "").trim();
   if (!TX_TOOLS.has(tool)) return executeToolInner(name, args, opts);
   if (isDraining()) {
-    log("executor_warn", `${tool} refused: the bot is shutting down (no new transaction is started)`);
-    return Promise.resolve({ error: "The bot is shutting down: no new transaction is started", tool });
+    try { log("executor_warn", `${tool} refused: the bot is shutting down (no new transaction is started)`); } catch { /* logging must not throw here */ }
+    return { error: "The bot is shutting down: no new transaction is started", tool };
   }
   return withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts));
 }
