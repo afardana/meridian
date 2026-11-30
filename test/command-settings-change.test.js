@@ -208,6 +208,7 @@ test("applied in memory but not saved is reported as such (500 applied_not_saved
   assert.equal(back.status, 200, back.text);
   // A key whose stored value differs from its effective one (a stored TVL minimum of 0 reads as
   // the default): only the stored value moves, and that still counts as applied.
+  const tvlBefore = config.management.tvlFloorExitUsd;
   config.management.tvlFloorExitUsd = 0;
   const eff = menu.settingValue("tvlFloorExitUsd", config);
   fs.chmodSync(dir, 0o500);
@@ -217,6 +218,7 @@ test("applied in memory but not saved is reported as such (500 applied_not_saved
     assert.equal(r.json.outcome, "applied_not_saved");
   } finally {
     fs.chmodSync(dir, 0o700);
+    config.management.tvlFloorExitUsd = tvlBefore; // later tests start from the real value
   }
 });
 
