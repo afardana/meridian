@@ -28,7 +28,7 @@
  */
 import { createHash } from "node:crypto";
 import { SETTINGS_PAGES, settingHelp } from "./settings-help.js";
-import { allMenuKeys, settingValue, storedSettingValue } from "./settings-menu.js";
+import { allMenuKeys, settingValue, storedSettingValue, parseMenuInput } from "./settings-menu.js";
 
 // Operator-only families. Deliberately narrow: `maxPositionsExcludeHold` (a Risk-page item that
 // only decides whether held positions count toward Max positions) must stay offered.
@@ -132,4 +132,73 @@ export function buildSettingsDoc(cfg, { draining = false } = {}) {
     config_version: configVersion(versionRows),
     draining: draining === true,
   };
+}
+
+// ─── POST /command/settings (step 4): one change from the dashboard's Settings page ───────
+//
+// parseSettingsChange(body, cfg) checks everything that needs no I/O, in this order:
+//   body shape → key offered (in the menu, has a help entry, not an operator-only family)
+//   → expect (the stored value the page showed) still current → the value through the
+//   menu's own parser (parseMenuInput: kinds, choices, `nullable`, the help table's `check`)
+//   → unchanged? (the menu's own equality: stored AND effective already equal → no write).
+// → { ok: true, key, entry, value, from, unchanged } or { ok: false, status, error, … }.
+// The handler (index.js) then backs up user-config.json and calls update_config, whose own
+// validators decide last. Nothing here writes.
+
+// The Telegram menu's "already that value" test (settings-menu.js sameValue).
+const sameValue = (a, b) => (a === b) || (a != null && b != null && typeof a !== "boolean" && typeof b !== "boolean" && Number(a) === Number(b) && Number.isFinite(Number(a)));
+
+const ACTOR_MAX = 80;
+export function cleanActor(actor) {
+  const s = typeof actor === "string" ? actor.replace(/[^\x20-\x7e]/g, "?").trim().slice(0, ACTOR_MAX) : "";
+  return s || null;
+}
+
+// The typed text the menu's parser expects for a JSON value of the item's kind, or null.
+function asMenuText(entry, value) {
+  if (entry.kind === "toggle") return typeof value === "boolean" ? (value ? "on" : "off") : null;
+  if (entry.kind === "choice") return typeof value === "string" && value.length <= 40 ? value : null;
+  if (entry.kind === "number") {
+    if (value === null) return "off"; // accepted by the parser only for nullable items
+    if (typeof value !== "number" || !Number.isFinite(value)) return null;
+    const t = String(value);
+    return /e/i.test(t) ? null : t; // 1e21 / 1e-7: not the menu's plain-decimal syntax
+  }
+  return null;
+}
+
+export function parseSettingsChange(body, cfg) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, status: 400, error: "Invalid JSON body" };
+  const key = body.key;
+  if (typeof key !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)) return { ok: false, status: 400, error: "Missing or malformed `key`" };
+  const entry = settingHelp(key);
+  if (!entry || isExcludedSettingKey(key) || !allMenuKeys(cfg).includes(key)) {
+    return { ok: false, status: 403, error: `${key} is not a setting the dashboard may change` };
+  }
+  const actor = cleanActor(body.actor);
+  if (!actor) return { ok: false, status: 400, error: "Missing `actor` (who is changing it)" };
+  if (!Object.prototype.hasOwnProperty.call(body, "expect")) return { ok: false, status: 400, error: "Missing `expect` (the value the page showed)" };
+  if (!Object.prototype.hasOwnProperty.call(body, "value")) return { ok: false, status: 400, error: "Missing `value`" };
+
+  // Lost-update guard: the stored value must still be the one the page showed.
+  const rawStored = storedSettingValue(key, cfg);
+  const stored = valueForKind(entry, rawStored);
+  if (stored === undefined) {
+    return { ok: false, status: 409, error: `${entry.label}: the stored value has an unexpected type; change it in Telegram /settings`, label: entry.label };
+  }
+  const expect = body.expect;
+  if (!(sameValue(expect, stored) || (expect === null && stored === null))) {
+    return { ok: false, status: 409, error: `${entry.label} changed since the page loaded it`, label: entry.label, stored };
+  }
+
+  const text = asMenuText(entry, body.value);
+  if (text === null) return { ok: false, status: 400, error: `${entry.label}: a value of the wrong type for this setting`, label: entry.label, accepts: entry.accepts };
+  const parsed = parseMenuInput(key, text, cfg);
+  if (parsed.cancel || !parsed.ok) {
+    return { ok: false, status: 400, error: `${entry.label} not changed: ${parsed.error || "not accepted"}`, label: entry.label, accepts: entry.accepts };
+  }
+  const value = parsed.value;
+  const from = valueForKind(entry, settingValue(key, cfg));
+  const unchanged = sameValue(rawStored, value) && sameValue(settingValue(key, cfg), value);
+  return { ok: true, key, entry, value, from: from === undefined ? null : from, unchanged, actor };
 }

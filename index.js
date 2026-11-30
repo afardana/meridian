@@ -52,7 +52,8 @@ import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skim
 import { createSkimAddressChangeStore, createSkimAddressCommands, skimAddressHoldHours, SKIM_DEST_SOURCE_LABEL, skimDestinationLineText } from "./skim-destination.js";
 import { randomBytes } from "node:crypto";
 import { commandTokenMatches } from "./command-auth.js"; // constant-time x-meridian-token check (every /command/* handler)
-import { buildSettingsDoc } from "./settings-command.js"; // GET /command/settings (read-only, for the dashboard)
+import { buildSettingsDoc, parseSettingsChange, valueForKind } from "./settings-command.js"; // GET / POST /command/settings (the dashboard's Settings page)
+import { backupUserConfig } from "./user-config-io.js"; // a user-config.json backup before each dashboard settings change
 import {
   startPolling,
   stopPolling,
@@ -102,7 +103,7 @@ import { countPositionsTowardCap } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
-import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict } from "./settings-menu.js";
+import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
@@ -5641,6 +5642,68 @@ export async function handleCommandSettings(req, res) {
   return commandJson(res, 200, { success: true, ...buildSettingsDoc(config, { draining: isDraining() }) });
 }
 
+// POST /command/settings (2026-11-30, dashboard Settings page step 4; operator decisions D4, D9):
+// ONE change from the dashboard, through the SAME path as Telegram /settings —
+// parseSettingsChange (settings-command.js: offered key, expect-conflict check, the menu's own
+// parser) → a backup of user-config.json (config-backups/, newest 50) → update_config (its
+// validators, persistence and cron restart) — then a Telegram line. Token auth as the other
+// endpoints. Refused while the bot is shutting down (not while a cycle runs, as in Telegram);
+// one change at a time. Sends no transaction.
+let _settingsChangeInFlight = false;
+const SETTINGS_INTERVAL_KEYS = new Set(["managementIntervalMin", "screeningIntervalMin"]);
+export async function handleCommandSettingsChange(req, res) {
+  if (!COMMAND_TOKEN) {
+    return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
+  }
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
+    return commandJson(res, 401, { success: false, error: "Unauthorized" });
+  }
+  let body;
+  try {
+    body = JSON.parse((await readCommandBody(req)) || "{}");
+  } catch {
+    return commandJson(res, 400, { success: false, error: "Invalid JSON body" });
+  }
+  if (isDraining()) return commandJson(res, 503, { success: false, error: "The bot is restarting — nothing changed; try again in a minute" });
+  if (_settingsChangeInFlight) return commandJson(res, 409, { success: false, error: "Another settings change is being applied — nothing changed; try again" });
+  _settingsChangeInFlight = true;
+  try {
+    const p = parseSettingsChange(body, config);
+    if (!p.ok) {
+      const { ok, status, ...rest } = p;
+      return commandJson(res, status, { success: false, ...rest });
+    }
+    if (p.unchanged) {
+      return commandJson(res, 200, { success: true, unchanged: true, key: p.key, from: p.from, to: p.from });
+    }
+    let backup;
+    try {
+      backup = backupUserConfig(dataPath("user-config.json"), dataPath("config-backups"));
+    } catch (err) {
+      log("command_error", `settings change ${p.key}: backup failed (${err.code || err.message}) — nothing changed`);
+      return commandJson(res, 500, { success: false, error: "The config backup could not be written — nothing changed" });
+    }
+    const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: `dashboard: ${p.actor}` });
+    if (!result?.success) {
+      const detail = result?.error ? `update_config refused it (${result.error})` : `update_config refused ${p.key} = ${JSON.stringify(p.value)}`;
+      log("command", `settings change ${p.key} refused by update_config (dashboard: ${p.actor})`);
+      return commandJson(res, 400, { success: false, error: `${p.entry.label} not changed: ${detail}`, accepts: p.entry.accepts, update_config: result ?? null });
+    }
+    const toRaw = valueForKind(p.entry, settingValue(p.key, config));
+    const to = toRaw === undefined ? null : toRaw;
+    log("command", `settings change ${p.key}: ${JSON.stringify(p.from)} → ${JSON.stringify(to)} (dashboard: ${p.actor})${backup ? "" : " (no user-config.json to back up)"}`);
+    sendHTML(`⚙️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> — changed on the dashboard by ${escapeHTML(p.actor)}`).catch(() => {});
+    return commandJson(res, 200, {
+      success: true, key: p.key, from: p.from, to,
+      cron_restarted: SETTINGS_INTERVAL_KEYS.has(p.key),
+      backup: backup ? "written" : "none (no user-config.json yet)",
+      update_config: result,
+    });
+  } finally {
+    _settingsChangeInFlight = false;
+  }
+}
+
 // The command server's request handler (exported for tests; startCommandServer binds it).
 export async function handleCommandRequest(req, res) {
   const url = req.url?.split("?")[0];
@@ -5661,6 +5724,10 @@ export async function handleCommandRequest(req, res) {
     }
     if (req.method === "GET" && url === "/command/settings") {
       return await handleCommandSettings(req, res);
+    }
+    if (req.method === "POST" && url === "/command/settings") {
+      log("command", "POST /command/settings");
+      return await handleCommandSettingsChange(req, res);
     }
     if (req.method === "POST" && url === "/command/close") {
       log("command", "POST /command/close");

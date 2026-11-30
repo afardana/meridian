@@ -1,3 +1,4 @@
+import { writeUserConfigAtomic } from "../user-config-io.js"; // atomic user-config.json write (update_config)
 import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
 import {
@@ -1373,7 +1374,7 @@ const toolMap = {
     const tunedAt = new Date().toISOString();
     if (wroteUserConfig) {
       userConfig._lastAgentTune = tunedAt;
-      fs.writeFileSync(USER_CONFIG_PATH, JSON.stringify(userConfig, null, 2));
+      writeUserConfigAtomic(USER_CONFIG_PATH, userConfig); // temp + fsync + rename (D10, 2026-11-30): never a torn file
     }
     if (wroteGmgnConfig) {
       gmgnConfig._lastAgentTune = tunedAt;

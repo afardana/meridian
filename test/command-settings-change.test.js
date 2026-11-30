@@ -1,0 +1,229 @@
+// POST /command/settings (dashboard Settings page, step 4): one change through the same path as
+// Telegram /settings — offered keys only, the expect-conflict check, the menu's parser, a
+// user-config.json backup, update_config (validators, persistence, cron restart) — and the
+// atomic user-config.json write (user-config-io.js). Real HTTP against the command server's
+// handler on 127.0.0.1; the runner gives this file its own empty MERIDIAN_DATA_DIR.
+process.env.OPENAI_API_KEY = "mock-key"; // agent.js builds its client at import
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import http from "node:http";
+
+process.env.DRY_RUN = "true";
+process.env.PERSIST_BACKEND = "json";
+const TOKEN = "test-command-token-settings-change-0123456789";
+process.env.MERIDIAN_COMMAND_TOKEN = TOKEN;
+
+const I = await import("../index.js");
+const { config } = await import("../config.js");
+const { dataPath } = await import("../repo-root.js");
+const menu = await import("../settings-menu.js");
+const io = await import("../user-config-io.js");
+const TX = await import("../tx-activity.js");
+
+const USER_CONFIG = dataPath("user-config.json");
+const BACKUPS = dataPath("config-backups");
+const read = (p) => fs.readFileSync(new URL(p, import.meta.url), "utf8");
+
+let srv;
+test.before(async () => {
+  srv = http.createServer(I.handleCommandRequest);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+});
+test.after(() => srv.close());
+
+function post(body, { token = TOKEN, raw = null } = {}) {
+  const { port } = srv.address();
+  return new Promise((resolve, reject) => {
+    const headers = { "Content-Type": "application/json" };
+    if (token !== null) headers["x-meridian-token"] = token;
+    const req = http.request({ host: "127.0.0.1", port, method: "POST", path: "/command/settings", headers }, (res) => {
+      let d = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { d += c; });
+      res.on("end", () => { let json = null; try { json = JSON.parse(d); } catch { /* */ } resolve({ status: res.statusCode, json, text: d }); });
+    });
+    req.on("error", reject);
+    req.end(raw != null ? raw : JSON.stringify(body));
+  });
+}
+const stored = (key) => menu.storedSettingValue(key, config);
+const backups = () => (fs.existsSync(BACKUPS) ? fs.readdirSync(BACKUPS).filter((f) => f.startsWith("user-config.")) : []);
+
+test("refusals change nothing: token, body, key not offered, missing fields", async () => {
+  const before = JSON.stringify(config);
+  assert.equal((await post({ key: "maxPositions", value: 3, expect: stored("maxPositions"), actor: "op" }, { token: null })).status, 401);
+  assert.equal((await post({}, { token: "wrong" })).status, 401);
+  assert.equal((await post(null, { raw: "{not json" })).status, 400);
+  assert.equal((await post(null, { raw: "[1,2]" })).status, 400);
+  for (const key of ["flowGuardMode", "autoSkim", "autoSkimEnabled", "hold", "handsOffHours", "minTvl", "gmgnApiKey", "rpcUrl", "__proto__", "constructor"]) {
+    const r = await post({ key, value: 1, expect: null, actor: "op" });
+    assert.ok([400, 403].includes(r.status), `${key}: ${r.status}`);
+    assert.equal(r.json.success, false);
+  }
+  assert.equal((await post({ key: "maxPositions", value: 3, expect: stored("maxPositions") })).status, 400, "no actor");
+  assert.equal((await post({ key: "maxPositions", value: 3, actor: "op" })).status, 400, "no expect");
+  assert.equal((await post({ key: "maxPositions", expect: stored("maxPositions"), actor: "op" })).status, 400, "no value");
+  assert.equal(JSON.stringify(config), before, "the live config is untouched");
+  assert.equal(fs.existsSync(USER_CONFIG), false, "nothing written");
+  assert.deepEqual(backups(), []);
+});
+
+test("expect must equal the stored value (a change made meanwhile is never overwritten)", async () => {
+  const cur = stored("maxPositions");
+  const r = await post({ key: "maxPositions", value: Number(cur) + 1, expect: Number(cur) + 7, actor: "op" });
+  assert.equal(r.status, 409);
+  assert.match(r.json.error, /changed since the page loaded it/);
+  assert.equal(r.json.stored, cur);
+  assert.equal(stored("maxPositions"), cur);
+});
+
+test("values go through the menu's own parser: wrong type, out of range, nullable", async () => {
+  const wrongType = [
+    ["maxPositions", "4"], ["maxPositions", true], ["solMode", 1], ["solMode", "on"],
+    ["tvlFloorExitMode", 1], ["deployAmountSol", 1e21], ["deployAmountSol", null],
+  ];
+  for (const [key, value] of wrongType) {
+    const r = await post({ key, value, expect: stored(key) ?? null, actor: "op" });
+    assert.equal(r.status, 400, `${key}=${JSON.stringify(value)}`);
+    assert.ok(r.json.accepts, `${key}: the accepted input comes back`);
+  }
+  // The help table's own check: deployAmountSol must be above 0; maxPositions a whole number.
+  assert.match((await post({ key: "deployAmountSol", value: 0, expect: stored("deployAmountSol"), actor: "op" })).json.error, /out of range/);
+  assert.match((await post({ key: "maxPositions", value: 2.5, expect: stored("maxPositions"), actor: "op" })).json.error, /not a whole number/);
+  assert.match((await post({ key: "tvlFloorExitMode", value: "enforced", expect: stored("tvlFloorExitMode") ?? null, actor: "op" })).json.error, /not one of/);
+  assert.equal(fs.existsSync(USER_CONFIG), false, "still nothing written");
+});
+
+test("a change: backup, update_config, live config, persisted atomically, answer with from / to", async () => {
+  // First change: no user-config.json yet → no backup, then the file exists.
+  const cur = Number(stored("maxPositions"));
+  const r1 = await post({ key: "maxPositions", value: cur + 1, expect: cur, actor: "operator@example (session)" });
+  assert.equal(r1.status, 200, r1.text);
+  assert.equal(r1.json.success, true);
+  assert.equal(r1.json.from, cur);
+  assert.equal(r1.json.to, cur + 1);
+  assert.equal(r1.json.backup, "none (no user-config.json yet)");
+  assert.equal(r1.json.cron_restarted, false);
+  assert.equal(r1.json.update_config.success, true);
+  assert.equal(config.risk.maxPositions, cur + 1, "live");
+  assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).maxPositions, cur + 1, "persisted");
+  // Second change: the file is backed up first (0600), then written.
+  const r2 = await post({ key: "maxPositions", value: cur + 2, expect: cur + 1, actor: "op" });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.json.backup, "written");
+  const b = backups();
+  assert.equal(b.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(BACKUPS, b[0]), "utf8")).maxPositions, cur + 1, "the backup holds the value before");
+  assert.equal(fs.statSync(path.join(BACKUPS, b[0])).mode & 0o777, 0o600);
+  assert.equal(fs.readdirSync(path.dirname(USER_CONFIG)).filter((f) => f.endsWith(".tmp")).length, 0, "no temp file left");
+  // The same value again: nothing written, no backup.
+  const mtime = fs.statSync(USER_CONFIG).mtimeMs;
+  const r3 = await post({ key: "maxPositions", value: cur + 2, expect: cur + 2, actor: "op" });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.json.unchanged, true);
+  assert.equal(fs.statSync(USER_CONFIG).mtimeMs, mtime);
+  assert.equal(backups().length, 1);
+});
+
+test("toggles, choices, a nullable number and an interval (cron restart flagged)", async () => {
+  const sol = stored("solMode");
+  const t = await post({ key: "solMode", value: !sol, expect: sol, actor: "op" });
+  assert.equal(t.status, 200, t.text);
+  assert.equal(config.management.solMode, !sol);
+  const mode = stored("tvlFloorExitMode") ?? null;
+  const target = mode === "shadow" ? "off" : "shadow";
+  const c = await post({ key: "tvlFloorExitMode", value: target, expect: mode, actor: "op" });
+  assert.equal(c.status, 200, c.text);
+  assert.equal(stored("tvlFloorExitMode"), target);
+  const tr = await post({ key: "trailingMinPnlPct", value: null, expect: stored("trailingMinPnlPct") ?? null, actor: "op" });
+  assert.equal(tr.status, 200, tr.text); // nullable: "off" stored as null
+  const iv = Number(stored("managementIntervalMin"));
+  const nv = iv === 5 ? 4 : 5;
+  const i = await post({ key: "managementIntervalMin", value: nv, expect: iv, actor: "op" });
+  assert.equal(i.status, 200, i.text);
+  assert.equal(i.json.cron_restarted, true);
+  assert.equal(config.schedule.managementIntervalMin, nv);
+});
+
+test("update_config's own validator has the last word (verbatim refusal, nothing written)", async () => {
+  const before = fs.readFileSync(USER_CONFIG, "utf8");
+  const nb = backups().length;
+  // The distress loss % has no menu-side check; update_config refuses values outside −95 … −1.
+  const r = await post({ key: "tvlFloorExitLossPct", value: 5, expect: stored("tvlFloorExitLossPct") ?? null, actor: "op" });
+  assert.equal(r.status, 400, r.text);
+  assert.match(r.json.error, /not changed: update_config refused/);
+  assert.equal(r.json.update_config.success, false);
+  assert.equal(fs.readFileSync(USER_CONFIG, "utf8"), before);
+  assert.equal(backups().length, nb + 1, "the backup was taken before update_config refused (harmless)");
+});
+
+test("one change at a time; refused while the bot shuts down", async () => {
+  const cur = Number(stored("maxPositions"));
+  const [a, b] = await Promise.all([
+    post({ key: "maxPositions", value: cur + 1, expect: cur, actor: "a" }),
+    post({ key: "maxPositions", value: cur + 3, expect: cur, actor: "b" }),
+  ]);
+  const statuses = [a.status, b.status].sort();
+  assert.equal(statuses[0], 200);
+  assert.equal(statuses[1], 409, "the second is refused (in flight or changed since loaded)");
+  assert.equal(Number(stored("maxPositions")), a.status === 200 ? cur + 1 : cur + 3);
+  TX.startDraining();
+  try {
+    const d = await post({ key: "maxPositions", value: 9, expect: stored("maxPositions"), actor: "op" });
+    assert.equal(d.status, 503);
+    assert.match(d.json.error, /restarting — nothing changed/);
+  } finally {
+    TX._resetTxActivityForTests();
+  }
+});
+
+test("source: the handler goes through parseSettingsChange → backup → update_config; no direct config write", () => {
+  const idx = read("../index.js");
+  const h = idx.slice(idx.indexOf("export async function handleCommandSettingsChange"), idx.indexOf("// The command server's request handler"));
+  const order = ["commandTokenMatches", "readCommandBody", "isDraining()", "_settingsChangeInFlight", "parseSettingsChange(body, config)", "backupUserConfig(", "executeTool(\"update_config\""].map((s) => h.indexOf(s));
+  assert.ok(order.every((x, i) => x > 0 && (i === 0 || x > order[i - 1])), `order ${order}`);
+  assert.doesNotMatch(h, /writeFileSync|writeUserConfigAtomic|config\.\w+\s*=[^=]/, "no direct write; update_config persists");
+  const ex = read("../tools/executor.js");
+  assert.doesNotMatch(ex, /fs\.writeFileSync\(USER_CONFIG_PATH/);
+  assert.match(ex, /writeUserConfigAtomic\(USER_CONFIG_PATH, userConfig\)/);
+});
+
+// ── user-config-io.js ─────────────────────────────────────────────────────────────────
+test("writeUserConfigAtomic: keeps the mode, leaves no temp file, replaces a symlink instead of writing through it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ucio-"));
+  const f = path.join(dir, "user-config.json");
+  io.writeUserConfigAtomic(f, { a: 1 });
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600, "a new file is 0600");
+  fs.chmodSync(f, 0o640);
+  io.writeUserConfigAtomic(f, { a: 2 });
+  assert.equal(fs.statSync(f).mode & 0o777, 0o640, "the existing mode is kept");
+  assert.deepEqual(JSON.parse(fs.readFileSync(f, "utf8")), { a: 2 });
+  const victim = path.join(dir, "victim.txt");
+  fs.writeFileSync(victim, "untouched");
+  fs.unlinkSync(f);
+  fs.symlinkSync(victim, f);
+  io.writeUserConfigAtomic(f, { a: 3 });
+  assert.equal(fs.readFileSync(victim, "utf8"), "untouched");
+  assert.equal(fs.lstatSync(f).isSymbolicLink(), false);
+  assert.deepEqual(fs.readdirSync(dir).filter((x) => x.endsWith(".tmp")), []);
+});
+
+test("backupUserConfig: 0600 copies, newest 50 kept, null without a file, throws when it cannot write", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ucbk-"));
+  const f = path.join(dir, "user-config.json");
+  const bdir = path.join(dir, "config-backups");
+  assert.equal(io.backupUserConfig(f, bdir), null);
+  fs.writeFileSync(f, '{"x":1}');
+  const t0 = Date.parse("2026-12-01T00:00:00Z");
+  for (let i = 0; i < 55; i++) io.backupUserConfig(f, bdir, { now: new Date(t0 + i * 1000) });
+  const left = fs.readdirSync(bdir).sort();
+  assert.equal(left.length, 50);
+  assert.match(left[0], /^user-config\.20261201T000005000Z\./, "the 5 oldest were pruned");
+  assert.equal(fs.statSync(bdir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(bdir, left[0])).mode & 0o777, 0o600);
+  fs.writeFileSync(path.join(dir, "file-not-dir"), "");
+  assert.throws(() => io.backupUserConfig(f, path.join(dir, "file-not-dir", "sub")));
+});
