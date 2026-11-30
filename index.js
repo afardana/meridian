@@ -1,7 +1,7 @@
 // Sync Node.js process timezone with the VM's local system timezone
 process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta";
 
-import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
+import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import "./envcrypt.js";
 import cron from "node-cron";
 import readline from "readline";
@@ -51,6 +51,8 @@ import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, 
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
 import { createSkimAddressChangeStore, createSkimAddressCommands, skimAddressHoldHours, SKIM_DEST_SOURCE_LABEL, skimDestinationLineText } from "./skim-destination.js";
 import { randomBytes } from "node:crypto";
+import { commandTokenMatches } from "./command-auth.js"; // constant-time x-meridian-token check (every /command/* handler)
+import { buildSettingsDoc } from "./settings-command.js"; // GET /command/settings (read-only, for the dashboard)
 import {
   startPolling,
   stopPolling,
@@ -5197,7 +5199,7 @@ async function handleCommandClose(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (COMMAND_TOKEN && req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
 
@@ -5336,7 +5338,7 @@ async function handleCommandSetHold(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
 
@@ -5387,7 +5389,7 @@ async function handleCommandReleaseGrace(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
 
@@ -5431,7 +5433,7 @@ async function handleCommandSetThinLimitExempt(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
 
@@ -5470,7 +5472,7 @@ async function handleCommandSetFlowGuard(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
   let body;
@@ -5538,7 +5540,7 @@ async function handleCommandSetHandsOff(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
 
@@ -5590,7 +5592,7 @@ async function handleCommandCloseLimitOrder(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
   }
-  if (req.headers["x-meridian-token"] !== COMMAND_TOKEN) {
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
 
@@ -5620,59 +5622,81 @@ async function handleCommandCloseLimitOrder(req, res) {
   }
 }
 
+// GET /command/settings (2026-11-30, dashboard Settings page, read-only): the Telegram /settings
+// table — label, explanation, accepted input and current value of every menu item — built by
+// settings-command.js from the menu's own functions. Token auth as the other endpoints. Writes
+// nothing; there is no settings write endpoint.
+export async function handleCommandSettings(req, res) {
+  if (!COMMAND_TOKEN) {
+    return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
+  }
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
+    return commandJson(res, 401, { success: false, error: "Unauthorized" });
+  }
+  let configText = null;
+  try { configText = fs.readFileSync(dataPath("user-config.json"), "utf8"); } catch { /* version stays null */ }
+  return commandJson(res, 200, { success: true, ...buildSettingsDoc(config, { configText, draining: isDraining() }) });
+}
+
+// The command server's request handler (exported for tests; startCommandServer binds it).
+export async function handleCommandRequest(req, res) {
+  const url = req.url?.split("?")[0];
+  try {
+    if (req.method === "GET" && url === "/command/health") {
+      return commandJson(res, 200, {
+        ok: true,
+        dry_run: process.env.DRY_RUN === "true",
+        busy: engineBusy(),
+        // D2: true while a real wallet operation runs (a counted close / deploy / swap / claim /
+        // rebalance from any caller, a skim send, a limit-order close, the dust sweeper, a held
+        // close slot). An engine cycle alone is in `busy` (and the in_flight kinds); the dashboard
+        // refuses to restart the bot while `busy` OR `tx_in_flight` is true.
+        tx_in_flight: walletOpInFlight(),
+        in_flight: inFlightKinds(),
+        auth_configured: !!COMMAND_TOKEN,
+      });
+    }
+    if (req.method === "GET" && url === "/command/settings") {
+      return await handleCommandSettings(req, res);
+    }
+    if (req.method === "POST" && url === "/command/close") {
+      log("command", "POST /command/close");
+      return await handleCommandClose(req, res);
+    }
+    if (req.method === "POST" && url === "/command/set-hold") {
+      log("command", "POST /command/set-hold");
+      return await handleCommandSetHold(req, res);
+    }
+    if (req.method === "POST" && url === "/command/release-grace") {
+      log("command", "POST /command/release-grace");
+      return await handleCommandReleaseGrace(req, res);
+    }
+    if (req.method === "POST" && url === "/command/set-hands-off") {
+      log("command", "POST /command/set-hands-off");
+      return await handleCommandSetHandsOff(req, res);
+    }
+    if (req.method === "POST" && url === "/command/set-flow-guard") {
+      log("command", "POST /command/set-flow-guard");
+      return await handleCommandSetFlowGuard(req, res);
+    }
+    if (req.method === "POST" && url === "/command/set-thin-limit-exempt") {
+      log("command", "POST /command/set-thin-limit-exempt");
+      return await handleCommandSetThinLimitExempt(req, res);
+    }
+    if (req.method === "POST" && url === "/command/close-limit-order") {
+      log("command", "POST /command/close-limit-order");
+      return await handleCommandCloseLimitOrder(req, res);
+    }
+    return commandJson(res, 404, { success: false, error: "Not found" });
+  } catch (err) {
+    log("command_error", `${req.method} ${url}: ${err.message}`);
+    return commandJson(res, 500, { success: false, error: err.message });
+  }
+}
+
 function startCommandServer() {
   if (_commandServer) return;
-  _commandServer = http.createServer(async (req, res) => {
-    const url = req.url?.split("?")[0];
-    try {
-      if (req.method === "GET" && url === "/command/health") {
-        return commandJson(res, 200, {
-          ok: true,
-          dry_run: process.env.DRY_RUN === "true",
-          busy: engineBusy(),
-          // D2: true while a real wallet operation runs (a counted close / deploy / swap / claim /
-          // rebalance from any caller, a skim send, a limit-order close, the dust sweeper, a held
-          // close slot). An engine cycle alone is in `busy` (and the in_flight kinds); the dashboard
-          // refuses to restart the bot while `busy` OR `tx_in_flight` is true.
-          tx_in_flight: walletOpInFlight(),
-          in_flight: inFlightKinds(),
-          auth_configured: !!COMMAND_TOKEN,
-        });
-      }
-      if (req.method === "POST" && url === "/command/close") {
-        log("command", "POST /command/close");
-        return await handleCommandClose(req, res);
-      }
-      if (req.method === "POST" && url === "/command/set-hold") {
-        log("command", "POST /command/set-hold");
-        return await handleCommandSetHold(req, res);
-      }
-      if (req.method === "POST" && url === "/command/release-grace") {
-        log("command", "POST /command/release-grace");
-        return await handleCommandReleaseGrace(req, res);
-      }
-      if (req.method === "POST" && url === "/command/set-hands-off") {
-        log("command", "POST /command/set-hands-off");
-        return await handleCommandSetHandsOff(req, res);
-      }
-      if (req.method === "POST" && url === "/command/set-flow-guard") {
-        log("command", "POST /command/set-flow-guard");
-        return await handleCommandSetFlowGuard(req, res);
-      }
-      if (req.method === "POST" && url === "/command/set-thin-limit-exempt") {
-        log("command", "POST /command/set-thin-limit-exempt");
-        return await handleCommandSetThinLimitExempt(req, res);
-      }
-      if (req.method === "POST" && url === "/command/close-limit-order") {
-        log("command", "POST /command/close-limit-order");
-        return await handleCommandCloseLimitOrder(req, res);
-      }
-      return commandJson(res, 404, { success: false, error: "Not found" });
-    } catch (err) {
-      log("command_error", `${req.method} ${url}: ${err.message}`);
-      return commandJson(res, 500, { success: false, error: err.message });
-    }
-  });
+  _commandServer = http.createServer(handleCommandRequest);
   // PM2's kill_timeout can still abort an in-flight close mid-transaction on a
   // `pm2 restart` — a pre-existing risk for every close path, unchanged here.
   _commandServer.on("error", (err) => {

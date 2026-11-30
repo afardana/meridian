@@ -645,7 +645,7 @@ test("index.js: the endpoint, the shared close slot and the confirm-gated /order
   const index = read("../index.js");
   assert.match(index, /url === "\/command\/close-limit-order"[\s\S]{0,200}handleCommandCloseLimitOrder\(req, res\)/);
   const handler = index.slice(index.indexOf("async function handleCommandCloseLimitOrder"), index.indexOf("function startCommandServer"));
-  assert.match(handler, /x-meridian-token"\] !== COMMAND_TOKEN[\s\S]{0,120}401/);
+  assert.match(handler, /if \(!commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)\)[\s\S]{0,120}401/);
   assert.match(handler, /parseCloseLimitOrderBody\(body\)[\s\S]{0,120}commandJson\(res, 400/);
   assert.match(handler, /httpStatusForCloseResult\(result\)/);
   assert.match(handler, /!result\.dry_run && !result\.already_closed[\s\S]{0,120}sendHTML\(renderOrderCloseResult/);

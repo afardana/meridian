@@ -137,7 +137,7 @@ const sequence = (a) => [feed(a, -20, 10, 0), feed(a, -26, 3, 5), feed(a, -27, 2
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
   assert.match(idx, /req\.method === "POST" && url === "\/command\/set-thin-limit-exempt"/);
   const h = idx.slice(idx.indexOf("async function handleCommandSetThinLimitExempt"), idx.indexOf("async function runLimitOrderClose"));
-  assert.match(h, /req\.headers\["x-meridian-token"\] !== COMMAND_TOKEN/);
+  assert.match(h, /if \(!commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)\)/);
   assert.match(h, /if \(!input\.ok\) return commandJson\(res, 400,/);
   assert.match(h, /if \(refusal\) return commandJson\(res, refusal\.status,/);
   assert.match(h, /success: true,\s*position: input\.position,\s*pair: tracked\.pool_name \?\? null,\s*exempt: input\.exempt,/);
