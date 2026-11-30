@@ -154,10 +154,20 @@ function handleStale(ageMs) {
   try {
     // No --update-env: from a PM2-managed process it copies THIS app's PM2 env onto
     // meridian (the 2026-10-02 hourly-restart root cause, see CLAUDE.md Known Issues).
-    execSync('pm2 restart meridian', { timeout: 15_000, stdio: 'pipe' });
+    // 120 s: above meridian's kill_timeout (90 s, D2), so a shutdown that waits for an operation in
+    // flight is not reported as a failed restart.
+    execSync('pm2 restart meridian', { timeout: 120_000, stdio: 'pipe' });
     restartTimestamps.push(now);
     sendTelegram(`🐕 <b>Watchdog Alert</b>\nMeridian heartbeat stale (${ageSec}s). Restarted PM2 process successfully.`);
   } catch (e) {
+    if (e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM') {
+      // pm2 did not answer in time; PM2 itself most likely still completes the restart. Count it,
+      // so the 3-in-30-min lock is not undercounted, and say what is known.
+      restartTimestamps.push(now);
+      log('pm2 restart did not answer within 120 s (restart requested)');
+      sendTelegram(`🐕 <b>Watchdog Alert</b>\nMeridian heartbeat stale (${ageSec}s). Restart requested; pm2 did not answer within 120 s — check <code>pm2 list</code>.`);
+      return;
+    }
     const stderr = e.stderr ? e.stderr.toString().trim() : '';
     const errorDetail = stderr || e.message;
     log(`pm2 restart failed: ${errorDetail}`);

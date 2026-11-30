@@ -74,10 +74,11 @@ export async function waitForTxIdle(maxMs, { isBusy = () => false, pollMs = 250,
  * environment; absent → maxMs): at most maxMs, and always leaving `reserveMs` for the position
  * snapshot and the final flushes before PM2 kills the process.
  */
-export function shutdownWaitMs(killTimeout, { maxMs = 40_000, reserveMs = 8_000 } = {}) {
+export function shutdownWaitMs(killTimeout, { maxMs = 40_000, reserveMs = 8_000, elapsedMs = 0 } = {}) {
   const k = Number(killTimeout);
   if (killTimeout == null || killTimeout === "" || !Number.isFinite(k) || k <= 0) return maxMs;
-  return Math.max(0, Math.min(maxMs, k - reserveMs));
+  // `elapsedMs`: time shutdown has already spent (the early flushes) — PM2's clock started then.
+  return Math.max(0, Math.min(maxMs, k - reserveMs - Math.max(0, Number(elapsedMs) || 0)));
 }
 
 /** Shutdown has begun: no NEW top-level transaction is started (executeTool refuses). */

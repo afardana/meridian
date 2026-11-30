@@ -3871,6 +3871,7 @@ async function shutdown(signal) {
     return;
   }
   _shuttingDown = true;
+  const shutdownStartedAt = Date.now(); // PM2's kill_timeout clock starts with the signal
 
   log("shutdown", `Received ${signal}. Shutting down...`);
   startDraining(); // D2: no new transaction from here on (executeTool refuses the tx tools)
@@ -3888,7 +3889,7 @@ async function shutdown(signal) {
     await withTimeout(flushState().catch(() => {}), 5000);
     await withTimeout(flushAllDocStores().catch(() => {}), 5000);
     // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
-    const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS });
+    const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
     log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
     const w = await waitForTxIdle(waitMs, { isBusy: () => engineBusy() || _commandCloseInFlight || _skimSendInFlight });
     if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
