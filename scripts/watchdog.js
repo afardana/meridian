@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Meridian PM2 Heartbeat Watchdog
 // Fully standalone — no imports from the parent project (only its sibling
-// scripts/watchdog-env.js). Node.js built-ins only.
+// scripts/watchdog-env.js and scripts/watchdog-core.js). Node.js built-ins only.
 
 import fs from 'fs';
 import path from 'path';
@@ -9,6 +9,13 @@ import https from 'https';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { resolveTelegramConfig, describeTelegramConfig } from './watchdog-env.js';
+import {
+  readHeartbeat,
+  createHeartbeatMonitor,
+  createRestarter,
+  tuneConnectAttemptTimeout,
+  describeRequestError,
+} from './watchdog-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,11 +34,9 @@ const HEAP_WARN_MB = Number(process.env.HEAP_WARN_MB) || 1500;
 const LOOP_LAG_WARN_MS = Number(process.env.LOOP_LAG_WARN_MS) || 500;
 
 // --- State ---
-let consecutiveMissing = 0;
-const restartTimestamps = [];          // tracks restart times for loop detection
-let lastRestartAt = 0; // D2: a just-restarted bot gets STALE_THRESHOLD_MS to write its first heartbeat
-let restartLoopLocked = false;         // true = stop auto-restarting
-let restartLoopLockedAt = 0;           // when the lock was taken (for expiry)
+// Missing / unreadable counters: createHeartbeatMonitor. Restart timestamps, the post-restart
+// grace (D2: a just-restarted bot gets STALE_THRESHOLD_MS to write its first heartbeat) and the
+// restart-loop lock: createRestarter (both in watchdog-core.js).
 let lastAliveLogAt = Date.now();       // last liveness line
 let lastHeapWarnAt = 0;
 let lastLagWarnAt = 0;
@@ -49,7 +54,8 @@ function sendTelegram(text) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
   }, () => {});
-  req.on('error', (e) => log(`Telegram send failed: ${e.message}`));
+  // Never log the URL or path: the path carries the bot token.
+  req.on('error', (e) => log(`Telegram send failed: ${describeRequestError(e, { redact: [BOT_TOKEN] })}`));
   req.end(payload);
   // Touch the shared marker (sentinel) so the agent's rolling status bubble knows
   // a message was interleaved and starts a fresh one. Standalone — no imports.
@@ -67,38 +73,52 @@ function log(msg) {
 }
 
 // --- Main check loop ---
-function check() {
-  // 1. Read heartbeat file
-  let raw;
-  try {
-    raw = fs.readFileSync(HEARTBEAT_FILE, 'utf8');
-    consecutiveMissing = 0;
-  } catch {
-    consecutiveMissing++;
-    log(`Heartbeat file missing (${consecutiveMissing} consecutive)`);
-    if (consecutiveMissing > 10) {
+const monitor = createHeartbeatMonitor({ staleMs: STALE_THRESHOLD_MS, intervalMs: CHECK_INTERVAL_MS });
+const restarter = createRestarter({
+  staleMs: STALE_THRESHOLD_MS,
+  dedupMs: DEDUP_MS,
+  lockoutMs: LOCKOUT_MS,
+  // No --update-env: from a PM2-managed process it copies THIS app's PM2 env onto
+  // meridian (the 2026-10-02 hourly-restart root cause, see CLAUDE.md Known Issues).
+  // 120 s: above meridian's kill_timeout (90 s, D2), so a shutdown that waits for an operation in
+  // flight is not reported as a failed restart.
+  runRestart: () => execSync('pm2 restart meridian', { timeout: 120_000, stdio: 'pipe' }),
+  notify: sendTelegram,
+  log,
+});
+
+async function check() {
+  // 1. Read heartbeat file (an unreadable one is re-read once after a short pause)
+  const reading = await readHeartbeat(HEARTBEAT_FILE);
+  const d = monitor.observe(reading);
+
+  if (d.action === 'missing') {
+    log(`Heartbeat file missing (${d.count} consecutive)`);
+    if (d.warn) {
       sendTelegram('⚠️ <b>Watchdog Warning</b>\nHeartbeat file missing for 10+ consecutive checks. Bot may not be writing heartbeats.');
-      consecutiveMissing = 0; // reset so we don't spam
     }
     return;
   }
 
-  // 2. Parse JSON
-  let hb;
-  try {
-    hb = JSON.parse(raw);
-  } catch {
-    log('Heartbeat file parse error — treating as stale');
-    handleStale(STALE_THRESHOLD_MS);
+  // 2. Unreadable (empty, partial JSON, no numeric timestamp): restart only once it stays so
+  //    for as many checks as the stale threshold spans.
+  if (d.action === 'unreadable') {
+    log(`Heartbeat file unreadable (${d.reason}) after a re-read — ${d.count}/${d.limit} consecutive checks, not restarting yet`);
+    return;
+  }
+  if (d.action === 'stale' && d.unreadable) {
+    log(`Heartbeat file unreadable (${d.reason}) for ${d.count} consecutive checks — treating as stale`);
+    restarter.restart(`unreadable for ${d.count} checks`);
     return;
   }
 
   // 3. Check staleness
-  const ageMs = Date.now() - hb.timestamp;
-  if (ageMs > STALE_THRESHOLD_MS) {
-    handleStale(ageMs);
+  const ageMs = d.ageMs;
+  if (d.action === 'stale') {
+    restarter.restart(`stale (${Math.round(ageMs / 1000)}s)`);
     return;
   }
+  const hb = d.hb;
 
   // 3b. Periodic liveness line — proves the watchdog is actually running.
   if (Date.now() - lastAliveLogAt > ALIVE_LOG_MS) {
@@ -123,67 +143,12 @@ function check() {
   }
 }
 
-function handleStale(ageMs) {
-  const ageSec = Math.round(ageMs / 1000);
-  const now = Date.now();
-
-  // D2: a restart can take up to kill_timeout (90 s); the new process has not written a heartbeat
-  // yet, so the old, stale file must not trigger a second restart while it boots.
-  if (lastRestartAt && now - lastRestartAt < STALE_THRESHOLD_MS) return;
-
-  // Prune restart timestamps older than 30 min
-  while (restartTimestamps.length && now - restartTimestamps[0] > DEDUP_MS) restartTimestamps.shift();
-
-  // Expire a previous lock so auto-restart re-arms instead of staying dead forever.
-  if (restartLoopLocked && now - restartLoopLockedAt > LOCKOUT_MS) {
-    restartLoopLocked = false;
-    restartLoopLockedAt = 0;
-    restartTimestamps.length = 0;
-    log(`Restart-loop lock expired after ${Math.round(LOCKOUT_MS / 60000)}min — auto-restart re-armed.`);
-  }
-
-  // Restart-loop protection: 3+ restarts in 30 min → lock out
-  if (restartTimestamps.length >= 3 || restartLoopLocked) {
-    if (!restartLoopLocked) {
-      restartLoopLocked = true;
-      restartLoopLockedAt = now;
-      const msg = '🚨 <b>Watchdog CRITICAL</b>\nMeridian restarted 3+ times in 30 min. Stopping auto-restart. Manual intervention required.';
-      log(msg.replace(/<[^>]+>/g, ''));
-      sendTelegram(msg);
-    }
-    return;
-  }
-
-  // Restart PM2 process
-  log(`Heartbeat stale (${ageSec}s). Restarting meridian...`);
-  try {
-    // No --update-env: from a PM2-managed process it copies THIS app's PM2 env onto
-    // meridian (the 2026-10-02 hourly-restart root cause, see CLAUDE.md Known Issues).
-    // 120 s: above meridian's kill_timeout (90 s, D2), so a shutdown that waits for an operation in
-    // flight is not reported as a failed restart.
-    execSync('pm2 restart meridian', { timeout: 120_000, stdio: 'pipe' });
-    restartTimestamps.push(now);
-    lastRestartAt = Date.now();
-    sendTelegram(`🐕 <b>Watchdog Alert</b>\nMeridian heartbeat stale (${ageSec}s). Restarted PM2 process successfully.`);
-  } catch (e) {
-    if (e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM') {
-      // pm2 did not answer in time; PM2 itself most likely still completes the restart. Count it,
-      // so the 3-in-30-min lock is not undercounted, and say what is known.
-      restartTimestamps.push(now);
-      lastRestartAt = Date.now();
-      log('pm2 restart did not answer within 120 s (restart requested)');
-      sendTelegram(`🐕 <b>Watchdog Alert</b>\nMeridian heartbeat stale (${ageSec}s). Restart requested; pm2 did not answer within 120 s — check <code>pm2 list</code>.`);
-      return;
-    }
-    const stderr = e.stderr ? e.stderr.toString().trim() : '';
-    const errorDetail = stderr || e.message;
-    log(`pm2 restart failed: ${errorDetail}`);
-    sendTelegram(`❌ <b>Watchdog Error</b>\nFailed to restart Meridian:\n<code>${errorDetail}</code>`);
-  }
-}
-
 // --- Startup ---
 log(`Watchdog started | heartbeat=${HEARTBEAT_FILE} stale=${STALE_THRESHOLD_MS}ms interval=${CHECK_INTERVAL_MS}ms`);
 for (const m of TELEGRAM.messages) log(m);
 log(describeTelegramConfig(TELEGRAM));
-setInterval(check, CHECK_INTERVAL_MS);
+// Dual-stack connects: 250 ms per address by default; the VM has no IPv6 route (see watchdog-core.js).
+tuneConnectAttemptTimeout();
+setInterval(() => {
+  check().catch((e) => log(`check failed: ${e?.message || e}`));
+}, CHECK_INTERVAL_MS);

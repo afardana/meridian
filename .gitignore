@@ -29,6 +29,7 @@ decision-log.json
 hivemind-cache.json
 signal-weights.json
 .heartbeat
+.heartbeat.tmp
 .force-sync
 
 # Logs
