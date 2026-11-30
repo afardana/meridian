@@ -18,7 +18,10 @@ export const WSOL_MINT_STR = "So11111111111111111111111111111111111111112";
 export const WITHDRAWAL_MIN_LAMPORTS = 10_000_000; // 0.01 SOL floor (matches deposit dust filter)
 // Meteora DLMM limit orders: placing escrows SOL/tokens in the pool, cancelling returns them.
 const LIMIT_ORDER_OP = /Instruction: (PlaceLimitOrder|CancelLimitOrder|CloseLimitOrderIfEmpty)/;
-const keyOf = (k) => (k?.pubkey ?? k)?.toString?.() ?? String(k);
+// An account key as a base58 string, from web3.js' parsed shape ({ pubkey: PublicKey }) or a raw
+// jsonParsed answer ({ pubkey: string }, how a version-1 transaction is read — tx-version.js).
+export const accountKeyString = (k) => (k?.pubkey ?? k)?.toString?.() ?? String(k);
+const keyOf = accountKeyString;
 
 /**
  * Classify a self-signed parsed transaction as a manual wallet WITHDRAWAL.

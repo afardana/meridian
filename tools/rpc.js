@@ -1,5 +1,6 @@
 import { Connection } from "@solana/web3.js";
 import { log } from "../logger.js";
+import { unsupportedTxVersion } from "../tx-version.js";
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 const CIRCUIT_BREAKER_THRESHOLD  = 5;       // consecutive errors to open circuit
@@ -814,6 +815,15 @@ export async function callRpcWithConnection(operation, options = {}) {
       return { result, connection: node.connection, url: node.url };
     } catch (err) {
       const elapsed = Date.now() - start;
+      // "Transaction version (N) is not supported by the requesting client" (-32015) is the
+      // node answering correctly to the version the CALLER asked for: every endpoint gives the
+      // same answer. Not an endpoint failure — no failover to the next endpoint, no error count,
+      // no circuit breaker, no rpc_failover line; the caller decides (2026-11-30).
+      if (unsupportedTxVersion(err)) {
+        recordLatency(node, elapsed);
+        finishRpcMetric(metricState, false);
+        throw err;
+      }
       lastError = err;
       const classification = classifyRpcError(err);
       node.errorsCount++;
@@ -860,6 +870,25 @@ export async function callRpc(operation, options = {}) {
 }
 
 /**
+ * One raw JSON-RPC request on `connection` (web3.js' `_rpcRequest`), without web3.js' response
+ * validation. Throws an Error carrying `rpcCode` on an RPC error. Used by callRpcMethod and,
+ * through callRpc, by readers whose answer web3.js cannot validate (a version-1 transaction).
+ */
+export async function rawRpcRequest(connection, method, params = []) {
+  if (typeof connection?._rpcRequest !== "function") {
+    throw new Error(`RPC method ${method} is unavailable on this web3.js version`);
+  }
+  const response = await connection._rpcRequest(method, params);
+  if (response?.error) {
+    const code = response.error.code != null ? ` (${response.error.code})` : "";
+    const error = new Error(`${method}${code}: ${response.error.message || "RPC error"}`);
+    error.rpcCode = response.error.code;
+    throw error;
+  }
+  return response?.result;
+}
+
+/**
  * Execute an RPC method that is not exposed by web3.js' public Connection
  * methods (for example Helius' getProgramAccountsV2) through the same
  * endpoint pool and circuit breaker as normal RPC calls.
@@ -874,19 +903,7 @@ export async function callRpc(operation, options = {}) {
  */
 export async function callRpcMethod(method, params = [], options = {}) {
   if (!method || typeof method !== "string") throw new Error("RPC method is required");
-  const { result } = await callRpcWithConnection(async (connection) => {
-    if (typeof connection._rpcRequest !== "function") {
-      throw new Error(`RPC method ${method} is unavailable on this web3.js version`);
-    }
-    const response = await connection._rpcRequest(method, params);
-    if (response?.error) {
-      const code = response.error.code != null ? ` (${response.error.code})` : "";
-      const error = new Error(`${method}${code}: ${response.error.message || "RPC error"}`);
-      error.rpcCode = response.error.code;
-      throw error;
-    }
-    return response?.result;
-  }, {
+  const { result } = await callRpcWithConnection((connection) => rawRpcRequest(connection, method, params), {
     ...options,
     method,
     pool: method === "getProgramAccountsV2" ? INDEXED_POOL : options.pool,

@@ -22,6 +22,7 @@ import { execFileSync } from "child_process";
 import { pathToFileURL } from "url";
 import { classifyBaselineWithdrawal, planBaselineBackfill, applyBaselineBackfill } from "../baseline-classify.js";
 import { repoPath } from "../repo-root.js";
+import { getTransactionParams, unsupportedTxVersion, readHigherVersionTransaction } from "../tx-version.js";
 
 // The agent (and its watchdog) must be seen stopped by PM2 AND the agent's heartbeat — written
 // on every ~5 s PnL poll — must be this old (or absent).
@@ -137,14 +138,15 @@ async function main() {
     for (const s of sigs) {
       if (s.err) continue; // failed: moved nothing but its fee
       await new Promise((r) => setTimeout(r, 120));
-      const opts = (v) => [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: v, commitment: "confirmed" }];
       let tx = null;
-      try { tx = await rpc("getTransaction", opts(0)); }
+      try { tx = await rpc("getTransaction", getTransactionParams(s.signature, 0)); }
       catch (e) {
-        // Version-1 transactions (seen in the wallet's history, third-party) need the higher setting.
-        if (e.rpcCode !== -32015) throw e;
-        tx = await rpc("getTransaction", opts(1)).catch(() => null);
-        if (!tx) { unreadable.push(s); continue; }
+        // A version-1 transaction is refused at 0: read it at the reported version, the same
+        // way the hourly scan does (tx-version.js), and only when complete enough to classify.
+        if (!unsupportedTxVersion(e)) throw e;
+        const r = await readHigherVersionTransaction(e, s.signature, rpc).catch((err) => ({ tx: null, reason: `higher-version read failed: ${err.message}` }));
+        if (!r?.tx) { unreadable.push({ ...s, reason: r?.reason || "higher-version read failed" }); continue; }
+        tx = r.tx;
       }
       if (!tx) throw new Error(`transaction ${s.signature} could not be fetched — nothing written; run again`);
       const signer = (tx.transaction?.message?.accountKeys || []).some((k) => (k?.pubkey ?? k) === wallet && k?.signer);
@@ -161,7 +163,7 @@ async function main() {
       const d = r.delivered_mint ? `${r.delivered_amount} ${r.delivered_mint.slice(0, 6)}… → ${r.delivered_to.slice(0, 6)}…` : "";
       console.log(`${r.signature.slice(0, 10)} | ${wib(r.timestamp)} | ◎${Number(r.amount).toFixed(9)} | ${(r.withdrawal_type || "send").padEnd(12)} | ${r.status.padEnd(14)} | ${d}`);
     }
-    for (const s of unreadable) console.log(`unreadable (unsupported transaction version): ${s.signature} at ${wib(new Date(Number(s.blockTime) * 1000).toISOString())} — not classified, check it by hand`);
+    for (const s of unreadable) console.log(`unreadable (${s.reason}): ${s.signature} at ${wib(new Date(Number(s.blockTime) * 1000).toISOString())} — not classified, check it by hand`);
     const addSol = toAdd.reduce((s, w) => s + (Number(w.amount) || 0), 0);
     console.log(`would add ${toAdd.length} withdrawal(s), ◎${addSol.toFixed(9)}; total_withdrawn ${baseline.total_withdrawn ?? 0} → ${Math.round((Number(baseline.total_withdrawn || 0) + addSol) * 1e6) / 1e6}`);
 
