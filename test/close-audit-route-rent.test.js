@@ -30,7 +30,7 @@ const flowsOf = (k) => {
 };
 const txBy = (k, prefix) => [...FX.positions[k].posTxs, ...FX.positions[k].walletTxs].find((t) => t.signature.startsWith(prefix));
 
-assert.equal(A.CLOSE_AUDIT_VERSION, 10);
+assert.equal(A.CLOSE_AUDIT_VERSION, 11); // v11 (version-1 transactions) leaves these cases unchanged
 
 // ── A. CHOO-SOL 8sLU39cp (bot SOL ladder, stop loss 2026-11-04). Its exit swap (51bPCSUH) routed
 // through 3NZ9JM… and cbBTC and opened a wallet token account for each (2 × ◎0.00148844); the
@@ -71,7 +71,7 @@ assert.equal(A.CLOSE_AUDIT_VERSION, 10);
   const grp = { id: "FZxHLUGi:test", mint: members[0].base_mint, members };
   const gv = G.evaluateGroupAudit(grp, { ...flows, history_complete: true });
   assert.equal(gv.status, "group_ok");
-  assert.equal(gv.audit_version, 10);
+  assert.equal(gv.audit_version, 11);
   assert.ok(near(gv.wallet_sol, va.net_sol + vb.net_sol, 1e-6), `group ${gv.wallet_sol} vs Σ ${va.net_sol + vb.net_sol}`);
   assert.equal(gv.route_account_rent_sol, 0.004608);
   // a stored stamp keeps the field (the cached re-allocation path)

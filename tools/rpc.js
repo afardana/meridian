@@ -1,6 +1,7 @@
 import { Connection } from "@solana/web3.js";
 import { log } from "../logger.js";
-import { unsupportedTxVersion } from "../tx-version.js";
+import { unsupportedTxVersion, rawRpcRequest } from "../tx-version.js";
+export { rawRpcRequest };
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 const CIRCUIT_BREAKER_THRESHOLD  = 5;       // consecutive errors to open circuit
@@ -867,25 +868,6 @@ export async function callRpcWithConnection(operation, options = {}) {
 export async function callRpc(operation, options = {}) {
   const { result } = await callRpcWithConnection(operation, options);
   return result;
-}
-
-/**
- * One raw JSON-RPC request on `connection` (web3.js' `_rpcRequest`), without web3.js' response
- * validation. Throws an Error carrying `rpcCode` on an RPC error. Used by callRpcMethod and,
- * through callRpc, by readers whose answer web3.js cannot validate (a version-1 transaction).
- */
-export async function rawRpcRequest(connection, method, params = []) {
-  if (typeof connection?._rpcRequest !== "function") {
-    throw new Error(`RPC method ${method} is unavailable on this web3.js version`);
-  }
-  const response = await connection._rpcRequest(method, params);
-  if (response?.error) {
-    const code = response.error.code != null ? ` (${response.error.code})` : "";
-    const error = new Error(`${method}${code}: ${response.error.message || "RPC error"}`);
-    error.rpcCode = response.error.code;
-    throw error;
-  }
-  return response?.result;
 }
 
 /**

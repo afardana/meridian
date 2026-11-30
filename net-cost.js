@@ -18,6 +18,7 @@
 
 import bs58 from "bs58";
 import { walletDeltas, isPositionOperation } from "./close-audit.js";
+import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const DLMM_PROGRAM = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
@@ -466,6 +467,12 @@ export async function fetchEntryCostTxs({ rpc, PublicKey, wallet, positionAddres
         const tx = await rpc((c) => c.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0 }));
         if (tx) return tx;
       } catch (e) {
+        // A version-1 transaction: ONE raw jsonParsed read (tx-version.js); the DLMM events come
+        // from its inner instructions, so they are required. Not readable → unreadable, as before.
+        if (unsupportedTxVersion(e)) {
+          const r = await readAfterVersionRefusal(e, sig, (method, params) => rpc((c) => rawRpcRequest(c, method, params)), { innerInstructions: true });
+          return r?.tx ?? undefined;
+        }
         if (/version/i.test(String(e?.message))) return undefined;
       }
       await sleep(400 * (attempt + 1));
