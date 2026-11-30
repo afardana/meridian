@@ -16,14 +16,15 @@
  * /command/set-flow-guard, /command/set-hands-off, /command/set-hold).
  *
  * Values are served only in the shape the item's kind allows — toggle: boolean; number: a
- * finite number (null only where the item is nullable); choice: one of the item's own choices —
- * and only as a finite number, boolean, null or short plain label in any case. Anything else
- * is replaced by null with `hidden: true`, so a later free-text item could not leak a value
- * (the table holds numbers, toggles and choices, so this never fires today).
+ * finite number (a plain decimal string such as "3", which update_config and config.js can
+ * leave in user-config.json, is served as the number); choice: one of the item's own choices.
+ * Unset (null / absent) is served as null for any item. Anything else is withheld: the field
+ * becomes null and `value_hidden` / `stored_hidden` says which one, so a later free-text item
+ * could not leak a value. A consumer must never write a withheld null back.
  *
- * config_version fingerprints only the served items' stored values (not the whole
- * user-config.json, which also holds operator-only settings): it changes when, and only when,
- * a value this document serves changes.
+ * config_version fingerprints the served items' stored values (not the whole
+ * user-config.json, which also holds operator-only settings); a withheld value enters it as a
+ * hash of its raw form, so the fingerprint still changes when a withheld value changes.
  */
 import { createHash } from "node:crypto";
 import { SETTINGS_PAGES, settingHelp } from "./settings-help.js";
@@ -43,6 +44,7 @@ export function isExcludedSettingKey(key) {
 }
 
 const LABEL_VALUE = /^[A-Za-z0-9_.:-]{1,40}$/;
+const PLAIN_DECIMAL = /^[-+]?(\d+(\.\d*)?|\.\d+)$/; // the menu's own number syntax (parseMenuInput)
 
 /** A value as it may be served: number / boolean / null / short label, else undefined. */
 export function servableSettingValue(v) {
@@ -68,16 +70,25 @@ export function valueForKind(entry, v) {
   const base = servableSettingValue(v);
   if (base === undefined) return undefined;
   if (entry.kind === "toggle") return typeof base === "boolean" ? base : undefined;
-  if (entry.kind === "number") return typeof base === "number" ? base : undefined;
+  if (entry.kind === "number") {
+    if (typeof base === "number") return base;
+    if (typeof base === "string" && PLAIN_DECIMAL.test(base) && Number.isFinite(Number(base))) return Number(base);
+    return undefined;
+  }
   if (entry.kind === "choice") return Array.isArray(entry.choices) && entry.choices.includes(base) ? base : undefined;
   return undefined; // an unknown kind serves nothing
 }
 
-/** Short fingerprint of the served items' stored values (null when there are none). */
-export function configVersion(items) {
-  if (!Array.isArray(items) || !items.length) return null;
-  const basis = JSON.stringify(items.map((i) => [i.key, i.stored]));
-  return createHash("sha256").update(basis, "utf8").digest("hex").slice(0, 16);
+const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex");
+
+/**
+ * Short fingerprint of the served stored values (null when there are none). `rows` are
+ * [key, servedStored, rawStored]; a withheld value contributes a hash of its raw form.
+ */
+export function configVersion(rows) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const basis = rows.map(([key, stored, raw, hidden]) => (hidden ? [key, "withheld", sha(JSON.stringify(raw ?? null) ?? "undefined")] : [key, stored]));
+  return sha(JSON.stringify(basis)).slice(0, 16);
 }
 
 /**
@@ -87,6 +98,7 @@ export function configVersion(items) {
  */
 export function buildSettingsDoc(cfg, { draining = false } = {}) {
   const items = [];
+  const versionRows = [];
   for (const key of allMenuKeys(cfg)) {
     if (isExcludedSettingKey(key)) continue;
     const h = settingHelp(key);
@@ -104,17 +116,20 @@ export function buildSettingsDoc(cfg, { draining = false } = {}) {
       help: String(h.help ?? ""),
       accepts: String(h.accepts ?? ""),
     };
+    const rawStored = storedSettingValue(key, cfg);
     const value = valueForKind(h, settingValue(key, cfg));
-    const stored = valueForKind(h, storedSettingValue(key, cfg));
+    const stored = valueForKind(h, rawStored);
     item.value = value === undefined ? null : value;
     item.stored = stored === undefined ? null : stored;
-    if (value === undefined || stored === undefined) item.hidden = true;
+    if (value === undefined) item.value_hidden = true;
+    if (stored === undefined) item.stored_hidden = true;
     items.push(item);
+    versionRows.push([key, item.stored, rawStored, stored === undefined]);
   }
   return {
     pages: { ...SETTINGS_PAGES },
     items,
-    config_version: configVersion(items),
+    config_version: configVersion(versionRows),
     draining: draining === true,
   };
 }

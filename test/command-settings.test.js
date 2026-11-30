@@ -148,7 +148,7 @@ test("HTTP: GET /command/settings serves the menu table with explanations and cu
       assert.equal(it.nullable, h.nullable === true);
       const v = menu.settingValue(it.key, config);
       assert.deepEqual(it.value, v === undefined ? null : v, `${it.key}: effective value`);
-      assert.ok(it.hidden !== true, `${it.key}: served (no hidden value today)`);
+      assert.ok(it.value_hidden !== true && it.stored_hidden !== true, `${it.key}: served (config.js defaults)`);
       assert.ok(["number", "boolean", "string"].includes(typeof it.value) || it.value === null);
     }
     assert.ok(keys.includes("maxPositionsExcludeHold"), "the narrow exclusions keep this Risk item");
@@ -207,6 +207,10 @@ test("buildSettingsDoc: values are numbers / booleans / null / short labels, any
   assert.equal(SC.valueForKind(num, null), null);
   assert.equal(SC.valueForKind(num, undefined), null);
   assert.equal(SC.valueForKind(num, "bid_ask"), undefined, "a label for a number item");
+  assert.equal(SC.valueForKind(num, "3"), 3, "a plain decimal string is served as the number");
+  assert.equal(SC.valueForKind(num, "-12.5"), -12.5);
+  assert.equal(SC.valueForKind(num, "1e3"), undefined, "not the menu's number syntax");
+  assert.equal(SC.valueForKind(num, "0x10"), undefined);
   assert.equal(SC.valueForKind(num, true), undefined);
   assert.equal(SC.valueForKind(tog, false), false);
   assert.equal(SC.valueForKind(tog, 1), undefined);
@@ -222,8 +226,22 @@ test("buildSettingsDoc: values are numbers / booleans / null / short labels, any
   for (const k of ["strategy", "maxPositions"]) {
     const it = doc.items.find((i) => i.key === k);
     assert.equal(it.value, null, k);
-    assert.equal(it.hidden, true, k);
+    assert.equal(it.stored, null, k);
+    assert.equal(it.value_hidden, true, k);
+    assert.equal(it.stored_hidden, true, k);
   }
+  // A numeric string is served as a number, not withheld.
+  const cfgS = structuredClone(config);
+  cfgS.risk.maxPositions = "3";
+  const ms = SC.buildSettingsDoc(cfgS).items.find((i) => i.key === "maxPositions");
+  assert.equal(ms.value, 3);
+  assert.equal(ms.stored, 3);
+  assert.equal(ms.value_hidden, undefined);
+  // The fingerprint still moves when a withheld value changes (its raw form is hashed).
+  const cfgA = structuredClone(config); cfgA.strategy.strategy = "https://a.example/x";
+  const cfgB = structuredClone(config); cfgB.strategy.strategy = "https://b.example/x";
+  assert.notEqual(SC.buildSettingsDoc(cfgA).config_version, SC.buildSettingsDoc(cfgB).config_version);
+  assert.ok(!JSON.stringify(SC.buildSettingsDoc(cfgA)).includes("a.example"));
   assert.equal(doc.draining, true);
   assert.match(doc.config_version, /^[0-9a-f]{16}$/);
   assert.ok(!JSON.stringify(doc).includes("evil.example"));
@@ -237,6 +255,8 @@ test("buildSettingsDoc: values are numbers / booleans / null / short labels, any
   cfg3.risk.maxPositions = (Number(config.risk.maxPositions) || 0) + 1;
   assert.notEqual(SC.buildSettingsDoc(cfg3).config_version, base.config_version);
   assert.equal(SC.configVersion([]), null);
+  assert.equal(commandTokenMatches("a\uDC00", "a\uDC00"), false, "a lone low surrogate never matches");
+  assert.equal(commandTokenMatches("\uD83D\uDE00x", "\uD83D\uDE00x"), true, "a well-formed pair is fine");
 });
 
 test("settings-command.js writes nothing and calls no tool", () => {
