@@ -38,13 +38,26 @@
 // rent back. That rent is set aside like v8's (route_account_rent_sol).
 
 import { fmtWib } from "./wib-time.js";
+import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest, rawTxMentions } from "./tx-version.js";
 
 const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
 
 // Bump when the audit's method changes: records audited by an older version are re-queued.
-export const CLOSE_AUDIT_VERSION = 10;
+// v11 (2026-11-30): version-1 transactions are read (tx-version.js) instead of being dropped as
+// unrelated wallet traffic; one that still cannot be read makes the audit incomplete (retry).
+export const CLOSE_AUDIT_VERSION = 11;
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/** The wallet's associated token accounts of `mint` (SPL and Token-2022). Pure; PublicKey injected. */
+export function walletTokenAccounts(PublicKey, wallet, mint) {
+  const ata = new PublicKey(ATA_PROGRAM);
+  return [TOKEN_PROGRAM, TOKEN_2022_PROGRAM].map((p) =>
+    PublicKey.findProgramAddressSync([new PublicKey(wallet).toBuffer(), new PublicKey(p).toBuffer(), new PublicKey(mint).toBuffer()], ata)[0].toBase58());
+}
 // A purchase is this position's own when it deposits >= this share of the tokens within the window.
 const BUY_MATCH_MIN_SHARE = 0.9;
 const BUY_MATCH_WINDOW_SEC = 60;
@@ -397,6 +410,10 @@ export function evaluateCloseAudit(record, flows) {
   };
   if (flows.wallet_history_complete === false) return { status: "incomplete", why: "wallet history not read back to the position's first transaction (long-lived position)", ...base };
   if (flows.unreadable > 0) return { status: "incomplete", retry: true, why: `${flows.unreadable} position transaction(s) unreadable`, ...base };
+  // A wallet transaction of a version the reader could not take, which names this position, its
+  // mint or the wallet's token account of it (or cannot be told apart): never dropped as
+  // unrelated (2026-11-30 — a version-1 exit swap used to vanish here).
+  if (num(flows.unreadable_wallet) > 0) return { status: "incomplete", retry: true, why: `${flows.unreadable_wallet} wallet transaction(s) of this token unreadable (${flows.unreadable_wallet_why || "transaction version"})`, ...base };
   // The closing transaction must be among those seen: a rate-limited signature listing can
   // come back short, and then the proceeds are simply missing (three false "mismatches" of
   // −0.28…−0.99 SOL in the first dry run).
@@ -460,30 +477,49 @@ export async function fetchCloseFlows({ rpc, PublicKey, wallet, positionAddress,
     if (batch[batch.length - 1].blockTime < t0) { reachedStart = true; break; }
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // A version-1 transaction is refused at version 0 (-32015): read it ONCE with the raw jsonParsed
+  // request (tx-version.js) and use it like any other; the version-0 loop is unchanged.
+  const request = (method, params) => rpc((c) => rawRpcRequest(c, method, params));
   const get = async (sig) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const tx = await rpc((c) => c.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0 }));
         if (tx) return tx;
       } catch (e) {
-        // an unsupported transaction version never parses: unrelated wallet traffic
+        if (unsupportedTxVersion(e)) {
+          const r = await readAfterVersionRefusal(e, sig, request);
+          return r?.tx ?? { version_unreadable: r?.reason || "transaction version", raw: r?.raw ?? null };
+        }
+        // any other version error never parses: unrelated wallet traffic
         if (/version/i.test(String(e?.message))) return undefined;
       }
       await sleep(400 * (attempt + 1));
     }
     return undefined; // counted as unreadable for the position
   };
+  const unread = (tx) => tx?.version_unreadable != null;
   const posTxs = [];
   for (const s of posSigs) {
     if (s.err) { posTxs.push(null); continue; }
     const tx = await get(s.signature);
-    posTxs.push(tx ? { ...tx, blockTime: tx.blockTime ?? s.blockTime, slot: tx.slot ?? s.slot } : { meta: { err: "unreadable" } });
+    posTxs.push(tx && !unread(tx) ? { ...tx, blockTime: tx.blockTime ?? s.blockTime, slot: tx.slot ?? s.slot } : { meta: { err: "unreadable" } });
     await sleep(120);
   }
   const walletTxs = [];
-  for (const s of walletSigs) { const tx = await get(s.signature); if (tx) walletTxs.push({ ...tx, blockTime: tx.blockTime ?? s.blockTime, slot: tx.slot ?? s.slot }); await sleep(120); }
+  // A wallet transaction that could not be read for its version is dropped as unrelated only when
+  // its (partial) answer names neither the position, the mint nor the wallet's token accounts of it.
+  let unreadableWallet = 0, unreadableWalletWhy = null, related = null;
+  for (const s of walletSigs) {
+    const tx = await get(s.signature);
+    if (unread(tx)) {
+      related ??= [positionAddress, baseMint, ...(() => { try { return walletTokenAccounts(PublicKey, wallet, baseMint); } catch { return []; } })()];
+      if (rawTxMentions(tx.raw, related) !== false) { unreadableWallet++; unreadableWalletWhy ??= tx.version_unreadable; }
+    } else if (tx) walletTxs.push({ ...tx, blockTime: tx.blockTime ?? s.blockTime, slot: tx.slot ?? s.slot });
+    await sleep(120);
+  }
   // failed position transactions change nothing on chain: drop them rather than count as unreadable
   const flows = summarizeFlows({ posTxs: posTxs.filter((t) => t !== null), walletTxs, wallet, baseMint });
+  if (unreadableWallet > 0) { flows.unreadable_wallet = unreadableWallet; flows.unreadable_wallet_why = unreadableWalletWhy; }
   // A long-lived position: the wallet's history back to its first transaction did not fit in
   // the pages read, so its fee swaps are only partly counted — no verdict.
   flows.wallet_history_complete = reachedStart;

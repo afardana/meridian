@@ -23,17 +23,14 @@
 // The group's wallet total is a MEASUREMENT. A member's share of the residual is an ALLOCATION
 // (pro rata by capital): the chain cannot say which sibling paid which swap.
 
-import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION } from "./close-audit.js";
+import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts } from "./close-audit.js";
+import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 import { modeFor } from "./rule-mode.js";
 
 // Bump when the group method changes: stored group verdicts of an older version are redone.
 export const CLOSE_AUDIT_GROUP_VERSION = 1;
 export const GROUP_TAIL_SEC = 180;
 export const GROUP_MODES = ["off", "shadow", "enforce"];
-
-const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 
 const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
 const r6 = (v) => Math.round(v * 1e6) / 1e6;
@@ -272,6 +269,7 @@ export function evaluateGroupAudit(group, flows) {
     const part = { wallet_sol: r6(wallet), residual_sol: r6(wallet - ledger), ...extra, ...base };
     if (flows.history_complete === false) return { status: "group_incomplete", why: "the token account's history was not read back to the group's first transaction", ...part };
     if (flows.unreadable > 0) return { status: "group_incomplete", retry: true, why: `${flows.unreadable} position transaction(s) unreadable`, ...part };
+    if (num(flows.unreadable_token) > 0) return { status: "group_incomplete", retry: true, why: `${flows.unreadable_token} token-account transaction(s) unreadable (${flows.unreadable_token_why || "transaction version"})`, ...part };
     if (flows.closing_missing?.length) return { status: "group_incomplete", retry: true, why: `the closing transaction of ${flows.closing_missing.map((a) => String(a).slice(0, 8)).join(", ")} was not among those read`, ...part };
     // A position that is not a member moved this token inside the window: an untracked position
     // (opened and closed between two scans, never adopted), one without a closed record, or one
@@ -306,11 +304,8 @@ export function evaluateGroupAudit(group, flows) {
 }
 
 /** The wallet's associated token accounts of a mint (SPL Token and Token-2022). */
-export function walletTokenAccounts(PublicKey, wallet, mint) {
-  const ata = new PublicKey(ATA_PROGRAM);
-  return [TOKEN_PROGRAM, TOKEN_2022_PROGRAM].map((p) =>
-    PublicKey.findProgramAddressSync([new PublicKey(wallet).toBuffer(), new PublicKey(p).toBuffer(), new PublicKey(mint).toBuffer()], ata)[0].toBase58());
-}
+// Moved to close-audit.js (2026-11-30: the individual audit needs it too); re-exported here.
+export { walletTokenAccounts };
 
 const keysOf = (tx) => (tx?.transaction?.message?.accountKeys || []).map((k) => (k?.pubkey ?? k)?.toString?.() ?? String(k));
 const CLOSES_POSITION = /Instruction: ClosePosition/;
@@ -353,12 +348,17 @@ export function summarizeGroupFlows({ members, memberTxs, tokenTxs = [], wallet,
   }
   const walletTxs = [];
   const seen = new Set(pos.keys());
+  let unreadableToken = 0, unreadableTokenWhy = null;
   for (const t of tokenTxs) {
     if (!t || seen.has(t.signature)) continue;
     seen.add(t.signature);
+    // A transaction of the wallet's token account of this mint that could not be read for its
+    // version (fetchGroupFlows' marker): it moved this token, so the group's flows are short.
+    if (t.version_unreadable != null) { unreadableToken++; unreadableTokenWhy ??= t.version_unreadable; continue; }
     walletTxs.push(t);
   }
   const flows = summarizeFlows({ posTxs: [...pos.values()], walletTxs, wallet, baseMint });
+  if (unreadableToken > 0) { flows.unreadable_token = unreadableToken; flows.unreadable_token_why = unreadableTokenWhy; }
   // Which positions do the wallet-side position operations belong to?
   const memberSet = new Set(members.map((r) => r.position));
   const known = new Set(knownAddresses);
@@ -428,13 +428,22 @@ export async function fetchGroupFlows({ rpc, PublicKey, wallet, group, tailSec =
     if (session.txs.has(s.signature)) continue;
     if (budget <= 0) return { partial: true, read: [...wanted.keys()].filter((k) => session.txs.has(k)).length, total: wanted.size, rpc_reads: session.reads };
     budget--;
-    let tx;
+    let tx, refusal = null;
     for (let attempt = 0; attempt < 3 && !tx; attempt++) {
       try { tx = await count((c) => c.getParsedTransaction(s.signature, { maxSupportedTransactionVersion: 0 })); }
-      catch (e) { if (/version/i.test(String(e?.message))) break; }
+      catch (e) { if (unsupportedTxVersion(e)) { refusal = e; break; } if (/version/i.test(String(e?.message))) break; }
       if (!tx) await sleep(400 * (attempt + 1));
     }
-    session.txs.set(s.signature, tx ? trimTx(tx, s, wallet) : null);
+    // A version-1 transaction: ONE raw jsonParsed read (tx-version.js). One that still cannot be
+    // read is stored as unreadable — a member's counts as an unreadable position transaction, a
+    // token account's (it moved the wallet's account of this mint) is counted too, never dropped.
+    let marker = null;
+    if (refusal) {
+      const r = await readAfterVersionRefusal(refusal, s.signature, (method, params) => count((c) => rawRpcRequest(c, method, params)));
+      if (r?.tx) tx = r.tx;
+      else marker = { signature: s.signature, slot: s.slot, blockTime: s.blockTime, meta: { err: "unreadable" }, version_unreadable: r?.reason || "transaction version" };
+    }
+    session.txs.set(s.signature, tx ? trimTx(tx, s, wallet) : marker);
     if (sleepMs) await sleep(sleepMs);
   }
   const memberTxs = new Map();

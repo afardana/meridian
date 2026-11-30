@@ -22,7 +22,7 @@ import { getSolPriceUsd, setSolPriceUsd } from "../sol-price.js";
 import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot } from "./pnl.js";
 import { getTrackedPosition, getTrackedPositions } from "../state.js";
 import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, initTokenSwapEvictedTotal, trimTokenSwapRing, accountKeyString } from "../baseline-classify.js";
-import { unsupportedTxVersion, readHigherVersionTransaction } from "../tx-version.js";
+import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRefusal } from "../tx-version.js";
 import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
 import { closedAccounts } from "../ata-close-ledger.js";
 
@@ -557,14 +557,25 @@ export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw
  */
 export async function fetchSwapTxOutcome(conn, signature, { wallet, outputMint, attempts = 4, delayMs = 800 } = {}) {
   const { swapLandedOutput } = await import("../close-audit.js");
+  const outcome = (tx) => {
+    const fee = Number.isFinite(Number(tx.meta.fee)) ? Number(tx.meta.fee) : null;
+    return { fee_lamports: fee, landed: swapLandedOutput(tx, wallet, outputMint) };
+  };
   for (let i = 0; i < attempts; i++) {
     try {
       const tx = await conn.getParsedTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
-      if (tx?.meta) {
-        const fee = Number.isFinite(Number(tx.meta.fee)) ? Number(tx.meta.fee) : null;
-        return { fee_lamports: fee, landed: swapLandedOutput(tx, wallet, outputMint) };
+      if (tx?.meta) return outcome(tx);
+    } catch (e) {
+      // A version-1 swap (Jupiter signs some as version 1) is refused at version 0 — on every
+      // attempt, so the old loop always fell back to the quote. Read it ONCE raw (tx-version.js).
+      if (unsupportedTxVersion(e)) {
+        const r = await readAfterVersionRefusal(e, signature, (method, params) => rawRpcRequest(conn, method, params));
+        if (r?.tx?.meta) return outcome(r.tx);
+        log("wallet_warn", `[SWAP_OUTCOME] ${String(signature).slice(0, 8)}: ${r?.reason || "transaction version"} — landed output not read, the quote is used`);
+        return { fee_lamports: null, landed: null };
       }
-    } catch (_) { /* not indexed yet — retry */ }
+      /* not indexed yet — retry */
+    }
     if (i < attempts - 1) await new Promise((r) => setTimeout(r, delayMs));
   }
   return { fee_lamports: null, landed: null };

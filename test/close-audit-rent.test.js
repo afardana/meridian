@@ -9,7 +9,7 @@ console.log("=== Close audit v9: token-account rent is symmetric across an opene
 
 const { summarizeFlows, evaluateCloseAudit, CLOSE_AUDIT_VERSION } = await import("../close-audit.js");
 const { applyWalletNet } = await import("../lessons.js");
-assert.equal(CLOSE_AUDIT_VERSION, 10); // v10 adds route-token accounts; this pair has none
+assert.equal(CLOSE_AUDIT_VERSION, 11); // v10 adds route-token accounts; this pair has none; v11 reads version-1 transactions
 const near = (a, b, eps = 2e-6) => Math.abs(a - b) <= eps;
 
 // Real transactions (read on chain, trimmed to the wallet's balances and its own token
