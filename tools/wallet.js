@@ -1,3 +1,4 @@
+import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import {
   Connection,
   PublicKey,
@@ -568,7 +569,12 @@ export async function fetchSwapTxOutcome(conn, signature, { wallet, outputMint, 
   return { fee_lamports: null, landed: null };
 }
 
-export async function swapToken({
+// D2: a swap counts as in flight until it has settled.
+export async function swapToken(...args) {
+  return withActivity("swap", () => swapTokenInner(...args));
+}
+
+async function swapTokenInner({
   input_mint,
   output_mint,
   amount,
@@ -963,6 +969,10 @@ async function tokenAccountIsGone(conn, account) {
 }
 
 export async function closeEmptyTokenAccount(mintAddress) {
+  return withActivity("token_account_close", () => closeEmptyTokenAccountInner(mintAddress));
+}
+
+async function closeEmptyTokenAccountInner(mintAddress) {
   const mintStr = normalizeMint(mintAddress);
   const SOL_MINT = "So11111111111111111111111111111111111111112";
   if (mintStr === SOL_MINT) {
@@ -1044,6 +1054,10 @@ export async function closeEmptyTokenAccount(mintAddress) {
  * (~0.002 SOL) back to the wallet. Supports both classic SPL Token and Token-2022.
  */
 export async function burnAndCloseTokenAccount(mintAddress) {
+  return withActivity("token_account_burn", () => burnAndCloseTokenAccountInner(mintAddress));
+}
+
+async function burnAndCloseTokenAccountInner(mintAddress) {
   const mintStr = normalizeMint(mintAddress);
   const SOL_MINT = "So11111111111111111111111111111111111111112";
   if (mintStr === SOL_MINT) {
@@ -1152,7 +1166,11 @@ export async function listEmptyTokenAccounts() {
  * Handles both Token and Token-2022 programs. DRY_RUN-aware. Sends via RPC_URL
  * (rebate-eligible). Caps per run to keep the tx within size limits.
  */
-export async function sweepEmptyTokenAccounts({ max = 25 } = {}) {
+export async function sweepEmptyTokenAccounts(...args) {
+  return withActivity("token_account_sweep", () => sweepEmptyTokenAccountsInner(...args));
+}
+
+async function sweepEmptyTokenAccountsInner({ max = 25 } = {}) {
   const TOKEN_PROGRAM = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
   const TOKEN_2022 = new PublicKey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
   try {

@@ -1,3 +1,4 @@
+import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
 import {
   getActiveBin,
@@ -1646,7 +1647,12 @@ async function checkExitRemainder({ baseMint, label, pair, symbol, minContextSlo
  * Each successful sweep also reclaims the ~0.002 SOL ATA rent, so anything
  * above the floor is net-positive. Never throws.
  */
-export async function sweepWalletDust() {
+// D2: the dust sweeper (deferred exit swaps included) counts as in flight while it runs.
+export async function sweepWalletDust(...args) {
+  return withActivity("dust_sweep", () => sweepWalletDustInner(...args));
+}
+
+async function sweepWalletDustInner() {
   const out = { swept: [], skipped_large: [], reclaimed_atas: 0 };
   try {
     if (!config.management.dustSweepEnabled) return out;
@@ -1738,7 +1744,21 @@ export async function sweepWalletDust() {
 /**
  * Execute a tool call with safety checks and logging.
  */
-export async function executeTool(name, args = {}, { operatorOverride = false } = {}) {
+// D2: the tools that send transactions. A call counts as in flight for its whole run — a close
+// includes its after-close swap — and none is started once shutdown has begun.
+export const TX_TOOLS = new Set(["deploy_position", "claim_fees", "close_position", "rebalance_position", "swap_token"]);
+
+export function executeTool(name, args = {}, opts = {}) {
+  const tool = String(name || "").replace(/<.*$/, "").trim();
+  if (!TX_TOOLS.has(tool)) return executeToolInner(name, args, opts);
+  if (isDraining()) {
+    log("executor_warn", `${tool} refused: the bot is shutting down (no new transaction is started)`);
+    return Promise.resolve({ error: "The bot is shutting down: no new transaction is started", tool });
+  }
+  return withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts));
+}
+
+async function executeToolInner(name, args = {}, { operatorOverride = false } = {}) {
   const startTime = Date.now();
 
   // Strip model artifacts like "<|channel|>commentary" appended to tool names

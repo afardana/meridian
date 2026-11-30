@@ -1,6 +1,7 @@
 // Sync Node.js process timezone with the VM's local system timezone
 process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta";
 
+import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import "./envcrypt.js";
 import cron from "node-cron";
 import readline from "readline";
@@ -3860,6 +3861,10 @@ function withTimeout(promise, ms) {
   });
 }
 
+// D2: how long shutdown waits for operations in flight. kill_timeout (ecosystem.config.cjs) is 90 s:
+// this wait + the 5 s position snapshot + the time-boxed flushes (≤ ~38 s) stay under it.
+const SHUTDOWN_TX_WAIT_MS = 40_000;
+
 async function shutdown(signal) {
   if (_shuttingDown) {
     log("shutdown", `Received ${signal} while shutdown is already in progress.`);
@@ -3868,10 +3873,21 @@ async function shutdown(signal) {
   _shuttingDown = true;
 
   log("shutdown", `Received ${signal}. Shutting down...`);
+  startDraining(); // D2: no new transaction from here on (executeTool refuses the tx tools)
   stopPolling();
   stopCronJobs();
   _commandServer?.close();
   try { stopAllBounceFollowers("shutdown"); } catch { /* log only */ } // hold-limit bounce shadow: record the followers unresolved before the flush
+
+  // D2: let a close / deploy / swap / skim that is already running finish (time-boxed), so a
+  // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
+  // back to SOL). PM2's kill_timeout (ecosystem.config.cjs) must stay above this + the flushes.
+  if (txInFlightNow()) {
+    log("shutdown", `Waiting up to ${SHUTDOWN_TX_WAIT_MS / 1000}s for operations in flight: ${inFlightKinds().join(", ")}`);
+    const w = await waitForTxIdle(SHUTDOWN_TX_WAIT_MS, { isBusy: () => engineBusy() || _commandCloseInFlight || _skimSendInFlight });
+    if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
+    else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
+  }
 
   const positions = await withTimeout(
     getMyPositions({ force: true, silent: true }).catch((error) => {
@@ -5109,6 +5125,23 @@ function engineBusy() {
   return busy || _managementBusy || _screeningBusy;
 }
 
+// D2: any wallet operation in flight — the tx-activity counter plus the flags that guard
+// multi-step flows (a close slot held by the dashboard / Telegram limit-order close / skimmer,
+// a skim broadcast, an engine cycle).
+function txInFlightNow() {
+  return txInFlight() || engineBusy() || _commandCloseInFlight || _skimSendInFlight;
+}
+
+function inFlightKinds() {
+  const kinds = activitiesInFlight();
+  if (_managementBusy) kinds.push("management_cycle");
+  if (_screeningBusy) kinds.push("screening_cycle");
+  if (busy) kinds.push("agent");
+  if (_commandCloseInFlight) kinds.push("close_slot");
+  if (_skimSendInFlight) kinds.push("skim_broadcast");
+  return [...new Set(kinds)].sort();
+}
+
 function commandJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
@@ -5586,6 +5619,11 @@ function startCommandServer() {
           ok: true,
           dry_run: process.env.DRY_RUN === "true",
           busy: engineBusy(),
+          // D2: true while ANY wallet operation runs (Telegram / dashboard / poller / management
+          // closes, deploys, swaps, skim sends, limit-order closes, the dust sweeper). The dashboard
+          // refuses to restart the bot while it is true.
+          tx_in_flight: txInFlightNow(),
+          in_flight: inFlightKinds(),
           auth_configured: !!COMMAND_TOKEN,
         });
       }

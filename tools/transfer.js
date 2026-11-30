@@ -1,3 +1,4 @@
+import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 /**
  * Profit skimmer — chain I/O (2026-11-25 rewrite). The decision is in ../skim-policy.js.
  *
@@ -577,7 +578,12 @@ export function isSkimSendInProgress() { return _sendLock; }
  * deps.preSendCheck() reasons the send must not happen now ([] = go)
  * expectedFreeSol     the decision's free SOL; the final balance must match within tolerance
  */
-export async function sendSkim({ amountSol, proposalId = null, reserveSol, reason = "profit_skim", expectedFreeSol = null, expectedDestination = null }, deps = {}) {
+// D2: a skim send counts as in flight until it has settled.
+export async function sendSkim(...args) {
+  return withActivity("skim_send", () => sendSkimInner(...args));
+}
+
+async function sendSkimInner({ amountSol, proposalId = null, reserveSol, reason = "profit_skim", expectedFreeSol = null, expectedDestination = null }, deps = {}) {
   const {
     conn = getConnection(),
     wallet = getWallet(),

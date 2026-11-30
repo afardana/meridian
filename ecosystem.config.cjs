@@ -13,7 +13,7 @@ module.exports = {
       exec_mode: "fork",
       autorestart: true,
       restart_delay: 5000,
-      kill_timeout: 10000,
+      kill_timeout: 90000, // D2: shutdown waits up to 40 s for operations in flight, then the time-boxed snapshot + flushes (≤ ~43 s); index.js SHUTDOWN_TX_WAIT_MS
       max_restarts: 10,
       min_uptime: "10s",
       max_memory_restart: "2G",

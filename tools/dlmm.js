@@ -1,3 +1,4 @@
+import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import {
   ComputeBudgetProgram,
   Connection,
@@ -319,7 +320,12 @@ function urgencyForLabel(label) {
     : "normal";
 }
 
+// D2: every DLMM transaction counts as in flight while it is being sent and confirmed.
 async function sendAndConfirmWithRetry(conn, tx, signers, label, maxRetries) {
+  return withActivity("dlmm_tx", () => sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries));
+}
+
+async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries) {
   const retries = maxRetries ?? config.tx?.txMaxRetries ?? 2;
   const urgency = urgencyForLabel(label);
   await prependPriorityFee(tx, urgency);

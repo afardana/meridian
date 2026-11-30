@@ -1,3 +1,4 @@
+import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 /**
  * tools/limit-order-close.js — close (cancel / withdraw) one of the operator's Meteora
  * DLMM limit orders through the bot's wallet.
@@ -375,7 +376,12 @@ export async function inspectLimitOrder({ pool_address, order_address } = {}, de
  * `deps` (tests / read-only harness): getPool, getWallet, getConnection, send,
  * getPoolMetadata, getSdk, dryRun, invalidate, metaRetryMs.
  */
-export async function closeLimitOrder({ pool_address, order_address, onProgress } = {}, deps = null) {
+// D2: a limit-order close counts as in flight until it has settled.
+export async function closeLimitOrder(...args) {
+  return withActivity("limit_order_close", () => closeLimitOrderInner(...args));
+}
+
+async function closeLimitOrderInner({ pool_address, order_address, onProgress } = {}, deps = null) {
   const progress = (stage, message) => { try { onProgress?.(stage, message); } catch { /* observer only */ } };
   const parsedInput = parseCloseLimitOrderBody({ pool: pool_address, order: order_address });
   if (!parsedInput.ok) return fail("invalid_input", parsedInput.error);
