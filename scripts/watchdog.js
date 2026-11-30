@@ -1,19 +1,25 @@
 #!/usr/bin/env node
 // Meridian PM2 Heartbeat Watchdog
-// Fully standalone — no imports from parent project. Node.js built-ins only.
+// Fully standalone — no imports from the parent project (only its sibling
+// scripts/watchdog-env.js). Node.js built-ins only.
 
 import fs from 'fs';
 import path from 'path';
 import https from 'https';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { resolveTelegramConfig, describeTelegramConfig } from './watchdog-env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // --- Configuration (env vars with defaults) ---
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+// Telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID from the bot's .env (only those two
+// lines are read), else the inherited environment. Kept in these constants only —
+// never written to process.env, so `pm2 restart` below does not see them.
+const TELEGRAM = resolveTelegramConfig();
+const BOT_TOKEN = TELEGRAM.botToken;
+const CHAT_ID = TELEGRAM.chatId;
 const HEARTBEAT_FILE = process.env.HEARTBEAT_FILE || path.resolve(__dirname, '../.heartbeat');
 const STALE_THRESHOLD_MS = Number(process.env.STALE_THRESHOLD_MS) || 300_000;   // 5 min
 const CHECK_INTERVAL_MS = Number(process.env.CHECK_INTERVAL_MS) || 60_000;      // 60s
@@ -161,4 +167,6 @@ function handleStale(ageMs) {
 
 // --- Startup ---
 log(`Watchdog started | heartbeat=${HEARTBEAT_FILE} stale=${STALE_THRESHOLD_MS}ms interval=${CHECK_INTERVAL_MS}ms`);
+for (const m of TELEGRAM.messages) log(m);
+log(describeTelegramConfig(TELEGRAM));
 setInterval(check, CHECK_INTERVAL_MS);
