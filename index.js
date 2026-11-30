@@ -5630,9 +5630,10 @@ function startCommandServer() {
           ok: true,
           dry_run: process.env.DRY_RUN === "true",
           busy: engineBusy(),
-          // D2: true while ANY wallet operation runs (Telegram / dashboard / poller / management
-          // closes, deploys, swaps, skim sends, limit-order closes, the dust sweeper). The dashboard
-          // refuses to restart the bot while it is true.
+          // D2: true while a real wallet operation runs (a counted close / deploy / swap / claim /
+          // rebalance from any caller, a skim send, a limit-order close, the dust sweeper, a held
+          // close slot). An engine cycle alone is in `busy` (and the in_flight kinds); the dashboard
+          // refuses to restart the bot while `busy` OR `tx_in_flight` is true.
           tx_in_flight: walletOpInFlight(),
           in_flight: inFlightKinds(),
           auth_configured: !!COMMAND_TOKEN,

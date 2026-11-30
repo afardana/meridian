@@ -1,4 +1,4 @@
-import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 /**
  * tools/limit-order-close.js — close (cancel / withdraw) one of the operator's Meteora
  * DLMM limit orders through the bot's wallet.
@@ -378,6 +378,8 @@ export async function inspectLimitOrder({ pool_address, order_address } = {}, de
  */
 // D2: a limit-order close counts as in flight until it has settled.
 export async function closeLimitOrder(...args) {
+  // D2: none started once shutdown has begun (a close already running is untouched).
+  if (isDraining()) return { success: false, error: "The bot is shutting down: no new transaction is started", code: "shutting_down" };
   return withActivity("limit_order_close", () => closeLimitOrderInner(...args));
 }
 

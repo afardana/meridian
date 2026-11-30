@@ -1,4 +1,4 @@
-import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 /**
  * Profit skimmer — chain I/O (2026-11-25 rewrite). The decision is in ../skim-policy.js.
  *
@@ -580,6 +580,12 @@ export function isSkimSendInProgress() { return _sendLock; }
  */
 // D2: a skim send counts as in flight until it has settled.
 export async function sendSkim(...args) {
+  // D2: none started once shutdown has begun (a send already running is untouched). Same shape as
+  // the other refusals; nothing is sent and no journal line is written.
+  if (isDraining()) {
+    try { log("skim_warn", "[SKIM] send refused: the bot is shutting down"); } catch { /* never fatal */ }
+    return { status: "refused", amountSol: args[0]?.amountSol, error: "the bot is shutting down" };
+  }
   return withActivity("skim_send", () => sendSkimInner(...args));
 }
 

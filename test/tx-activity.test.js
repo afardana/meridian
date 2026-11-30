@@ -144,6 +144,36 @@ test("draining: the sweepers start nothing new, self_update goes through shutdow
   assert.match(sd, /isBusy: \(\) => _commandCloseInFlight \|\| _skimSendInFlight, pollMs: 100/);
 });
 
+test("draining: skim send, limit-order close and token-account close / burn refuse in their own shape; a run started before is untouched", async () => {
+  _resetTxActivityForTests();
+  const os = await import("os");
+  const { sendSkim } = await import("../tools/transfer.js");
+  const { closeLimitOrder } = await import("../tools/limit-order-close.js");
+  const { closeEmptyTokenAccount, burnAndCloseTokenAccount } = await import("../tools/wallet.js");
+
+  // Started BEFORE draining: the inner function runs and answers as usual.
+  const pLo = closeLimitOrder({ pool_address: "x", order_address: "y" });
+  const pSkim = sendSkim({ amountSol: 0, reserveSol: 0 });
+  startDraining();
+  assert.equal((await pLo).code, "invalid_input", "a limit-order close already running is untouched");
+  const skimBefore = await pSkim.catch((e) => ({ thrown: e.message }));
+  assert.ok(!/shutting down/.test(JSON.stringify(skimBefore)), "a skim send already running is untouched");
+
+  // Started AFTER draining: refused, nothing counted, nothing sent, no journal line.
+  const journalDir = fs.mkdtempSync(path.join(os.tmpdir(), "skim-journal-"));
+  const journalFile = path.join(journalDir, "skim-journal.jsonl");
+  const skim = await sendSkim({ amountSol: 0.5, reserveSol: 0.1 }, { journalFile });
+  assert.deepEqual(skim, { status: "refused", amountSol: 0.5, error: "the bot is shutting down" });
+  assert.equal(fs.existsSync(journalFile), false, "no journal line for a refused skim");
+  assert.deepEqual(await closeLimitOrder({ pool_address: "x", order_address: "y" }), { success: false, error: "The bot is shutting down: no new transaction is started", code: "shutting_down" });
+  for (const fn of [closeEmptyTokenAccount, burnAndCloseTokenAccount]) {
+    assert.deepEqual(await fn("So11111111111111111111111111111111111111112"), { success: false, reason: "The bot is shutting down: no new transaction is started" });
+  }
+  assert.equal(txInFlight(), false);
+  fs.rmSync(journalDir, { recursive: true, force: true });
+  _resetTxActivityForTests();
+});
+
 test("wiring: every wallet primitive and operation goes through withActivity", () => {
   const dlmm = read("tools/dlmm.js");
   assert.match(dlmm, /async function sendAndConfirmWithRetry\(conn, tx, signers, label, maxRetries\) \{\n  return withActivity\("dlmm_tx", \(\) => sendAndConfirmWithRetryInner\(/);
@@ -151,8 +181,8 @@ test("wiring: every wallet primitive and operation goes through withActivity", (
   for (const [fn, kind] of [["swapToken", "swap"], ["closeEmptyTokenAccount", "token_account_close"], ["burnAndCloseTokenAccount", "token_account_burn"], ["sweepEmptyTokenAccounts", "token_account_sweep"]]) {
     assert.match(wallet, new RegExp(`export async function ${fn}\\([^)]*\\) \\{\\n(?:  if \\(isDraining\\(\\)\\) return [^\\n]+\\n)?  return withActivity\\("${kind}", \\(\\) => ${fn}Inner\\(`), fn);
   }
-  assert.match(read("tools/transfer.js"), /export async function sendSkim\(\.\.\.args\) \{\n  return withActivity\("skim_send"/);
-  assert.match(read("tools/limit-order-close.js"), /export async function closeLimitOrder\(\.\.\.args\) \{\n  return withActivity\("limit_order_close"/);
+  assert.match(read("tools/transfer.js"), /export async function sendSkim\(\.\.\.args\) \{\n[\s\S]{0,400}?if \(isDraining\(\)\) \{[\s\S]{0,300}?\n  \}\n  return withActivity\("skim_send"/);
+  assert.match(read("tools/limit-order-close.js"), /export async function closeLimitOrder\(\.\.\.args\) \{\n(?:  \/\/[^\n]*\n)?  if \(isDraining\(\)\) return [^\n]+\n  return withActivity\("limit_order_close"/);
   const ex = read("tools/executor.js");
   assert.match(ex, /export async function sweepWalletDust\(\.\.\.args\) \{\n  if \(isDraining\(\)\) return [^\n]+\n  return withActivity\("dust_sweep"/);
   assert.match(ex, /return withActivity\(`tool:\$\{tool\}`, \(\) => executeToolInner\(name, args, opts\)\);/);
