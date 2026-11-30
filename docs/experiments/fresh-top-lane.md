@@ -186,3 +186,14 @@ Registered with the capture code (`fresh-lane.js`, `fresh-lane-paper.js`, migrat
 capture, after an independent review (fee buckets F1, entries without a buy quote F2, no
 look-ahead on the exit cost F3, graded = ended entries); frozen from here on. First capture day:
 to be written here when the lane poll first runs in prod.
+
+### 2026-11-30 — weekly re-evaluation (status only, not a grade)
+`fresh_lane_sim.js` on the 2026-11-30 export (25 lane trades, 11,920 ticks). Paper, shape P,
+primary: 16 ended entries over 2.2 days (need ≥ 40 over ≥ 14 days) → **insufficient**, action wait.
+For information only (the rule is not applied below the sample): Σ net −◎0.518 on ◎1 units
+(−◎0.620 without the two best), 4 / 16 at ≤ −10 %, both halves negative (−0.258 / −0.260), fees
+halved −◎0.539. 0 entries without a buy quote, 0 fee gaps; 1 entry still open, not graded.
+Shape S primary Σ −◎0.251 (1 disaster). Operator lane (8, not counted) Σ −◎0.432. Earliest date the
+sample can be met: 2026-12-11 (14-day span); at the current pace (~7 / day) the 40 entries arrive
+about 2026-12-04.
+

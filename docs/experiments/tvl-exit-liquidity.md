@@ -98,4 +98,10 @@ with its `worst_pnl_pct`, `min_ratio` and how it was closed), and the worst sing
   cycle after the deploy. A quiet death with the liquidity in place is no longer closed.
 
 ## Grading log
-(none yet)
+
+### 2026-11-30 — weekly re-evaluation (count only)
+2026-11-30 export, perf records closed ≥ 2026-11-29T00:00Z: 8 (Snowball 6JRgq7JA manual,
+Fortnite2 3gXtmFW3 TVL exit at 02:09Z — before the gate shipped at 03:44Z, Fortnite2 ×4 harvest /
+trailing / manual, FIONA 9e3B5Pna thin-pool hold limit). With `tvl_floor_liquidity.first_held_back_at`:
+**0 / 10**. Five carry `tvl_floor_liquidity_ref` (references are being taken). Nothing to report;
+next count with the weekly run, report at 10 or 2027-02-28.
