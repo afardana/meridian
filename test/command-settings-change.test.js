@@ -206,6 +206,35 @@ test("applied in memory but not saved is reported as such (500 applied_not_saved
   // Put it back the normal way.
   const back = await post({ key: "maxPositions", value: cur, expect: cur + 1, actor: "op" }); // the running value
   assert.equal(back.status, 200, back.text);
+  // A key whose stored value differs from its effective one (a stored TVL minimum of 0 reads as
+  // the default): only the stored value moves, and that still counts as applied.
+  config.management.tvlFloorExitUsd = 0;
+  const eff = menu.settingValue("tvlFloorExitUsd", config);
+  fs.chmodSync(dir, 0o500);
+  try {
+    const r = await post({ key: "tvlFloorExitUsd", value: eff, expect: 0, actor: "op" });
+    assert.equal(r.status, 500, r.text);
+    assert.equal(r.json.outcome, "applied_not_saved");
+  } finally {
+    fs.chmodSync(dir, 0o700);
+  }
+});
+
+test("saved, but a follow-up step failed (the lesson write) is reported as saved", async () => {
+  const lessons = dataPath("lessons.json");
+  const keep = `${lessons}.keep`;
+  fs.renameSync(lessons, keep);
+  fs.mkdirSync(lessons); // the lesson write fails: a directory where the file should be
+  const cur = Number(stored("maxPositions"));
+  try {
+    const r = await post({ key: "maxPositions", value: cur + 1, expect: cur, actor: "op" });
+    assert.equal(r.status, 500, r.text);
+    assert.equal(r.json.outcome, "applied_saved_followup_failed");
+    assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).maxPositions, cur + 1, "it is on disk");
+  } finally {
+    fs.rmdirSync(lessons);
+    fs.renameSync(keep, lessons);
+  }
 });
 
 test("one change at a time; refused while the bot shuts down", async () => {
@@ -283,7 +312,8 @@ test("backupUserConfig: 0600 copies, newest 50 kept, null without a file, throws
   const n = fs.readdirSync(bdir).length;
   const again = io.backupUserConfig(f, bdir, { now: new Date(t0 + 99_000) });
   assert.equal(fs.readdirSync(bdir).length, n);
-  assert.equal(path.basename(again), left.at(-1));
+  assert.equal(path.basename(again.path), left.at(-1));
+  assert.equal(again.reused, true);
   fs.writeFileSync(path.join(dir, "file-not-dir"), "");
   assert.throws(() => io.backupUserConfig(f, path.join(dir, "file-not-dir", "sub")));
 });

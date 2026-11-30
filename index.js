@@ -103,7 +103,7 @@ import { countPositionsTowardCap } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
-import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, fmtValueWithUnit } from "./settings-menu.js";
+import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
@@ -5685,16 +5685,26 @@ export async function handleCommandSettingsChange(req, res) {
     }
     // A fixed reason: it becomes a [SELF-TUNED] lesson (model prompts; the hive when enabled),
     // so the operator's name stays out of it — it goes only to the local log and Telegram.
+    // What update_config did, judged afterwards (it applies to the live config, then writes the
+    // file, then the lesson / cron restart — an error can come after either step).
+    const snap = () => JSON.stringify([storedSettingValue(p.key, config), settingValue(p.key, config)]);
+    const readFileText = () => { try { return fs.readFileSync(dataPath("user-config.json"), "utf8"); } catch { return null; } };
+    const memBefore = snap();
+    const fileBefore = readFileText();
     const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: "dashboard settings page" });
     const nowRaw = valueForKind(p.entry, settingValue(p.key, config));
     const to = nowRaw === undefined ? null : nowRaw;
     if (!result?.success) {
-      // update_config changes the live config before it persists: an error after that point
-      // (disk full on the file or the lesson) leaves the new value running. Say so.
-      if (!(to === p.from || (to !== null && p.from !== null && Number(to) === Number(p.from) && typeof to === "number"))) {
-        log("command_error", `settings change ${p.key}: update_config errored AFTER applying it in memory (${result?.error || "no detail"}) — now ${JSON.stringify(to)} (dashboard: ${p.actor})`);
-        sendHTML(`⚠️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> from the dashboard (${escapeHTML(p.actor)}) is running, but saving it failed — it may not survive a restart. Check the bot log.`).catch(() => {});
-        return commandJson(res, 500, { success: false, outcome: "applied_not_saved", key: p.key, from: p.from, to, error: `${p.entry.label} is now ${JSON.stringify(to)} in the running bot, but saving it failed (${result?.error || "update_config error"}); it may not survive a restart`, update_config: result ?? null });
+      const applied = snap() !== memBefore;
+      if (applied) {
+        const saved = readFileText() !== fileBefore; // the file is rewritten (with a new _lastAgentTune) on every applied save
+        const outcome = saved ? "applied_saved_followup_failed" : "applied_not_saved";
+        const what = saved
+          ? `is now ${JSON.stringify(to)} and saved, but a follow-up step failed (${result?.error || "update_config error"})`
+          : `is now ${JSON.stringify(to)} in the running bot, but saving it failed (${result?.error || "update_config error"}); it may not survive a restart`;
+        log("command_error", `settings change ${p.key}: ${outcome} (${result?.error || "no detail"}) — now ${JSON.stringify(to)} (dashboard: ${p.actor})`);
+        sendHTML(`⚠️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> from the dashboard (${escapeHTML(p.actor)}) ${saved ? "is applied and saved, but a follow-up step failed" : "is running, but saving it failed — it may not survive a restart"}. Check the bot log.`).catch(() => {});
+        return commandJson(res, 500, { success: false, outcome, key: p.key, from: p.from, to, error: `${p.entry.label} ${what}`, update_config: result ?? null });
       }
       const detail = result?.error ? `update_config refused it (${result.error})` : `update_config refused ${p.key} = ${JSON.stringify(p.value)}`;
       log("command", `settings change ${p.key} refused by update_config (dashboard: ${p.actor})`);
@@ -5705,7 +5715,7 @@ export async function handleCommandSettingsChange(req, res) {
     return commandJson(res, 200, {
       success: true, key: p.key, from: p.from, to,
       cron_restarted: SETTINGS_INTERVAL_KEYS.has(p.key) && cronStarted, // update_config restarts the cron jobs only once they run
-      backup: backup ? "written" : "none (no user-config.json yet)",
+      backup: !backup ? "none (no user-config.json yet)" : backup.reused ? "kept (identical to the newest backup)" : "written",
       update_config: result,
     });
   } finally {

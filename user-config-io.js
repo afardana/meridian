@@ -9,8 +9,8 @@
  *
  * backupUserConfig(path, dir, { keep }): a 0600 copy into `dir` (created 0700) before a change
  * from the dashboard; the newest `keep` backups are kept; a copy identical to the newest backup
- * is not written again; a failed write leaves no partial backup. Returns the backup path, or null when
- * there is no user-config.json yet (nothing to back up). Throws on any failure — the caller
+ * is not written again; a failed write leaves no partial backup. Returns { path, reused }, or
+ * null when there is no user-config.json yet (nothing to back up). Throws on any failure — the caller
  * then changes nothing.
  *
  * Leaf module: node built-ins only.
@@ -69,7 +69,7 @@ export function backupUserConfig(filePath, backupDir, { keep = 50, now = new Dat
   // not push real backups out of the newest-`keep` window).
   try {
     const newest = fs.readdirSync(backupDir).filter((f) => BACKUP_RE.test(f)).sort().pop();
-    if (newest && fs.readFileSync(path.join(backupDir, newest), "utf8") === text) return path.join(backupDir, newest);
+    if (newest && fs.readFileSync(path.join(backupDir, newest), "utf8") === text) return { path: path.join(backupDir, newest), reused: true };
   } catch { /* fall through: write a new one */ }
   const stamp = now.toISOString().replace(/[-:.]/g, "");
   const name = `user-config.${stamp}.${randomBytes(3).toString("hex")}.json`;
@@ -92,5 +92,5 @@ export function backupUserConfig(filePath, backupDir, { keep = 50, now = new Dat
       try { fs.unlinkSync(path.join(backupDir, f)); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
-  return dest;
+  return { path: dest, reused: false };
 }
