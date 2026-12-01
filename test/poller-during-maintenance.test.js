@@ -382,7 +382,7 @@ test("readers of _managementBusy still see what they need (source-level where in
     [/if \(_managementBusy \|\| _pnlPollBusy \|\| _pnlDiscoveryBusy\) return;\n\s+_adoptionBurstBusy = true;/, "adoption burst"],
     [/const runPnlDiscovery = async \(\) => \{[\s\S]{0,1200}if \(_managementBusy\) \{\n\s+queuePnlDiscovery\(1_000\);/, "owner discovery"],
     [/managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive,/, "skimmer in-flight check"],
-    [/while \(_telegramQueue\.length > 0 && !_managementBusy && !_screeningBusy && !busy\)/, "Telegram queue"],
+    [/canDrain: \(\) => _telegramQueue\.length > 0 && !_managementBusy && !_screeningBusy && !busy,/, "Telegram queue"],
     [/if \(text === "\/adopt"\) \{[\s\S]{0,700}if \(_managementBusy \|\| _screeningBusy\) \{/, "/adopt"],
     [/if \(fs\.existsSync\(forceSyncFile\)\) \{\n\s+if \(!_managementBusy\) \{/, "force-sync file"],
     [/export async function runScreeningCycle\(\{ silent = false \} = \{\}\) \{\n\s+if \(_screeningBusy \|\| _commandCloseInFlight \|\| busy\) \{/, "screening entry"],

@@ -433,7 +433,7 @@ test("no LLM tool, role set or prompt can reach the transfer; only index.js impo
   // N6: the /skim text commands are handled before the busy queue
   const tg = idx.slice(idx.indexOf("async function telegramHandler("));
   const at = tg.indexOf("await handleSkimTextCommand(text, msg)");
-  const queue = tg.indexOf("_telegramQueue.push(msg)");
+  const queue = tg.indexOf("_telegramQueue.push({ msg, queuedAt:");
   assert.ok(at > 0 && queue > 0 && at < queue, "/skim is handled before the busy queue");
   assert.equal((idx.match(/handleSkimTextCommand\(/g) || []).length, 2, "defined once, called once");
   const cb = idx.slice(idx.indexOf("async function handleSkimMenuCallback("), idx.indexOf("function formatHelpText("));
