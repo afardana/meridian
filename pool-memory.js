@@ -10,7 +10,8 @@ import { config } from "./config.js";
 
 import { dataPath } from "./repo-root.js";
 import { makeDocStore, registerDocStorePreFlush } from "./db/doc-store.js";
-import { archiveHistory } from "./db/history-archive.js";
+import { archiveHistory, archiveHistoryStrict } from "./db/history-archive.js";
+import { usePg } from "./db/pool.js";
 import { exitFamilyFromReason } from "./exit-family.js";
 import { lowYieldCooldownHours } from "./low-yield-guard.js";
 
@@ -283,6 +284,183 @@ export function recordPoolDeploy(poolAddress, deployData) {
 
   save(db);
   log("pool-memory", `Recorded deploy for ${entry.name} (${poolAddress.slice(0, 8)}): PnL ${deploy.pnl_pct}%`);
+  scheduleClosedSnapshotArchive(poolAddress);
+}
+
+// ─── Closed positions' snapshots → history_archive (2026-12-01, efficiency review P1 step 2) ──
+// A position's snapshots used to stay in the document for good: they left it only when the
+// 48-per-position / 480-per-pool caps trimmed them, so each of the ~1,600 positions ever held
+// left up to 48 rows of about 1 kB behind (the document reached 38 MB). They are now moved to
+// history_archive (store "pool-snapshots", key = pool address — the store the cap already
+// appends to) once the position is closed.
+//   What stays in the document, per pool:
+//     - every snapshot of a position that is open, or whose state is unknown;
+//     - the last `tail` snapshots of the pool's flat array whatever position they belong to,
+//       so the two readers that look at other positions' rows see exactly what they saw:
+//       recallForPool (last 6) and the health alerts (last poolHealthWindowSize, default 12).
+//   Nothing is removed before it is in the table: the insert is awaited
+//   (archiveHistoryStrict) and a failed insert leaves the document untouched. A crash between
+//   the insert and the document write, or a retry after a partly failed insert, leaves the
+//   same row in both places or twice in the table: readers dedupe on position + ts
+//   (mergeSnapshotSources). Under the json
+//   backend there is no archive, so nothing is ever removed. Off unless
+//   poolMemoryArchiveClosedSnapshots is true: the dashboard and the replay extractor must read
+//   the archive BEFORE the bot stops keeping these rows.
+export const CLOSED_SNAPSHOT_TAIL_MIN = 12;
+// A position counts as closed for the archive only once it has been closed this long. state.js
+// can mark a live position closed by mistake (an RPC read that misses it past the sync grace)
+// and resurrect it at the next reconciliation; archiving in between would leave the resurrected
+// position with only the tail, and the low-yield rule counts its snapshots. Two reconciliation
+// runs (every 15 min) fit in the window.
+export const CLOSED_SNAPSHOT_SETTLE_MS = 30 * 60_000;
+const CLOSED_SNAPSHOT_ARCHIVE_DELAY_MS = CLOSED_SNAPSHOT_SETTLE_MS + 60_000; // after a close
+const CLOSED_SNAPSHOT_SAVE_EVERY_POOLS = 50;
+let _openPositionResolver = null;
+let _closedArchiveChain = Promise.resolve();
+
+/**
+ * Register how to tell whether a position is open: (address) => true (open) | false (closed)
+ * | null (unknown — its snapshots are kept). Set by index.js at startup; without it nothing is
+ * archived.
+ */
+export function setOpenPositionResolver(fn) {
+  _openPositionResolver = typeof fn === "function" ? fn : null;
+}
+
+/**
+ * Pure: the open state of a tracked position for the archive. true = open, false = closed and
+ * settled, null = unknown (not tracked, or closed less than CLOSED_SNAPSHOT_SETTLE_MS ago, or
+ * closed at a time that cannot be read as past) — unknown keeps the snapshots.
+ */
+export function openStateForArchive(tracked, nowMs = Date.now()) {
+  if (!tracked || typeof tracked !== "object") return null;
+  if (tracked.closed !== true) return true;
+  const closedAt = Date.parse(tracked.closed_at ?? "");
+  if (!Number.isFinite(closedAt)) return null;
+  return nowMs - closedAt >= CLOSED_SNAPSHOT_SETTLE_MS ? false : null;
+}
+
+/** How many trailing snapshots of a pool stay in the document whatever position they belong to. */
+export function closedSnapshotTail() {
+  const window = Number(config.management?.poolHealthWindowSize);
+  return Math.max(CLOSED_SNAPSHOT_TAIL_MIN, Number.isFinite(window) && window > 0 ? Math.ceil(window) : 0);
+}
+
+/**
+ * Pure: split a pool's flat snapshots array (oldest → newest) into what stays and what moves
+ * to the archive. `isOpen(address)` as in setOpenPositionResolver. Order is preserved.
+ */
+export function selectArchivableSnapshots(snapshots, isOpen, tail = CLOSED_SNAPSHOT_TAIL_MIN) {
+  const list = Array.isArray(snapshots) ? snapshots : [];
+  const tailN = Number(tail);
+  // A tail that is not a number >= 0 is a caller error: keep everything.
+  if (!Number.isFinite(tailN) || tailN < 0) return { keep: list.slice(), archive: [], unknown: 0 };
+  const keepFrom = Math.max(0, list.length - Math.floor(tailN));
+  const keep = [];
+  const archive = [];
+  let unknown = 0;
+  const stateCache = new Map();
+  // "closed" | "open" | "unknown"; legacy rows without a position belong to no open position.
+  const stateOf = (position) => {
+    if (position == null) return "closed";
+    if (!stateCache.has(position)) {
+      let open = null;
+      try { open = isOpen(position); } catch { open = null; }
+      stateCache.set(position, open === false ? "closed" : open === true ? "open" : "unknown");
+    }
+    return stateCache.get(position);
+  };
+  list.forEach((snap, i) => {
+    if (i >= keepFrom || !snap) { keep.push(snap); return; }
+    const state = stateOf(snap.position);
+    if (state === "closed") archive.push(snap);
+    else { keep.push(snap); if (state === "unknown") unknown++; }
+  });
+  return { keep, archive, unknown };
+}
+
+/**
+ * Pure: one chronological series from archived and live snapshots of a pool. A row that is in
+ * both (the archive insert landed but the document write that drops it did not, or a cap and
+ * the closed-position move archived it twice) appears once: rows are the same when position
+ * and ts match. Readers of history: scripts/replay/extract.js, the dashboard.
+ */
+export function mergeSnapshotSources(archived, live) {
+  const seen = new Set();
+  const out = [];
+  for (const snap of [...(Array.isArray(archived) ? archived : []), ...(Array.isArray(live) ? live : [])]) {
+    if (!snap || typeof snap !== "object") continue;
+    const key = `${snap.position ?? ""}|${snap.ts ?? ""}`;
+    if (snap.ts != null && seen.has(key)) continue;
+    seen.add(key);
+    out.push(snap);
+  }
+  const time = (s) => { const t = Date.parse(s.ts ?? ""); return Number.isFinite(t) ? t : 0; };
+  return out.map((snap, i) => ({ snap, i })).sort((a, b) => time(a.snap) - time(b.snap) || a.i - b.i).map((x) => x.snap);
+}
+
+function closedSnapshotArchiveEnabled() {
+  return config.management?.poolMemoryArchiveClosedSnapshots === true;
+}
+
+/**
+ * Move closed positions' snapshots of the given pools (default: every pool) to history_archive.
+ * Runs one at a time; never throws. Resolves { pools, archived, failed, kept_unknown, skipped }
+ * (kept_unknown: rows outside the tail kept because their position's state is unknown).
+ * @param {{ pools?: string[]|null, deps?: object }} [opts] deps: backend overrides (tests)
+ */
+export function archiveClosedPositionSnapshots({ pools = null, deps = {} } = {}) {
+  const run = async () => {
+    const out = { pools: 0, archived: 0, failed: 0, kept_unknown: 0, skipped: null };
+    const isPg = deps.usePg || usePg;
+    if (!closedSnapshotArchiveEnabled()) { out.skipped = "poolMemoryArchiveClosedSnapshots is off"; return out; }
+    if (!isPg()) { out.skipped = "json backend has no archive"; return out; }
+    const isOpen = _openPositionResolver;
+    if (!isOpen) { out.skipped = "no open-position resolver registered"; return out; }
+    const tail = closedSnapshotTail();
+    const keys = Array.isArray(pools) ? pools.filter(Boolean) : Object.keys(load());
+    let unsaved = 0;
+    for (const pool of keys) {
+      const entry = load()[pool];
+      if (!entry || !Array.isArray(entry.snapshots) || entry.snapshots.length <= tail) continue;
+      const { archive, unknown } = selectArchivableSnapshots(entry.snapshots, isOpen, tail);
+      out.kept_unknown += unknown;
+      if (archive.length === 0) continue;
+      try {
+        await archiveHistoryStrict("pool-snapshots", archive, { key: pool, tsField: "ts" }, deps);
+      } catch (err) {
+        out.failed++;
+        log("pool-memory_warn", `Closed-snapshot archive failed for ${pool.slice(0, 8)} (${archive.length} row(s) kept in the document): ${err.message}`);
+        continue;
+      }
+      // The array may have changed while the insert ran (a cycle recorded a snapshot, a cap
+      // trimmed one): remove exactly the rows that were archived, by identity.
+      const gone = new Set(archive);
+      const current = load()[pool];
+      if (current && Array.isArray(current.snapshots)) current.snapshots = current.snapshots.filter((s) => !gone.has(s));
+      out.pools++;
+      out.archived += archive.length;
+      if (++unsaved >= CLOSED_SNAPSHOT_SAVE_EVERY_POOLS) { unsaved = 0; save(load()); await new Promise((r) => setImmediate(r)); }
+    }
+    if (unsaved > 0) save(load());
+    return out;
+  };
+  const result = _closedArchiveChain.then(run).catch((err) => {
+    log("pool-memory_warn", `Closed-snapshot archive stopped: ${err.message}`);
+    return { pools: 0, archived: 0, failed: 1, kept_unknown: 0, skipped: `error: ${err.message}` };
+  });
+  _closedArchiveChain = result.then(() => {});
+  return result;
+}
+
+function scheduleClosedSnapshotArchive(poolAddress) {
+  if (!closedSnapshotArchiveEnabled() || !usePg()) return;
+  const timer = setTimeout(() => {
+    archiveClosedPositionSnapshots({ pools: [poolAddress] }).then((r) => {
+      if (r.archived > 0) log("pool-memory", `Archived ${r.archived} snapshot(s) of closed position(s) from ${poolAddress.slice(0, 8)} (tail ${closedSnapshotTail()} kept)`);
+    });
+  }, CLOSED_SNAPSHOT_ARCHIVE_DELAY_MS);
+  if (typeof timer?.unref === "function") timer.unref();
 }
 
 export function isPoolOnCooldown(poolAddress) {

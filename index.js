@@ -116,7 +116,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch } from "./pool-memory.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
 import { getPoolDetail, fetchPoolDiscoveryDetail, TIMEFRAME_MINUTES } from "./tools/screening.js";
@@ -280,6 +280,20 @@ if (isMain) {
   // for the pg backend (Postgres can't be read synchronously); harmless for json.
   await initState();
   await initAllDocStores();
+  // pool-memory keeps a closed position's snapshots only until they are in history_archive
+  // (efficiency review P1 step 2; inert unless poolMemoryArchiveClosedSnapshots is on). A
+  // position the state does not know, or one closed less than 30 min ago (it may be a wrong
+  // close that the next reconciliation resurrects), is "unknown" and its snapshots stay. The
+  // backlog sweep runs once, two minutes after start, off the boot path; later closes archive
+  // themselves 31 min after the close.
+  setOpenPositionResolver((address) => openStateForArchive(getTrackedPosition(address)));
+  const closedSnapshotSweep = setTimeout(() => {
+    archiveClosedPositionSnapshots().then((r) => {
+      if (r.skipped) return;
+      log("pool-memory", `[POOL_MEMORY] closed-snapshot sweep: archived ${r.archived} snapshot(s) from ${r.pools} pool(s), ${r.failed} pool(s) failed (kept), ${r.kept_unknown} row(s) kept for positions of unknown or recently closed state`);
+    });
+  }, 120_000);
+  if (typeof closedSnapshotSweep?.unref === "function") closedSnapshotSweep.unref();
   // One-time relabel of pre-2026-08-21 adoptions recorded with the old "spot"
   // default (see normalizeAdoptedStrategies in state.js). Idempotent.
   try {

@@ -624,6 +624,10 @@ export const config = {
     poolHealthMinSnapshots:    u.poolHealthMinSnapshots    ?? 3,
     poolHealthMinAgeMinutes:   u.poolHealthMinAgeMinutes   ?? 20,
     poolHealthWindowSize:      u.poolHealthWindowSize      ?? 12,
+    // Move a closed position's snapshots out of the pool-memory document into history_archive
+    // (pool-memory.js archiveClosedPositionSnapshots; efficiency review P1 step 2). Default
+    // OFF: the dashboard and scripts/replay/extract.js must read the archive first. pg only.
+    poolMemoryArchiveClosedSnapshots: u.poolMemoryArchiveClosedSnapshots ?? false,
     poolHealthYieldDecayPct:   u.poolHealthYieldDecayPct   ?? 50,
     poolHealthTvlDilutionRisePct: u.poolHealthTvlDilutionRisePct ?? 40,
     poolHealthVolumeDeathPct:  u.poolHealthVolumeDeathPct  ?? 60,
