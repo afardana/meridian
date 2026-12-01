@@ -262,6 +262,32 @@ export const EXPERIMENTS = Object.freeze([
     dropClause: false,
     minLowerShare: 2 / 3,
   },
+  {
+    id: "trailing-reread-confirm",
+    title: "Trailing re-read confirmation (one independent re-read at the first breach instead of a second changed valuation)",
+    configKey: "trailRereadShadowMode",
+    codeDefault: "shadow",
+    modeKind: "mode",
+    grader: "trail_reread",
+    enforceBuilt: false, // met → a proposal to build the enforce mode (changes exit timing); never automatic
+    kind: "exit_rule",
+    shadowSince: "2026-12-01",
+    registeredAt: "2026-12-01",
+    ruleSource: "docs/experiments/trailing-reread-confirm.md, Pass rule (registered 2026-12-01, before any capture)",
+    rule: "Population bot_and_operator, episodes pooled across records. Sample ≥ 30 episodes with a usable re-read (reread_status ok); 90 days (2027-03-01) under 30 → closed insufficient, never met. Δ◎ per usable episode: re-read disagrees → 0; agrees + confirmed → (reread_pnl_pct − live_signal_pnl_pct) / 100 × capital; agrees + cancelled → (reread_pnl_pct − H − record pnl_pct) / 100 × capital, H = max(0, median over the confirmed episodes of (live_signal_pnl_pct − record pnl_pct)), 0.06 pp with fewer than 5; superseded / unresolved not summed. 1. Σ Δ◎ > 0. 2. Σ Δ◎ > 0 without the single largest Δ. 3. Σ Δ◎(cancelled) ≥ −0.5 × max(0, Σ Δ◎(confirmed)). 4. the re-read disagreed in ≤ 25 % of usable episodes (re-reads contradicting the first reading by > 0.5 pp reported separately). 5. drop: at the sample threshold with Σ Δ◎ ≤ 0. met → build_enforce, a proposal to the operator, never automatic.",
+    dropRule: "at the sample threshold with Σ Δ◎ ≤ 0",
+    tagField: "trail_reread_shadow",
+    population: "bot_and_operator",
+    minTagged: 30, // usable episodes (pooled across records)
+    minDays: null,
+    closeAfterDays: 90, // 2026-12-01 + 90 d = 2027-03-01
+    dropClause: false,
+    agreePp: 0.5,
+    maxDisagreeShare: 0.25,
+    maxCancelledCostShare: 0.5,
+    haircutMinConfirmed: 5,
+    defaultHaircutPp: 0.06,
+  },
   // ── Report-only (no promotion path) ───────────────────────────────────────────────────────
   {
     id: "grace-shadow",

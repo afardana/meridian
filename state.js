@@ -29,6 +29,7 @@ import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailSt
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
+import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
@@ -2599,6 +2600,68 @@ function endOpenBounceShadow(pos, position_address, endedBy, reason, nowMs = Dat
   } catch { return false; /* log only */ }
 }
 
+/**
+ * Trailing re-read confirmation, LOG ONLY (trail-reread-shadow.js, 2026-12-01, efficiency E4): feed
+ * one observation of the live path (poller / management reading, not-ready reading) AFTER it acted.
+ * Writes `trail_reread_shadow` only, saves only when an episode starts or ends; logs one
+ * `[TRAIL_REREAD_SHADOW]` line per start and end. Returns { launch } when a re-read must be started
+ * (its in-flight slot is reserved), else null. Never throws; the cheap pre-check touches nothing.
+ */
+export function noteTrailRereadReading(position_address, obs, mgmtConfig = config.management, nowMs = Date.now()) {
+  let r = null;
+  let pos = null;
+  try {
+    if (!trailRereadWants(peekTrackedPosition(position_address), obs, mgmtConfig)) return null;
+    const state = load();
+    pos = posAt(state, position_address);
+    r = advanceTrailRereadShadow(pos, position_address, obs, mgmtConfig, nowMs);
+    if (r.changed) save(state);
+    for (const line of r.lines) log("trail_reread_shadow", line);
+    return r;
+  } catch {
+    if (r?.launch) {
+      releaseTrailReread(); // the re-read will not be started: free its reserved slot
+      // …and never leave a "pending" behind for a later successful save to persist.
+      try { markTrailRereadSaveFailed(pos, r.launch.first_at); } catch { /* log only */ }
+    }
+    return null; /* log only */
+  }
+}
+
+/**
+ * Trailing re-read, LOG ONLY: the isolated re-read of the episode started at `firstAt` answered
+ * (or timed out). Writes the episode's re-read fields only. Never throws.
+ */
+export function noteTrailRereadResult(position_address, firstAt, result) {
+  try {
+    const state = load();
+    const peek = rawPos(state, position_address);
+    if (!peek) return null;
+    // A result for a position that has closed is dropped: the record already says
+    // unresolved:closed_before_result, and a closed row is never written for it.
+    if (peek.closed) { noteTrailRereadDroppedAfterClose(); return null; }
+    const r = applyTrailRereadToPos(peek, firstAt, result, { dryRun: true });
+    if (!r.changed) return r;
+    const out = applyTrailRereadToPos(posAt(state, position_address), firstAt, result);
+    save(state);
+    return out;
+  } catch { return null; /* log only */ }
+}
+
+/** Trailing re-read, LOG ONLY: an episode still open when the position closed ends `superseded`. */
+export function noteTrailRereadClosed(position_address, nowMs = Date.now()) {
+  try {
+    const peek = peekTrackedPosition(position_address);
+    if (!peek?.closed || !trailRereadNeedsCloseFinalise(peek)) return null; // the close may have failed: keep it
+    const state = load();
+    const pos = posAt(state, position_address);
+    const r = advanceTrailRereadShadow(pos, position_address, { kind: "closed" }, config.management, nowMs);
+    if (r.changed) save(state);
+    for (const line of r.lines) log("trail_reread_shadow", line);
+    return r;
+  } catch { return null; /* log only */ }
+}
+
 /** Reading guard, LOG ONLY: an episode still open when the position closed ends `closed`. */
 export function noteReadingGuardClosed(position_address, nowMs = Date.now()) {
   const state = load();
@@ -3545,6 +3608,13 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     try {
       const rg = endReadingGuardShadow(pos, position_address, "hold");
       if (rg.line) log("reading_guard", rg.line);
+    } catch { /* log only */ }
+    // Trailing re-read, LOG ONLY (trail-reread-shadow.js): an open episode ends `superseded` (HOLD).
+    try {
+      if (hasOpenTrailReread(pos)) {
+        const tr = advanceTrailRereadShadow(pos, position_address, { kind: "hold" }, config.management);
+        for (const line of tr.lines) log("trail_reread_shadow", line);
+      }
     } catch { /* log only */ }
   }
   // Thin-pool hold limit (hold-thin-limit.js): reference + streak belong to ONE hold. A

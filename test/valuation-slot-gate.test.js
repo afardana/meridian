@@ -650,6 +650,36 @@ test("the poller receives the slot through the real getMyPositions path (fresh r
   assert.match(agent, /content: JSON\.stringify\(result\),/, "tool results go to the model through JSON.stringify");
 });
 
+test("E4 trailing re-read (readPositionValuationIsolated): no effect on the result / row shape, the cache, the gate or the read counters", async () => {
+  const dlmm = await import("../tools/dlmm.js");
+  const state = await import("../state.js");
+  state.trackPosition({ position: POS, pool: POOL, pool_name: "A-SOL", strategy: "spot", bin_range: { min: 0, max: 68 }, amount_sol: 1, active_bin: 3, bin_step: 100 });
+  SLOT_MS = 200; now = 1_764_000_000_000; range = [0, 68]; resetWorld(); EP = defaultEp(); resetImpl("new");
+  await withOfflineFetch(async () => {
+    const first = await dlmm.getMyPositions({ force: true, silent: true });
+    assert.ok(first.positions.length === 1);
+    vs.pollerSlotGate(first); // the poller's own gate takes its reference from the poller's read
+    const ref = vs.pollerSlotGuard.reference();
+    const stats = JSON.stringify(vs.getValuationSlotStats());
+    const reread = await pnl.readPositionValuationIsolated(POS, { tracked: state.getTrackedPosition(POS) });
+    assert.ok(["ok", "skipped", "unusable"].includes(reread.status), JSON.stringify(reread));
+    assert.ok(Number.isSafeInteger(reread.slot), "the re-read knows its own slot");
+    assert.equal(vs.pollerSlotGuard.reference(), ref, "the gate's reference does not move");
+    assert.equal(JSON.stringify(vs.getValuationSlotStats()), stats, "not counted as a valuation read");
+    const cached = await dlmm.getMyPositions({ silent: true });
+    assert.equal(cached, first, "the position cache still serves the poller's read");
+    const second = await dlmm.getMyPositions({ force: true, silent: true });
+    assert.deepStrictEqual(Object.keys(second), Object.keys(first), "result keys");
+    assert.deepStrictEqual(second.positions.map((row) => Object.keys(row)), first.positions.map((row) => Object.keys(row)), "row keys");
+    // Values move between two reads of the simulated world (active bin, validated_at); the SHAPE
+    // (every key at every depth, with its type) must not.
+    const shape = (o) => JSON.stringify(o, (k, v) => (v !== null && typeof v === "object" ? v : typeof v));
+    assert.equal(shape(second), shape(first), "serialised shape");
+    assert.ok(!/snapshot_slot|slot_mixed|slot_endpoint|read_endpoint|reread/.test(JSON.stringify(second)));
+    assert.ok(Number.isSafeInteger(second.snapshot_slot), "the poller's read still carries its own slot");
+  });
+});
+
 test("guard: no file writes read_endpoint; no file outside tools/pnl.js / tools/dlmm.js / valuation-slot.js / index.js names the slot fields", (t) => {
   if (!hasGit()) { t.skip("no git"); return; }
   const wt = fileURLToPath(new URL("..", import.meta.url));

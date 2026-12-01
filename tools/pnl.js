@@ -759,7 +759,7 @@ function endpointLabel(url) {
  * first (recorded only — the parent read does the same on many multi-call reads), `slot_endpoint`
  * = keyless label of the first call's endpoint (telemetry only). Null slots when no call carried one.
  */
-function readSlotFacts(slots) {
+function readSlotFacts(slots, { countRead = true } = {}) {
   const known = slots.filter((s) => s.slot != null).map((s) => s.slot);
   const first = slots[0]?.slot ?? null;
   const facts = {
@@ -768,7 +768,9 @@ function readSlotFacts(slots) {
     slot_mixed: first != null && known.some((s) => s < first),
     slot_endpoint: endpointLabel(slots[0]?.url),
   };
-  noteValuationRead(facts);
+  // The trailing re-read shadow (readPositionValuationIsolated) is not a valuation read: it is
+  // kept out of the [SLOT_STATS] counters (countRead false) and counted by its own module.
+  if (countRead) noteValuationRead(facts);
   return facts;
 }
 
@@ -998,7 +1000,7 @@ export async function buildPositionMapFromAccounts(positionAddresses, opts = {})
   const slots = [];
   const map = await readPositionMap(addresses, opts, slots);
   // The slots of the read (C4) — not an enumerable property, so the map compares as before.
-  Object.defineProperty(map, "readSlot", { value: readSlotFacts(slots), enumerable: false, configurable: true });
+  Object.defineProperty(map, "readSlot", { value: readSlotFacts(slots, { countRead: opts?.countRead !== false }), enumerable: false, configurable: true });
   return map;
 }
 
@@ -1809,17 +1811,12 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
 }
 
 // ─── Shape a position result from decoded on-chain accounts ────
-async function buildPositionsFromMap(walletAddress, map, { countTick = false } = {}) {
-  const solMode = !!config.management?.solMode;
-  const SOL_MINT = config.tokens.SOL;
-  if (countTick) {
-    _pollCount++;
-    const n = [...mapEntries(map)].reduce((s, [, i]) => s + (i?.lbPairPositionsData?.length ?? 0), 0);
-    if (_pollCount % 20 === 1) log("pnl_tick", `poller alive — ${n} position(s) tracked (tick #${_pollCount})`);
-  }
-
-  // C4: the slot the account data came from, attached NON-enumerably below (attachSlotFields).
-  const slotFacts = map?.readSlot ?? null;
+/**
+ * One flat valuation item per position in a buildPositionMapFromAccounts map (amounts, fees, bin
+ * data, active bin, mints, decimals). Pure: no cache, no state. Shared by the live read
+ * (buildPositionsFromMap) and the trailing re-read shadow (readPositionValuationIsolated).
+ */
+export function flattenPositionMap(map) {
   const flat = [];
   for (const [lbPairKey, info] of mapEntries(map)) {
     const decX = info?.tokenX?.mint?.decimals ?? 9;
@@ -1864,6 +1861,21 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
       });
     }
   }
+  return flat;
+}
+
+async function buildPositionsFromMap(walletAddress, map, { countTick = false } = {}) {
+  const solMode = !!config.management?.solMode;
+  const SOL_MINT = config.tokens.SOL;
+  if (countTick) {
+    _pollCount++;
+    const n = [...mapEntries(map)].reduce((s, [, i]) => s + (i?.lbPairPositionsData?.length ?? 0), 0);
+    if (_pollCount % 20 === 1) log("pnl_tick", `poller alive — ${n} position(s) tracked (tick #${_pollCount})`);
+  }
+
+  // C4: the slot the account data came from, attached NON-enumerably below (attachSlotFields).
+  const slotFacts = map?.readSlot ?? null;
+  const flat = flattenPositionMap(map);
 
   if (flat.length === 0) {
     return attachSlotFields({
@@ -1971,4 +1983,112 @@ export async function computePositions(walletAddress, { discovery = false } = {}
 
   const map = await buildPositionMapFromAccounts(tracked);
   return buildPositionsFromMap(walletAddress, map, { countTick: true });
+}
+
+// ─── Trailing re-read shadow: an isolated valuation read (efficiency E4, 2026-12-01) ────────────
+// trail-reread-shadow.js / docs/experiments/trailing-reread-confirm.md. LOG ONLY.
+//
+// One valuation of ONE position, built from the low-level pieces so its result reaches nothing
+// but the caller. It is a PLAIN read: buildPositionMapFromAccounts' own account call(s) through
+// the pool (no minContextSlot, no endpoint steering, no retry of its own beyond the pool's) — one
+// getMultipleAccounts when the position's dependency keys are remembered (always, right after the
+// poller read it). Not called: getMyPositions (so no read coordinator, no `_positionsCache`, nothing
+// a poller tick could share), buildPosition (it writes state: claimed-fee floor, pending-flow
+// settle, in/out-of-range marks, the valuation-state / management-armed counters), Jupiter (the
+// remembered SOL price is PEEKED, never refreshed), getMeteoraData (the deposit record is PEEKED
+// from the cache, synchronously at the first breach — see peekDepositRecordForReread: only when the
+// poller was served that very record; after a failed refresh the poller is served a fallback, and
+// the re-read is then skipped — its signature checks, cache and clocks are untouched), the pool
+// discovery fetch, attachSlotFields, and valuation-slot.js's counters (countRead: false) or gate.
+// What the read CAN touch (shared with any read, none of it a valuation the rules see):
+//   - tools/rpc.js failover pool: the round-robin counter, per-endpoint call / latency counters,
+//     and — only if the call FAILS for a real reason — an endpoint error / rate-limit / circuit-
+//     breaker step, plus the RPC telemetry counters (one pooled call per re-read);
+//   - `_binCoverageCache` (the position's derived bin-array keys — the same keys the next poller
+//     read derives) and `_mintMetadataCache` (static mint data, only on a miss);
+//   - C4's `_endpointLabels` memo (a URL → keyless label map, ≤ 64 entries);
+//   - `_DLMM` / the PnL connection map (lazy module load / connection object, no network).
+
+/**
+ * The deposit record the poller's valuation of `position` was served, read-only (no fetch, no
+ * signature read, no cache write). Right after a poller read, the cache entry of the pool tells:
+ *   - no `retryAt` on the entry → the last refresh succeeded (or the entry was a cache hit), and the
+ *     poller was served `byPosition[position]` WHOLE → { status: "ok", record } (null = no record);
+ *   - `retryAt` set → the last refresh FAILED and the poller was served meteoraFallbackRecords(…)
+ *     (the record whole within the cache lifetime, a BASIS-only copy past it, or {} when a
+ *     signature read failed / the record is too old) → { status: "fallback" }: the re-read does not
+ *     reproduce that selection and is skipped (`skipped:deposit_record_fallback`);
+ *   - no entry, or the position absent from it → { status: "none" }.
+ */
+export function peekDepositRecordForReread(pool, position) {
+  const entry = pool ? _meteoraCache.get(pool) : null;
+  if (!entry) return { status: "none" };
+  if (Number(entry.retryAt) > 0) return { status: "fallback" };
+  if (!entry.byPosition || !Object.prototype.hasOwnProperty.call(entry.byPosition, position)) return { status: "none" };
+  return { status: "ok", record: entry.byPosition[position] ?? null };
+}
+
+/** Test seam: put a deposit record / SOL price where the live read leaves them. Never called in production. */
+export function seedValuationCachesForTests({ pool = null, byPosition = null, solPrice = null, at = Date.now() } = {}) {
+  if (pool && byPosition) _meteoraCache.set(pool, { at, byPosition, sigByPosition: {} });
+  if (solPrice != null) rememberPrice(config.tokens.SOL, solPrice, at);
+}
+
+/** The remembered last good Jupiter price of `mint` ({ price, at }) or null. Read-only (no request). */
+export function peekLastGoodPrice(mint) {
+  const known = _lastGoodPrice.get(mint);
+  return known && known.price > 0 ? { price: known.price, at: known.at } : null;
+}
+
+/**
+ * Pure: the SOL-basis valuation of one flat item, exactly as buildPosition computes pnl_pct
+ * (calculateAssetAwareValue, rounded to 2 decimals), with the given deposit record and SOL price.
+ * For a SOL-quoted pool valued at the pool price the SOL price cancels out of the SOL figures.
+ */
+export function isolatedValuation(flat, { meteora, solUsd, tracked, solMode = !!config.management?.solMode }) {
+  const SOL_MINT = config.tokens.SOL;
+  const prices = { [SOL_MINT]: solUsd };
+  const value = calculateAssetAwareValue(flat, prices, solUsd, meteora, solMode, tracked);
+  return {
+    pnl_pct: round(value.ourPct, 2),
+    quality: value.quality,
+    quality_reason: value.qualityReason ?? null,
+    active_bin: flat.active ?? null,
+    value_sol: round(value.balancesSol, 6),
+  };
+}
+
+/**
+ * Re-read ONE position's valuation (a plain pooled read). `tracked` = a COPY of the tracked row
+ * (read only). Never throws: { status: "ok" | "failed" | "unusable" | "skipped", reason, pnl_pct,
+ * quality, active_bin, slot (lowest slot of the read's calls), slot_max, endpoint (C4's keyless
+ * label of the first call's endpoint, or null) }.
+ */
+export async function readPositionValuationIsolated(positionAddress, { tracked = null, pool = null, deposit = null } = {}) {
+  const out = (status, reason, extra = {}) => ({ status, reason, pnl_pct: null, quality: null, active_bin: null, slot: null, slot_max: null, endpoint: null, ...extra });
+  try {
+    if (String(config.management?.valuationPriceSource ?? "pool") === "market") return out("skipped", "valuationPriceSource is market");
+    // `deposit` = peekDepositRecordForReread taken synchronously at the first breach (index.js), so
+    // it is the state the first reading was valued on; a fallback is skipped BEFORE any request.
+    if (deposit?.status === "fallback") return out("skipped", "deposit_record_fallback");
+    const map = await buildPositionMapFromAccounts([positionAddress], { countRead: false });
+    const facts = map?.readSlot ?? null;
+    const meta = { slot: facts?.snapshot_slot ?? null, slot_max: facts?.snapshot_slot_max ?? null, endpoint: facts?.slot_endpoint ?? null };
+    const flat = flattenPositionMap(map).find((f) => f.position === String(positionAddress));
+    if (!flat) return out("failed", "position account not read back", meta);
+    if (flat.tokenYMint !== config.tokens.SOL) return out("skipped", "pool is not SOL-quoted", meta);
+    if (pool && flat.pool !== pool) return out("skipped", "pool changed", meta);
+    const dep = deposit ?? peekDepositRecordForReread(flat.pool, flat.position);
+    if (dep.status === "fallback") return out("skipped", "deposit_record_fallback", meta);
+    if (dep.status !== "ok") return out("skipped", "no cached deposit record", meta);
+    const meteora = dep.record;
+    const sol = peekLastGoodPrice(config.tokens.SOL);
+    if (!sol) return out("skipped", "no remembered SOL price", meta);
+    const v = isolatedValuation(flat, { meteora, solUsd: sol.price, tracked });
+    if (v.quality !== "valid") return out("unusable", `valuation ${v.quality}`, { ...meta, ...v });
+    return { status: "ok", reason: null, ...meta, ...v };
+  } catch (error) {
+    // Stored on the position and logged: never a URL (a URL can carry an RPC key).
+    return out("failed", String(error?.message || error).replace(/https?:\/\/\S+/g, "<url>").slice(0, 160));
+  }
 }
