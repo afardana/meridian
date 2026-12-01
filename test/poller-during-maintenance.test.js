@@ -18,7 +18,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 const { createPostCloseReads, releaseManagementCycle, pollerSkipReason, MAINTENANCE_SKIP_LOG_MS } = await import("../management-tail.js");
-const { createPollGapTracker, pollGapThresholdMs, PNL_POLL_GAP_MIN_MS, PNL_POLL_GAP_INTERVALS, POLL_GAP_MAX_RECORDS } = await import("../poll-gap.js");
+const { createPollGapTracker, pollGapThresholdMs, PNL_POLL_GAP_MIN_MS, PNL_POLL_GAP_INTERVALS, POLL_GAP_MAX_RECORDS, POLL_GAP_CAUSES } = await import("../poll-gap.js");
 const lessons = await import("../lessons.js");
 const txActivity = await import("../tx-activity.js");
 const { fetchCloseFlows } = await import("../close-audit.js");
@@ -488,8 +488,8 @@ test("poll gap: mixed causes name the guard that refused most ticks and list the
   h.g.noteRefused("read_failed");
   const rec = h.g.noteRead(55_000); // 10 firings in between, all seen
   assert.equal(rec.cause, "poll_tick");
-  assert.deepEqual({ ...rec.counts }, { management_cycle: 0, dust_sweep: 1, health_check: 0, screening_cycle: 3, poll_tick: 5, discovery: 0, skim_broadcast: 0, read_failed: 1, stale_snapshot: 0, unknown: 0 });
-  assert.match(h.lines[0], /^\[PNL_POLL_GAP\] positions unread for 55 s \(threshold 20 s\) — previous poller tick or its close 5 ticks, management cycle 0, dust sweep 1, health check 0, screening 3, owner discovery 0, skim send 0, read failed 1, stale snapshot 0, never reached the poller 0$/);
+  assert.deepEqual({ ...rec.counts }, { management_cycle: 0, dust_sweep: 1, health_check: 0, screening_cycle: 3, poll_tick: 5, discovery: 0, skim_broadcast: 0, read_failed: 1, stale_snapshot: 0, slot_regression: 0, unknown: 0 });
+  assert.match(h.lines[0], /^\[PNL_POLL_GAP\] positions unread for 55 s \(threshold 20 s\) — previous poller tick or its close 5 ticks, management cycle 0, dust sweep 1, health check 0, screening 3, owner discovery 0, skim send 0, read failed 1, stale snapshot 0, slot regression 0, never reached the poller 0$/);
   // a blocked event loop: 45 s, then 40 s, and the poller saw no attempt at all
   assert.equal(h.g.noteRead(100_000).cause, "unknown");
   const blocked = h.g.noteRead(140_000);
@@ -505,6 +505,21 @@ test("poll gap: mixed causes name the guard that refused most ticks and list the
   assert.equal(st.since_start.poll_tick.count, 1);
   assert.equal(st.since_start.unknown.count, 3);
   assert.equal(st.since_start.unknown.max_s, 45);
+});
+
+test("poll gap: a tick skipped for a slot regression is its own cause, listed after stale snapshot in the fixed order", () => {
+  const h = gapHarness();
+  h.g.noteRead(0);
+  for (let i = 0; i < 4; i++) h.g.noteRefused("slot_regression");
+  h.g.noteRefused("stale_snapshot");
+  const rec = h.g.noteRead(30_000);
+  assert.equal(rec.cause, "slot_regression");
+  assert.equal(rec.counts.slot_regression, 4);
+  assert.match(h.lines[0], /— slot regression 4 ticks, management cycle 0, .*, read failed 0, stale snapshot 1, never reached the poller 0$/);
+  const order = POLL_GAP_CAUSES.map(([k]) => k);
+  assert.equal(order.indexOf("slot_regression"), order.indexOf("stale_snapshot") + 1);
+  assert.equal(order.at(-1), "unknown");
+  assert.deepEqual(h.g.stats().since_start.slot_regression, { count: 1, total_s: 30, max_s: 30 });
 });
 
 test("poll gap: counters since start and for the last 24 h, bounded memory, and the tracker never throws", () => {
@@ -547,7 +562,9 @@ test("poll gap wiring in index.js: where it measures, the cause labels, the gett
   assert.match(IDX, /_pollGap\.noteRefused\(pollSkip === "management_cycle" && _managementPhase \? _managementPhase : pollSkip\);/);
   assert.match(IDX, /if \(getTrackedPositions\(true\)\.length === 0\) \{ _pollGap\.noteIdle\(\); return; \}/);
   assert.match(IDX, /const pollReadStartedAt = Date\.now\(\);\n\s+try \{\n\s+const result = await getMyPositions\(\{ force: true, silent: true \}\)\.catch\(\(\) => null\);\n\s+if \(!result\?\.positions\) \{ _pollGap\.noteRefused\("read_failed"\); return; \}/);
-  assert.match(IDX, /\[STALE_SNAPSHOT\][^\n]*\n\s+_pollGap\.noteRefused\("stale_snapshot"\);\n\s+return;\n\s+\}\n\s+_pollGap\.noteRead\(pollReadStartedAt\);/);
+  // C4: the slot-regression skip sits between the stale-snapshot skip and the read start, and
+  // counts as its own cause.
+  assert.match(IDX, /\[STALE_SNAPSHOT\][^\n]*\n\s+_pollGap\.noteRefused\("stale_snapshot"\);\n\s+return;\n\s+\}\n(\s+\/\/[^\n]*\n)+\s+if \(pollerSlotGate\(result\)\) \{ _pollGap\.noteRefused\("slot_regression"\); return; \}\n\s+_pollGap\.noteRead\(pollReadStartedAt\);/);
   // the read-maintenance runner is not a poller guard at all
   assert.ok(!/pollerSkipReason\([^)]*_postCloseReads/.test(IDX));
   // a close the poller fires itself holds both flags: labelled as its own tick

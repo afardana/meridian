@@ -24,11 +24,14 @@ import {
 import {
   callRpc,
   callRpcMethod,
+  callRpcWithConnection,
   discoverHeliusEndpoints,
+  isHeliusRpcUrl,
   maskUrl,
   registerRpcConnection,
   RPC_CONNECTION_OPTIONS,
 } from "./rpc.js";
+import { noteValuationRead, validSlot } from "../valuation-slot.js";
 
 // ─── Public-infra PnL engine ───────────────────────────────────
 // Live position value (current liquidity + claimable fees) is read ON-CHAIN
@@ -670,9 +673,10 @@ function publicKeyMap(keys) {
   return out;
 }
 
-async function fetchMultipleAccountInfos(keys, { method = "getMultipleAccounts" } = {}) {
+async function fetchMultipleAccountInfos(keys, { method = "getMultipleAccounts", slots = null } = {}) {
   const uniqueKeys = [...publicKeyMap(keys).values()];
   if (uniqueKeys.length === 0) return [];
+  if (slots) return fetchMultipleAccountInfosWithSlot(uniqueKeys, method, slots);
 
   const infos = [];
   // Sequential chunks keep a large position book from creating another burst
@@ -689,6 +693,100 @@ async function fetchMultipleAccountInfos(keys, { method = "getMultipleAccounts" 
     infos.push(...result);
   }
   return infos;
+}
+
+// ─── Slot of a valuation read (efficiency review C4, 2026-12-01) ─────────────────────────────
+// The valuation read's position and dependency calls keep the context slot of their answer:
+// web3.js getMultipleAccountsInfo(keys, "confirmed") is getMultipleAccountsInfoAndContext(keys,
+// "confirmed") without the context, so calling the …AndContext method with the same arguments
+// sends the SAME request (same JSON-RPC method and params, no minContextSlot) through the SAME pool
+// call (callRpcWithConnection = what callRpc wraps): rotation, failover, backoff, error accounting
+// and request count are the parent's. Only the answer's context.slot is kept, in `slots`.
+async function fetchMultipleAccountInfosWithSlot(uniqueKeys, method, slots) {
+  const infos = [];
+  for (let i = 0; i < uniqueKeys.length; i += RPC_ACCOUNT_BATCH_SIZE) {
+    const chunk = uniqueKeys.slice(i, i + RPC_ACCOUNT_BATCH_SIZE);
+    const op = async (connection) => {
+      if (typeof connection.getMultipleAccountsInfoAndContext !== "function") {
+        // A connection without the …AndContext method (only the test fakes): no slot is known.
+        return { context: null, value: await connection.getMultipleAccountsInfo(chunk, "confirmed") };
+      }
+      return connection.getMultipleAccountsInfoAndContext(chunk, "confirmed");
+    };
+    const meta = { method, itemCount: chunk.length };
+    let answer;
+    let url = null;
+    if (_positionReadTestDeps?.callRpc) answer = await _positionReadTestDeps.callRpc(op, meta);
+    else ({ result: answer, url } = await callRpcWithConnection(op, meta));
+    const result = answer?.value;
+    if (!Array.isArray(result) || result.length !== chunk.length) {
+      throw new Error(`${method}: answer has ${Array.isArray(result) ? result.length : "no"} entries for ${chunk.length} keys requested`);
+    }
+    slots.push({ slot: validSlot(answer?.context?.slot), url });
+    infos.push(...result);
+  }
+  return infos;
+}
+
+/**
+ * A KEYLESS label for the endpoint that answered (telemetry only): `helius#k` = the k-th discovered
+ * Helius key endpoint, `other#k` = the k-th non-Helius standard endpoint, in the order tools/rpc.js
+ * builds its standard pool from the same sources (derived here without touching tools/rpc.js);
+ * `unknown` otherwise. Never a URL, never key characters.
+ */
+const _endpointLabels = new Map();
+function endpointLabel(url) {
+  if (!url) return null;
+  if (_endpointLabels.has(url)) return _endpointLabels.get(url);
+  let label = "unknown";
+  try {
+    const helius = discoverHeliusEndpoints().indexOf(url);
+    if (helius >= 0) label = `helius#${helius}`;
+    else {
+      const others = [process.env.RPC_URL, process.env.RPC_URL_FALLBACK_1, process.env.RPC_URL_FALLBACK_2, "https://api.mainnet-beta.solana.com"]
+        .filter(Boolean).filter((u) => !isHeliusRpcUrl(u));
+      const other = [...new Set(others)].indexOf(url);
+      if (other >= 0) label = `other#${other}`;
+    }
+  } catch { /* telemetry only */ }
+  if (_endpointLabels.size < 64) _endpointLabels.set(url, label);
+  return label;
+}
+
+/**
+ * The slot facts of a completed read: `snapshot_slot` = lowest slot its calls were answered at,
+ * `snapshot_slot_max` = highest, `slot_mixed` = a later call answered at a LOWER slot than the
+ * first (recorded only — the parent read does the same on many multi-call reads), `slot_endpoint`
+ * = keyless label of the first call's endpoint (telemetry only). Null slots when no call carried one.
+ */
+function readSlotFacts(slots) {
+  const known = slots.filter((s) => s.slot != null).map((s) => s.slot);
+  const first = slots[0]?.slot ?? null;
+  const facts = {
+    snapshot_slot: known.length ? Math.min(...known) : null,
+    snapshot_slot_max: known.length ? Math.max(...known) : null,
+    slot_mixed: first != null && known.some((s) => s < first),
+    slot_endpoint: endpointLabel(slots[0]?.url),
+  };
+  noteValuationRead(facts);
+  return facts;
+}
+
+/** The slot fields a result carries — NON-enumerable (C4). */
+export const SLOT_FIELDS = Object.freeze(["snapshot_slot", "snapshot_slot_max", "slot_mixed", "slot_endpoint"]);
+/**
+ * Put the read's slot fields on `target` as NON-enumerable properties: the poller gate reads
+ * `result.snapshot_slot`, while JSON.stringify, Object.keys, object spread and deep comparison see
+ * exactly the parent's shape — nothing new reaches a model prompt, a tool result or a stored
+ * document. Copies from `source` (a result or a map's readSlot); a source without a slot copies
+ * nothing (the read then passes the gate like any slot-less read). Returns `target`.
+ */
+export function attachSlotFields(target, source) {
+  if (!target || typeof target !== "object" || source?.snapshot_slot == null) return target;
+  for (const key of SLOT_FIELDS) {
+    Object.defineProperty(target, key, { value: source[key] ?? null, enumerable: false, configurable: true, writable: true });
+  }
+  return target;
 }
 
 /**
@@ -894,9 +992,17 @@ async function discoverPositionAddresses(walletAddress) {
  * mints) into the map buildPositionsFromMap values. `singleRead: false` is the pre-2026-12-01
  * two-call read, kept for the equivalence tests.
  */
-export async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = null, requireOwnerFor = null, singleRead = true } = {}) {
+export async function buildPositionMapFromAccounts(positionAddresses, opts = {}) {
   const addresses = [...publicKeyMap(positionAddresses).values()];
   if (addresses.length === 0) return new Map();
+  const slots = [];
+  const map = await readPositionMap(addresses, opts, slots);
+  // The slots of the read (C4) — not an enumerable property, so the map compares as before.
+  Object.defineProperty(map, "readSlot", { value: readSlotFacts(slots), enumerable: false, configurable: true });
+  return map;
+}
+
+async function readPositionMap(addresses, { requireOwner = null, requireOwnerFor = null, singleRead = true } = {}, slots) {
 
   const mod = await loadDlmmModule();
   if (!_DLMM) _DLMM = mod.default;
@@ -920,12 +1026,12 @@ export async function buildPositionMapFromAccounts(positionAddresses, { requireO
   let prefetched = null; // { requested: Set<base58>, infoByKey: Map<base58, AccountInfo> }
   if (prefetchKeys) {
     const unionKeys = [...addresses, ...prefetchKeys];
-    const unionInfos = await fetchMultipleAccountInfos(unionKeys);
+    const unionInfos = await fetchMultipleAccountInfos(unionKeys, { slots });
     const infoByKey = accountInfoMap(unionKeys, unionInfos);
     prefetched = { requested: new Set(publicKeyMap(unionKeys).keys()), infoByKey };
     positionInfoByAddress = infoByKey;
   } else {
-    const positionInfos = await fetchMultipleAccountInfos(addresses);
+    const positionInfos = await fetchMultipleAccountInfos(addresses, { slots });
     positionInfoByAddress = accountInfoMap(addresses, positionInfos);
   }
   const wrappers = [];
@@ -972,7 +1078,7 @@ export async function buildPositionMapFromAccounts(positionAddresses, { requireO
     // created after it can only hold liquidity that account has no share in.
     const needsFallback = poolAndBinReadKeys.some((key) => !prefetched.requested.has(key.toBase58()));
     if (needsFallback) {
-      poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, await fetchMultipleAccountInfos(poolAndBinReadKeys));
+      poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, await fetchMultipleAccountInfos(poolAndBinReadKeys, { slots }));
     } else {
       poolAndBinInfoByKey = new Map();
       for (const key of publicKeyMap(poolAndBinReadKeys).keys()) {
@@ -981,7 +1087,7 @@ export async function buildPositionMapFromAccounts(positionAddresses, { requireO
       }
     }
   } else {
-    const poolAndBinInfos = await fetchMultipleAccountInfos(poolAndBinReadKeys);
+    const poolAndBinInfos = await fetchMultipleAccountInfos(poolAndBinReadKeys, { slots });
     poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, poolAndBinInfos);
   }
   const clockInfo = poolAndBinInfoByKey.get(SYSVAR_CLOCK_PUBKEY.toBase58());
@@ -1712,6 +1818,8 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
     if (_pollCount % 20 === 1) log("pnl_tick", `poller alive — ${n} position(s) tracked (tick #${_pollCount})`);
   }
 
+  // C4: the slot the account data came from, attached NON-enumerably below (attachSlotFields).
+  const slotFacts = map?.readSlot ?? null;
   const flat = [];
   for (const [lbPairKey, info] of mapEntries(map)) {
     const decX = info?.tokenX?.mint?.decimals ?? 9;
@@ -1758,13 +1866,13 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
   }
 
   if (flat.length === 0) {
-    return {
+    return attachSlotFields({
       wallet: walletAddress,
       total_positions: 0,
       positions: [],
       source: "rpc",
       snapshot_at: new Date().toISOString(),
-    };
+    }, slotFacts);
   }
 
   const uniquePools = [...new Set(flat.map((f) => f.pool).filter(Boolean))];
@@ -1786,13 +1894,13 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
   // (flow-guard-cycle.js ownValueOf, tvl-relative-exit.js ownValueForTvl).
   markPriceFallbackRows(positions, prices);
 
-  return {
+  return attachSlotFields({
     wallet: walletAddress,
     total_positions: positions.length,
     positions,
     source: "rpc",
     snapshot_at: new Date().toISOString(),
-  };
+  }, slotFacts);
 }
 
 // ─── Main entry: compute positions from public infra ────────────
@@ -1840,12 +1948,12 @@ export async function computePositions(walletAddress, { discovery = false } = {}
     }
     const result = await buildPositionsFromMap(walletAddress, map);
     _positionDiscovery.lastResult = result;
-    return {
+    return attachSlotFields({
       ...result,
       discovery_changed: scan.changed,
       discovery_added: scan.added,
       discovery_removed: scan.removed,
-    };
+    }, result);
   }
 
   const tracked = getTrackedPositions(true)

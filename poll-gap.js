@@ -40,6 +40,7 @@ export const POLL_GAP_CAUSES = [
   ["skim_broadcast", "skim send"],
   ["read_failed", "read failed"],
   ["stale_snapshot", "stale snapshot"],
+  ["slot_regression", "slot regression"], // C4: the read was behind the last evaluated slot (valuation-slot.js)
   ["unknown", "never reached the poller"],
 ];
 // Causes that exist only when a non-default mode is on (efficiency review Q1: the screening

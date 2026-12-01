@@ -106,6 +106,7 @@ import { isBalanceJump } from "./balance-jump.js";
 import { countPositionsTowardCap } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
 import { snapshotAgeMs } from "./position-read-coordinator.js";
+import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict } from "./settings-menu.js";
@@ -3422,6 +3423,13 @@ export function startCronJobs() {
         _pollGap.noteRefused("stale_snapshot");
         return;
       }
+      // Backstop for efficiency review C4: every valuation read records the slot its accounts
+      // came from (tools/pnl.js; same request as before). A read answered at a slot BEFORE the last
+      // evaluated read's (another backend, behind) is skipped the same way — nothing confirmed,
+      // nothing cleared; the next read is one interval later. valuation-slot.js resets the
+      // reference after 3 skips / 30 s. Reads without a slot (Meteora-API fallback) pass untouched.
+      // A skipped tick leaves the positions unread: it counts toward the poll gap as its own cause.
+      if (pollerSlotGate(result)) { _pollGap.noteRefused("slot_regression"); return; }
       _pollGap.noteRead(pollReadStartedAt); // positions read: the unread clock restarts at this read's start
       if (_screenPollShadow.hasPending()) screenFirstTick = _screenPollShadow.beginFirstTick(pollReadStartedAt) === true;
       // The fast path intentionally contains tracked positions only. Do not

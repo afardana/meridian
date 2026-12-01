@@ -50,6 +50,7 @@ import { normalizeMint } from "./wallet.js";
 import { appendDecision } from "../decision-log.js";
 import { getAndClearStagedSignals } from "../signal-tracker.js";
 import {
+  attachSlotFields,
   computePositions,
   fetchDlmmPnlForPool,
   getCachedSymbol,
@@ -1600,12 +1601,16 @@ export function requestPositionDiscovery(reason = "on-chain mutation") {
 function restrictPositionResultToTracked(result) {
   const tracked = new Set(getTrackedPositions(true).map((position) => position.position));
   const positions = (result?.positions || []).filter((position) => tracked.has(position.position));
-  return {
+  // C4: the read's slot fields are non-enumerable (the spread drops them): carry them over so a
+  // known caller sharing a rebuilt discovery read still has its slot for the poller gate.
+  return attachSlotFields({
     ...result,
     total_positions: positions.length,
     positions,
-  };
+  }, result);
 }
+/** Tests only (C4): the copy a known caller gets from a shared discovery read. */
+export const restrictPositionResultToTrackedForTests = (result) => restrictPositionResultToTracked(result);
 
 function persistLocalPositionResult(result, startSeq = null) {
   if (result?.error) return result;
