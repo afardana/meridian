@@ -69,6 +69,7 @@ const KEYS = {
   adoptionPnlShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   exitPriorityFeeFloorMode:        [["off", "shadow", "enforce"],        "off",       "shadow",   false],
   jupiterBuildShadowMode:          [["off", "shadow"],                   "off",       "off",      false],
+  screeningPollerMode:             [["off", "shadow", "enforce"],        "off",       "off",      false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
   criFilterMode:                   [["off", "log_only", "enforce"],      "log_only",  "log_only", true],
 };
@@ -126,6 +127,8 @@ const LEGACY = {
   exitPriorityFeeFloorMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
   // added 2026-12-01 (jupiter-build-shadow.js): no earlier parse; anything but "shadow" → off
   jupiterBuildShadowMode: (x) => (x === "shadow" ? "shadow" : "off"),
+  // added 2026-12-01 (screening-poller.js, efficiency review Q1): no earlier parse; anything outside the set → off
+  screeningPollerMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "off"),
   pumpGateMode: (x) => effOSE(String(x ?? "shadow")),
   reentryGateMode: (x) => effOSE(String(x ?? "shadow")),
   feeEdgeGateMode: (x) => effOS(String(x ?? "shadow")),
@@ -171,7 +174,9 @@ const { tvlFloorDistressConfig } = await import("../tvl-floor-distress.js");
 const { tvlFloorLiquidityConfig } = await import("../tvl-floor-liquidity.js");
 const { exitFeeFloorSettings } = await import("../exit-fee-floor.js");
 const { jupiterBuildShadowMode } = await import("../jupiter-build-shadow.js");
+const { screeningPollerMode } = await import("../screening-poller.js");
 for (const x of RAW) {
+  assert.equal(screeningPollerMode({ screeningPollerMode: x }), LEGACY.screeningPollerMode(x));
   assert.equal(jupiterBuildShadowMode({ jupiterBuildShadowMode: x }), LEGACY.jupiterBuildShadowMode(x));
   assert.equal(readingGuardMode({ readingGuardMode: x }), LEGACY.readingGuardMode(x));
   assert.equal(exitFeeFloorSettings({ exitPriorityFeeFloorMode: x }).mode, LEGACY.exitPriorityFeeFloorMode(x));

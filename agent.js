@@ -250,7 +250,10 @@ export async function loadPromptPortfolio(agentType, readers = { getWalletBalanc
  * @returns {string} - The agent's final text response
  */
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null, options = {}) {
-  const { interactive = false, onToolStart = null, onToolFinish = null } = options;
+  // toolGate(name, run): optional wrapper around each executeTool call (efficiency review Q1: the
+  // screening cycle passes one only with screeningPollerMode=enforce, to run transaction tools in
+  // its exclusive section). Absent → executeTool is called directly, exactly as before.
+  const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   const resolvedModel = normalizeLlmModel(model) || DEFAULT_MODEL;
   // Build dynamic system prompt with the current wallet and position state (not read for
   // SCREENER — see loadPromptPortfolio)
@@ -532,7 +535,9 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
         await onToolStart?.({ name: functionName, args: functionArgs, step });
 
-        const result = await executeTool(functionName, functionArgs);
+        const result = typeof toolGate === "function"
+          ? await toolGate(functionName, () => executeTool(functionName, functionArgs))
+          : await executeTool(functionName, functionArgs);
         await onToolFinish?.({
           name: functionName,
           args: functionArgs,

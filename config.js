@@ -983,6 +983,14 @@ export const config = {
     // bridged on the valuation read. Rows built on a bridged price carry price_feed_stale_sec.
     priceTimeoutMs: Number(u.pnlPriceTimeoutMs ?? 2500),
     priceFallbackMaxAgeSec: Number(u.pnlPriceFallbackMaxAgeSec ?? 60),
+    // Efficiency review Q1 (screening-poller.js): whether this poller runs during a screening
+    // cycle. off (default) = refused for the whole cycle, as before; shadow = the same, plus a
+    // log-only [SCREEN_POLL_SHADOW] measurement of what the pause costs; enforce = runs during the
+    // cycle except inside the deploy section (a transaction tool call of the screening loop, which
+    // waits ≤ 60 s for a poller tick in flight and is refused past that). Absent / unknown → off.
+    // Operator only: read from user-config.json at startup (restart to change), deliberately NOT
+    // an update_config key (a model must not change when positions are monitored).
+    screeningPollerMode: modeFor("screeningPollerMode", u.screeningPollerMode),
     // Full owner/program discovery is reserved for manual-position adoption and
     // reconciliation. Fast ticks read known accounts only.
     // Background owner discovery is deliberately slower than the 3-5s PnL

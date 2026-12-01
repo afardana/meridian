@@ -138,6 +138,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   // jupiter-build-shadow.js jupiterBuildShadowMode() + config.js load (2026-12-01, efficiency review
   // J1; no earlier parse). Log-only capture: absent and any unknown value → off (no extra request).
   jupiterBuildShadowMode: spec({ allowed: OS, fallback: "off", unknown: "off", normalize: "strict" }),
+  // screening-poller.js screeningPollerMode() + config.js load (2026-12-01, efficiency review Q1; no
+  // earlier parse). Whether the PnL poller runs during a screening cycle: absent and any unknown
+  // value → off (today's behaviour — a typo never lets the poller overlap the cycle).
+  screeningPollerMode: spec({ allowed: OSE, fallback: "off", unknown: "off", normalize: "strict" }),
   // rug-signals.js getRugFilterConfig(): String(x || "off").toLowerCase(), read as !== "off" /
   // === "enforce" — so a falsy value is off and an unknown string behaves as log_only.
   // (config.js default when the key is absent: "log_only".)
