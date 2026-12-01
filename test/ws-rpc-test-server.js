@@ -1,0 +1,129 @@
+// Local (127.0.0.1, port 0) JSON-RPC WebSocket server for the socket-monitor tests: it answers
+// *Subscribe / *Unsubscribe like a Solana RPC node and keeps the set of LIVE server subscriptions
+// (dropped on unsubscribe and when their socket closes). Not a test file itself (no .test.js).
+// It captures the real setTimeout at import, so its answers keep flowing while a test mocks timers.
+import http from "node:http";
+import { WebSocketServer } from "ws";
+
+const realSetTimeout = globalThis.setTimeout;
+
+export async function startRpcWsServer({ rttMs = 5 } = {}) {
+  const live = new Map(); // server subscription id -> { method, arg, socket }
+  const stats = { upgrades: 0, connections: 0, refused: 0 };
+  const sockets = new Set();
+  let refuse = false;
+  let nextId = 1000;
+  const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (req, socket, head) => {
+    stats.upgrades++;
+    if (refuse) { stats.refused++; socket.destroy(); return; }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      stats.connections++;
+      sockets.add(ws);
+      const mine = new Set();
+      ws.on("close", () => { sockets.delete(ws); for (const id of mine) live.delete(id); });
+      ws.on("error", () => {});
+      ws.on("message", (raw) => {
+        let m;
+        try { m = JSON.parse(String(raw)); } catch { return; }
+        if (m.id == null) return; // notification (web3.js ping)
+        let result = true;
+        if (/Subscribe$/.test(m.method)) {
+          result = ++nextId;
+          live.set(result, { method: m.method, arg: m.params?.[0], socket: ws });
+          mine.add(result);
+        } else if (/Unsubscribe$/.test(m.method)) {
+          live.delete(m.params?.[0]);
+          mine.delete(m.params?.[0]);
+        }
+        realSetTimeout(() => { try { ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result })); } catch { /* closed */ } }, rttMs);
+      });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  return {
+    port,
+    url: `ws://127.0.0.1:${port}`,
+    stats,
+    live,
+    /** Pools with a live accountSubscribe on an open socket. */
+    pools: () => new Set([...live.values()].filter((v) => v.method === "accountSubscribe").map((v) => v.arg)),
+    /** Live programSubscribe (wallet PositionV2) subscriptions. */
+    programSubs: () => [...live.values()].filter((v) => v.method === "programSubscribe").length,
+    openSockets: () => sockets.size,
+    setRefuse(v) { refuse = v === true; },
+    /** Abnormal close (1006 on the client) of every open socket. */
+    dropAll() { for (const s of sockets) { try { s.terminate(); } catch { /* gone */ } } },
+    async close() {
+      for (const s of sockets) { try { s.terminate(); } catch { /* gone */ } }
+      wss.close();
+      await new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+export const sleep = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
+
+/** Poll `cond` every `pollMs` (real time) until true or `timeoutMs`; returns whether it became true. */
+export async function waitFor(cond, timeoutMs = 5_000, pollMs = 20) {
+  const end = performance.now() + timeoutMs; // performance.now is not mocked by mock.timers
+  for (;;) {
+    let ok = false;
+    try { ok = cond(); } catch { ok = false; }
+    if (ok) return true;
+    if (performance.now() >= end) return false;
+    await sleep(pollMs);
+  }
+}
+
+/**
+ * One monitor restart exactly like index.js startCronJobs() → stopCronJobs(): stopSocketMonitor()
+ * fired and NOT awaited, then after `offsetMs` (stand-in for getPnlConnectionWithFailover's getSlot
+ * round trip) startSocketMonitor + requestSocketSync("startup") on the SAME Connection.
+ * Returns what the server and the monitor hold afterwards. Uses only the monitor API that existed
+ * before 2026-12-01 as well (so the same case can be run against the previous version).
+ */
+export async function runRestartCase({ state, sock, server, Connection, Keypair, offsetMs, nPools, walletFails, settleMs = 5_000 }) {
+  const conn = new Connection("http://127.0.0.1:9", { commitment: "confirmed", wsEndpoint: server.url });
+  if (walletFails) conn.onProgramAccountChange = () => { throw new Error("Meteora PositionV2 account filters unavailable"); };
+  const wallet = Keypair.generate().publicKey.toBase58();
+  const pools = Array.from({ length: nPools }, () => Keypair.generate().publicKey.toBase58());
+  const positions = pools.map((pool) => {
+    const position = Keypair.generate().publicKey.toBase58();
+    state.trackPosition({ position, pool, pool_name: "RACE-SOL", strategy: "spot", amount_sol: 1, initial_value_usd: 1, bin_range: { min: 0, max: 60 }, active_bin: 30 });
+    return position;
+  });
+  const wantWallet = walletFails ? 0 : 1;
+  const held = () => {
+    const sp = server.pools();
+    return pools.every((p) => sp.has(p)) && server.programSubs() === wantWallet;
+  };
+  await sock.startSocketMonitor(conn, { walletAddress: wallet });
+  sock.requestSocketSync("startup");
+  const before = await waitFor(held, 5_000);
+  const stopP = sock.stopSocketMonitor(); // NOT awaited, as stopCronJobs()
+  await sleep(offsetMs);
+  await sock.startSocketMonitor(conn, { walletAddress: wallet });
+  sock.requestSocketSync("startup");
+  await stopP;
+  // The server may still show the OLD subscriptions right after the stop (web3.js keeps a hash it
+  // is re-adding), so require the monitor's own map too, then look again once the start's sync
+  // debounce and web3.js's 500 ms idle-close window have both passed.
+  const monitorHolds = () => pools.every((p) => sock._subscribedPoolsForTests().has(p));
+  const reached = await waitFor(() => held() && monitorHolds(), settleMs);
+  await sleep(700);
+  const result = {
+    before,
+    reached,
+    serverPools: pools.filter((p) => server.pools().has(p)).length,
+    monitorPools: pools.filter((p) => sock._subscribedPoolsForTests().has(p)).length,
+    wallet: server.programSubs(),
+    ok: held() && monitorHolds(),
+  };
+  for (const position of positions) state.recordClose(position, "test cleanup");
+  await sock.stopSocketMonitor();
+  await waitFor(() => server.programSubs() === 0 && pools.every((p) => !server.pools().has(p)), 3_000);
+  return result;
+}

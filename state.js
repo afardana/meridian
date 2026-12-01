@@ -729,11 +729,67 @@ function load() {
   return _cache;
 }
 
+// Open-pool listener (2026-12-01): tools/socket-monitor.js registers one callback that is invoked
+// (synchronously, schedule-only, never throws into save) when the SET of pools with an open tracked
+// position may have changed. A callback rather than an import keeps state.js free of the monitor.
+//
+// Cost: O(1) on a save that changed no row's existence or `closed` flag. Every place in this module
+// that creates a row (trackPosition) or writes `closed` calls markOpenPoolsDirty() (a structural
+// test keeps it that way); a replaced cache object (initState, a lazy json load) is noticed by
+// reference in save(). Only a save after such a mark computes the open-pool set (one pass over the
+// rows, a few times a day) and calls the listener when the set changed, with { gained } = a pool
+// that was not open before. A mutation that bypasses these points (none exist; a test could) is
+// still caught by the monitor's 60 s backstop.
+let _openPoolsListener = null;
+let _openPoolsDirty = true;
+let _openPoolsCacheRef = null;
+let _openPoolsLast = null; // Set of open pools at the last computation (null = unknown)
+const _openPoolsStats = { saves: 0, passes: 0, notified: 0 };
+
+export function setOpenPoolsListener(fn) {
+  _openPoolsListener = typeof fn === "function" ? fn : null;
+  _openPoolsLast = null; // the first save after registering reports once; the listener is idempotent
+  _openPoolsDirty = true;
+}
+
+/** A row was created or its `closed` flag written: the next save recomputes the open-pool set. */
+function markOpenPoolsDirty() {
+  _openPoolsDirty = true;
+}
+
+/** Counters of the save() hook (tests: a pnl-only save does no per-row work). */
+export function openPoolsHookStats() {
+  return { ..._openPoolsStats, dirty: _openPoolsDirty };
+}
+
+function noteOpenPoolsChanged(state) {
+  try {
+    _openPoolsStats.saves++;
+    if (state !== _openPoolsCacheRef) { _openPoolsCacheRef = state; _openPoolsDirty = true; }
+    if (!_openPoolsListener || !_openPoolsDirty) return;
+    _openPoolsDirty = false;
+    _openPoolsStats.passes++;
+    const pools = new Set();
+    for (const p of getTrackedPositions(true)) { // _cache is already the new state (read, no persistence mark)
+      if (p && typeof p.pool === "string" && p.pool) pools.add(p.pool);
+    }
+    const prev = _openPoolsLast;
+    _openPoolsLast = pools;
+    let gained = false;
+    let changed = prev == null || prev.size !== pools.size;
+    for (const pool of pools) if (!prev || !prev.has(pool)) { gained = true; changed = true; }
+    if (!changed) return;
+    _openPoolsStats.notified++;
+    _openPoolsListener({ gained });
+  } catch { /* a listener fault never breaks a state write */ }
+}
+
 /** Enqueue an ordered persist of the current cache. Never overlaps a prior write. */
 function save(state) {
   const nowMs = _now();
   state.lastUpdated = new Date(nowMs).toISOString();
   _cache = state;
+  noteOpenPoolsChanged(state);
   if (_db.usePg()) {
     if (_onSaveForTests) _onSaveForTests(state);
     enqueuePgPersist(state, { nowMs });
@@ -1099,6 +1155,7 @@ export function trackPosition({
   const deployedAtIso = deployed_at || new Date().toISOString();
   const storedStrategy = normalizePositionStrategy(strategy) || strategy || null;
   const storedStrategySource = strategy_source || (adopted ? "manual_adoption" : "bot_deploy");
+  markOpenPoolsDirty(); // a new / replaced row may open a pool (socket subscriptions)
   touchPosition(position); // new or replaced row object (also detected by reference in save)
   state.positions[position] = {
     position,
@@ -1327,7 +1384,7 @@ export function rebalancePositionState({
   const oldFeesUsd = Number(oldPos?.total_fees_claimed_usd ?? 0);
 
   if (oldPos) {
-    oldPos.closed = true;
+    oldPos.closed = true; markOpenPoolsDirty();
     clearAvgCostBasis(oldPos); // the cost basis ends with the position (summary kept for the record)
     clearHandsOff(oldPos); // the operator's hands-off ends with the position
     clearFlowGuard(oldPos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -1607,7 +1664,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
   // preserving its history rather than clobbering the record.
   if (existing) {
     if (!existing.closed) return false; // already tracked & open — nothing to do
-    existing.closed = false;
+    existing.closed = false; markOpenPoolsDirty();
     existing.closed_at = null;
     // The cost basis (avg_cost_basis) is a fact about this account's capital: a row wrongly
     // marked closed gets it back, and the close summary goes (a later perf record must only
@@ -2280,7 +2337,7 @@ export function recordClose(position_address, reason) {
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos) return;
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5736,7 +5793,7 @@ export function syncOpenPositions(active_addresses, { authoritative = false } = 
       continue;
     }
 
-    pos.closed = true;
+    pos.closed = true; markOpenPoolsDirty();
     clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5768,7 +5825,7 @@ export function markPositionClosedAfterFailedRebalance(position_address, reason 
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5799,7 +5856,7 @@ export function markPositionClosedByReconciliation(position_address, {
   if (Number.isFinite(deployedAt) && Date.now() - deployedAt < Math.max(0, Number(minAgeMinutes)) * 60_000) {
     return false;
   }
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5839,7 +5896,7 @@ export function recordReconciledClose(position_address, {
   if (!pos) return false;
 
   const closedAtMs = closedAt ? new Date(closedAt).getTime() : NaN;
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -6024,7 +6081,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
     // Auto-heal local state
     touchPosition(posId); // at the moment of mutation
     mutated.add(posId);
-    pos.closed = true;
+    pos.closed = true; markOpenPoolsDirty();
     clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
