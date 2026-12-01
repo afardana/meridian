@@ -930,6 +930,16 @@ export const config = {
     source: nonEmptyString(u.pnlSource, "rpc"), // rpc | meteora (fallback-only)
     pollIntervalSec: Number(u.pnlPollIntervalSec ?? 3),
     depositCacheTtlSec: Number(u.pnlDepositCacheTtlSec ?? 300),
+    // Jupiter price feed (efficiency review C1, 2026-12-01). priceTimeoutMs: how long the
+    // valuation read waits for the price request (clamped to 250 … 10000; the wallet snapshot
+    // waits twice as long). priceFallbackMaxAgeSec: when the request fails, is slower than that
+    // or omits them, the last good SOL and USDC prices bridge the valuation read — and the last
+    // good price of any held mint bridges the wallet snapshot — for at most this long (ceiling
+    // 120; 0 = never, the old behaviour: a failed request makes every position "missing_price"
+    // and clears its pending exit confirmation). The market price of a pool's base token is not
+    // bridged on the valuation read. Rows built on a bridged price carry price_feed_stale_sec.
+    priceTimeoutMs: Number(u.pnlPriceTimeoutMs ?? 2500),
+    priceFallbackMaxAgeSec: Number(u.pnlPriceFallbackMaxAgeSec ?? 60),
     // Full owner/program discovery is reserved for manual-position adoption and
     // reconciliation. Fast ticks read known accounts only.
     // Background owner discovery is deliberately slower than the 3-5s PnL

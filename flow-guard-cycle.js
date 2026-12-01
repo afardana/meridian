@@ -84,12 +84,14 @@ function poolTvlOf(p) {
 
 /**
  * The position's own USD value for the market-liquidity figures: trusted only when the row's
- * valuation is valid (pnl_quality absent or "valid") and no own capital flow is pending.
+ * valuation is valid (pnl_quality absent or "valid"), no own capital flow is pending and the row
+ * was not built on a remembered SOL price (price_feed_stale_sec, tools/pnl.js — a failed price
+ * request used to make the row "missing_price", so the value was not trusted then either).
  */
 export function ownValueOf(p, tracked) {
   const v = p?.total_value_true_usd;
   const trusted = typeof v === "number" && Number.isFinite(v) && v >= 0 &&
-    (p.pnl_quality == null || p.pnl_quality === "valid") &&
+    (p.pnl_quality == null || p.pnl_quality === "valid") && !(Number(p.price_feed_stale_sec) > 0) &&
     !tracked?.pending_flow && !tracked?.capital_rebase_pending && p.flow_pending !== true;
   return { usd: trusted ? v : null, trusted };
 }
