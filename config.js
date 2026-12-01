@@ -791,6 +791,10 @@ export const config = {
     //    Since 2026-10-05 (operator) the skip applies to EVERY close, not only urgent ones;
     //    false restores the standalone claim on automatic closes.
     fastCloseSkipClaim:         u.fastCloseSkipClaim         ?? true,
+    // Efficiency review S2: after a close transaction is confirmed, do not wait for its fee read
+    // (accounting; read in the background and added before the record is written), take the
+    // confirmation slot from the send when it knows it, and run the two remaining reads together.
+    closeFastSettle:            u.closeFastSettle            ?? false,
     // ── Toxic Inventory Conversion Guard ─────────────────────────
     toxicConversionEnabled:         u.toxicConversionEnabled         ?? false,
     toxicConversionThresholdPct:    u.toxicConversionThresholdPct    ?? 85,

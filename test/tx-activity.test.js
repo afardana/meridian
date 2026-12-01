@@ -180,7 +180,7 @@ test("draining: skim send, limit-order close and token-account close / burn refu
 
 test("wiring: every wallet primitive and operation goes through withActivity", () => {
   const dlmm = read("tools/dlmm.js");
-  assert.match(dlmm, /async function sendAndConfirmWithRetry\(conn, tx, signers, label, maxRetries\) \{\n  return withActivity\("dlmm_tx", \(\) => sendAndConfirmWithRetryInner\(/);
+  assert.match(dlmm, /async function sendAndConfirmWithRetry\(conn, tx, signers, label, maxRetries, opts\) \{\n  return withActivity\("dlmm_tx", \(\) => sendAndConfirmWithRetryInner\(conn, tx, signers, label, maxRetries, opts\)\);/);
   const wallet = read("tools/wallet.js");
   for (const [fn, kind] of [["swapToken", "swap"], ["closeEmptyTokenAccount", "token_account_close"], ["burnAndCloseTokenAccount", "token_account_burn"], ["sweepEmptyTokenAccounts", "token_account_sweep"]]) {
     assert.match(wallet, new RegExp(`export async function ${fn}\\([^)]*\\) \\{\\n(?:  if \\(isDraining\\(\\)\\) return [^\\n]+\\n)?  return withActivity\\("${kind}", \\(\\) => ${fn}Inner\\(`), fn);
