@@ -1625,7 +1625,9 @@ async function lessonOwnerResolver(rec) {
   if (_trackedResolver || rec?.adopted !== true) return _trackedResolver;
   try {
     const S = await import("./state.js");
-    if (typeof S.getTrackedPosition === "function") _trackedResolver = S.getTrackedPosition;
+    // Read-only lookup: called for every adopted perf record, it must not mark closed rows for persistence (P2).
+    if (typeof S.peekTrackedPosition === "function") _trackedResolver = S.peekTrackedPosition;
+    else if (typeof S.getTrackedPosition === "function") _trackedResolver = S.getTrackedPosition;
   } catch { /* no registry → the record alone decides */ }
   return _trackedResolver;
 }

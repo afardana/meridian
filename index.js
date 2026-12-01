@@ -91,7 +91,7 @@ import { flushHistoryArchive } from "./db/history-archive.js";
 import { createCrashRegimeState, evaluateCrashRegime, formatCrashRegimeReason } from "./crash-regime.js";
 import { inRangeRugHit, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -279,6 +279,9 @@ if (isMain) {
   // Initialise the persistence cache before any state accessor runs. Required
   // for the pg backend (Postgres can't be read synchronously); harmless for json.
   await initState();
+  // P2: the agent's verification pass (pg only, unref'd 60 s timer): persists a changed row the
+  // fast path skipped and re-asserts every state_meta key, whether or not anything saves.
+  startStatePersistVerifier();
   await initAllDocStores();
   // pool-memory keeps a closed position's snapshots only until they are in history_archive
   // (efficiency review P1 step 2; inert unless poolMemoryArchiveClosedSnapshots is on). A
@@ -286,7 +289,7 @@ if (isMain) {
   // close that the next reconciliation resurrects), is "unknown" and its snapshots stay. The
   // backlog sweep runs once, two minutes after start, off the boot path; later closes archive
   // themselves 31 min after the close.
-  setOpenPositionResolver((address) => openStateForArchive(getTrackedPosition(address)));
+  setOpenPositionResolver((address) => openStateForArchive(peekTrackedPosition(address))); // read-only: no persistence mark
   const closedSnapshotSweep = setTimeout(() => {
     archiveClosedPositionSnapshots().then((r) => {
       if (r.skipped) return;
@@ -3137,7 +3140,7 @@ export function startCronJobs() {
       }
     }
     for (const position of _missingTrackedCheckAt.keys()) {
-      if (discovered.has(position) || !getTrackedPosition(position)?.closed) continue;
+      if (discovered.has(position) || !peekTrackedPosition(position)?.closed) continue;
       _missingTrackedCheckAt.delete(position);
     }
   };
@@ -3592,7 +3595,7 @@ export function startCronJobs() {
           // the persisted open LP set. During restart/discovery the known-address
           // reader can temporarily return a partial set; marking that partial
           // result complete would make the dashboard close still-live rows.
-          const liveTickPositions = (result.positions || []).filter((p) => !getTrackedPosition(p.position)?.closed);
+          const liveTickPositions = (result.positions || []).filter((p) => !peekTrackedPosition(p.position)?.closed);
           const expectedPositionIds = new Set(getTrackedPositions(true).map((p) => p.position));
           const tickPositionIds = new Set(liveTickPositions.map((p) => p.position));
           const completeTick = expectedPositionIds.size === tickPositionIds.size
@@ -3855,7 +3858,7 @@ export function startCronJobs() {
   setBinEventSink(handleSocketBinEvent); // socket-fed crash-detector shadow (Phase 1)
   // lesson-owner.js: tells a recovered bot deploy from an operator position for the lessons
   // filter (prompt text only).
-  setLessonOwnerResolver(getTrackedPosition);
+  setLessonOwnerResolver(peekTrackedPosition); // read-only, called for every adopted perf record: no persistence mark
   // plan #12: entry metrics for adopted positions; + the display-only entry-cost read (net-cost.js)
   setAdoptionEnricher((positionAddress, poolAddress, observed) => {
     scheduleEntryCostMeasure(positionAddress);
@@ -3920,7 +3923,7 @@ async function shutdown(signal) {
   if (walletOpInFlight()) {
     // Save what we have first: if PM2's kill_timeout is shorter than the wait (an entry started
     // before this change keeps 10 s until it is recreated), the flushes still happen.
-    await withTimeout(flushState().catch(() => {}), 5000);
+    await withTimeout(flushState({ agentShutdown: true }).catch(() => {}), 5000);
     await withTimeout(flushAllDocStores().catch(() => {}), 5000);
     // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
     const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
@@ -3943,8 +3946,10 @@ async function shutdown(signal) {
     log("shutdown", "Open position snapshot skipped during shutdown timeout");
   }
   // Drain any pending async state persists before exiting so the last mutation
-  // (e.g. a position close) is not lost on restart.
-  await withTimeout(flushState().catch(() => {}), 5000);
+  // (e.g. a position close) is not lost on restart. agentShutdown: a last full verification pass
+  // and every state_meta key from the agent's cache (state.js "Write efficiency").
+  stopStatePersistVerifier();
+  await withTimeout(flushState({ agentShutdown: true }).catch(() => {}), 5000);
   await withTimeout(flushAllDocStores().catch(() => {}), 5000);
   // Drain any buffered price/bin ticks (data-capture ring) before exit.
   await withTimeout(flushTicks().catch(() => {}), 5000);
@@ -4395,7 +4400,7 @@ export function startTvlLiquidityRefCaptures(rows, { chainTvl = getPoolOnChainTv
     const list = Array.isArray(rows) ? rows : [];
     // prune the per-position memory of positions no longer open
     for (const m of [_tvlLiqRefLastTry, _tvlLiqRefLastFail, _tvlLiqRefNextTry]) {
-      for (const k of [...m.keys()]) { const t = getTrackedPosition(k); if (!t || t.closed) m.delete(k); }
+      for (const k of [...m.keys()]) { const t = peekTrackedPosition(k); if (!t || t.closed) m.delete(k); }
     }
     const cands = [];
     for (const p of list) {

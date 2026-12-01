@@ -140,10 +140,10 @@ test("draining: the sweepers start nothing new, self_update goes through shutdow
   assert.match(ex, /process\.kill\(process\.pid, "SIGTERM"\);\n\s+setTimeout\(\(\) => process\.exit\(0\), 120_000\)\.unref\(\);/);
   const idx = read("index.js");
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
-  assert.ok(sd.indexOf("flushState()") < sd.indexOf("waitForTxIdle("), "a flush before the wait (short kill_timeout)");
+  assert.ok(sd.indexOf("flushState({ agentShutdown: true })") < sd.indexOf("waitForTxIdle("), "a flush before the wait (short kill_timeout)");
   assert.match(sd, /shutdownWaitMs\(process\.env\.kill_timeout/);
   // Nothing in flight → no early flush and no wait (the restart is not slowed by an idle cycle).
-  assert.match(sd, /if \(walletOpInFlight\(\)\) \{\n[\s\S]*?await withTimeout\(flushState\(\)/);
+  assert.match(sd, /if \(walletOpInFlight\(\)\) \{\n[\s\S]*?await withTimeout\(flushState\(\{ agentShutdown: true \}\)/);
   assert.doesNotMatch(sd, /engineBusy\(\)/, "an engine cycle alone does not hold the shutdown");
   assert.match(sd, /isBusy: \(\) => _commandCloseInFlight \|\| _skimSendInFlight, pollMs: 100/);
 });
@@ -218,7 +218,7 @@ test("health and shutdown: tx_in_flight reported, new tx refused, in-flight work
   assert.match(idx, /if \(_managementBusy\) kinds\.push\("management_cycle"\);/);
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
   const order = ["startDraining();", "stopPolling();", "stopCronJobs();", "waitForTxIdle(waitMs"].map((x) => sd.indexOf(x));
-  order.push(sd.lastIndexOf("flushState()")); // the final flush comes after the wait
+  order.push(sd.lastIndexOf("flushState({ agentShutdown: true })")); // the final flush comes after the wait
   assert.ok(order.every((v) => v > 0) && order.every((v, i) => i === 0 || v > order[i - 1]), `order ${order}`);
   const waitMs = Number(/const SHUTDOWN_TX_WAIT_MS = ([\d_]+);/.exec(idx)[1].replace(/_/g, ""));
   const killMs = Number(/kill_timeout: (\d+)/.exec(read("ecosystem.config.cjs"))[1]);

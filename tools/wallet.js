@@ -20,7 +20,7 @@ import { log } from "../logger.js";
 import { config } from "../config.js";
 import { getSolPriceUsd, setSolPriceUsd } from "../sol-price.js";
 import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot, clampPriceTimeoutMs, configuredPriceFallbackMs } from "./pnl.js";
-import { getTrackedPosition, getTrackedPositions } from "../state.js";
+import { peekTrackedPosition, getTrackedPositions } from "../state.js";
 import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, initTokenSwapEvictedTotal, trimTokenSwapRing, accountKeyString } from "../baseline-classify.js";
 import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRefusal } from "../tx-version.js";
 import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
@@ -305,7 +305,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
         if (discoveryFresh) {
           for (const p of discovery.positions) {
             if (!p?.position || aumPositions.has(p.position)) continue;
-            if (getTrackedPosition(p.position)?.closed) continue;
+            if (peekTrackedPosition(p.position)?.closed) continue; // read-only: no persistence mark
             aumUntrackedPositionCount++;
             if (!Number.isFinite(Number(p.total_value_usd))) {
               aumValuationComplete = false;
