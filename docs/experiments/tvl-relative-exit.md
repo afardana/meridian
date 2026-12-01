@@ -134,3 +134,16 @@ is called before hands-off and before the gate, unchanged), so "old ready" keeps
 position whose old-ready proof the gate held back stays open, so from this date fewer old-ready
 cases are confounded by an old close. Records before / after 2026-11-28 should be reported
 separately. The pass rule above is not edited.
+
+### 2026-12-01 — count reached, time condition not yet (daily run)
+10 positions with a disagreement (all operator positions, all "old rule ready, new rule never fired";
+0 "new fired, old not"; 4 more where both agree), so the count half of the capture rule is met on
+day 4. The rule needs 21 days AND the count: capture continues to **2026-12-18**. Nothing is graded
+before that date. State of the checks for orientation only (not a verdict): check 1 has 5 gradeable
+cases (5 more were closed by the old rule and are excluded), 2 answered by the close PnL (1 at or
+above the old-ready PnL) and 3 that need `price_ticks`; check 2 has one ≤ −30 % case (Fortnite2
+3gXtmFW3), closed by the old rule before the new one could fire — graded by hand at the decision
+date; check 3 lists one recovered position (Fortnite2 9jwRof7U). The ten cases come from two
+tokens on two days: five on 2026-11-28 (WLFI ×4, Snowball; four closed by the old rule, before or
+on the day the distress gate shipped) and five on 2026-11-29 (all Fortnite2; one closed by the old
+rule). Report the periods separately as noted above.
