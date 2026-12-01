@@ -7,6 +7,7 @@ import { handsOffCardFields } from "../hands-off.js";
 import { flowGuardCardFields } from "../flow-guard.js";
 import { netCostCardFields } from "../net-cost.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
+import { fetchWithDeadline } from "../http-deadline.js";
 import {
   getTrackedPosition,
   getTrackedPositions,
@@ -160,14 +161,23 @@ function unique(arr) {
 // ─── Meteora /pnl per pool (deposit history) ────────────────────
 // Exported because tools/dlmm.js (getPositionPnl + the Meteora fallback path)
 // also reads it.
-export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
+// Deadline (2026-12-01, efficiency review T1): the request had none, and the valuation read
+// awaits it inside the PnL poller and the management cycle. 4 s — a healthy answer takes well
+// under a second; a timeout is handled exactly like any other failed request.
+export const DLMM_PNL_TIMEOUT_MS = 4000;
+
+/**
+ * One request for the wallet's open-position records in a pool. Never throws.
+ * @returns {Promise<{ ok: boolean, byAddress: Record<string, object> }>}
+ */
+export async function fetchDlmmPnlForPoolResult(poolAddress, walletAddress) {
   const url = `${METEORA_PNL}/${poolAddress}/pnl?user=${walletAddress}&status=open&pageSize=100&page=1`;
   try {
-    const res = await fetch(url);
+    const res = await fetchWithDeadline(url, {}, { timeoutMs: DLMM_PNL_TIMEOUT_MS, label: "Meteora pnl" });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       log("pnl_api", `HTTP ${res.status} for pool ${poolAddress.slice(0, 8)}: ${body.slice(0, 120)}`);
-      return {};
+      return { ok: false, byAddress: {} };
     }
     const data = await res.json();
     const positions = data.positions || data.data || [];
@@ -176,11 +186,16 @@ export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
       const addr = p.positionAddress || p.address || p.position;
       if (addr) byAddress[addr] = p;
     }
-    return byAddress;
+    return { ok: true, byAddress };
   } catch (e) {
     log("pnl_api", `Fetch error for pool ${poolAddress.slice(0, 8)}: ${e.message}`);
-    return {};
+    return { ok: false, byAddress: {} };
   }
+}
+
+/** Same request; `{}` on any failure (HTTP error, network error, timeout), as before. */
+export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
+  return (await fetchDlmmPnlForPoolResult(poolAddress, walletAddress)).byAddress;
 }
 
 // ─── Jupiter prices ─────────────────────────────────────────────
@@ -411,26 +426,91 @@ export function meteoraFetchedAt(meteora) {
   return meteora && typeof meteora === "object" ? (_meteoraFetchedAt.get(meteora) ?? null) : null;
 }
 let _pollCount = 0;
+// C3 (efficiency review, 2026-12-01): after a failed /pnl refresh the next try waits this long,
+// and the last good records are served while their signatures still match, up to this age.
+export const METEORA_PNL_RETRY_MS = 60_000;
+export const METEORA_PNL_LAST_GOOD_MAX_MS = 30 * 60_000;
 
-const _poolDiscoveryCache = new Map(); // pool -> { at, detail }
+// Fields of a Meteora /pnl position record, by what they are (review M1, 2026-12-01):
+//  - BASIS — totals of the position ACCOUNT that change only with a transaction on it, which the
+//    signature check catches (deposits, withdrawals, claimed fees), plus identity that never
+//    changes (address, pool, owner, token symbols, creation time). Still right while the
+//    signatures match, whatever the record's age.
+//  - LIVE — market readings that move with the price and the pool with no transaction of ours:
+//    pnlSolPctChange / pnlUsdPctChange / pnl* (Meteora's own PnL — compared with ours by the
+//    extreme_divergence check), feePerTvl24h (low-yield exit), isOutOfRange, dynamic_fee_pct,
+//    unclaimed fees, balances, prices… Everything not listed as BASIS counts as LIVE.
+// A record served from memory after a failed or timed-out refresh, older than the normal cache
+// lifetime (depositCacheTtlSec, 300 s), is a COPY holding only the BASIS fields. A stale LIVE
+// figure would be read as current: e.g. Meteora's PnL from before a 60 pp move makes our own,
+// correct reading "extreme_divergence", which pauses every exit rule for that position.
+export const METEORA_BASIS_FIELDS = Object.freeze([
+  "positionAddress", "address", "position", "poolAddress", "pool", "owner",
+  "allTimeDeposits", "allTimeWithdrawals", "allTimeFees",
+  "createdAt", "tokenX", "tokenY",
+]);
+// basis-only copy -> fetch time (ms) of the record it was copied from. A copy is NOT in
+// _meteoraFetchedAt: it is no new fetch for the low-yield guard (and carries no feePerTvl24h).
+const _meteoraBasisCopyOf = new WeakMap();
+export function meteoraBasisOnlyCopy(record, fetchedAt) {
+  if (!record || typeof record !== "object") return record ?? null;
+  const copy = {};
+  for (const k of METEORA_BASIS_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(record, k)) copy[k] = record[k];
+  }
+  _meteoraBasisCopyOf.set(copy, Number(fetchedAt) || 0);
+  return copy;
+}
+/** Fetch time (ms) behind a basis-only copy, or null for a record served whole. */
+export function meteoraBasisCopyFetchedAt(meteora) {
+  return meteora && typeof meteora === "object" ? (_meteoraBasisCopyOf.get(meteora) ?? null) : null;
+}
+function meteoraFallbackRecords(entry, sigsMatch, ttlMs) {
+  if (!entry || !(entry.at > 0) || !sigsMatch) return {};
+  const age = Date.now() - entry.at;
+  if (age > METEORA_PNL_LAST_GOOD_MAX_MS) return {};
+  const records = entry.byPosition || {};
+  if (age < ttlMs) return records; // still inside the normal cache lifetime: served whole, as a cache hit
+  const out = {};
+  for (const [addr, rec] of Object.entries(records)) out[addr] = meteoraBasisOnlyCopy(rec, entry.at);
+  return out;
+}
+
+// Poller pool-detail cache (feeds only the scan row's dynamic_fee_pct). Review S3 (2026-12-01):
+// a failed refresh used to be retried on EVERY tick (5 s), each waiting up to the 5 s deadline;
+// now the next try waits POOL_DISCOVERY_RETRY_MS. dynamic_fee_pct is a LIVE reading (surge-decay
+// rule, peak_dynamic_fee_pct), so a detail older than the cache lifetime is not used for it: the
+// row gets null, as when no detail exists.
+const _poolDiscoveryCache = new Map(); // pool -> { at, detail, retryAt }
 const POOL_DISCOVERY_CACHE_TTL_MS = 60_000;
+export const POOL_DISCOVERY_RETRY_MS = 60_000;
 
+/** @returns {Promise<{ detail: object|null, fresh: boolean }>} — never throws. */
 async function getCachedPoolDiscoveryDetail(poolAddress) {
-  if (!poolAddress) return null;
+  if (!poolAddress) return { detail: null, fresh: false };
   const cached = _poolDiscoveryCache.get(poolAddress);
-  if (cached && Date.now() - cached.at < POOL_DISCOVERY_CACHE_TTL_MS) {
-    return cached.detail;
+  const now = Date.now();
+  if (cached && cached.at > 0 && now - cached.at < POOL_DISCOVERY_CACHE_TTL_MS) {
+    return { detail: cached.detail, fresh: true };
+  }
+  if (cached && now < (cached.retryAt || 0)) {
+    return { detail: cached.detail ?? null, fresh: false };
   }
   try {
     const { fetchPoolDiscoveryDetail } = await import("./screening.js");
     const detail = await fetchPoolDiscoveryDetail({ poolAddress, timeframe: config.screening?.timeframe || "5m" });
-    _poolDiscoveryCache.set(poolAddress, { at: Date.now(), detail });
-    return detail;
-  } catch (err) {
-    if (cached) return cached.detail;
-    return null;
+    _poolDiscoveryCache.set(poolAddress, { at: Date.now(), detail, retryAt: 0 });
+    return { detail, fresh: true };
+  } catch {
+    // Keep the previous detail (if any) and its fetch time; retry after POOL_DISCOVERY_RETRY_MS.
+    const keep = cached && cached.at > 0 ? cached : { at: 0, detail: null };
+    _poolDiscoveryCache.set(poolAddress, { ...keep, retryAt: Date.now() + POOL_DISCOVERY_RETRY_MS });
+    return { detail: keep.detail ?? null, fresh: false };
   }
 }
+/** Test hooks for the poller pool-detail cache (review S3). */
+export const getCachedPoolDiscoveryDetailForTests = (pool) => getCachedPoolDiscoveryDetail(pool);
+export function resetPoolDiscoveryCacheForTests() { _poolDiscoveryCache.clear(); }
 
 // Mint decimals and Token-2022 transfer-fee metadata are stable/slow-moving
 // inputs to processPosition. Cache the decoded metadata across fast ticks, but
@@ -512,6 +592,10 @@ export function getPositionDiscoverySnapshot() {
 let _lastSignatureCheckAt = 0;
 const _latestSignatureByPosition = new Map();
 const _signatureInvalidated = new Set();
+// Positions whose MOST RECENT signature read failed (getLatestSig returned undefined): the stored
+// signature is then only the last one we knew, so "no transaction since" cannot be confirmed.
+// Cleared by the next successful read or by a signature the bot itself confirmed.
+const _signatureReadFailed = new Set();
 const _directSignatureAt = new Map();
 
 /**
@@ -536,6 +620,7 @@ export function invalidatePositionPnlCache(positionAddress, {
     // can use this signature directly. This is the common Meridian-originated
     // mutation path and avoids a fan-out getSignaturesForAddress lookup.
     _latestSignatureByPosition.set(address, latestConfirmedSignature);
+    _signatureReadFailed.delete(address);
     _signatureInvalidated.delete(address);
     _directSignatureAt.set(address, Date.now());
   } else {
@@ -970,7 +1055,10 @@ export async function buildPositionMapFromAccounts(positionAddresses, { requireO
   return map;
 }
 
+let _latestSigReaderForTests = null; // test seam: (addr) => signature | null | undefined (undefined = read failed)
+export function setLatestSigReaderForTests(fn) { _latestSigReaderForTests = typeof fn === "function" ? fn : null; }
 async function getLatestSig(addr) {
+  if (_latestSigReaderForTests) return _latestSigReaderForTests(addr);
   try {
     const sigs = await callRpc(
       (conn) => conn.getSignaturesForAddress(new PublicKey(addr), { limit: 1 }),
@@ -1004,6 +1092,9 @@ async function getMeteoraData(walletAddress, flat) {
   for (const address of _directSignatureAt.keys()) {
     if (!activePositions.has(address)) _directSignatureAt.delete(address);
   }
+  for (const address of _signatureReadFailed) {
+    if (!activePositions.has(address)) _signatureReadFailed.delete(address);
+  }
   const signatureIntervalMs = Math.max(1, Number(config.pnl.signatureCheckIntervalSec ?? 300)) * 1000;
   const periodicRefreshDue = Date.now() - _lastSignatureCheckAt >= signatureIntervalMs;
   const periodicRefreshBaseline = _lastSignatureCheckAt;
@@ -1016,6 +1107,8 @@ async function getMeteoraData(walletAddress, flat) {
   if (addressesNeedingRefresh.length > 0) {
     const signatures = await Promise.all(addressesNeedingRefresh.map(async (address) => [address, await getLatestSig(address)]));
     for (const [address, signature] of signatures) {
+      if (signature === undefined) _signatureReadFailed.add(address);
+      else _signatureReadFailed.delete(address);
       if (signature !== undefined || !_latestSignatureByPosition.has(address)) {
         _latestSignatureByPosition.set(address, signature ?? null);
       }
@@ -1040,21 +1133,51 @@ async function getMeteoraData(walletAddress, flat) {
 
     const ageOk = cached && Date.now() - cached.at < ttlMs;
     const sigsMatch = cached && positionAddrs.every((a) => cached.sigByPosition?.[a] === sigByPosition[a]);
+    // The signatures match only because a failed read kept the old one: unconfirmed, so a stale
+    // record must not be served (the whole-record cache hit above is unchanged).
+    const sigsConfirmed = !positionAddrs.some((a) => _signatureReadFailed.has(a));
 
     let data;
     if (ageOk && sigsMatch) {
       data = cached.byPosition;
+    } else if (cached && Date.now() < (cached.retryAt || 0)) {
+      // A failed refresh is retried after METEORA_PNL_RETRY_MS, not on every 5 s tick.
+      data = meteoraFallbackRecords(cached, sigsMatch && sigsConfirmed, ttlMs);
     } else {
-      data = await fetchDlmmPnlForPool(pool, walletAddress);
-      const at = Date.now();
-      _meteoraCache.set(pool, { at, byPosition: data, sigByPosition });
-      for (const obj of Object.values(data || {})) if (obj && typeof obj === "object") _meteoraFetchedAt.set(obj, at);
+      const got = await fetchDlmmPnlForPoolResult(pool, walletAddress);
+      if (got.ok) {
+        data = got.byAddress;
+        const at = Date.now();
+        _meteoraCache.set(pool, { at, byPosition: data, sigByPosition });
+        for (const obj of Object.values(data || {})) if (obj && typeof obj === "object") _meteoraFetchedAt.set(obj, at);
+      } else {
+        // C3 (2026-12-01): a failed or timed-out refresh used to be cached as an EMPTY answer for
+        // the whole TTL (300 s), so the deposit basis fell back for five minutes. Now the last
+        // good entry is kept (its fetch time and signatures unchanged) and served while the
+        // positions' signatures still match it — no transaction since, so its deposits,
+        // withdrawals and claimed fees are still right — for at most METEORA_PNL_LAST_GOOD_MAX_MS.
+        // A position whose latest signature read FAILED counts as unconfirmed: no copy, {} (the
+        // external top-up / flow could otherwise sit on a basis up to 30 min old).
+        // Past the normal cache lifetime only the BASIS fields are served (review M1: a stale
+        // Meteora PnL would make our own reading "extreme_divergence" and pause the exits; a
+        // stale feePerTvl24h would feed the low-yield exit). Otherwise the read gets {} exactly
+        // as before. Retried after METEORA_PNL_RETRY_MS.
+        const keep = cached && cached.at > 0 ? cached : { at: 0, byPosition: {}, sigByPosition: {} };
+        const entry = { ...keep, retryAt: Date.now() + METEORA_PNL_RETRY_MS };
+        _meteoraCache.set(pool, entry);
+        data = meteoraFallbackRecords(entry, cached && cached.at > 0 ? (sigsMatch && sigsConfirmed) : false, ttlMs);
+      }
     }
     for (const addr of positionAddrs) byPosition[addr] = data[addr] || null;
   }));
 
   return byPosition;
 }
+
+/** Test hooks for the deposit-history cache (efficiency review C3). */
+export const getMeteoraDataForTests = (walletAddress, flat) => getMeteoraData(walletAddress, flat);
+export function resetMeteoraCacheForTests() { _meteoraCache.clear(); _signatureReadFailed.clear(); }
+export const buildPositionsFromMapForTests = (walletAddress, map) => buildPositionsFromMap(walletAddress, map);
 
 function mapEntries(map) {
   return map instanceof Map ? [...map.entries()] : Object.entries(map || {});
@@ -1483,6 +1606,12 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     net_deposit_usd:    depositsUsd > 0 ? round(Math.max(0, depositsUsd - (withdrawUsd || 0)), 2) : null,
     fee_per_tvl_24h:    meteora ? parseFeePerTvl24h(meteora.feePerTvl24h) : null, // missing → null, never 0
     fee_per_tvl_24h_fetched_at: meteora ? meteoraFetchedAt(meteora) : null, // ms of the Meteora fetch behind it
+    // Seconds since the Meteora record behind the basis was fetched, when only its BASIS fields
+    // were served after a failed refresh (review M1); null for a record served whole. Display only.
+    meteora_basis_stale_sec: (() => {
+      const at = meteoraBasisCopyFetchedAt(meteora);
+      return at ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
+    })(),
     dynamic_fee_pct:    poolDetail?.dynamic_fee_pct != null
       ? round(Number(poolDetail.dynamic_fee_pct), 4)
       : (meteora?.dynamic_fee_pct != null ? round(Number(meteora.dynamic_fee_pct), 4) : null),
@@ -1642,7 +1771,11 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
   const [prices, meteoraByPosition, poolDetailsByPool] = await Promise.all([
     getValuationPrices([SOL_MINT, ...flat.flatMap((f) => [f.tokenXMint, f.tokenYMint])]),
     getMeteoraData(walletAddress, flat),
-    Promise.all(uniquePools.map(async (pool) => [pool, await getCachedPoolDiscoveryDetail(pool)])).then(Object.fromEntries),
+    // Only a FRESH pool detail feeds the row's dynamic_fee_pct (a LIVE reading, review S3).
+    Promise.all(uniquePools.map(async (pool) => {
+      const got = await getCachedPoolDiscoveryDetail(pool);
+      return [pool, got.fresh ? got.detail : null];
+    })).then(Object.fromEntries),
   ]);
   const solUsd = prices[SOL_MINT] ?? null;
 

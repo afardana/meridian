@@ -75,6 +75,17 @@ import {
 } from "../perf-record.js";
 import { expectedCloseBaseTokens } from "../exit-swap-wait.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
+import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
+
+// HTTP deadlines (2026-12-01, efficiency review T1). Reads on the close path and the position
+// read (pool name, exit market row, closed record, portfolio fallback) — 4–5 s; the LLM's pool
+// search — 8 s. A timeout lands in each site's existing failure path. The exit-market row is the
+// same pool-discovery read as the pool detail, so it uses the same deadline.
+const POOL_META_TIMEOUT_MS = 4000;
+const EXIT_MARKET_TIMEOUT_MS = POOL_DETAIL_TIMEOUT_MS;
+const CLOSED_PNL_TIMEOUT_MS = 5000;
+const PORTFOLIO_TIMEOUT_MS = 5000;
+const POOL_SEARCH_TIMEOUT_MS = 8000;
 
 // ─── Lazy SDK loader ───────────────────────────────────────────
 // @meteora-ag/dlmm → @coral-xyz/anchor uses CJS directory imports
@@ -828,7 +839,7 @@ export async function getPoolMetadata(poolAddress) {
   }
 
   try {
-    const res = await fetch(`https://dlmm.datapi.meteora.ag/pools/${key}`);
+    const res = await fetchWithDeadline(`https://dlmm.datapi.meteora.ag/pools/${key}`, {}, { timeoutMs: POOL_META_TIMEOUT_MS, label: "Pool metadata" });
     if (!res.ok) {
       throw new Error(`Pool metadata API ${res.status}`);
     }
@@ -2046,7 +2057,7 @@ export async function fetchClosedPositionPnl(position_address, {
   const url = `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl?user=${walletAddress}&status=closed&pageSize=100&page=1`;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      const res = await fetch(url);
+      const res = await fetchWithDeadline(url, {}, { timeoutMs: CLOSED_PNL_TIMEOUT_MS, label: "Meteora closed pnl" });
       if (res.ok) {
         const data = await res.json();
         const entry = (data.positions || []).find((p) => p.positionAddress === position_address);
@@ -2318,7 +2329,7 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
     // ── Fallback path: Meteora portfolio + /pnl APIs (no LPAgent) ──
     if (!silent) log("positions", "Fetching portfolio via Meteora portfolio API...");
     const portfolioUrl = `https://dlmm.datapi.meteora.ag/portfolio/open?user=${walletAddress}`;
-    const res = await fetch(portfolioUrl);
+    const res = await fetchWithDeadline(portfolioUrl, {}, { timeoutMs: PORTFOLIO_TIMEOUT_MS, label: "Meteora portfolio" });
     if (!res.ok) throw new Error(`Portfolio API ${res.status}: ${await res.text().catch(() => "")}`);
     const portfolio = await res.json();
 
@@ -2659,7 +2670,7 @@ export async function getWalletPositions({ wallet_address }) {
 // ─── Search Pools by Query ─────────────────────────────────────
 export async function searchPools({ query, limit = 10 }) {
   const url = `https://dlmm.datapi.meteora.ag/pools?query=${encodeURIComponent(query)}`;
-  const res = await fetch(url);
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_SEARCH_TIMEOUT_MS, label: "Pool search" });
   if (!res.ok) throw new Error(`Pool search API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   const pools = (Array.isArray(data) ? data : data.data || []).slice(0, limit);
@@ -3369,7 +3380,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
 
       let exitMarket = {};
       try {
-        const exitDetail = await fetch(`https://pool-discovery-api.datapi.meteora.ag/pools?page_size=1&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}&timeframe=${encodeURIComponent(config.screening?.timeframe || "5m")}`).then(r => r.json()).catch(() => null);
+        const exitDetail = await fetchWithDeadline(`https://pool-discovery-api.datapi.meteora.ag/pools?page_size=1&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}&timeframe=${encodeURIComponent(config.screening?.timeframe || "5m")}`, {}, { timeoutMs: EXIT_MARKET_TIMEOUT_MS, label: "Exit market row" }).then(r => r.json()).catch(() => null);
         const ep = exitDetail?.data?.[0];
         if (ep) {
           exitMarket = {

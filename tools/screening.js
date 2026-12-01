@@ -11,6 +11,29 @@ import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
+import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
+
+// Deadlines (2026-12-01, efficiency review T1). The per-pool detail is read by the PnL poller
+// (60 s cache), the management cycle (one per position) and the post-close probe — 5 s
+// (POOL_DETAIL_TIMEOUT_MS, shared with the deploy check and the exit-market row); the adoption
+// enricher, which holds no busy flag, uses ADOPTION_DETAIL_TIMEOUT_MS with retries. The
+// universe-wide discovery requests run only in the screening cycle — 8 s. A timeout throws like
+// any other failed request, into each caller's existing failure path.
+export { POOL_DETAIL_TIMEOUT_MS };
+export const DISCOVERY_TIMEOUT_MS = 8000;
+export const ADOPTION_DETAIL_TIMEOUT_MS = 15_000;
+export const ADOPTION_DETAIL_ATTEMPTS = 3;
+export const ADOPTION_DETAIL_RETRY_DELAY_MS = 5_000;
+
+/**
+ * Error code of a pool-detail read whose answer says the pool is not there: HTTP 404, or a
+ * successful answer with no row for that address (getPoolDetail). A timeout, a network error or
+ * any other HTTP status never carries it.
+ */
+export const POOL_NOT_FOUND_CODE = "POOL_NOT_FOUND";
+export function isPoolNotFoundError(e) {
+  return !!e && e.code === POOL_NOT_FOUND_CODE;
+}
 
 // Rejected/accepted-candidate capture caps (offline replay/backtest data feed).
 // Hardcoded — not config-tunable by design (see CLAUDE.md task constraints).
@@ -132,16 +155,19 @@ function getVolatilityTimeframe(sourceTimeframe) {
   return sourceMinutes != null && sourceMinutes >= minMinutes ? source : MIN_VOLATILITY_TIMEFRAME;
 }
 
-export async function fetchPoolDiscoveryDetail({ poolAddress, timeframe }) {
+export async function fetchPoolDiscoveryDetail({ poolAddress, timeframe, timeoutMs = POOL_DETAIL_TIMEOUT_MS, label = "Pool detail" }) {
   const url = `${POOL_DISCOVERY_BASE}/pools?` +
     `page_size=1` +
     `&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}` +
     `&timeframe=${timeframe}`;
 
-  const res = await fetch(url);
+  const res = await fetchWithDeadline(url, {}, { timeoutMs, label });
 
   if (!res.ok) {
-    throw new Error(`Pool detail API error: ${res.status} ${res.statusText}`);
+    const err = new Error(`Pool detail API error: ${res.status} ${res.statusText}`);
+    err.status = res.status;
+    if (res.status === 404) err.code = POOL_NOT_FOUND_CODE;
+    throw err;
   }
 
   const data = await res.json();
@@ -295,7 +321,7 @@ export async function discoverPoolsBroad() {
           `&timeframe=${s.timeframe}` +
           `&category=${category}` +
           (afterKey ? `&after_key=${encodeURIComponent(afterKey)}` : "");
-        const res = await fetch(url);
+        const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Pool discovery" });
         if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
         data = await res.json();
       } catch (err) {
@@ -378,7 +404,7 @@ async function discoverSteadyEnvelope(s, byAddr) {
       `&filter_by=${encodeURIComponent(filters)}` +
       `&timeframe=24h` +
       `&category=${s.category}`;
-    const res = await fetch(url);
+    const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Steady envelope" });
     requests++;
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const data = await res.json();
@@ -434,7 +460,7 @@ async function discoverSteadyEnvelope(s, byAddr) {
  */
 export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
   const url = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=24h&filter_by=pool_type=dlmm`;
-  const res = await fetch(url);
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
   if (!res.ok) throw new Error(`Top performers API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   const rows = Array.isArray(data?.data) ? data.data : [];
@@ -882,10 +908,45 @@ export async function getPoolDetail({ pool_address, timeframe = "5m" }) {
   const pool = await fetchPoolDiscoveryDetail({ poolAddress: pool_address, timeframe });
 
   if (!pool) {
-    throw new Error(`Pool ${pool_address} not found`);
+    const err = new Error(`Pool ${pool_address} not found`);
+    err.code = POOL_NOT_FOUND_CODE;
+    throw err;
   }
 
   return pool;
+}
+
+/**
+ * The adoption enricher's pool-detail read (review S2, 2026-12-01). It runs fire-and-forget and
+ * holds no busy flag, so it does not need a tight deadline — but a failed read left entry_tvl
+ * null for the position's whole life (and with it the thin-pool hold limit and the adoption
+ * warning). So: ADOPTION_DETAIL_TIMEOUT_MS (15 s) per attempt, up to ADOPTION_DETAIL_ATTEMPTS (3)
+ * attempts ADOPTION_DETAIL_RETRY_DELAY_MS (5 s) apart, stopping at the first answer. An answer
+ * with no row (null) is an answer — not retried. Never throws.
+ * @returns {Promise<{ detail: object|null, ok: boolean, attempts: number, error: string|null }>}
+ */
+export async function fetchAdoptionPoolDetail({
+  poolAddress, timeframe,
+  attempts = ADOPTION_DETAIL_ATTEMPTS,
+  delayMs = ADOPTION_DETAIL_RETRY_DELAY_MS,
+  timeoutMs = ADOPTION_DETAIL_TIMEOUT_MS,
+  fetchDetail = fetchPoolDiscoveryDetail,
+  sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); if (typeof t?.unref === "function") t.unref(); }),
+} = {}) {
+  let lastError = null;
+  const n = Math.max(1, Math.floor(Number(attempts) || 1));
+  for (let i = 1; i <= n; i++) {
+    try {
+      const detail = await fetchDetail({ poolAddress, timeframe, timeoutMs, label: "Pool detail (adoption)" });
+      return { detail: detail ?? null, ok: true, attempts: i, error: null };
+    } catch (e) {
+      lastError = e?.message || String(e);
+      if (i < n) {
+        try { await sleep(delayMs); } catch { /* never throws */ }
+      }
+    }
+  }
+  return { detail: null, ok: false, attempts: n, error: lastError };
 }
 
 /**

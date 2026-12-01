@@ -11,6 +11,7 @@
  */
 
 import { log } from "./logger.js";
+import { fetchWithDeadline } from "./http-deadline.js";
 
 const DATAPI_JUP = "https://datapi.jup.ag/v1";
 
@@ -18,13 +19,16 @@ const PVP_RIVAL_LIMIT = 2;
 const PVP_MIN_ACTIVE_TVL = 5_000;
 const PVP_MIN_HOLDERS = 500;
 const PVP_MIN_GLOBAL_FEES_SOL = 30;
+// 5 s per request (2026-12-01, efficiency review T1): the rival check runs in the management cycle
+// for open positions; a timeout throws like any failed request (callers already catch → no rival).
+const PVP_TIMEOUT_MS = 5000;
 
 export function normalizeSymbol(symbol) {
   return String(symbol || "").trim().toUpperCase();
 }
 
 export async function searchAssetsBySymbol(symbol) {
-  const res = await fetch(`${DATAPI_JUP}/assets/search?query=${encodeURIComponent(symbol)}`);
+  const res = await fetchWithDeadline(`${DATAPI_JUP}/assets/search?query=${encodeURIComponent(symbol)}`, {}, { timeoutMs: PVP_TIMEOUT_MS, label: "Jupiter asset search" });
   if (!res.ok) throw new Error(`assets/search ${res.status}`);
   const data = await res.json();
   return Array.isArray(data) ? data : [data];
@@ -32,7 +36,7 @@ export async function searchAssetsBySymbol(symbol) {
 
 export async function findRivalPool(mint) {
   const url = `https://dlmm.datapi.meteora.ag/pools?query=${encodeURIComponent(mint)}&sort_by=${encodeURIComponent("tvl:desc")}&filter_by=${encodeURIComponent(`tvl>${PVP_MIN_ACTIVE_TVL}`)}`;
-  const res = await fetch(url);
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: PVP_TIMEOUT_MS, label: "Rival pool search" });
   if (!res.ok) throw new Error(`rival pool search ${res.status}`);
   const data = await res.json();
   const pools = Array.isArray(data?.data) ? data.data : [];

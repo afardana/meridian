@@ -25,6 +25,7 @@ import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, i
 import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRefusal } from "../tx-version.js";
 import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
 import { closedAccounts } from "../ata-close-ledger.js";
+import { fetchWithDeadline } from "../http-deadline.js";
 
 let _connection = null;
 let _wallet = null;
@@ -516,6 +517,26 @@ export function normalizeMint(mint) {
  * ~0.01% on outAmount. Callers pricing a balance they DO hold (the exit-swap
  * guard) keep the taker so the quote matches the real swap exactly.
  */
+// Jupiter Swap V2 deadlines (2026-12-01, efficiency review T1).
+//  - /order (the quote and the unsigned transaction): 8 s. Nothing is signed or broadcast before
+//    /order answers, so a timeout is an ordinary failed request: getSwapQuote throws (its callers
+//    fail open), swapToken returns { success: false } into the caller's existing retry path.
+//  - /execute (POSTs the SIGNED transaction; Jupiter lands it): deliberately NO deadline. Aborting
+//    the request does not stop Jupiter from landing the swap; reporting "failed" there would send
+//    swapBaseToSolWithRetry / the dust sweeper / a straddle unwind into another /order and a
+//    second sale, or record no swap although the tokens were sold. undici's own 300 s header
+//    timeout is unchanged (see docs/system-logic/02 and the efficiency review T1 notes).
+export const JUPITER_ORDER_TIMEOUT_MS = 8000;
+
+/** Body of a failed /order answer for the error text; never throws (the status is what matters). */
+async function orderBodyText(res) {
+  try {
+    return String(await res.text());
+  } catch (e) {
+    return `(body not read: ${e?.code === "HTTP_DEADLINE" ? "deadline" : (e?.message || "error")})`;
+  }
+}
+
 export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw, skip_taker = false }) {
   input_mint = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -542,11 +563,13 @@ export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw
     taker: skip_taker ? null : wallet.publicKey.toString(),
   });
   const jupiterApiKey = getJupiterApiKey();
-  const orderRes = await fetch(`${JUPITER_SWAP_V2_API}/order?${search.toString()}`, {
+  const orderRes = await fetchWithDeadline(`${JUPITER_SWAP_V2_API}/order?${search.toString()}`, {
     headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
-  });
+  }, { timeoutMs: JUPITER_ORDER_TIMEOUT_MS, label: "Jupiter quote" });
   if (!orderRes.ok) {
-    throw new Error(`Swap V2 quote failed: ${orderRes.status} ${await orderRes.text()}`);
+    // The status must reach the message even when the body read fails or runs past the deadline
+    // (a 429 is told apart by "429" in the text).
+    throw new Error(`Swap V2 quote failed: ${orderRes.status} ${await orderBodyText(orderRes)}`);
   }
   const order = await orderRes.json();
   if (order.errorCode || order.errorMessage) {
@@ -642,11 +665,14 @@ async function swapTokenInner({
     const orderUrl = `${JUPITER_SWAP_V2_API}/order?${search.toString()}`;
     const jupiterApiKey = getJupiterApiKey();
 
-    const orderRes = await fetch(orderUrl, {
+    const orderRes = await fetchWithDeadline(orderUrl, {
       headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
-    });
+    }, { timeoutMs: JUPITER_ORDER_TIMEOUT_MS, label: "Jupiter order" });
     if (!orderRes.ok) {
-      const body = await orderRes.text();
+      // The status must reach the message even when the body read fails or runs past the
+      // deadline: the auto-swap retry loop (executor.js isRateLimited) recognises a 429 by
+      // "429" in this text and then uses its rate-limit back-off.
+      const body = await orderBodyText(orderRes);
       throw new Error(`Swap V2 order failed: ${orderRes.status} ${body}`);
     }
 
@@ -663,6 +689,8 @@ async function swapTokenInner({
     const signedTx = Buffer.from(tx.serialize()).toString("base64");
 
     // ─── Execute ───────────────────────────────────────────────
+    // No deadline here, on purpose (see JUPITER_ORDER_TIMEOUT_MS above): the transaction is
+    // signed, and a timeout cannot tell "not landed" from "landed but slow to answer".
     const execRes = await fetch(`${JUPITER_SWAP_V2_API}/execute`, {
       method: "POST",
       headers: {
