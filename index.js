@@ -2651,7 +2651,9 @@ IMPORTANT:
       _lastDeclinedCandidates = { fp: null, at: 0 }; // set changed by the deploy — next cycle re-evaluates
       _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
     } else {
-      _lastDeclinedCandidates = { fp: candidateFp, at: Date.now() }; // declined (incl. structured NO DEPLOY / no-tool fallback)
+      // declined (incl. structured NO DEPLOY / no-tool fallback). candidateFp is the sorted pool
+      // addresses (screening-skip.js); null (a candidate without an address) is never stored.
+      _lastDeclinedCandidates = candidateFp ? { fp: candidateFp, at: Date.now() } : { fp: null, at: 0 };
       // Cache per-pool NO-DEPLOY verdicts — only on a genuine judgment decline.
       // A no-tool fallback is a model failure, not a verdict; a failed deploy
       // attempt means the model WANTED one of these pools (executor blocked it).
