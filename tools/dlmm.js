@@ -77,6 +77,7 @@ import {
 import { expectedCloseBaseTokens } from "../exit-swap-wait.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
+import { maskAddressesIn } from "../skim-policy.js";
 
 // HTTP deadlines (2026-12-01, efficiency review T1). Reads on the close path and the position
 // read (pool name, exit market row, closed record, portfolio fallback) — 4–5 s; the LLM's pool
@@ -1017,6 +1018,19 @@ async function recoverLandedDeploy({ positionPubkey = null, pool_address, minBin
 }
 
 // ─── Deploy Position ───────────────────────────────────────────
+/**
+ * deployPosition's sizing fallback when neither amount_y nor amount_sol is given:
+ * computeDeployAmount(free wallet SOL); 0 otherwise. getWalletBalances is imported at the point
+ * of use like the file's other wallet reads (2026-12-01: it was called without any import
+ * since 2f2cee4, so this path threw a ReferenceError).
+ */
+async function fallbackDeployAmountY({ amount_y, amount_sol }, { loadWallet = () => import("./wallet.js") } = {}) {
+  if (!(amount_y == null && amount_sol == null)) return 0;
+  const { getWalletBalances } = await loadWallet();
+  return computeDeployAmount((await getWalletBalances()).sol);
+}
+export { fallbackDeployAmountY as _fallbackDeployAmountYForTest };
+
 export async function deployPosition({
   pool_address,
   amount_sol, // legacy: will be used as amount_y if amount_y is not provided
@@ -1181,10 +1195,7 @@ export async function deployPosition({
 
   // Calculate amounts
   // If no explicit SOL amount is provided, fall back to the configured dynamic deploy size.
-  const fallbackAmountY =
-    amount_y == null && amount_sol == null
-      ? computeDeployAmount((await getWalletBalances()).sol)
-      : 0;
+  const fallbackAmountY = await fallbackDeployAmountY({ amount_y, amount_sol });
   const finalAmountY = Number(amount_y ?? amount_sol ?? fallbackAmountY);
   const finalAmountX = Number(amount_x ?? 0);
   if (!Number.isFinite(finalAmountY) || !Number.isFinite(finalAmountX) || finalAmountY < 0 || finalAmountX < 0) {
@@ -3607,6 +3618,11 @@ export async function rebalancePosition({
     };
   }
 
+  // Read by the catch below, so declared outside the try (2026-12-01: declared inside it
+  // since 7eff4d0, they were undefined names there and the handler threw a ReferenceError).
+  let closedAtStep1 = false;
+  let straddleBought = false;
+  let preXForUnwind = 0;
   try {
     const { StrategyType } = await getDLMM();
     const wallet = getWallet();
@@ -3657,9 +3673,6 @@ export async function rebalancePosition({
 
     let rebalanceGasLamports = 0;
     const txHashes = [];
-    let closedAtStep1 = false;
-    let straddleBought = false;
-    let preXForUnwind = 0;
 
     // Plan #15 item 3: proceeds-only sizing. Snapshot the wallet BEFORE the close so
     // the re-deposit can be sized from what this leg actually returned (the old
@@ -3669,6 +3682,16 @@ export async function rebalancePosition({
     // when no capital basis can be established at all.
     const { getWalletBalances: getWalletBalancesPre } = await import("./wallet.js");
     const preBalances = await getWalletBalancesPre({});
+    // getWalletBalances does not throw when its read fails: it answers { sol: 0, tokens: [],
+    // error }. Read as a snapshot that is preX = 0, so step 2 would deposit the wallet's WHOLE
+    // balance of the base mint and a failed straddle would sell all of it (2026-12-01). Refused
+    // here, before step 1 sends anything.
+    const preSnapshotProblem = rebalanceSnapshotProblem(preBalances);
+    if (preSnapshotProblem) {
+      const msg = rebalanceSnapshotRefusal(preSnapshotProblem);
+      log("rebalance_warn", `${position_address.slice(0, 8)}: ${msg}`);
+      return { success: false, rebalanced: false, error: msg };
+    }
     const preSol = Number(preBalances?.sol || 0);
     const preBaseMint = pool.lbPair.tokenXMint.toString();
     const preX = Number(preBalances?.tokens?.find((t) => t.mint === preBaseMint)?.balance ?? 0);
@@ -3756,6 +3779,12 @@ export async function rebalancePosition({
 
     const { getWalletBalances } = await import("./wallet.js");
     const balances = await getWalletBalances({});
+    // The close has landed: a failed read here is not "zero tokens returned" — it goes to the
+    // failure handler (leg marked closed, a straddle's bought base sold back).
+    const postCloseProblem = rebalanceSnapshotProblem(balances);
+    if (postCloseProblem) {
+      throw new Error(`Wallet balance read after the close failed (${postCloseProblem}) — the tokens the close returned could not be measured; nothing re-deposited`);
+    }
     const tokenXBal = balances.tokens?.find((t) => t.mint === baseMint);
     // Proceeds-only: only the base tokens this close returned, never the wallet's
     // whole balance of the mint (guard-deferred / dust remainders stay out).
@@ -3788,7 +3817,11 @@ export async function rebalancePosition({
     const totalYLamports = new BN(Math.floor(quoteAmount * Math.pow(10, decY)));
 
     if (totalXLamports.isZero() && totalYLamports.isZero()) {
-      return { success: false, error: "Zero token balances available to re-deposit after close." };
+      // Thrown, not returned (2026-12-01): the old account is already closed, so this must go
+      // through the failure handler (marks the leg closed, returns closed_leg: true). A plain
+      // return read as "refused before the close" and the straddle router then sent
+      // close_position for an account that no longer exists.
+      throw new Error("Zero token balances available to re-deposit after close.");
     }
 
     // Step 3: Compute new active bin and bin range (centered around active bin)
@@ -3908,34 +3941,80 @@ export async function rebalancePosition({
       gas_cost_sol: rebalance_gas_sol,
     };
   } catch (error) {
-    const aborted = error instanceof StraddleAbort;
-    log(aborted ? "rebalance" : "rebalance_error", `${aborted ? "[STRADDLE] aborted" : "Rebalance failed"} for ${position_address}: ${error.message}`);
-    if (closedAtStep1) {
-      // The old account is already closed on-chain: the leg is cash now. Record that
-      // honestly and, if the straddle had already bought base, sell it back.
-      try {
-        const { markPositionClosedAfterFailedRebalance } = await import("../state.js");
-        markPositionClosedAfterFailedRebalance(position_address, `${aborted ? "harvest straddle aborted after close" : "rebalance failed after close"} — cashed out (${error.message})`);
-      } catch (e) { log("rebalance_warn", `could not mark ${position_address.slice(0, 8)} closed: ${e.message}`); }
-      if (straddleBought) {
-        try {
-          const wm = await import("./wallet.js");
-          const bNow = await wm.getWalletBalances({});
-          const mintX = (await getPool(await lookupPoolForPosition(position_address, getWallet().publicKey.toString()))).lbPair.tokenXMint.toString();
-          const xNow = Number(bNow.tokens?.find((t) => t.mint === mintX)?.balance ?? 0) - preXForUnwind;
-          if (xNow > 0) {
-            const back = await wm.swapToken({ input_mint: mintX, output_mint: config.tokens.SOL, amount: xNow });
-            log("rebalance", `[STRADDLE] unwound the bought base (${xNow}) back to SOL: ${back?.error ? "FAILED " + back.error : "ok"}`);
-          }
-        } catch (e) { log("rebalance_warn", `[STRADDLE] unwind failed: ${e.message} — base left in wallet for the dust sweeper`); }
-      }
-      requestPositionDiscovery("rebalance-aborted");
-    }
-    return { success: false, rebalanced: false, closed_leg: closedAtStep1, aborted, error: error.message };
+    return handleRebalanceFailure(error, { position_address, closedAtStep1, straddleBought, preXForUnwind });
   }
 }
 
 class StraddleAbort extends Error {}
+
+/**
+ * Is a getWalletBalances result usable as a balance snapshot? (2026-12-01.) That function does
+ * not throw when its read fails — it answers { sol: 0, tokens: [], error } — so a caller that
+ * subtracts a pre-close snapshot from a later read must check this first. → null when usable,
+ * else a short reason.
+ */
+// The reason reaches the operator's Telegram chat; the error text comes from the RPC layer, so
+// URLs (with their api keys) become "<url>" and wallet / mint addresses are masked first.
+const safeSnapshotReason = (text) => maskAddressesIn(String(text ?? "").replace(/\b(?:https?|wss?):\/\/\S+/gi, "<url>")).replace(/\s+/g, " ").trim().slice(0, 160);
+function rebalanceSnapshotProblem(balances) {
+  if (!balances || typeof balances !== "object") return "no balance result";
+  if (balances.error) return safeSnapshotReason(balances.error) || "read failed";
+  if (!Array.isArray(balances.tokens)) return "token list missing";
+  return null;
+}
+const rebalanceSnapshotRefusal = (problem) =>
+  `Rebalance refused — the wallet balance snapshot failed (${problem}), so the tokens this rebalance returns could not be told apart from tokens already held`;
+export { rebalanceSnapshotProblem as _rebalanceSnapshotProblemForTest, rebalanceSnapshotRefusal as _rebalanceSnapshotRefusalForTest };
+
+/**
+ * rebalancePosition's failure handler (moved out of its catch unchanged, 2026-12-01, so the
+ * failure paths can be tested with fakes; `deps` defaults to the real modules).
+ *   - closed at step 1 → mark the old position closed (the external-close reconciliation
+ *     writes its record) and request a position discovery;
+ *   - and a straddle buy had landed → also sell back what the wallet holds of the base mint
+ *     above the pre-close balance (bought base + the base the close returned);
+ *   - always → { success: false, closed_leg, aborted, error: the original message }.
+ */
+async function handleRebalanceFailure(error, { position_address, closedAtStep1, straddleBought, preXForUnwind }, deps = {}) {
+  const {
+    logFn = log,
+    markClosed = async (address, why) => {
+      const { markPositionClosedAfterFailedRebalance } = await import("../state.js");
+      return markPositionClosedAfterFailedRebalance(address, why);
+    },
+    loadWallet = () => import("./wallet.js"),
+    baseMintOf = async (address) => (await getPool(await lookupPoolForPosition(address, getWallet().publicKey.toString()))).lbPair.tokenXMint.toString(),
+    discover = requestPositionDiscovery,
+  } = deps;
+  const aborted = error instanceof StraddleAbort;
+  logFn(aborted ? "rebalance" : "rebalance_error", `${aborted ? "[STRADDLE] aborted" : "Rebalance failed"} for ${position_address}: ${error.message}`);
+  if (closedAtStep1) {
+    // The old account is already closed on-chain: the leg is cash now. Record that
+    // honestly and, if the straddle had already bought base, sell it back.
+    try {
+      await markClosed(position_address, `${aborted ? "harvest straddle aborted after close" : "rebalance failed after close"} — cashed out (${error.message})`);
+    } catch (e) { logFn("rebalance_warn", `could not mark ${position_address.slice(0, 8)} closed: ${e.message}`); }
+    if (straddleBought) {
+      try {
+        const wm = await loadWallet();
+        const bNow = await wm.getWalletBalances({});
+        const readProblem = rebalanceSnapshotProblem(bNow);
+        const mintX = readProblem ? null : await baseMintOf(position_address);
+        const xNow = readProblem ? 0 : Number(bNow.tokens?.find((t) => t.mint === mintX)?.balance ?? 0) - preXForUnwind;
+        // A failed read used to give xNow ≤ 0 and skip the sale silently; same outcome, now logged.
+        if (readProblem) {
+          logFn("rebalance_warn", `[STRADDLE] unwind skipped: wallet balance read failed (${readProblem}) — bought base left in wallet for the dust sweeper`);
+        } else if (xNow > 0) {
+          const back = await wm.swapToken({ input_mint: mintX, output_mint: config.tokens.SOL, amount: xNow });
+          logFn("rebalance", `[STRADDLE] unwound the bought base (${xNow}) back to SOL: ${back?.error ? "FAILED " + back.error : "ok"}`);
+        }
+      } catch (e) { logFn("rebalance_warn", `[STRADDLE] unwind failed: ${e.message} — base left in wallet for the dust sweeper`); }
+    }
+    discover("rebalance-aborted");
+  }
+  return { success: false, rebalanced: false, closed_leg: closedAtStep1, aborted, error: error.message };
+}
+export { handleRebalanceFailure as _handleRebalanceFailureForTest, StraddleAbort as _StraddleAbortForTest };
 
 /**
  * Harvest → straddle IN PLACE (Meteora's own "Rebalance", 2026-09-25). Keeps the same
@@ -3993,6 +4072,16 @@ export async function straddlePositionInPlace({
     const strategyType = target_strategy === "curve" ? StrategyType.Curve : target_strategy === "bid_ask" ? StrategyType.BidAsk : StrategyType.Spot;
     const wm = await import("./wallet.js");
     const pre = await wm.getWalletBalances({});
+    // Same blind spot as rebalancePosition's snapshot (2026-12-01): a failed read is preSol = 0 /
+    // preX = 0, so stage B would buy with the wallet's whole free SOL and stage C deposit (or the
+    // unwind sell) its whole balance of the base mint. Refused before stage A, nothing sent —
+    // the shape of the SOL-quote refusal above (the harvest then closes to cash).
+    const preProblem = rebalanceSnapshotProblem(pre);
+    if (preProblem) {
+      const msg = rebalanceSnapshotRefusal(preProblem);
+      log("rebalance_warn", `[STRADDLE] ${label}: ${msg}`);
+      return { success: false, in_place: true, error: msg };
+    }
     const preSol = Number(pre.sol || 0);
     const preX = Number(pre.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);
     const mintInfoX = await getConnection().getParsedAccountInfo(new PublicKey(baseMint));
