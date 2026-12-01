@@ -2237,9 +2237,9 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
 
       if (name === "deploy_position" || name === "close_position" || name === "rebalance_position") {
         try {
-          const { getTrackedPositions } = await import("../state.js");
-          const { syncSocketSubscriptions } = await import("./socket-monitor.js");
-          await syncSocketSubscriptions(getTrackedPositions(true));
+          // Schedule only (debounced, single-flight): the tool result never waits for the sync.
+          const { requestSocketSync } = await import("./socket-monitor.js");
+          requestSocketSync(name, { urgent: name !== "close_position" });
         } catch (e) {
           log("executor_warn", `Failed to sync WebSocket subscriptions after ${name}: ${e.message}`);
         }

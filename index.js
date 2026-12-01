@@ -242,7 +242,7 @@ import { createLanePaperStore } from "./db/lane-paper-store.js";
 import { isBlacklisted as isTokenBlacklisted } from "./token-blacklist.js";
 import { isDevBlocked as isDevWalletBlocked } from "./dev-blocklist.js";
 import { monitorEventLoopDelay } from "perf_hooks";
-import { startSocketMonitor, stopSocketMonitor, syncSocketSubscriptions, setBinEventSink, setPositionDiscoverySignalSink } from "./tools/socket-monitor.js";
+import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setBinEventSink, setPositionDiscoverySignalSink } from "./tools/socket-monitor.js";
 import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints } from "./tools/pnl.js";
 import { formatLlmStatusLine, formatLlmStatusReport } from "./llm-status.js";
 
@@ -3994,8 +3994,7 @@ export function startCronJobs() {
   });
   getPnlConnectionWithFailover().then(async (pnlConn) => {
     await startSocketMonitor(pnlConn, { walletAddress: getWalletAddress() });
-    const openPositions = getTrackedPositions(true);
-    await syncSocketSubscriptions(openPositions);
+    requestSocketSync("startup", { urgent: true }); // schedule only (the monitor also asks at start); never awaited
   }).catch((err) => {
     log("cron_error", `Failed to initialize WebSocket active bin monitor: ${err.message}`);
   });
