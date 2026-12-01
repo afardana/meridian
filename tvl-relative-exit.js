@@ -80,7 +80,9 @@ export function usableTvlReading(reading) {
 export function ownValueForTvl(row) {
   const v = num(row?.total_value_true_usd);
   const q = row?.pnl_quality;
-  if (v == null || v < 0 || (q != null && q !== "valid")) return { usd: 0, subtracted: false };
+  // A row built on a remembered SOL price (price_feed_stale_sec) is not subtracted either: it
+  // used to be "missing_price" in that case.
+  if (v == null || v < 0 || (q != null && q !== "valid") || Number(row?.price_feed_stale_sec) > 0) return { usd: 0, subtracted: false };
   return { usd: v, subtracted: true };
 }
 

@@ -179,7 +179,7 @@ export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
   }
 }
 
-// ─── Jupiter prices (never cached) ──────────────────────────────
+// ─── Jupiter prices ─────────────────────────────────────────────
 // Symbols, however, are stable — cache them so positions whose tracked
 // pool_name is missing still resolve a real ticker instead of "?".
 const _symbolByMint = new Map();
@@ -187,23 +187,211 @@ export function getCachedSymbol(mint) {
   return mint ? _symbolByMint.get(String(mint).trim()) ?? null : null;
 }
 
-export async function getJupiterPrices(mints) {
-  const list = unique(mints.filter((m) => m != null).map((m) => String(m).trim()));
-  if (!list.length) return {};
+// Price feed resilience (2026-12-01, efficiency review C1). The request used to have no
+// timeout and no memory: one failed or stalled call returned {} → solUsd null → every position
+// of that read "missing_price" → pnl_management_ready false → the poller cleared pending exit
+// confirmations (index.js registerExitSignal(null)); a stalled call kept the price request (and
+// with it the read and the poller's busy flag) pending for as long as Node's fetch allows.
+//   - every call has a deadline (timeoutMs, clamped to 250 ms … 10 s). The caller stops waiting
+//     there; the request is aborted at 10 s, and an answer that arrives in between still
+//     refreshes the remembered prices;
+//   - the last good price per mint is kept in memory, stamped with the START time of the request
+//     that returned it;
+//   - a caller that passes fallbackMaxAgeMs gets the remembered price when the request fails or
+//     omits a mint, for at most that long (hard ceiling PRICE_FALLBACK_HARD_MAX_MS) and only for
+//     the mints in fallbackMints when given. A map that contains a remembered price says so
+//     through priceFallbackInfo().
+// A request that answers in time with every asked price behaves exactly as before: one request
+// per call, nothing served from memory.
+// Callers that pass no options keep the old contract ({} on failure), plus the deadline.
+export const PRICE_DEFAULT_TIMEOUT_MS = 10_000;
+export const PRICE_TIMEOUT_MIN_MS = 250;
+export const PRICE_TIMEOUT_MAX_MS = 10_000;
+/** No remembered price is ever served past this age, whatever the caller or the config asks. */
+export const PRICE_FALLBACK_HARD_MAX_MS = 120_000;
+const PRICE_FAILURE_LOG_INTERVAL_MS = 30_000;
+const LAST_GOOD_PRICE_MAX = 2048;
+const _lastGoodPrice = new Map(); // mint -> { price, at }
+const _priceFeed = { lastSuccessAt: 0, lastFailureAt: 0, consecutiveFailures: 0, fallbackServed: 0, requests: 0, lastFailureLogAt: 0, suppressedFailureLogs: 0 };
+const _priceMapFallback = new WeakMap(); // returned price map -> { mints: string[], oldestAgeMs }
+let _priceNow = () => Date.now();
+
+/** Counters of the Jupiter price feed (used by the tests). */
+export function getPriceFeedSnapshot() {
+  return { ..._priceFeed, knownMints: _lastGoodPrice.size };
+}
+
+/** Test hooks: forget every remembered price and counter; replace the clock. */
+export function resetPriceFeedForTests() {
+  _lastGoodPrice.clear();
+  _priceNow = () => Date.now();
+  for (const k of Object.keys(_priceFeed)) _priceFeed[k] = 0;
+}
+export function setPriceClockForTests(fn) {
+  _priceNow = typeof fn === "function" ? fn : () => Date.now();
+}
+
+/**
+ * Which prices of a map returned by getJupiterPrices are remembered ones (the request failed or
+ * omitted them): { mints, oldestAgeMs }, or null when every price came from the request.
+ */
+export function priceFallbackInfo(prices) {
+  return (prices && typeof prices === "object" && _priceMapFallback.get(prices)) || null;
+}
+
+export function clampPriceTimeoutMs(value, fallback = PRICE_DEFAULT_TIMEOUT_MS) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.max(n, PRICE_TIMEOUT_MIN_MS), PRICE_TIMEOUT_MAX_MS);
+}
+
+function clampFallbackAgeMs(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, PRICE_FALLBACK_HARD_MAX_MS) : 0;
+}
+
+function rememberPrice(mint, price, at) {
+  if (!(price > 0)) return;
+  const known = _lastGoodPrice.get(mint);
+  if (known && known.at > at) return; // a slower, older request must not replace a newer price
+  _lastGoodPrice.delete(mint); // re-insert: newest last, so eviction drops the oldest
+  _lastGoodPrice.set(mint, { price, at });
+  while (_lastGoodPrice.size > LAST_GOOD_PRICE_MAX) _lastGoodPrice.delete(_lastGoodPrice.keys().next().value);
+}
+
+function logPriceFailure(message, fallbackNote) {
   try {
-    const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" } });
+    const now = _priceNow();
+    // A served fallback is always worth a line; plain repeats are throttled.
+    if (!fallbackNote && now - _priceFeed.lastFailureLogAt < PRICE_FAILURE_LOG_INTERVAL_MS) {
+      _priceFeed.suppressedFailureLogs++;
+      return;
+    }
+    const suppressed = _priceFeed.suppressedFailureLogs;
+    _priceFeed.lastFailureLogAt = now;
+    _priceFeed.suppressedFailureLogs = 0;
+    log("pnl_price", `Jupiter price fetch failed: ${message}${fallbackNote}${suppressed ? ` (${suppressed} more failure(s) since the last line)` : ""}`);
+  } catch { /* logging must never break a price read */ }
+}
+
+/**
+ * One request with a deadline. Resolves { ok, prices, error }; never throws.
+ * The caller stops waiting at `timeoutMs`, but the request itself is only aborted at
+ * PRICE_TIMEOUT_MAX_MS: an answer that arrives late still refreshes the remembered prices, so a
+ * feed that is merely slow (every answer later than the deadline) keeps the bridge fresh instead
+ * of running it dry.
+ */
+async function requestJupiterPrices(list, timeoutMs) {
+  _priceFeed.requests++;
+  const ms = clampPriceTimeoutMs(timeoutMs);
+  const startedAt = _priceNow();
+  const controller = new AbortController();
+  let deadlineTimer = null;
+  const abortTimer = setTimeout(() => controller.abort(), PRICE_TIMEOUT_MAX_MS);
+  if (typeof abortTimer?.unref === "function") abortTimer.unref();
+  const request = (async () => {
+    const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" }, signal: controller.signal });
     if (!res.ok) throw new Error(`Jupiter ${res.status}`);
     const assets = await res.json();
-    const out = {};
+    if (!Array.isArray(assets)) throw new Error("unexpected response shape");
+    const prices = {};
     for (const a of assets) {
-      out[a.id] = maybeNum(a.usdPrice);
+      if (!a || a.id == null) continue;
+      prices[a.id] = maybeNum(a.usdPrice);
       if (a.symbol) _symbolByMint.set(a.id, a.symbol);
+      rememberPrice(String(a.id), Number(prices[a.id]), startedAt);
     }
-    return out;
+    _priceFeed.lastSuccessAt = _priceNow();
+    _priceFeed.consecutiveFailures = 0; // also when the answer arrives after the caller's deadline
+    return prices;
+  })();
+  request.catch(() => {}).finally(() => clearTimeout(abortTimer)); // also covers an answer after the deadline
+  try {
+    // The race bounds the wait even when the transport ignores the abort signal (a stalled TLS
+    // read, a test double).
+    const deadline = new Promise((_, reject) => {
+      deadlineTimer = setTimeout(() => reject(new Error(`timeout after ${ms} ms`)), ms);
+    });
+    const prices = await Promise.race([request, deadline]);
+    _priceFeed.consecutiveFailures = 0;
+    return { ok: true, prices, error: null };
   } catch (e) {
-    log("pnl_price", `Jupiter price fetch failed: ${e.message}`);
-    return {};
+    _priceFeed.lastFailureAt = _priceNow();
+    _priceFeed.consecutiveFailures++;
+    return { ok: false, prices: {}, error: e?.message || String(e) };
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
   }
+}
+
+/**
+ * USD prices for `mints` from Jupiter: one request per call. See the block comment above.
+ * @param {string[]} mints
+ * @param {{ timeoutMs?: number, fallbackMaxAgeMs?: number, fallbackMints?: string[]|null }} [opts]
+ *   fallbackMaxAgeMs: 0 (default) = no fallback. fallbackMints: only these mints may be served
+ *   from memory (default: any requested mint).
+ * @returns {Promise<Record<string, number|null>>}
+ */
+export async function getJupiterPrices(mints, { timeoutMs = PRICE_DEFAULT_TIMEOUT_MS, fallbackMaxAgeMs = 0, fallbackMints = null } = {}) {
+  const list = unique(mints.filter((m) => m != null).map((m) => String(m).trim()));
+  if (!list.length) return {};
+  const result = await requestJupiterPrices(list, timeoutMs);
+  const out = { ...result.prices };
+  const maxAge = clampFallbackAgeMs(fallbackMaxAgeMs);
+  const served = [];
+  let oldestAgeMs = 0;
+  if (maxAge > 0) {
+    const allowed = Array.isArray(fallbackMints) ? new Set(fallbackMints.filter((m) => m != null).map((m) => String(m).trim())) : null;
+    const now = _priceNow();
+    for (const mint of list) {
+      if (Number(out[mint]) > 0) continue;
+      if (allowed && !allowed.has(mint)) continue;
+      const hit = _lastGoodPrice.get(mint);
+      if (!hit || now - hit.at > maxAge) continue;
+      out[mint] = hit.price;
+      served.push(mint);
+      oldestAgeMs = Math.max(oldestAgeMs, now - hit.at);
+    }
+    if (served.length) {
+      _priceFeed.fallbackServed++;
+      _priceMapFallback.set(out, { mints: served, oldestAgeMs });
+    }
+  }
+  if (!result.ok) {
+    logPriceFailure(result.error, served.length ? ` — using the last good price for ${served.length} of ${list.length} mint(s), oldest ${Math.round(oldestAgeMs / 1000)} s` : "");
+  }
+  return out;
+}
+
+/** Stamp price_feed_stale_sec on rows built from a price map that holds a remembered price. */
+export function markPriceFallbackRows(positions, prices) {
+  const info = priceFallbackInfo(prices);
+  if (!info) return positions;
+  const staleSec = Math.max(1, Math.ceil(info.oldestAgeMs / 1000));
+  for (const p of positions || []) if (p && typeof p === "object") p.price_feed_stale_sec = staleSec;
+  return positions;
+}
+
+/** The configured bridge age in ms (0 = off); getJupiterPrices applies the hard ceiling. */
+export function configuredPriceFallbackMs() {
+  const sec = Number(config.pnl?.priceFallbackMaxAgeSec ?? 60);
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
+}
+
+/**
+ * Prices for one valuation read: asks Jupiter, as before. When the request fails, is slower than
+ * the deadline or omits them, the SOL price and the USDC price — the quote tokens; not the
+ * market price of a pool's base token — are bridged from memory for at most
+ * pnlPriceFallbackMaxAgeSec (default 60 s, ceiling 120 s; 0 = never, the old behaviour), so a
+ * short price failure no longer makes every position "missing_price". The caller marks the rows
+ * built from such a map (price_feed_stale_sec).
+ */
+export async function getValuationPrices(mints) {
+  return getJupiterPrices(mints, {
+    timeoutMs: clampPriceTimeoutMs(config.pnl?.priceTimeoutMs, 2500),
+    fallbackMaxAgeMs: configuredPriceFallbackMs(),
+    fallbackMints: [config.tokens.SOL, config.tokens.USDC].filter(Boolean),
+  });
 }
 
 // ─── Deposit-history cache (sig-invalidated + TTL) ──────────────
@@ -1368,13 +1556,18 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
 
   const uniquePools = [...new Set(flat.map((f) => f.pool).filter(Boolean))];
   const [prices, meteoraByPosition, poolDetailsByPool] = await Promise.all([
-    getJupiterPrices([SOL_MINT, ...flat.flatMap((f) => [f.tokenXMint, f.tokenYMint])]),
+    getValuationPrices([SOL_MINT, ...flat.flatMap((f) => [f.tokenXMint, f.tokenYMint])]),
     getMeteoraData(walletAddress, flat),
     Promise.all(uniquePools.map(async (pool) => [pool, await getCachedPoolDiscoveryDetail(pool)])).then(Object.fromEntries),
   ]);
   const solUsd = prices[SOL_MINT] ?? null;
 
   const positions = flat.map((f) => buildPosition(f, prices, solUsd, meteoraByPosition[f.position], solMode, poolDetailsByPool[f.pool]));
+  // A remembered SOL / stablecoin price bridged a failed request (C1): say so on every row.
+  // SOL-basis figures of a SOL-quoted position do not depend on it; USD figures do, and the
+  // guards that subtract a position's own USD value from a fresh pool reading refuse such a row
+  // (flow-guard-cycle.js ownValueOf, tvl-relative-exit.js ownValueForTvl).
+  markPriceFallbackRows(positions, prices);
 
   return {
     wallet: walletAddress,

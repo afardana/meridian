@@ -19,7 +19,7 @@ import bs58 from "bs58";
 import { log } from "../logger.js";
 import { config } from "../config.js";
 import { getSolPriceUsd, setSolPriceUsd } from "../sol-price.js";
-import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot } from "./pnl.js";
+import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot, clampPriceTimeoutMs, configuredPriceFallbackMs } from "./pnl.js";
 import { getTrackedPosition, getTrackedPositions } from "../state.js";
 import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, initTokenSwapEvictedTotal, trimTokenSwapRing, accountKeyString } from "../baseline-classify.js";
 import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRefusal } from "../tx-version.js";
@@ -109,7 +109,16 @@ export async function fetchRpcWalletSnapshot(walletAddress, { mintOverride = nul
   byMint.delete(config.tokens.SOL);
 
   const pricedMints = [config.tokens.SOL, ...byMint.keys()];
-  const prices = await getJupiterPrices(pricedMints);
+  // A failed or slow price request must not zero a held token's USD value: the after-close swap
+  // skips a balance worth < $0.10 as dust. Fall back to the last good price of ANY held mint for
+  // the same age as the valuation read (pnlPriceFallbackMaxAgeSec; that read asks for an open
+  // position's token on every tick, so the price a close leaves behind is seconds old). A token
+  // that moved inside that window is judged on the remembered price here and by the swap's own
+  // guards afterwards. Efficiency review C1.
+  const prices = await getJupiterPrices(pricedMints, {
+    timeoutMs: clampPriceTimeoutMs(Number(config.pnl?.priceTimeoutMs ?? 2500) * 2, 5000),
+    fallbackMaxAgeMs: configuredPriceFallbackMs(),
+  });
   const solPrice = Number(prices[config.tokens.SOL]) || getSolPriceUsd() || 0;
   if (solPrice > 0) setSolPriceUsd(solPrice);
 
