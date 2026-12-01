@@ -140,10 +140,14 @@ test("draining: the sweepers start nothing new, self_update goes through shutdow
   assert.match(ex, /process\.kill\(process\.pid, "SIGTERM"\);\n\s+setTimeout\(\(\) => process\.exit\(0\), 120_000\)\.unref\(\);/);
   const idx = read("index.js");
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
-  assert.ok(sd.indexOf("flushState({ agentShutdown: true })") < sd.indexOf("waitForTxIdle("), "a flush before the wait (short kill_timeout)");
+  // The order lives in shutdown-sequence.js (test/shutdown-sequence.test.js drives it): the complete
+  // flush runs before the wait (short kill_timeout), and the wait only with a wallet operation in flight.
+  const seq = read("shutdown-sequence.js");
+  const body = seq.slice(seq.indexOf("export async function runShutdownSequence("));
+  assert.ok(body.indexOf('await completeFlush("earlyFlush")') < body.indexOf('runAsync("waitForTx"'), "a flush before the wait (short kill_timeout)");
+  assert.match(body, /if \(inFlight\) await runAsync\("waitForTx", d\.waitForTx,/);
   assert.match(sd, /shutdownWaitMs\(process\.env\.kill_timeout/);
-  // Nothing in flight → no early flush and no wait (the restart is not slowed by an idle cycle).
-  assert.match(sd, /if \(walletOpInFlight\(\)\) \{\n[\s\S]*?await withTimeout\(flushState\(\{ agentShutdown: true \}\)/);
+  assert.match(sd, /\n    walletOpInFlight,\n/);
   assert.doesNotMatch(sd, /engineBusy\(\)/, "an engine cycle alone does not hold the shutdown");
   assert.match(sd, /isBusy: \(\) => _commandCloseInFlight \|\| _skimSendInFlight, pollMs: 100/);
 });
@@ -217,9 +221,14 @@ test("health and shutdown: tx_in_flight reported, new tx refused, in-flight work
   assert.match(idx, /busy: engineBusy\(\),/);
   assert.match(idx, /if \(_managementBusy\) kinds\.push\("management_cycle"\);/);
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
-  const order = ["startDraining();", "stopPolling();", "stopCronJobs();", "waitForTxIdle(waitMs"].map((x) => sd.indexOf(x));
-  order.push(sd.lastIndexOf("flushState({ agentShutdown: true })")); // the final flush comes after the wait
+  // index.js wires startDraining first and the stops before anything awaited; the sequence runs
+  // draining → stops → early flush → wait → final flush → socket stop → exit (shutdown-sequence.js).
+  const order = ["startDraining,", "stopPolling()", "schedulerStopSteps()", "waitForTxIdle(waitMs"].map((x) => sd.indexOf(x));
   assert.ok(order.every((v) => v > 0) && order.every((v, i) => i === 0 || v > order[i - 1]), `order ${order}`);
+  const seq = read("shutdown-sequence.js");
+  const body = seq.slice(seq.indexOf("export async function runShutdownSequence("));
+  const seqOrder = ['runSync("startDraining"', "d.stopSteps", 'completeFlush("earlyFlush")', 'runAsync("waitForTx"', 'completeFlush("finalFlush")', "d.stopSocketMonitor()", "d.exit(0)"].map((x) => body.indexOf(x));
+  assert.ok(seqOrder.every((v) => v > 0) && seqOrder.every((v, i) => i === 0 || v > seqOrder[i - 1]), `sequence order ${seqOrder}`);
   const waitMs = Number(/const SHUTDOWN_TX_WAIT_MS = ([\d_]+);/.exec(idx)[1].replace(/_/g, ""));
   const killMs = Number(/kill_timeout: (\d+)/.exec(read("ecosystem.config.cjs"))[1]);
   assert.equal(waitMs, 40_000);

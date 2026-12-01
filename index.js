@@ -2,6 +2,7 @@
 process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta";
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
+import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order: complete flush before the socket monitor stop
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
@@ -1001,20 +1002,33 @@ async function maybeRunMissedBriefing() {
   await runBriefing();
 }
 
+/**
+ * The steps that stop every scheduler (cron tasks, intervals, timers) — everything stopCronJobs()
+ * stops except the socket monitor. stopCronJobs() runs them in order as before (a throw propagates,
+ * as it always did); shutdown runs each one isolated (shutdown-sequence.js).
+ */
+function schedulerStopSteps() {
+  return [
+    ["position discovery trigger", () => setPositionDiscoveryTrigger(null)],
+    ["position discovery signal sink", () => setPositionDiscoverySignalSink(null)],
+    ..._cronTasks.map((task, i) => [`cron task ${i}`, () => task.stop()]),
+    ["pnl poll interval", () => { if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval); }],
+    ["pnl discovery interval", () => { if (_cronTasks._pnlDiscoveryInterval) clearInterval(_cronTasks._pnlDiscoveryInterval); }],
+    ["adoption burst interval", () => { if (_cronTasks._adoptionBurstInterval) clearInterval(_cronTasks._adoptionBurstInterval); }],
+    ["pnl discovery retry timer", () => {
+      if (_pnlDiscoveryRetryTimer) {
+        clearTimeout(_pnlDiscoveryRetryTimer);
+        _pnlDiscoveryRetryTimer = null;
+      }
+    }],
+    ["opportunity poll interval", () => { if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval); }],
+    ["fresh lane timer", () => { if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; } }],
+    ["cron task list", () => { _cronTasks = []; }],
+  ];
+}
+
 function stopCronJobs() {
-  setPositionDiscoveryTrigger(null);
-  setPositionDiscoverySignalSink(null);
-  for (const task of _cronTasks) task.stop();
-  if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval);
-  if (_cronTasks._pnlDiscoveryInterval) clearInterval(_cronTasks._pnlDiscoveryInterval);
-  if (_cronTasks._adoptionBurstInterval) clearInterval(_cronTasks._adoptionBurstInterval);
-  if (_pnlDiscoveryRetryTimer) {
-    clearTimeout(_pnlDiscoveryRetryTimer);
-    _pnlDiscoveryRetryTimer = null;
-  }
-  if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval);
-  if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; }
-  _cronTasks = [];
+  for (const [, fn] of schedulerStopSteps()) fn();
   try {
     stopSocketMonitor();
   } catch (e) {
@@ -4166,7 +4180,8 @@ function withTimeout(promise, ms) {
 }
 
 // D2: how long shutdown waits for operations in flight. kill_timeout (ecosystem.config.cjs) is 90 s:
-// this wait + the 5 s position snapshot + the time-boxed flushes (≤ ~38 s) stay under it.
+// early flush (≤ 10 s) + this wait + the 5 s position snapshot + the final flushes (≤ 33 s) stay
+// under it (≤ 88 s; shutdown-sequence.js).
 const SHUTDOWN_TX_WAIT_MS = 40_000;
 
 async function shutdown(signal) {
@@ -4178,54 +4193,63 @@ async function shutdown(signal) {
   const shutdownStartedAt = Date.now(); // PM2's kill_timeout clock starts with the signal
 
   log("shutdown", `Received ${signal}. Shutting down...`);
-  startDraining(); // D2: no new transaction from here on (executeTool refuses the tx tools)
-  stopPolling();
-  stopCronJobs();
-  _commandServer?.close();
-  try { stopAllBounceFollowers("shutdown"); } catch { /* log only */ } // hold-limit bounce shadow: record the followers unresolved before the flush
-
-  // D2: let a close / deploy / swap / skim that is already running finish (time-boxed), so a
-  // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
-  // back to SOL). PM2's kill_timeout (ecosystem.config.cjs) must stay above this + the flushes.
-  // Skipped entirely (no early flush, no wait) when no wallet operation is in flight.
-  if (walletOpInFlight()) {
-    // Save what we have first: if PM2's kill_timeout is shorter than the wait (an entry started
-    // before this change keeps 10 s until it is recreated), the flushes still happen.
-    await withTimeout(flushState({ agentShutdown: true }).catch(() => {}), 5000);
-    await withTimeout(flushAllDocStores().catch(() => {}), 5000);
-    // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
-    const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
-    log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
-    const w = await waitForTxIdle(waitMs, { isBusy: () => _commandCloseInFlight || _skimSendInFlight, pollMs: 100 });
-    if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
-    else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
-  }
-
-  const positions = await withTimeout(
-    getMyPositions({ force: true, silent: true }).catch((error) => {
-      log("shutdown", `Position snapshot failed during shutdown: ${error.message}`);
-      return null;
-    }),
-    5000
-  );
-  if (positions) {
-    log("shutdown", `Open positions at shutdown: ${positions.total_positions}`);
-  } else {
-    log("shutdown", "Open position snapshot skipped during shutdown timeout");
-  }
-  // Drain any pending async state persists before exiting so the last mutation
-  // (e.g. a position close) is not lost on restart. agentShutdown: a last full verification pass
-  // and every state_meta key from the agent's cache (state.js "Write efficiency").
-  stopStatePersistVerifier();
-  await withTimeout(flushState({ agentShutdown: true }).catch(() => {}), 5000);
-  await withTimeout(flushAllDocStores().catch(() => {}), 5000);
-  // Drain any buffered price/bin ticks (data-capture ring) before exit.
-  await withTimeout(flushTicks().catch(() => {}), 5000);
-  await withTimeout(flushFlowReadings().catch(() => {}), 5000);
-  await withTimeout(flushHistoryArchive().catch(() => {}), 5000);
-  await withTimeout(flushLiquidityTicks().catch(() => {}), 5000);
-  if (_freshLaneStore) await withTimeout(_freshLaneStore.flush().catch(() => {}), 3000); // lane paper capture (plan 16), last and time-boxed
-  process.exit(0);
+  // The order lives in shutdown-sequence.js: draining first (D2); every scheduler stop, each
+  // isolated; the early state + doc-store flush; the D2 wait; the snapshot; the FINAL state +
+  // doc-store flush; only then the socket monitor (isolated, never awaited); the capture flushes; exit.
+  await runShutdownSequence({
+    log,
+    startDraining, // D2: no new transaction from here on (executeTool refuses the tx tools)
+    stopSteps: [
+      ["telegram polling", () => stopPolling()],
+      ...schedulerStopSteps(),
+      ["command server", () => _commandServer?.close()],
+      ["bounce followers", () => stopAllBounceFollowers("shutdown")], // hold-limit bounce shadow: record the followers unresolved before the flush
+      // agentShutdown: a last full verification pass and every state_meta key from the agent's
+      // cache (state.js "Write efficiency"); the "I am the agent" flag outlives this stop.
+      ["state persist verifier", () => stopStatePersistVerifier()],
+    ],
+    flushState, // the sequence passes { agentShutdown: true }; 5 s each
+    flushDocStores: flushAllDocStores,
+    // D2: let a close / deploy / swap / skim that is already running finish (time-boxed), so a
+    // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
+    // back to SOL). Skipped entirely when no wallet operation is in flight. The early flush has
+    // already run, so a kill_timeout shorter than the wait still finds the state saved.
+    walletOpInFlight,
+    waitForTx: async () => {
+      // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
+      const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
+      log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
+      const w = await waitForTxIdle(waitMs, { isBusy: () => _commandCloseInFlight || _skimSendInFlight, pollMs: 100 });
+      if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
+      else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
+    },
+    txWaitBoundMs: SHUTDOWN_TX_WAIT_MS + 1_000, // backstop only: waitForTxIdle is bounded by waitMs
+    snapshot: async () => {
+      const positions = await withTimeout(
+        getMyPositions({ force: true, silent: true }).catch((error) => {
+          log("shutdown", `Position snapshot failed during shutdown: ${error.message}`);
+          return null;
+        }),
+        5000
+      );
+      if (positions) log("shutdown", `Open positions at shutdown: ${positions.total_positions}`);
+      else log("shutdown", "Open position snapshot skipped during shutdown timeout");
+    },
+    snapshotTimeoutMs: 5_000,
+    // Stopped after the final state / doc-store flush: while draining its callbacks only write
+    // out-of-range marks, buffered ticks, discovery hints and shadow logs (none starts a transaction),
+    // and process.exit closes the socket anyway, so its unsubscribes are not awaited.
+    stopSocketMonitor,
+    // Drain any buffered price/bin ticks (data-capture ring) and the other buffers before exit.
+    extraFlushes: [
+      ["ticks", () => flushTicks(), 5000],
+      ["flow readings", () => flushFlowReadings(), 5000],
+      ["history archive", () => flushHistoryArchive(), 5000],
+      ["liquidity ticks", () => flushLiquidityTicks(), 5000],
+      ["fresh lane store", () => _freshLaneStore?.flush(), 3000], // lane paper capture (plan 16), last and time-boxed
+    ],
+    exit: (code) => process.exit(code),
+  });
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));
