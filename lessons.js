@@ -423,6 +423,31 @@ function findPerfByPosition(data, position) {
 }
 
 /**
+ * Efficiency review Q2 (2026-12-01): the post-close maintenance (close audits, group audit, probes,
+ * max-hold counterfactual) now runs while the PnL poller can close a position, so between a pass's
+ * reads and its write a NEW record of the same position address can be pushed (a false close
+ * followed by a resurrected row and a second close). The writers below look the record up by
+ * position (the LAST one) at write time; a caller that passes the `recorded_at` of the record it
+ * evaluated gets the write only when the record found is that one. Otherwise nothing is written and
+ * PERF_RECORD_CHANGED (or false / a skipped member, per writer) comes back, so the caller treats the
+ * work as not done; the next pass takes it again. Without `recordedAt` (legacy call sites, tests)
+ * behaviour is exactly as before.
+ */
+export const PERF_RECORD_CHANGED = Object.freeze({ record_changed: true });
+function perfForWrite(data, position, recordedAt) {
+  const rec = findPerfByPosition(data, position);
+  if (!rec) return { rec: null, changed: false };
+  if (recordedAt != null && rec.recorded_at !== recordedAt) return { rec: null, changed: true };
+  return { rec, changed: false };
+}
+/** recorded_at of each record, keyed by position — the identity map the group writers take. */
+export function recordedAtByPosition(records) {
+  const out = {};
+  for (const r of records || []) if (r?.position && r.recorded_at != null) out[r.position] = r.recorded_at;
+  return out;
+}
+
+/**
  * The audited wallet figure becomes the record's net result (2026-10-04, operator). The
  * modelled `pnl_sol_net` (pnl − gas − a slippage estimate) was off by ◎0.03–0.04 on stop-loss
  * closes and on straddled positions; the wallet's on-chain net is what was actually gained.
@@ -453,10 +478,11 @@ export function applyWalletNet(rec, audit) {
  * Close audit (close-audit.js): records the on-chain verdict on the perf record. Idempotent
  * per position unless `force`. Returns the stored audit, or null when the record is missing.
  */
-export function recordCloseAudit(position, audit, { force = false, txWindow = null } = {}) {
+export function recordCloseAudit(position, audit, { force = false, txWindow = null, recordedAt = null } = {}) {
   if (!position || !audit) return null;
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec, changed } = perfForWrite(data, position, recordedAt);
+  if (changed) return PERF_RECORD_CHANGED;
   if (!rec) return null;
   if (rec.chain_audit && !force && rec.chain_audit.status != null && rec.chain_audit.status !== "pending") return rec.chain_audit;
   const group = rec.chain_audit?.group;
@@ -479,11 +505,12 @@ function setTxWindow(rec, w) {
 }
 
 /** Store exact on-chain windows ({ position: { t0, t1 } }) read by the group audit. */
-export function noteCloseAuditTxWindows(windows) {
+export function noteCloseAuditTxWindows(windows, { recordedAt = null } = {}) {
   const data = load();
   let changed = 0;
   for (const [position, w] of Object.entries(windows || {})) {
-    const rec = findPerfByPosition(data, position);
+    // a window read for an older record of this address is not noted on a newer one (skipped)
+    const { rec } = perfForWrite(data, position, recordedAt?.[position]);
     if (rec && setTxWindow(rec, w)) changed++;
   }
   if (changed) save(data);
@@ -552,7 +579,11 @@ export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new 
 export function recordCloseAuditGroup(verdict, opts = {}) {
   if (!verdict?.members?.length) return null;
   const data = load();
-  const members = verdict.members.map((p) => findPerfByPosition(data, p)).filter(Boolean);
+  // opts.recordedAt ({ position: recorded_at } of the members the verdict was computed from): one
+  // member whose last record is another one → the whole verdict is not written (it is redone).
+  const found = verdict.members.map((p) => perfForWrite(data, p, opts.recordedAt?.[p]));
+  if (found.some((f) => f.changed)) return { ...PERF_RECORD_CHANGED, changed: false, applied: 0 };
+  const members = found.map((f) => f.rec).filter(Boolean);
   if (members.length !== verdict.members.length) return null;
   const res = applyGroupVerdict(members, verdict, opts);
   if (res.changed) save(data);
@@ -568,8 +599,9 @@ export function noteCloseAuditGroupPending(group, open, { version, auditVersion,
   const data = load();
   const members = group.members.map((r) => r.position).sort();
   let changed = 0;
+  const expected = recordedAtByPosition(group.members);
   for (const position of members) {
-    const rec = findPerfByPosition(data, position);
+    const { rec } = perfForWrite(data, position, expected[position]); // another record of the address: skipped
     if (!rec || rec.pnl_sol_net_source === "wallet_group") continue;
     const prev = rec.chain_audit?.group;
     if (prev?.status === "group_pending" && prev.id === group.id && JSON.stringify(prev.members) === JSON.stringify(members) && JSON.stringify(prev.open) === JSON.stringify(open)) continue;
@@ -581,9 +613,9 @@ export function noteCloseAuditGroupPending(group, open, { version, auditVersion,
 }
 
 /** A record that is no longer part of any multi-member group: drop its stamp (and allocation). */
-export function clearCloseAuditGroup(position) {
+export function clearCloseAuditGroup(position, { recordedAt = null } = {}) {
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec } = perfForWrite(data, position, recordedAt); // another record of the address: nothing cleared
   if (!rec?.chain_audit?.group) return false;
   if (rec.pnl_sol_net_source === "wallet_group") {
     rec.pnl_sol_net = Number(rec.pnl_sol_net_modelled);
@@ -598,10 +630,16 @@ export function clearCloseAuditGroup(position) {
 export function getCloseAuditQueue({ minAgeMin = 10, maxAgeHours = 24, limit = 2, now = Date.now(), version = null } = {}) {
   const data = load();
   const out = [];
+  // Q2: an older record of a position address that has a newer record cannot be written by
+  // address (the writers' recorded_at guard refuses it), so it is not handed out.
+  const seen = new Set();
   for (let i = data.performance.length - 1; i >= 0 && out.length < limit; i--) {
     const r = data.performance[i];
     const t = new Date(r.recorded_at || 0).getTime();
     if (!Number.isFinite(t) || now - t > maxAgeHours * 3600_000) break;
+    const olderDuplicate = r.position != null && seen.has(r.position);
+    if (r.position != null) seen.add(r.position);
+    if (olderDuplicate) continue;
     if (now - t < minAgeMin * 60_000) continue;
     // A non-SOL-quoted record still carrying an older verdict is restamped (no chain read).
     const restamp = needsNonSolQuotedRestamp(r);
@@ -645,8 +683,11 @@ export function selectCloseAuditBackfill(records, { since, version, limit = 2, n
   const sinceMs = new Date(since || NaN).getTime();
   if (!Number.isFinite(sinceMs) || !Number.isFinite(Number(version)) || !(limit > 0)) return [];
   const skip = new Set(exclude);
+  // Q2: only the last record of a position address can be written by address (recorded_at guard).
+  const last = new Map();
+  for (const r of records || []) if (r?.position != null) last.set(r.position, r);
   return (records || [])
-    .filter((r) => !skip.has(r.position) && backfillEligible(r, { sinceMs, version, now, minAgeMin, ownedByQueueHours }))
+    .filter((r) => !skip.has(r.position) && (r?.position == null || last.get(r.position) === r) && backfillEligible(r, { sinceMs, version, now, minAgeMin, ownedByQueueHours }))
     .sort((a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime())
     .slice(0, limit);
 }
@@ -677,10 +718,11 @@ export function stampCloseAuditBackfill(rec, audit, at = new Date().toISOString(
   return rec.chain_audit;
 }
 
-export function recordCloseAuditBackfill(position, audit, { txWindow = null } = {}) {
+export function recordCloseAuditBackfill(position, audit, { txWindow = null, recordedAt = null } = {}) {
   if (!position || !audit) return null;
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec, changed } = perfForWrite(data, position, recordedAt);
+  if (changed) return PERF_RECORD_CHANGED;
   if (!rec) return null;
   const stored = stampCloseAuditBackfill(rec, audit);
   setTxWindow(rec, txWindow);
@@ -689,9 +731,10 @@ export function recordCloseAuditBackfill(position, audit, { txWindow = null } = 
 }
 
 /** Backfill: the record could not be read back — keep its verdict, do not look again at this version. */
-export function markCloseAuditBackfillChecked(position, version) {
+export function markCloseAuditBackfillChecked(position, version, { recordedAt = null } = {}) {
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec, changed } = perfForWrite(data, position, recordedAt);
+  if (changed) return PERF_RECORD_CHANGED;
   if (!rec?.chain_audit) return false;
   rec.chain_audit.backfill_checked = version;
   save(data);
@@ -783,10 +826,10 @@ export function isExitReviewNotificationDue(perf, probeKey, minutes = [30, 60, 1
  * keeps its import shape). Flips `complete` + computes exit_quality once every
  * slot is resolved (a value OR a stale/delisted status).
  */
-export function recordPostCloseProbe(position, minute, { mcap = null, status = null, minutes = [30, 60, 180] } = {}) {
+export function recordPostCloseProbe(position, minute, { mcap = null, status = null, minutes = [30, 60, 180], recordedAt = null } = {}) {
   if (!position || !minute) return false;
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec } = perfForWrite(data, position, recordedAt); // another record of the address: not written
   if (!rec) return false;
   rec.post_close ||= { exit_mcap: rec.exit_mcap ?? null };
   const key = `m${minute}`;
@@ -877,9 +920,9 @@ export function amendHoldLimitBounceShadow(position, field) {
 }
 
 /** No exit_mcap baseline → mark done immediately so the scan never re-visits it. */
-export function markPostCloseUnprobeable(position) {
+export function markPostCloseUnprobeable(position, { recordedAt = null } = {}) {
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec } = perfForWrite(data, position, recordedAt); // another record of the address: not written
   if (!rec || rec.post_close?.complete) return false;
   rec.post_close = {
     exit_mcap: rec.exit_mcap ?? null,
@@ -1284,10 +1327,10 @@ export async function applyStarvationRelaxation({ trigger = "cycle-based" } = {}
  * Store a close's max-hold counterfactual (`max_hold_cf`). Idempotent: a record that already
  * carries one is left alone. Returns true when written.
  */
-export function recordMaxHoldCf(position, cf) {
+export function recordMaxHoldCf(position, cf, { recordedAt = null } = {}) {
   if (!position || !cf) return false;
   const data = load();
-  const rec = findPerfByPosition(data, position);
+  const { rec } = perfForWrite(data, position, recordedAt); // another record of the address: not written
   if (!rec || rec.max_hold_cf != null) return false;
   rec.max_hold_cf = cf;
   save(data);

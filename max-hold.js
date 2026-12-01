@@ -157,8 +157,14 @@ export function isMaxHoldCfEligible(r, now = Date.now()) {
 export function maxHoldCfQueue(records, { now = Date.now(), limit = 2, skip = null } = {}) {
   const out = [];
   if (!Array.isArray(records)) return out;
+  // Efficiency Q2: only the LAST record of a position address (by array position, as
+  // lessons.js findPerfByPosition) can be written; an older duplicate is never selected.
+  const seen = new Set();
   for (let i = records.length - 1; i >= 0 && out.length < limit; i--) {
     const r = records[i];
+    const olderDuplicate = r?.position != null && seen.has(r.position);
+    if (r?.position != null) seen.add(r.position);
+    if (olderDuplicate) continue;
     if (r?.max_hold_cf != null || !isMaxHoldCfEligible(r, now)) continue;
     if (skip && skip.has(r.position)) continue;
     out.push(r);
