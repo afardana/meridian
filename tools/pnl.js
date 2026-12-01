@@ -43,7 +43,11 @@ const METEORA_PNL = "https://dlmm.datapi.meteora.ag/positions";
 // Lazy SDK load — mirrors tools/dlmm.js (CJS dir-imports break in ESM at import time).
 let _DLMM = null;
 let _DLMMModule = null;
+// Test seam for the known-position read (efficiency review R1): { callRpc, dlmm, connection }.
+// null in production; set only by setPositionReadDepsForTests.
+let _positionReadTestDeps = null;
 async function loadDlmmModule() {
+  if (_positionReadTestDeps?.dlmm) return _positionReadTestDeps.dlmm;
   if (!_DLMMModule) _DLMMModule = await import("@meteora-ag/dlmm");
   return _DLMMModule;
 }
@@ -437,8 +441,12 @@ const MINT_METADATA_CACHE_MAX = 1024;
 
 // Bin-array addresses are deterministic from a position's pool and range. The
 // account contents remain live and are always fetched; only this derivation is
-// cached so a changed range naturally gets a new dependency set.
-const _binCoverageCache = new Map(); // position -> { rangeKey, keys }
+// cached so a changed range naturally gets a new dependency set. `pool` (the
+// position's lbPair, also the first part of rangeKey) lets the next read fetch
+// the pool and bin arrays in the same getMultipleAccounts as the position
+// accounts (efficiency review R1); the keys actually used are still chosen by
+// getBinArrayKeysForPosition from the freshly read position account.
+const _binCoverageCache = new Map(); // position -> { rangeKey, keys, pool }
 const BIN_COVERAGE_CACHE_MAX = 512;
 
 // Fast PnL reads use the position addresses already known to Meridian. A full
@@ -586,10 +594,13 @@ async function fetchMultipleAccountInfos(keys, { method = "getMultipleAccounts" 
   // while still using getMultipleAccounts for the normal six-position case.
   for (let i = 0; i < uniqueKeys.length; i += RPC_ACCOUNT_BATCH_SIZE) {
     const chunk = uniqueKeys.slice(i, i + RPC_ACCOUNT_BATCH_SIZE);
-    const result = await callRpc(
+    const result = await (_positionReadTestDeps?.callRpc ?? callRpc)(
       (connection) => connection.getMultipleAccountsInfo(chunk, "confirmed"),
       { method, itemCount: chunk.length },
     );
+    if (!Array.isArray(result) || result.length !== chunk.length) {
+      throw new Error(`${method}: answer has ${Array.isArray(result) ? result.length : "no"} entries for ${chunk.length} keys requested`);
+    }
     infos.push(...result);
   }
   return infos;
@@ -678,11 +689,42 @@ function getBinArrayKeysForPosition(address, wrapper, programId) {
   if (cached?.rangeKey === rangeKey) return cached.keys;
 
   const keys = wrapper.getBinArrayKeysCoverage(programId);
-  _binCoverageCache.set(key, { rangeKey, keys });
+  _binCoverageCache.set(key, { rangeKey, keys, pool: wrapper.lbPair() });
   while (_binCoverageCache.size > BIN_COVERAGE_CACHE_MAX) {
     _binCoverageCache.delete(_binCoverageCache.keys().next().value);
   }
   return keys;
+}
+
+const accountChunkCount = (n) => Math.ceil(n / RPC_ACCOUNT_BATCH_SIZE);
+
+/**
+ * The pool and bin-array keys the previous read derived for these positions, or null when the
+ * read must stay in two calls: any position without a remembered key set (first read after a
+ * start, a new or adopted position, an invalidated one), or a union that would not save a
+ * chunk — the single read is used only when ceil(union / 100) ≤ ceil(positions / 100), so with
+ * any fallback (⊆ the keys the old second call would read) the total never exceeds today's.
+ */
+function rememberedDependencyKeys(addresses) {
+  const keys = [];
+  for (const address of addresses) {
+    const cached = _binCoverageCache.get(address.toBase58());
+    if (!cached?.pool || !Array.isArray(cached.keys)) return null;
+    keys.push(cached.pool, ...cached.keys);
+  }
+  const union = publicKeyMap([...addresses, SYSVAR_CLOCK_PUBKEY, ...keys]);
+  if (accountChunkCount(union.size) > accountChunkCount(addresses.length)) return null;
+  return [SYSVAR_CLOCK_PUBKEY, ...keys];
+}
+
+/** Test hooks for the known-position read: fake RPC / SDK, and cache resets. */
+export function setPositionReadDepsForTests(deps) {
+  _positionReadTestDeps = deps || null;
+  _DLMM = null;
+}
+export function resetPositionReadCachesForTests() {
+  _binCoverageCache.clear();
+  _mintMetadataCache.clear();
 }
 
 function extractProgramAccountsV2Page(result) {
@@ -762,7 +804,12 @@ async function discoverPositionAddresses(walletAddress) {
   };
 }
 
-async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = null, requireOwnerFor = null } = {}) {
+/**
+ * Read the given position accounts and everything a valuation needs (clock, pools, bin arrays,
+ * mints) into the map buildPositionsFromMap values. `singleRead: false` is the pre-2026-12-01
+ * two-call read, kept for the equivalence tests.
+ */
+export async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = null, requireOwnerFor = null, singleRead = true } = {}) {
   const addresses = [...publicKeyMap(positionAddresses).values()];
   if (addresses.length === 0) return new Map();
 
@@ -774,13 +821,28 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
     decodeAccount,
     wrapPosition,
   } = mod;
-  const decodeConnection = getPnlConnection();
+  const decodeConnection = _positionReadTestDeps?.connection ?? getPnlConnection();
   const program = createProgram(decodeConnection);
 
   // 1) Read only the known position accounts. This replaces the expensive
   // owner-wide getProgramAccounts call in the fast PnL path.
-  const positionInfos = await fetchMultipleAccountInfos(addresses);
-  const positionInfoByAddress = accountInfoMap(addresses, positionInfos);
+  // Efficiency review R1 (2026-12-01): when every position has a remembered pool + bin-array
+  // key set, those keys and the clock go into the SAME getMultipleAccounts (one slot, one
+  // endpoint per chunk). Step 2 still derives the keys from the accounts just read; if the
+  // remembered set did not cover them all, the whole dependency set is read again (see step 2).
+  const prefetchKeys = singleRead ? rememberedDependencyKeys(addresses) : null;
+  let positionInfoByAddress;
+  let prefetched = null; // { requested: Set<base58>, infoByKey: Map<base58, AccountInfo> }
+  if (prefetchKeys) {
+    const unionKeys = [...addresses, ...prefetchKeys];
+    const unionInfos = await fetchMultipleAccountInfos(unionKeys);
+    const infoByKey = accountInfoMap(unionKeys, unionInfos);
+    prefetched = { requested: new Set(publicKeyMap(unionKeys).keys()), infoByKey };
+    positionInfoByAddress = infoByKey;
+  } else {
+    const positionInfos = await fetchMultipleAccountInfos(addresses);
+    positionInfoByAddress = accountInfoMap(addresses, positionInfos);
+  }
   const wrappers = [];
   for (const address of addresses) {
     const accountInfo = positionInfoByAddress.get(address.toBase58());
@@ -800,7 +862,8 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
   if (wrappers.length === 0) return new Map();
 
   // 2) Derive the pool and bin-array dependencies now that position wrappers
-  // are decoded. Both sets are read together below. Bin-array addresses depend
+  // are decoded. Both sets are read together below (or were already read with
+  // the position accounts — R1 above). Bin-array addresses depend
   // on the position range, but not on the live lbPair account contents, so
   // there is no correctness reason to put them in a separate RPC round trip.
   const poolKeys = [...publicKeyMap(wrappers.map(({ wrapper }) => wrapper.lbPair())).values()];
@@ -813,8 +876,29 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
   }
   const uniqueBinKeys = [...publicKeyMap(binKeys).values()];
   const poolAndBinReadKeys = [SYSVAR_CLOCK_PUBKEY, ...poolKeys, ...uniqueBinKeys];
-  const poolAndBinInfos = await fetchMultipleAccountInfos(poolAndBinReadKeys);
-  const poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, poolAndBinInfos);
+  let poolAndBinInfoByKey;
+  if (prefetched) {
+    // Every derived dependency key (clock, pools, bin arrays) was requested by the first read
+    // -> use its answer. Any key it did not request (a re-ranged or new position's bin arrays)
+    // -> re-read the WHOLE dependency set in one fallback call, exactly what the old second call
+    // read, so on that tick a pool's active bin and its bin arrays come from the same call (one
+    // slot, one endpoint per chunk), never from a mix of two calls. A key the answer returned as
+    // missing counts as read: the position account itself comes from the first call, so an array
+    // created after it can only hold liquidity that account has no share in.
+    const needsFallback = poolAndBinReadKeys.some((key) => !prefetched.requested.has(key.toBase58()));
+    if (needsFallback) {
+      poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, await fetchMultipleAccountInfos(poolAndBinReadKeys));
+    } else {
+      poolAndBinInfoByKey = new Map();
+      for (const key of publicKeyMap(poolAndBinReadKeys).keys()) {
+        const info = prefetched.infoByKey.get(key);
+        if (info) poolAndBinInfoByKey.set(key, info);
+      }
+    }
+  } else {
+    const poolAndBinInfos = await fetchMultipleAccountInfos(poolAndBinReadKeys);
+    poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, poolAndBinInfos);
+  }
   const clockInfo = poolAndBinInfoByKey.get(SYSVAR_CLOCK_PUBKEY.toBase58());
   if (!clockInfo) throw new Error("Clock account unavailable while reading known positions");
   const clock = ClockLayout.decode(clockInfo.data);
