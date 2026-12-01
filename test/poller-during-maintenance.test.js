@@ -393,7 +393,8 @@ test("readers of _managementBusy still see what they need (source-level where in
   // the watchdog heartbeat stays the first statement of the poller tick
   assert.match(IDX, /const pnlPollInterval = setInterval\(async \(\) => \{\n\s+writeHeartbeat\("pnl_poll"\);/);
   // shutdown drains before anything else, and the runner refuses to start while draining
-  assert.match(IDX, /_shuttingDown = true;[\s\S]{0,400}startDraining\(\);/);
+  // (shutdown-sequence.js runs startDraining first: test/shutdown-sequence.test.js)
+  assert.match(IDX, /_shuttingDown = true;[\s\S]{0,1000}await runShutdownSequence\(\{\n    log,\n    startDraining,/);
   assert.match(IDX, /createPostCloseReads\(\{\s+run: runPostCloseReadMaintenance,\s+log: [^\n]+\n\s+isDraining,\s+\}\);/);
 });
 
