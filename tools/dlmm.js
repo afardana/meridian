@@ -1,4 +1,5 @@
 import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
 import {
   ComputeBudgetProgram,
   Connection,
@@ -376,7 +377,13 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
           log("tx_retry", `${label}: retry ${attempt}/${retries}, new blockhash`);
         }
       }
-      const txHash = await sendAndConfirmTransaction(conn, tx, signers);
+      // Efficiency review S1: with closeResendEnabled, an exit transaction is signed once
+      // with a fresh blockhash and the SAME signed bytes are sent again until it is confirmed
+      // or expired (tx-resend.js). Off (default): the web3.js call, as before.
+      const resend = closeResendSettings(config.tx);
+      const txHash = resendApplies(tx, urgency, resend)
+        ? (await sendSignedWithResend(conn, tx, signers, { label, resendIntervalMs: resend.intervalMs, log: (m) => log("tx_resend", m) })).signature
+        : await sendAndConfirmTransaction(conn, tx, signers);
       // Look up the actual fee paid (includes priority fee), with retries.
       const fee = await fetchTxFeeLamports(conn, txHash);
       if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
@@ -391,9 +398,12 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         const sm = /signature\s+([1-9A-HJ-NP-Za-km-z]{43,88})/i.exec(String(e?.message || ""));
         if (sm) lastSig = sm[1];
       }
-      const retryable = e.name === "TransactionExpiredBlockheightExceededError"
+      // An unknown outcome (tx-resend.js) is never retried with a new signature, whatever its
+      // message says.
+      const retryable = e.name !== "TransactionOutcomeUnknownError" && (
+                        e.name === "TransactionExpiredBlockheightExceededError"
                      || e.message?.includes("Blockhash not found")
-                     || e.message?.includes("block height exceeded");
+                     || e.message?.includes("block height exceeded"));
       if (attempt < retries && retryable) {
         log("tx_retry", `${label}: attempt ${attempt + 1} failed (${e.message}), retrying...`);
         await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
@@ -409,6 +419,42 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       recordError("tx_failed", `${label} failed: ${e.message}`);
       throw e;
     }
+  }
+}
+
+/**
+ * A close transaction whose outcome the re-broadcast path could not establish
+ * (TransactionOutcomeUnknownError, tx-resend.js; only with closeResendEnabled): the position
+ * account settles it. If the account is gone the close landed — the same on-chain test the
+ * close already uses further down — and the close goes on (swap, record) instead of being
+ * reported failed. Otherwise the error stands. Any other error: null at once.
+ * @returns {Promise<{ txHash: string|null }|null>}
+ */
+export async function closeLandedDespiteUnknownOutcome(error, conn, positionPubKey, label, { attempts = 3, delayMs = 1000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  if (error?.name !== "TransactionOutcomeUnknownError") return null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const info = await conn.getAccountInfo(positionPubKey);
+      if (info === null) {
+        log("close", `${label}: the send's outcome was unknown, but the position account is closed on chain — the close landed`);
+        return { txHash: typeof error.signature === "string" && error.signature ? error.signature : null };
+      }
+    } catch (e) {
+      log("close_warn", `${label}: could not read the position account after an unknown outcome (${e?.message || e})`);
+    }
+    if (i < attempts - 1) await sleep(delayMs);
+  }
+  return null;
+}
+
+/** sendAndConfirmWithRetry for the transaction that closes the position account (see above). */
+async function sendCloseTx(conn, tx, signers, label, positionPubKey) {
+  try {
+    return await sendAndConfirmWithRetry(conn, tx, signers, label);
+  } catch (e) {
+    const landed = await closeLandedDespiteUnknownOutcome(e, conn, positionPubKey, label);
+    if (!landed) throw e;
+    return { txHash: landed.txHash, fee: landed.txHash ? await fetchTxFeeLamports(conn, landed.txHash) : 5000 };
   }
 }
 
@@ -2786,10 +2832,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
 
         for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
           onProgress?.("withdrawing", "Submitting remove-liquidity transaction to Solana…");
-          const { txHash, fee } = await sendAndConfirmWithRetry(closeConnection, tx, [wallet], "close:removeLiquidity");
-          closeTxHashes.push(txHash);
+          const { txHash, fee } = await sendCloseTx(closeConnection, tx, [wallet], "close:removeLiquidity", positionPubKey);
+          if (txHash) closeTxHashes.push(txHash);
           closeGasLamports += fee;
-          onProgress?.("confirming", `Solana confirmation received (${txHash.slice(0, 8)}…)`, { tx: txHash });
+          onProgress?.("confirming", `Solana confirmation received (${String(txHash || "").slice(0, 8)}…)`, { tx: txHash });
         }
       } else {
         log("close", `Step 2: No position liquidity detected, closing account`);
@@ -2802,10 +2848,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
           owner: wallet.publicKey,
           position: { publicKey: positionPubKey },
         });
-        const { txHash, fee } = await sendAndConfirmWithRetry(closeConnection, closeTx, [wallet], "close:emptyAccount");
-        closeTxHashes.push(txHash);
+        const { txHash, fee } = await sendCloseTx(closeConnection, closeTx, [wallet], "close:emptyAccount", positionPubKey);
+        if (txHash) closeTxHashes.push(txHash);
         closeGasLamports += fee;
-        onProgress?.("confirming", `Solana confirmation received (${txHash.slice(0, 8)}…)`, { tx: txHash });
+        onProgress?.("confirming", `Solana confirmation received (${String(txHash || "").slice(0, 8)}…)`, { tx: txHash });
       }
     }
     const txHashes = [...claimTxHashes, ...closeTxHashes];

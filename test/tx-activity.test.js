@@ -204,6 +204,7 @@ test("wiring: every wallet primitive and operation goes through withActivity", (
     "tools/dlmm.js", // inside sendAndConfirmWithRetryInner
     "tools/transfer.js", // inside sendSkimInner
     "tools/wallet.js", "tools/wallet.js", "tools/wallet.js", "tools/wallet.js", // swapTokenInner (/execute) + the three token-account helpers
+    "tx-resend.js", "tx-resend.js", // sendSignedWithResend: first send + re-send; called only from sendAndConfirmWithRetryInner (test/tx-resend.test.js)
   ], `direct sends: ${sends.join(", ")}`);
 });
 

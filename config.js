@@ -902,6 +902,15 @@ export const config = {
     exitPriorityFeeEnabled:         u.exitPriorityFeeEnabled         ?? true,
     exitPriorityFeeMultiplier:      u.exitPriorityFeeMultiplier      ?? 1.5,
     maxExitPriorityFeeMicroLamports: u.maxExitPriorityFeeMicroLamports ?? 3_000_000,
+    // ── Re-broadcast of close transactions (efficiency review S1, tx-resend.js). Off = the
+    //    web3.js send-once-and-wait call. On: sign once with a fresh blockhash and send the
+    //    SAME signed bytes again every closeResendIntervalMs until confirmed or expired (one
+    //    signature, so it cannot execute twice). 1100 ms because Helius' free plan allows one
+    //    sendTransaction per second per key; clamped to 250–5000. Operator only: read from
+    //    user-config.json at startup, deliberately NOT an update_config key (a model must
+    //    not be able to change how exits are sent).
+    closeResendEnabled:             u.closeResendEnabled             ?? false,
+    closeResendIntervalMs:          u.closeResendIntervalMs          ?? 1100,
   },
 
   // ─── Common Token Mints ────────────────
