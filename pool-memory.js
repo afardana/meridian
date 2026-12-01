@@ -9,7 +9,7 @@ import { log } from "./logger.js";
 import { config } from "./config.js";
 
 import { dataPath } from "./repo-root.js";
-import { makeDocStore } from "./db/doc-store.js";
+import { makeDocStore, registerDocStorePreFlush } from "./db/doc-store.js";
 import { archiveHistory } from "./db/history-archive.js";
 import { exitFamilyFromReason } from "./exit-family.js";
 import { lowYieldCooldownHours } from "./low-yield-guard.js";
@@ -39,7 +39,66 @@ function sanitizeStoredNote(text, maxLen = MAX_NOTE_LENGTH) {
 }
 
 function load() { return _store.get(); }
-function save(data) { _store.set(data); }
+
+// ─── Save batching (2026-12-01, efficiency review P1) ──────────────────────
+// Every writer below ends in save(db), and a save writes the WHOLE document. The management
+// cycle records one snapshot per open position, so it wrote the document once per position:
+// 38 MB of JSON serialised and upserted per open position per cycle, measured as 0.3 s of
+// blocked event loop per position. Inside withPoolMemoryBatch() a save only stages the change
+// (readers see it at once; load() returns the same object) and the document is written ONCE
+// when the outermost batch ends. A batch that stays open with unwritten changes for
+// POOL_MEMORY_BATCH_MAX_OPEN_MS is written anyway, so a stalled caller cannot hold back the
+// writes of other code paths for long.
+export const POOL_MEMORY_BATCH_MAX_OPEN_MS = 30_000;
+let _batchDepth = 0;
+let _batchDirty = false;
+let _batchTimer = null;
+
+function writeStaged() {
+  if (!_batchDirty) return false;
+  _store.set(_store.get());
+  _batchDirty = false; // only once the store has taken it (the json backend can throw)
+  return true;
+}
+// A shutdown flush (flushAllDocStores) must not leave an open batch's changes behind.
+registerDocStorePreFlush(writeStaged);
+
+function save(data) {
+  if (_batchDepth > 0) {
+    _store.stage(data);
+    _batchDirty = true;
+    return;
+  }
+  _store.set(data);
+}
+
+/**
+ * Run `fn` with pool-memory saves batched into one write at the end (also when `fn` throws).
+ * Batches nest; only the outermost one writes. Returns what `fn` returns.
+ */
+export async function withPoolMemoryBatch(fn) {
+  _batchDepth++;
+  if (_batchDepth === 1) {
+    _batchTimer = setInterval(() => { try { writeStaged(); } catch { /* next tick or the batch end retries */ } }, POOL_MEMORY_BATCH_MAX_OPEN_MS);
+    if (typeof _batchTimer?.unref === "function") _batchTimer.unref();
+  }
+  try {
+    return await fn();
+  } finally {
+    _batchDepth--;
+    if (_batchDepth === 0) {
+      if (_batchTimer) { clearInterval(_batchTimer); _batchTimer = null; }
+      // A failed write here must not replace fn's own result or error; the change stays
+      // staged and dirty, and the next save (or the shutdown flush) writes it.
+      try { writeStaged(); } catch (err) { console.error(`[pool-memory] batch write failed (kept in memory): ${err.message}`); }
+    }
+  }
+}
+
+/** { depth, dirty } of the save batch — tests and diagnostics. */
+export function poolMemoryBatchState() {
+  return { depth: _batchDepth, dirty: _batchDirty, store: _store.stats() };
+}
 
 function isOorCloseReason(reason) {
   const text = String(reason || "").trim().toLowerCase();

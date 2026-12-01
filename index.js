@@ -116,7 +116,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots } from "./pool-memory.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
 import { getPoolDetail, fetchPoolDiscoveryDetail, TIMEFRAME_MINUTES } from "./tools/screening.js";
@@ -1423,7 +1423,10 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Snapshot + load pool memory (+ pool-level metrics for health alerts)
     const poolHealthCfg = getPoolHealthConfig(config.management);
     const tvlFloorCfg = tvlFloorExitConfig(config.management);
-    const positionData = await Promise.all(positions.map(async (p) => {
+    // One pool-memory write for the whole cycle instead of one per position: each
+    // recordPositionSnapshot below would otherwise serialise and upsert the entire document
+    // (efficiency review P1; pool-memory.js withPoolMemoryBatch).
+    const positionData = await withPoolMemoryBatch(() => Promise.all(positions.map(async (p) => {
       let poolMetrics = null;
       // TVL-floor exit reading (tvl-floor-exit.js): the RAW `tvl` of a successful fetch of this
       // pool, or a failed reading. Kept apart from pool_tvl below, whose `|| null` / active_tvl
@@ -1473,7 +1476,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       // judged on a missing-data fee/TVL of 0. See adoptGraceMinutes.
       const fresh_snapshots = snaps.filter((s) => s.position === p.position).length;
       return { ...enriched, recall: recallForPool(p.pool), health, fresh_snapshots, prevSnap };
-    }));
+    })));
 
     // PVP rival check for open positions
     const pvpMap = await checkPositionsPvp(positionData).catch((e) => {
