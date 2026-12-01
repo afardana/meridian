@@ -115,6 +115,7 @@ export function resubscribeClientIds(conn, clientIds, { deadHashes = null } = {}
       // An id the server already dropped (marked by markServerDisposed) needs no unsubscribe.
       const disposed = conn._subscriptionsAutoDisposedByRpc;
       if (oldId != null && disposed instanceof Set && disposed.has(oldId)) { disposed.delete(oldId); }
+      else if (isDisposedSentinel(oldId)) { /* a dead id replaced by markServerDisposed: never sent */ }
       else if (oldId != null && typeof subscription.unsubscribeMethod === "string") {
         Promise.resolve().then(() => conn._rpcWebSocket.call(subscription.unsubscribeMethod, [oldId])).catch(() => {});
       }
@@ -152,16 +153,93 @@ export function inCloseGap(conn) {
  * on an error answer, retry forever at round-trip speed. web3.js's own mechanism for "the server
  * already disposed this id" is `_subscriptionsAutoDisposedByRpc`: a `subscribed` entry with no
  * callback whose id is in that set is dropped locally, without a server call (and the id removed
- * from the set). Returns how many ids were marked; feature-detected (0 when the set is missing).
+ * from the set).
+ *
+ * The dead NUMERIC id is not put in that set (2026-12-01 follow-up): a provider that numbers
+ * subscriptions per connection hands the same small numbers out again on the reopened socket, and
+ * a numeric mark then (a) outlives the stale entry (an abnormal close re-subscribes everything under
+ * the same numbers → a later removal of that pool skips its real unsubscribe: a server-side orphan)
+ * and (b) collides inside the deferral window (a NEW pool gets the dead id; removing the stale pool
+ * deletes the callback mapping of that number, i.e. the new pool's, so its notifications stop
+ * client-side until the deferred repair). Instead each stale entry's server id is REPLACED by a
+ * string that no server ever returns (`DISPOSED_PREFIX` + a counter) and only that string is
+ * marked; the dead number's callback mapping is dropped (only when it still points at this entry's
+ * own callbacks). The stale entry is then torn down locally on removal, and can never match a live
+ * id. An entry whose id the library itself already marked (a signature subscription) is left alone.
+ *
+ * `marks` (optional Set) records every sentinel added here, for releaseServerDisposedMarks().
+ * Returns how many entries were marked; 0 when the set or `_setSubscription` is missing (see
+ * disposedMarkSupport) — then nothing is touched.
  */
-export function markServerDisposed(conn) {
+export const DISPOSED_PREFIX = "meridian:server-dropped:";
+let _sentinelSeq = 0;
+
+/** True for a server id this module put in place of a dead one. */
+export function isDisposedSentinel(id) {
+  return typeof id === "string" && id.startsWith(DISPOSED_PREFIX);
+}
+
+/** Why the dead-id marking cannot run on this Connection, or null. */
+export function disposedMarkSupport(conn) {
+  if (!conn || typeof conn !== "object") return "no connection";
+  if (!(conn._subscriptionsAutoDisposedByRpc instanceof Set)) return "no _subscriptionsAutoDisposedByRpc set";
+  if (!conn._subscriptionsByHash || typeof conn._subscriptionsByHash !== "object") return "no _subscriptionsByHash";
+  if (typeof conn._setSubscription !== "function") return "no _setSubscription";
+  return null;
+}
+
+export function markServerDisposed(conn, marks = null) {
   try {
-    const disposed = conn?._subscriptionsAutoDisposedByRpc;
-    if (!(disposed instanceof Set) || !conn._subscriptionsByHash) return 0;
+    if (disposedMarkSupport(conn)) return 0;
+    const disposed = conn._subscriptionsAutoDisposedByRpc;
+    const byId = conn._subscriptionCallbacksByServerSubscriptionId;
     let n = 0;
-    for (const k in conn._subscriptionsByHash) {
+    for (const k of Object.keys(conn._subscriptionsByHash)) {
       const sub = conn._subscriptionsByHash[k];
-      if (sub?.state === "subscribed" && sub.serverSubscriptionId != null && !disposed.has(sub.serverSubscriptionId)) { disposed.add(sub.serverSubscriptionId); n++; }
+      if (sub?.state !== "subscribed" || sub.serverSubscriptionId == null) continue;
+      const oldId = sub.serverSubscriptionId;
+      if (isDisposedSentinel(oldId)) { // stale since an earlier deferred close: keep its mark
+        disposed.add(oldId);
+        marks?.add?.(oldId);
+        continue;
+      }
+      if (disposed.has(oldId)) continue; // the library's own mark: torn down locally already, not ours
+      const sentinel = `${DISPOSED_PREFIX}${++_sentinelSeq}`;
+      disposed.add(sentinel); // before the swap: the entry is never unmarked
+      marks?.add?.(sentinel);
+      conn._setSubscription(k, { ...sub, serverSubscriptionId: sentinel }); // same state: no callbacks fire
+      if (byId && typeof byId === "object" && byId[oldId] === sub.callbacks) delete byId[oldId];
+      n++;
+    }
+    return n;
+  } catch { return 0; }
+}
+
+/**
+ * Remove from web3.js's set the marks in `marks` (added by markServerDisposed) that no entry still
+ * carries in state `subscribed` / `unsubscribing` — i.e. whose entry stopped being stale (an
+ * abnormal close or a reset put it back to pending, a repair re-sent it, or the library tore it down
+ * and consumed the mark itself). A mark still carried stays (its removal must remain local).
+ * Never touches an id it did not add. Returns how many were removed from the set.
+ */
+export function releaseServerDisposedMarks(conn, marks) {
+  try {
+    if (!marks || typeof marks.size !== "number" || marks.size === 0) return 0;
+    const disposed = conn?._subscriptionsAutoDisposedByRpc;
+    if (!(disposed instanceof Set)) { marks.clear(); return 0; }
+    const carried = new Set();
+    const subs = conn._subscriptionsByHash;
+    if (subs && typeof subs === "object") {
+      for (const k in subs) {
+        const s = subs[k];
+        if ((s?.state === "subscribed" || s?.state === "unsubscribing") && isDisposedSentinel(s.serverSubscriptionId)) carried.add(s.serverSubscriptionId);
+      }
+    }
+    let n = 0;
+    for (const m of [...marks]) {
+      if (carried.has(m)) continue;
+      marks.delete(m);
+      if (isDisposedSentinel(m) && disposed.delete(m)) n++;
     }
     return n;
   } catch { return 0; }

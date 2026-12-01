@@ -2,15 +2,25 @@
 // *Subscribe / *Unsubscribe like a Solana RPC node and keeps the set of LIVE server subscriptions
 // (dropped on unsubscribe and when their socket closes). Not a test file itself (no .test.js).
 // It captures the real setTimeout at import, so its answers keep flowing while a test mocks timers.
+// Options (defaults = the behaviour every older test relies on):
+//   unknownUnsubscribe: "ok" (answer success) | "error" (answer a JSON-RPC error, code -32602
+//     "Invalid subscription id", like a real RPC node) for an unsubscribe of an id this CONNECTION
+//     does not hold;
+//   idsPerConnection: false (one global counter from 1001) | true (every connection numbers its
+//     subscriptions from 0, so ids are reused across reconnects, as some providers do).
 import http from "node:http";
 import { WebSocketServer } from "ws";
 
 const realSetTimeout = globalThis.setTimeout;
 
-export async function startRpcWsServer({ rttMs = 5 } = {}) {
-  const live = new Map(); // server subscription id -> { method, arg, socket }
-  const stats = { upgrades: 0, connections: 0, refused: 0, subscribeCalls: 0, accountSubscribeCalls: 0, programSubscribeCalls: 0, unsubscribeCalls: 0, notificationsSent: 0, notificationsDropped: 0 };
-  const muted = new Set(); // server subscription ids acknowledged but never served
+export async function startRpcWsServer({ rttMs = 5, unknownUnsubscribe = "ok", idsPerConnection = false } = {}) {
+  // key -> { id (as sent to the client), method, arg, socket }. The key is the id itself with the
+  // global counter, `${connection}:${id}` with per-connection ids (the same id can be live twice).
+  const live = new Map();
+  const stats = { upgrades: 0, connections: 0, refused: 0, subscribeCalls: 0, accountSubscribeCalls: 0, programSubscribeCalls: 0, unsubscribeCalls: 0, unsubscribeErrors: 0, notificationsSent: 0, notificationsDropped: 0 };
+  const muted = new Set(); // live keys acknowledged but never served
+  let unsubErrors = unknownUnsubscribe === "error";
+  let perConn = idsPerConnection === true;
   const sockets = new Set();
   let refuse = false;
   let closeOnSubscribe = false; // a server that answers a subscribe and then closes with 1000 (a subscription cap)
@@ -22,9 +32,11 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
     if (refuse) { stats.refused++; socket.destroy(); return; }
     wss.handleUpgrade(req, socket, head, (ws) => {
       stats.connections++;
+      const connNo = stats.connections;
+      let connNextId = 0;
       sockets.add(ws);
-      const mine = new Set();
-      ws.on("close", () => { sockets.delete(ws); for (const id of mine) live.delete(id); });
+      const mine = new Map(); // id on this connection -> live key
+      ws.on("close", () => { sockets.delete(ws); for (const key of mine.values()) live.delete(key); });
       ws.on("error", () => {});
       ws.on("message", (raw) => {
         let m;
@@ -35,17 +47,23 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
           return;
         }
         let result = true;
-        if (/Subscribe$/.test(m.method)) {
+        if (/Unsubscribe$/.test(m.method)) {
+          stats.unsubscribeCalls++;
+          const id = m.params?.[0];
+          if (mine.has(id)) { live.delete(mine.get(id)); mine.delete(id); }
+          else if (unsubErrors) {
+            stats.unsubscribeErrors++;
+            realSetTimeout(() => { try { ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid subscription id." } })); } catch { /* closed */ } }, rttMs);
+            return;
+          } else if (!perConn) live.delete(id); // the old behaviour: by global id
+        } else if (/Subscribe$/.test(m.method)) {
           stats.subscribeCalls++;
           if (m.method === "accountSubscribe") stats.accountSubscribeCalls++;
           if (m.method === "programSubscribe") stats.programSubscribeCalls++;
-          result = ++nextId;
-          live.set(result, { method: m.method, arg: m.params?.[0], socket: ws });
-          mine.add(result);
-        } else if (/Unsubscribe$/.test(m.method)) {
-          stats.unsubscribeCalls++;
-          live.delete(m.params?.[0]);
-          mine.delete(m.params?.[0]);
+          result = perConn ? connNextId++ : ++nextId;
+          const key = perConn ? `${connNo}:${result}` : result;
+          live.set(key, { id: result, method: m.method, arg: m.params?.[0], socket: ws });
+          mine.set(result, key);
         }
         const isSubscribe = /Subscribe$/.test(m.method) && !/Unsubscribe$/.test(m.method);
         realSetTimeout(() => {
@@ -70,18 +88,23 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
     setRefuse(v) { refuse = v === true; },
     /** Close every socket with 1000 right after answering any subscribe on it. */
     setCloseOnSubscribe(v) { closeOnSubscribe = v === true; },
+    /** Answer an unsubscribe of an id the connection does not hold with an error (true) or success (false). */
+    setUnknownUnsubscribeError(v) { unsubErrors = v === true; },
+    /** Number subscriptions per connection from 0 (true) or with one global counter (false); for connections opened afterwards too. */
+    setIdsPerConnection(v) { perConn = v === true; },
     /** Live accountSubscribe server ids of a pool. */
-    subIds: (pool) => [...live.entries()].filter(([, v]) => v.method === "accountSubscribe" && v.arg === pool).map(([id]) => id),
+    subIds: (pool) => [...live.values()].filter((v) => v.method === "accountSubscribe" && v.arg === pool).map((v) => v.id),
     /** Live accountSubscribe count per pool (a value > 1 is a duplicate). */
     accountCounts: () => { const c = new Map(); for (const v of live.values()) if (v.method === "accountSubscribe") c.set(v.arg, (c.get(v.arg) || 0) + 1); return c; },
     /** Silently stop serving the pool's CURRENT subscriptions (acknowledged, notifications dropped). */
-    mutePool(pool) { for (const [id, v] of live) if (v.method === "accountSubscribe" && v.arg === pool) muted.add(id); },
+    mutePool(pool) { for (const [key, v] of live) if (v.method === "accountSubscribe" && v.arg === pool) muted.add(key); },
     /** Send an accountNotification to every live, unmuted subscription of the pool; returns how many. */
     notify(pool) {
       let n = 0;
-      for (const [id, v] of live) {
+      for (const [key, v] of live) {
         if (v.method !== "accountSubscribe" || v.arg !== pool) continue;
-        if (muted.has(id)) { stats.notificationsDropped++; continue; }
+        if (muted.has(key)) { stats.notificationsDropped++; continue; }
+        const id = v.id;
         const value = { data: [Buffer.alloc(8).toString("base64"), "base64"], executable: false, lamports: 1, owner: "11111111111111111111111111111111", rentEpoch: 0 };
         try { v.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: id, result: { context: { slot: 1 }, value } } })); n++; stats.notificationsSent++; } catch { /* closed */ }
       }
