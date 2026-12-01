@@ -48,7 +48,7 @@ assert.deepEqual(Object.keys(config.jupiter), ["apiKey"]);
 
 // Both /order call sites go through the builder.
 const walletSrc = fs.readFileSync(new URL("../tools/wallet.js", import.meta.url), "utf8");
-assert.equal((walletSrc.match(/buildJupiterOrderQuery\(\{/g) || []).length, 3); // definition + quote + swap
+assert.equal((walletSrc.match(/buildJupiterOrderQuery\(\{/g) || []).length, 4); // definition + quote + swap + the /build shadow quote (efficiency J1)
 assert.equal((walletSrc.match(/new URLSearchParams\(/g) || []).length, 1);
 
 // Source level: the word does not occur in live code.

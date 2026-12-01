@@ -320,7 +320,7 @@ export function exitSwapSlippageSol({ tokens_swapped, ref_price_sol, sol_receive
   return slip;
 }
 
-export function recordExitSwapOutcome(position, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, value_usd = null, tokens_swapped = null, ref_price_sol = null } = {}) {
+export function recordExitSwapOutcome(position, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, value_usd = null, tokens_swapped = null, ref_price_sol = null, fee_bps = null, router = null } = {}) {
   if (!position) return false;
   const data = load();
   let rec = null;
@@ -328,9 +328,28 @@ export function recordExitSwapOutcome(position, { sol_received = null, sol_recei
     if (data.performance[i].position === position) { rec = data.performance[i]; break; }
   }
   if (!rec) return false; // recordPerformance may have skipped (suspicious record) — nothing to amend
-  applyExitSwapOutcome(rec, { sol_received, sol_received_source, sol_received_quoted, gas_sol, market_usd, value_usd, tokens_swapped, ref_price_sol });
+  applyExitSwapOutcome(rec, { sol_received, sol_received_source, sol_received_quoted, gas_sol, market_usd, value_usd, tokens_swapped, ref_price_sol, fee_bps, router });
   save(data);
   return true;
+}
+
+/**
+ * Jupiter build-path shadow, LOG ONLY (jupiter-build-shadow.js, efficiency review J1): the
+ * `/build` quote settles after the exit swap, so its result is amended onto the record's
+ * `exit_swap.build_shadow` later — write-once: only when the record has an `exit_swap` object and
+ * no `build_shadow` yet. Record-only; no rule reads it. Never throws. Returns true when written.
+ */
+export function amendExitSwapBuildShadow(position, field) {
+  try {
+    if (!position || !field || typeof field !== "object" || Array.isArray(field)) return false;
+    const data = load();
+    const rec = findPerfByPosition(data, position);
+    const es = rec?.exit_swap;
+    if (!es || typeof es !== "object" || es.build_shadow != null) return false;
+    es.build_shadow = { ...field };
+    save(data);
+    return true;
+  } catch { return false; /* log only: never throws into the swap path */ }
 }
 
 /**
@@ -343,7 +362,7 @@ export function recordExitSwapOutcome(position, { sol_received = null, sol_recei
  * `pnl_sol_net_modelled` moves (the close audit runs ≥ 10 min after the close, so this is a
  * guard, not a path seen in production).
  */
-export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, value_usd = null, tokens_swapped = null, ref_price_sol = null } = {}) {
+export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, value_usd = null, tokens_swapped = null, ref_price_sol = null, fee_bps = null, router = null } = {}) {
   const slippage_usd = (market_usd != null && value_usd != null)
     ? Math.round((market_usd - value_usd) * 100) / 100
     : null;
@@ -357,6 +376,10 @@ export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_so
     market_usd: market_usd != null ? Math.round(market_usd * 100) / 100 : null,
     value_usd: value_usd != null ? Math.round(value_usd * 100) / 100 : null,
     slippage_usd,
+    // Jupiter's applied fee and the router that won the /order (2026-12-01, efficiency review J1);
+    // present when the swap result carried them.
+    ...(fee_bps != null && Number.isFinite(Number(fee_bps)) ? { fee_bps: Number(fee_bps) } : {}),
+    ...(typeof router === "string" && router ? { router: router.slice(0, 20) } : {}),
   };
   if (slippage_usd != null && Number.isFinite(rec.pnl_usd)) {
     rec.pnl_usd_net_exit_swap = Math.round((rec.pnl_usd - slippage_usd) * 100) / 100;

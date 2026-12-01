@@ -613,6 +613,56 @@ export async function fetchSwapTxOutcome(conn, signature, { wallet, outputMint, 
   return { fee_lamports: null, landed: null };
 }
 
+/**
+ * Read-only `GET /swap/v2/build` quote (efficiency review J1, jupiter-build-shadow.js; LOG ONLY).
+ * Nothing is signed or sent: the answer is a quote plus raw instructions, and only the quote is
+ * read. `taker` is a required parameter of /build (a request without it answers 400 "Required"),
+ * so the caller passes the bot wallet's PUBLIC key — the same key every /order already carries.
+ * 5 s deadline (fetchWithDeadline). Never throws for an HTTP status: returns { http_status, body
+ * (parsed JSON or null), ratelimit_remaining (number or null) }; a deadline or network error
+ * rejects (the shadow records it as a status).
+ */
+export async function fetchJupiterBuildQuote({ input_mint, output_mint, amount_raw, taker, timeoutMs = 5000 }) {
+  // /build takes the same four parameters as a taker /order (and nothing else here: no slippage,
+  // no platform fee), so the same pure builder makes the query.
+  const search = buildJupiterOrderQuery({
+    inputMint: String(input_mint),
+    outputMint: String(output_mint),
+    amountRaw: String(amount_raw),
+    taker: String(taker),
+  });
+  const jupiterApiKey = getJupiterApiKey();
+  const res = await fetchWithDeadline(`${JUPITER_SWAP_V2_API}/build?${search.toString()}`, {
+    headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
+  }, { timeoutMs, label: "Jupiter build shadow" });
+  let remaining = null;
+  try {
+    const h = res.headers?.get?.("x-ratelimit-remaining");
+    if (h != null && h !== "" && Number.isFinite(Number(h))) remaining = Number(h);
+  } catch { /* no headers */ }
+  let body = null;
+  try { body = await res.json(); } catch (e) {
+    if (e?.code === "HTTP_DEADLINE") throw e;
+    body = null;
+  }
+  return { http_status: res.status, body, ratelimit_remaining: remaining };
+}
+
+/**
+ * The swap's `after_execute` hook (jupiter-build-shadow.js): called at most once per swapToken
+ * call, only after /execute accepted the swap (HTTP OK, status not "Failed") — never on a failure
+ * path. The context is built by `makeCtx` INSIDE the try, so nothing evaluated for the hook can
+ * throw into the swap. Synchronous, never throws, and whatever the hook returns is ignored (a
+ * returned promise gets a rejection handler) — the swap's own result and timing cannot depend on it.
+ */
+function notifyAfterExecute(hook, makeCtx) {
+  if (typeof hook !== "function") return;
+  try {
+    const p = hook(makeCtx());
+    if (p && typeof p.then === "function") p.then(() => {}, () => {});
+  } catch { /* shadow only */ }
+}
+
 // D2: a swap counts as in flight until it has settled.
 export async function swapToken(...args) {
   return withActivity("swap", () => swapTokenInner(...args));
@@ -629,6 +679,9 @@ async function swapTokenInner({
   // Callers decide the tier (see swapBaseToSolWithRetry in executor.js);
   // this function is mechanism-only.
   slippage_bps = null,
+  // Log-only hook (efficiency review J1): called once, only after /execute accepted the swap.
+  // Only the after-close exit swap passes one, and only with jupiterBuildShadowMode=shadow.
+  after_execute = null,
 }) {
   input_mint  = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -709,6 +762,13 @@ async function swapTokenInner({
     }
 
     log("swap", `SUCCESS tx: ${result.signature}`);
+    // The swap was accepted: only now may the log-only build-path quote start
+    // (jupiter-build-shadow.js) — once per SOLD swap, never on a failure path. Nothing is awaited.
+    if (after_execute) notifyAfterExecute(after_execute, () => ({
+      input_mint, output_mint, in_amount_raw: amountStr,
+      order_out_raw: order.outAmount ?? null, router: order.router ?? null, fee_bps: order.feeBps ?? null,
+      taker: wallet.publicKey.toString(), executed_at: Date.now(),
+    }));
 
     // Look up the actual swap gas fee and what the swap really delivered, from ONE read of the
     // confirmed transaction (retried: it is often not yet queryable right after confirmation).
@@ -742,6 +802,8 @@ async function swapTokenInner({
       amount_out_source: landed ? "tx_meta" : "quote",
       fee_bps_applied: order.feeBps ?? null,
       fee_mint: order.feeMint ?? null,
+      // the router that won the /order (metis | jupiterz | dflow | okx), free on the /order answer
+      router: order.router ?? null,
       gas_cost_sol: swap_gas_lamports / 1e9,
     };
   } catch (error) {

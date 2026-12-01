@@ -12,11 +12,12 @@ import {
   rebalancePosition,
   searchPools,
 } from "./dlmm.js";
-import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance } from "./wallet.js";
+import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote } from "./wallet.js";
+import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens } from "../exit-swap-wait.js";
 import { getCachedSymbol } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
-import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf } from "../lessons.js";
+import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
 import { countPositionsTowardCap } from "../position-cap.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
@@ -1493,6 +1494,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function swapBaseToSolWithRetry(baseMint, label, {
   urgent = false, expectedTokens = null, expectedSource = null, minContextSlot = null, refPriceSol = null,
   checkRemainder = false, pair = null, symbol = null, deps = null,
+  // { position } — the AFTER-CLOSE exit swap of a position's base token only (efficiency review
+  // J1, jupiter-build-shadow.js, LOG ONLY): with jupiterBuildShadowMode=shadow the attempt whose
+  // /execute accepted the swap starts one read-only /build quote. null (every other caller) = nothing.
+  buildShadow = null,
 } = {}) {
   // The mint to sell IS SOL (2026-11-26): an operator position in a pool whose token X is SOL
   // (SOL-HYPE Hm6oyHv3 2026-11-25) has base_mint = wSOL, and the "after close" call tried to swap
@@ -1508,6 +1513,15 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
     now: () => Date.now(), ...(deps || {}),
   };
   const sym0 = symbol || getCachedSymbol(baseMint) || String(baseMint).slice(0, 8);
+  // One shadow chain per call (= per swap attempt chain): its hook fires for the attempt that sold.
+  let shadowChain = null;
+  if (buildShadow?.position && jupiterBuildShadowMode(config.management) === "shadow") {
+    shadowChain = createBuildShadowChain({
+      position: buildShadow.position,
+      pair: pair || sym0,
+      deps: { log, fetchBuild: fetchJupiterBuildQuote, amend: amendExitSwapBuildShadow, ...(deps?.buildShadow || {}) },
+    });
+  }
   const useFresh = expectedTokens != null && Number.isFinite(Number(expectedTokens));
   let waitResult = null;
   if (useFresh && shouldWaitForCloseTokens(expectedTokens, refPriceSol)) {
@@ -1622,7 +1636,10 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
           }
         }
         log("executor", `Auto-swapping ${label} ${token.symbol || baseMint.slice(0, 8)} ($${token.usd.toFixed(2)}) back to SOL (attempt ${attempt}/${attempts})${capBps ? ` [slippage cap ${capBps} bps]` : ""}`);
-        const swapResult = await d.swapToken({ input_mint: baseMint, output_mint: "SOL", amount: token.balance, slippage_bps: capBps });
+        const swapArgs = { input_mint: baseMint, output_mint: "SOL", amount: token.balance, slippage_bps: capBps };
+        // called by swapToken only when /execute accepted the swap; `attempt` = this attempt (1-based)
+        if (shadowChain) swapArgs.after_execute = (ctx) => shadowChain.afterExecute({ ...ctx, attempt });
+        const swapResult = await d.swapToken(swapArgs);
         const ok = swapResult && swapResult.success !== false && !swapResult.error && (swapResult.tx || swapResult.amount_out);
         if (ok) {
           // Sold — drop any guard-deferral marker so the sweeper's open-position
@@ -1699,6 +1716,9 @@ function exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol }) {
     value_usd: solPrice > 0 ? solReceived * solPrice : null,
     tokens_swapped: token?.balance ?? null,
     ref_price_sol: refPriceSol ?? null,
+    // free on the /order answer (efficiency review J1), as on the success path
+    fee_bps: swapResult.fee_bps_applied ?? null,
+    router: swapResult.router ?? null,
   };
 }
 
@@ -1714,7 +1734,11 @@ async function applyUntakenEarlySwapOutcome(s, hint) {
   const fields = exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol: hint.exit_ref_price_sol });
   if (!fields) return false;
   const { recordExitSwapOutcome } = await import("../lessons.js");
-  return recordExitSwapOutcome(hint.position, fields) === true;
+  const recorded = recordExitSwapOutcome(hint.position, fields) === true;
+  // J1: the log-only /build quote (if one was started) is logged and amended now that the outcome
+  // is on the record (no-op without one).
+  settleBuildShadowSwap(hint.position, { recorded, landed_out_raw: fields.sol_received_source === "tx_meta" ? swapResult.amount_out_landed : null });
+  return recorded;
 }
 
 /**
@@ -1734,6 +1758,9 @@ export function afterCloseSwapCall(hint, args, swapFn = _afterCloseSwapForTests 
     refPriceSol: hint.exit_ref_price_sol ?? null,
     checkRemainder: true,
     pair: hint.pool_name || null,
+    // log-only /build quote beside this swap, late or early (efficiency review J1,
+    // jupiterBuildShadowMode); the key is absent from the options in mode off
+    ...(hint.position && jupiterBuildShadowMode(config.management) === "shadow" ? { buildShadow: { position: hint.position } } : {}),
   });
 }
 
@@ -1974,6 +2001,9 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           notify: (html) => sendHTML(html).catch((e) => log("telegram_error", `[EXIT_SWAP_EARLY] notice failed: ${e.message}`)),
           escape: escapeHTML, txUrl: solscanTx,
         });
+        // J1: no record to amend — a pending /build quote is logged only and dropped (no-op without one).
+        const shadowPos = earlyExitSwap.hint()?.position;
+        if (shadowPos) settleBuildShadowSwap(shadowPos, { recorded: false });
       }
     }
 
@@ -2067,6 +2097,8 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling } = earlySwap
             ? unwrapSettled(await earlySwap)
             : await afterCloseSwapCall(result, args);
+          let exitSwapRecorded = false;
+          let exitSwapLandedRaw = null;
           if (remainder_above_ceiling) result.exit_remainder_unsold = remainder_above_ceiling;
           if (skipped_high_impact) {
             // Guard held the token — steer the LLM away from re-selling it manually
@@ -2086,6 +2118,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
             const outRaw = useLanded ? landedRaw : swapResult?.amount_out;
             const solReceivedSource = useLanded ? "tx_meta" : "quote";
             if (outRaw) result.sol_received = outRaw;
+            if (useLanded) exitSwapLandedRaw = swapResult.amount_out_landed;
 
             // Thread the realized exit-swap cost back into the closed-performance
             // record. recordPerformance already ran inside closePosition with a
@@ -2097,7 +2130,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
                 const solPrice = Number(balances?.sol_price) || 0;
                 const valueUsd = solPrice > 0 ? solReceived * solPrice : null;
                 const { recordExitSwapOutcome, exitSwapSlippageSol } = await import("../lessons.js");
-                recordExitSwapOutcome(result.position, {
+                exitSwapRecorded = recordExitSwapOutcome(result.position, {
                   sol_received: solReceived,
                   sol_received_source: solReceivedSource,
                   sol_received_quoted: swapResult.amount_out != null && Number.isFinite(Number(swapResult.amount_out)) ? Number(swapResult.amount_out) / 1e9 : null,
@@ -2106,7 +2139,10 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
                   value_usd: valueUsd,
                   tokens_swapped: token?.balance ?? null,
                   ref_price_sol: result.exit_ref_price_sol ?? null,
-                });
+                  // free on the /order answer (efficiency review J1): Jupiter's applied fee + winning router
+                  fee_bps: swapResult.fee_bps_applied ?? null,
+                  router: swapResult.router ?? null,
+                }) === true;
                 // Slippage against the pool price the close was valued at; the market feed
                 // (token.usd) is only the fallback when the pool reference is unavailable.
                 const poolSlipSol = exitSwapSlippageSol({ tokens_swapped: token?.balance, ref_price_sol: result.exit_ref_price_sol, sol_received: solReceived });
@@ -2154,6 +2190,9 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
               log("executor_warn", `Failed to reclaim rent: ${err.message}`);
             }
           }
+          // The exit swap chain is over: the log-only /build quote (if one was started) can now be
+          // logged and amended onto exit_swap (no-op without one).
+          if (result.position) settleBuildShadowSwap(result.position, { recorded: exitSwapRecorded, landed_out_raw: exitSwapLandedRaw });
           args.onProgress?.("cleaning_ata", "Finalizing on-chain settlement & PnL accounting…");
         }
         if (!args.skip_swap && Array.isArray(result.asset_mints)) {

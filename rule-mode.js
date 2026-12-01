@@ -135,6 +135,9 @@ export const RULE_MODE_SPECS = Object.freeze({
   // The exit priority-fee floor + pool cache key: absent → off (today's behaviour, the default);
   // any other value outside the set ("" included) → shadow (log only — a typo never enforces).
   exitPriorityFeeFloorMode: spec({ allowed: OSE, fallback: "off", unknown: "shadow", normalize: "strict", missing: "nullish" }),
+  // jupiter-build-shadow.js jupiterBuildShadowMode() + config.js load (2026-12-01, efficiency review
+  // J1; no earlier parse). Log-only capture: absent and any unknown value → off (no extra request).
+  jupiterBuildShadowMode: spec({ allowed: OS, fallback: "off", unknown: "off", normalize: "strict" }),
   // rug-signals.js getRugFilterConfig(): String(x || "off").toLowerCase(), read as !== "off" /
   // === "enforce" — so a falsy value is off and an unknown string behaves as log_only.
   // (config.js default when the key is absent: "log_only".)

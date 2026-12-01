@@ -113,6 +113,15 @@
       "on_met": "proposal to the operator: replace the fixed $10K TVL exit (never automatic)",
       "on_met_kind": "proposal", "operator_question": null
     },
+    "jupiter-build-path": {
+      "by": "records", "recheck_days": 7,
+      "how": "export records with exit_swap.build_shadow.status == 'ok' (bot and operator); report median and sum of diff_bps_vs_order / diff_bps_vs_landed (bps and SOL) by fee_bps bucket and gap_ms tercile; pass rule in docs/experiments/jupiter-build-path.md. Capture ships off: n stays 0 until the operator sets jupiterBuildShadowMode=shadow",
+      "need": { "metric": "exit swaps with a /build shadow quote status ok", "target": 50 },
+      "time_arm": null, "report_by": "2027-03-01",
+      "on_met": "proposal to the operator for a /build prototype sent through RPC_URL (own registration); not met → close as no action",
+      "on_met_kind": "proposal", "operator_question": null,
+      "config_keys": ["jupiterBuildShadowMode"]
+    },
     "grace-shadow": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none (context for the grace experiments)", "on_met_kind": "none", "operator_question": null },
     "grace-early-release": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },
     "straddle-trend-ceiling": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },
