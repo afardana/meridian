@@ -32,6 +32,19 @@ export async function getCachedLpStudy(poolAddress) {
   return data;
 }
 
+/**
+ * What getCachedLpStudy would answer WITHOUT a request: `{ hit: true, data }` while the
+ * pool's entry is fresh, else `{ hit: false }`. Never fetches, never writes the cache. Used by
+ * a screening cycle that skips the model before its LP study (efficiency review L1), so the
+ * Darwinian signal capture still carries the study when it is cached.
+ */
+export function peekCachedLpStudy(poolAddress) {
+  if (!poolAddress) return { hit: true, data: null };
+  const cached = _cache.get(poolAddress);
+  if (cached && Date.now() - cached.ts < TTL_MS) return { hit: true, data: cached.data };
+  return { hit: false };
+}
+
 const sanitizeStyle = (s) => String(s == null ? "" : s).replace(/[^a-z0-9_-]/gi, "").slice(0, 20);
 
 /**

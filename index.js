@@ -119,7 +119,8 @@ import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
-import { getCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
+import { getCachedLpStudy, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
+import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache } from "./screening-skip.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
@@ -732,6 +733,15 @@ let _lastDeclinedCandidates = { fp: null, at: 0 };
 // only written on a genuine judgment decline (not no-tool fallbacks, not failed
 // deploy attempts); cleared entirely on any successful deploy. In-memory.
 const _verdictCache = new Map(); // pool_address → { at, mcap, holders, name }
+// The early run of the two checks above (efficiency review L1) skips only when at least this much
+// of the cooldown / verdict window remains, because it runs before work the late run waits for:
+// the active-bin reads (getPool → DLMM.create through the RPC pool, 15 s per endpoint attempt with
+// fail-over and backoff, then two SDK reads with no deadline — no hard bound exists), the LP study
+// (≤ 4 × (2 × 8 s deadline + 250 ms)) and the candidate blocks. If that work would take longer than
+// this, ONE cycle at the very end of a window can be skipped where the old order would have asked
+// the model; nothing is re-stamped, so the next trigger asks and the delay never extends.
+// Not a config key: a proof margin.
+const SCREENING_EARLY_SKIP_MARGIN_MS = 5 * 60_000;
 let _lastNotifiedMgmtSig = null; // last management state (status+action+set) we notified on — suppresses unchanged "all STAY" spam
 // Persisted separately from the last-outbound marker so these ids survive a PM2
 // restart without allowing another worker's direct message to be overwritten.
@@ -2366,6 +2376,47 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
 
+    // Early skip (efficiency review L1, 2026-12-01). The two "do not ask the model again"
+    // checks below (identical declined set, per-pool verdict cache) read only the passing set
+    // and their two in-memory stores — all final at this point — so they run here first and a
+    // cycle they would end skips the active-bin reads, the LP study and the candidate blocks.
+    // The early call skips only with ≥ 5 min of the window left (SCREENING_EARLY_SKIP_MARGIN_MS),
+    // which covers the moved work unless it takes longer than that; a cycle in the last 5 min of
+    // a window, or not skipped, falls through and the checks run again at their old place,
+    // unchanged. Proof sketch: screening-skip.js. Nothing between here and the late check may
+    // write _verdictCache / _lastDeclinedCandidates or change the passing set (test-guarded).
+    {
+      const early = screeningSkipDecision({
+        passing,
+        lastDeclined: _lastDeclinedCandidates,
+        verdictCache: _verdictCache,
+        cooldownMin: config.opportunity.retriggerCooldownMin,
+        verdictCacheEnabled: config.screening.verdictCacheEnabled,
+        verdictTtlMin: config.screening.verdictCacheTtlMin,
+        now: Date.now(),
+        marginMs: SCREENING_EARLY_SKIP_MARGIN_MS,
+      });
+      if (early.kind) {
+        // The Darwinian signal capture the candidate-block builder would have staged; the LP
+        // study only from its cache (no request) — absent when the cache had expired.
+        if (config.darwin?.enabled) {
+          const studied = new Set(config.screening.lpStudyEnabled
+            ? passing.slice(0, config.screening.lpStudyMaxPools ?? 4).map(({ pool }) => pool.pool)
+            : []);
+          for (const c of passing) {
+            const peek = studied.has(c.pool.pool) ? peekCachedLpStudy(c.pool.pool) : { hit: false };
+            stageCandidateSignals(c, peek.hit ? peek.data : undefined);
+          }
+        }
+        if (early.kind === "verdict_cache") pruneVerdictCache(_verdictCache, { ttlMs: early.verdict.ttlMs, now: Date.now() });
+        candidatesReachedLLM = true; // as on the late skip: candidates existed, not a starvation cycle
+        screenReport = reportScreeningSkip({ kind: early.kind, declined: early.declined, verdict: early.verdict, passing });
+        log("cron", `[SCREEN_SKIP_EARLY] ${early.kind} — skipped before the active-bin reads (${passing.length}) and the LP study${config.screening.lpStudyEnabled ? ` (${Math.min(passing.length, config.screening.lpStudyMaxPools ?? 4)} pool(s))` : " (off)"}`);
+        recordFunnel();
+        return screenReport;
+      }
+    }
+
     // Pre-fetch active_bin for all passing candidates in parallel
     const activeBinResults = await Promise.allSettled(
       passing.map(({ pool }) => getActiveBin({ pool_address: pool.pool }))
@@ -2454,74 +2505,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         mem ? `  memory_untrusted: ${sanitizeUntrustedPromptText(mem, 500)}` : null,
       ].filter(Boolean).join("\n");
 
-      // Stage signals for Darwinian weighting — captured before LLM decides
-      if (config.darwin?.enabled) {
-        const baseMint = pool.base?.mint || pool.base_mint || ti?.mint || null;
-        stageSignals(pool.pool, {
-          base_mint:             baseMint,
-          organic_score:         pool.organic_score         ?? null,
-          fee_tvl_ratio:         pool.fee_active_tvl_ratio  ?? null,
-          volume:                pool.volume_window         ?? null,
-          mcap:                  pool.mcap                  ?? null,
-          holder_count:          ti?.holders                ?? null,
-          // Jupiter-audit bot-holder % at entry — the maxBotHoldersPct filter censors
-          // everything above the cap, so our perf records carry NO outcome data on
-          // high-bot pools and "should the cap move?" is unanswerable from our own
-          // closes. Persisting the sub-cap distribution at least calibrates the
-          // low side (does 25-35% underperform <15%?) with real outcomes.
-          bot_holders_pct:       ti?.audit?.bot_holders_pct ?? null,
-          top10_pct:             ti?.audit?.top_holders_pct ?? null,
-          // Entry momentum — shown to the LLM in the candidate block but never
-          // persisted, so "do deploys into a rising 1h candle gap OOR-above and
-          // fee-die?" (KET/CATE 2026-07-31/08-01: OOR-above from t≈0, zero fees,
-          // low-yield close at 121m) was unanswerable from our own closes.
-          price_change_1h:       ti?.stats_1h?.price_change ?? null,
-          net_buyers_1h:         ti?.stats_1h?.net_buyers   ?? null,
-          smart_wallets_present: (sw?.in_pool?.length ?? 0) > 0,
-          narrative_quality:     n?.narrative ? "present" : "absent",
-          volatility:            pool.volatility            ?? null,
-          // Already computed per candidate but never persisted, so "do young tokens rug
-          // more?" was untestable against our own closes (minTokenAgeHours defaults to
-          // null = no floor on the Meteora path). Practitioner claim to validate: tokens
-          // that rug do so <24h old. TrumpCoin (worst loss, -64% in-range) was ~7h old.
-          token_age_hours:       pool.token_age_hours       ?? null,
-          // ── Practitioner rug heuristics (rug-signals.js) — capture only ──
-          // Free (projected off the getTokenInfo recon call), fail-open, and gated by
-          // nothing: rugFilterMode="off" still records these. In a few weeks these
-          // columns make "do insider-heavy / concentrated / factory-minted tokens rug
-          // more?" answerable against our own closes instead of on practitioner say-so.
-          // NOTE: sparse by nature — a null means the audit omitted the field, which is
-          // ambiguous between "zero" and "unknown". Do not read null as 0 when analysing.
-          rug_insider_pct:       pool._rugSignals?.insider_pct     ?? null,
-          rug_sniper_pct:        pool._rugSignals?.sniper_pct      ?? null,
-          rug_top10_pct:         pool._rugSignals?.top10_pct       ?? null,
-          rug_dev_balance_pct:   pool._rugSignals?.dev_balance_pct ?? null,
-          rug_bundler_pct:       pool._rugSignals?.bundler_pct     ?? null,
-          rug_bundler_pct_ath:   pool._rugSignals?.bundler_pct_ath ?? null,
-          rug_dev_mints:         pool._rugSignals?.dev_mints       ?? null,
-          rug_dev_migrations:    pool._rugSignals?.dev_migrations  ?? null,
-          rug_permanent_control: pool._rugSignals?.permanent_control ?? null,
-          rug_liq_burnt:         pool._rugSignals?.liq_burnt       ?? null,
-          // Which checks WOULD have rejected this deploy at the current thresholds —
-          // recorded even while the gate is off, so the counterfactual is measurable.
-          rug_checks_tripped:    pool._rugVerdict?.tripped?.map((t) => t.check).join(",") || null,
-          cri_score:             pool.cri?.cri                     ?? null,
-          cri_risk_level:        pool.cri?.risk_level              ?? null,
-          cri_concentration:     pool.cri?.concentration           ?? null,
-          smart_flow_ratio:      pool._intelScore?.breakdown?.smart_flow_ratio ?? null,
-          // Intel score dimensions
-          intel_safety:          pool._intelScore?.safety   ?? null,
-          intel_yield:           pool._intelScore?.yield    ?? null,
-          intel_momentum:        pool._intelScore?.momentum ?? null,
-          intel_trust:           pool._intelScore?.trust    ?? null,
-          intel_total:           pool._intelScore?.total    ?? null,
-          intel_safety_enriched: pool._intelSafetyEnriched  ?? null,
-          intel_total_enriched:  pool._intelTotalEnriched   ?? null,
-          // LPAgent winning-LPer signal (plan #3) — for later "did matching style help?" validation
-          lper_suggested_style:  lpStudies[pool.pool]?.patterns?.suggested_style ?? null,
-          lper_consensus_style:  lperConsensusStyle(lpStudies[pool.pool])?.name ?? null,
-        });
-      }
+      if (config.darwin?.enabled) stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool]);
 
       return block;
     });
@@ -2537,50 +2521,32 @@ export async function runScreeningCycle({ silent = false } = {}) {
     // Declined-candidates suppressor — identical set was declined by the LLM within the
     // cooldown: skip the call, the answer won't change. candidatesReachedLLM stays true
     // (candidates DID exist — this must not feed the starvation counter).
-    const candidateFp = passing.map((p) => p.pool).sort().join(",");
-    {
-      const cooldownMs = Math.max(0, Number(config.opportunity.retriggerCooldownMin ?? 30)) * 60 * 1000;
-      const age = Date.now() - _lastDeclinedCandidates.at;
-      if (candidateFp && candidateFp === _lastDeclinedCandidates.fp && age < cooldownMs) {
-        const minLeft = Math.ceil((cooldownMs - age) / 60000);
-        log("cron", `Screening: identical candidate set declined ${Math.round(age / 60000)}m ago — skipping LLM re-ask (${minLeft}m cooldown left)`);
-        screenReport = `Screening skipped — same candidate set already declined ${Math.round(age / 60000)}m ago.`;
-        recordFunnel();
-        return screenReport;
-      }
+    // The same check also runs earlier (see "Early skip" above); here it runs exactly as it
+    // always has, for the cycles the early call left alone (screening-skip.js, margin 0).
+    const declinedLate = declinedSetDecision({
+      passing, last: _lastDeclinedCandidates, cooldownMin: config.opportunity.retriggerCooldownMin, now: Date.now(),
+    });
+    const candidateFp = declinedLate.fp;
+    if (declinedLate.skip) {
+      screenReport = reportScreeningSkip({ kind: "declined_set", declined: declinedLate, passing });
+      recordFunnel();
+      return screenReport;
     }
     // Per-pool verdict cache — skips even when the SET differs, as long as every
     // individual candidate was recently declined and its metrics haven't moved.
     if (config.screening.verdictCacheEnabled !== false) {
-      const ttlMin = Math.max(1, Number(config.screening.verdictCacheTtlMin ?? 30));
-      const ttlMs = ttlMin * 60_000;
       const now = Date.now();
-      for (const [k, v] of _verdictCache) if (now - v.at > ttlMs) _verdictCache.delete(k); // prune expired
-      const needsJudgment = passing.filter(({ pool }) => {
-        const cached = _verdictCache.get(pool.pool);
-        if (!cached) return true;
-        // Condensed-candidate field names (audit 01 §2: this read pool.base.market_cap /
-        // base_token_holders, which condensePool never emits, so every pool counted as
-        // drifted and the cache never skipped a call).
-        const mcapNow = Number(pool.mcap) || 0;
-        const holdersNow = Number(pool.holders) || 0;
-        // Missing data on either side → treat as drifted (fail-open: re-judge).
-        const mcapDrift = mcapNow > 0 && cached.mcap > 0 ? Math.abs(mcapNow / cached.mcap - 1) : 1;
-        const holderDrift = holdersNow > 0 && cached.holders > 0 ? Math.abs(holdersNow / cached.holders - 1) : 0;
-        // Renewed-flow invalidation: a NO-DEPLOY issued during a fee trough must not
-        // suppress re-judgment once live fee velocity recovers (MANLET 2026-08-21).
-        const feeNow = Number(pool.fee_active_tvl_ratio) || 0;
-        const feeFlowRecovered = feeNow > 0 && cached.fee_tvl > 0 && feeNow / cached.fee_tvl >= 1.6;
-        return mcapDrift > 0.20 || holderDrift > 0.30 || feeFlowRecovered;
+      const verdict = verdictCacheDecision({
+        passing, cache: _verdictCache, enabled: config.screening.verdictCacheEnabled, ttlMin: config.screening.verdictCacheTtlMin, now,
       });
-      if (needsJudgment.length === 0) {
-        log("cron", `[VERDICT_CACHE] all ${passing.length} candidate(s) carry a fresh NO-DEPLOY verdict (<${ttlMin}m, mcap ±20% / holders ±30% unmoved) — skipping LLM re-ask`);
-        screenReport = `Screening skipped — all ${passing.length} candidate(s) recently declined with unchanged metrics (verdict cache).`;
+      pruneVerdictCache(_verdictCache, { ttlMs: verdict.ttlMs, now }); // prune expired
+      if (verdict.skip) {
+        screenReport = reportScreeningSkip({ kind: "verdict_cache", verdict, passing });
         recordFunnel();
         return screenReport;
       }
-      if (needsJudgment.length < passing.length) {
-        log("cron", `[VERDICT_CACHE] ${passing.length - needsJudgment.length}/${passing.length} candidate(s) cached NO-DEPLOY, ${needsJudgment.length} changed/new — running LLM on the full set`);
+      if (verdict.needsJudgment.length < passing.length) {
+        log("cron", `[VERDICT_CACHE] ${passing.length - verdict.needsJudgment.length}/${passing.length} candidate(s) cached NO-DEPLOY, ${verdict.needsJudgment.length} changed/new — running LLM on the full set`);
       }
     }
     const { content, noToolFallback } = await agentLoop(`
@@ -5245,6 +5211,88 @@ function buildFunnelReport(stageCounts, allFiltered = []) {
     .map(([reason, n]) => `  • ${reason}: ${n}`)
     .join("\n");
   return [stageLine, breakdown ? `rejects:\n${breakdown}` : null].filter(Boolean).join("\n");
+}
+
+// Log + report of a "do not ask the model again" skip — the texts the cycle has always used.
+function reportScreeningSkip({ kind, declined, verdict, passing }) {
+  if (kind === "declined_set") {
+    log("cron", `Screening: identical candidate set declined ${Math.round(declined.ageMs / 60000)}m ago — skipping LLM re-ask (${declined.minLeft}m cooldown left)`);
+    return `Screening skipped — same candidate set already declined ${Math.round(declined.ageMs / 60000)}m ago.`;
+  }
+  log("cron", `[VERDICT_CACHE] all ${passing.length} candidate(s) carry a fresh NO-DEPLOY verdict (<${verdict.ttlMin}m, mcap ±20% / holders ±30% unmoved) — skipping LLM re-ask`);
+  return `Screening skipped — all ${passing.length} candidate(s) recently declined with unchanged metrics (verdict cache).`;
+}
+
+// Stage signals for Darwinian weighting — captured before the LLM decides. Built from the
+// candidate's recon (pool, smart wallets, narrative, token info) and its LP study (undefined when
+// none was taken). Moved out of the candidate-block builder unchanged (efficiency review L1) so a
+// cycle that skips the model before the LP study still captures it.
+function stageCandidateSignals({ pool, sw, n, ti }, lpStudy) {
+  const baseMint = pool.base?.mint || pool.base_mint || ti?.mint || null;
+  stageSignals(pool.pool, {
+    base_mint:             baseMint,
+    organic_score:         pool.organic_score         ?? null,
+    fee_tvl_ratio:         pool.fee_active_tvl_ratio  ?? null,
+    volume:                pool.volume_window         ?? null,
+    mcap:                  pool.mcap                  ?? null,
+    holder_count:          ti?.holders                ?? null,
+    // Jupiter-audit bot-holder % at entry — the maxBotHoldersPct filter censors
+    // everything above the cap, so our perf records carry NO outcome data on
+    // high-bot pools and "should the cap move?" is unanswerable from our own
+    // closes. Persisting the sub-cap distribution at least calibrates the
+    // low side (does 25-35% underperform <15%?) with real outcomes.
+    bot_holders_pct:       ti?.audit?.bot_holders_pct ?? null,
+    top10_pct:             ti?.audit?.top_holders_pct ?? null,
+    // Entry momentum — shown to the LLM in the candidate block but never
+    // persisted, so "do deploys into a rising 1h candle gap OOR-above and
+    // fee-die?" (KET/CATE 2026-07-31/08-01: OOR-above from t≈0, zero fees,
+    // low-yield close at 121m) was unanswerable from our own closes.
+    price_change_1h:       ti?.stats_1h?.price_change ?? null,
+    net_buyers_1h:         ti?.stats_1h?.net_buyers   ?? null,
+    smart_wallets_present: (sw?.in_pool?.length ?? 0) > 0,
+    narrative_quality:     n?.narrative ? "present" : "absent",
+    volatility:            pool.volatility            ?? null,
+    // Already computed per candidate but never persisted, so "do young tokens rug
+    // more?" was untestable against our own closes (minTokenAgeHours defaults to
+    // null = no floor on the Meteora path). Practitioner claim to validate: tokens
+    // that rug do so <24h old. TrumpCoin (worst loss, -64% in-range) was ~7h old.
+    token_age_hours:       pool.token_age_hours       ?? null,
+    // ── Practitioner rug heuristics (rug-signals.js) — capture only ──
+    // Free (projected off the getTokenInfo recon call), fail-open, and gated by
+    // nothing: rugFilterMode="off" still records these. In a few weeks these
+    // columns make "do insider-heavy / concentrated / factory-minted tokens rug
+    // more?" answerable against our own closes instead of on practitioner say-so.
+    // NOTE: sparse by nature — a null means the audit omitted the field, which is
+    // ambiguous between "zero" and "unknown". Do not read null as 0 when analysing.
+    rug_insider_pct:       pool._rugSignals?.insider_pct     ?? null,
+    rug_sniper_pct:        pool._rugSignals?.sniper_pct      ?? null,
+    rug_top10_pct:         pool._rugSignals?.top10_pct       ?? null,
+    rug_dev_balance_pct:   pool._rugSignals?.dev_balance_pct ?? null,
+    rug_bundler_pct:       pool._rugSignals?.bundler_pct     ?? null,
+    rug_bundler_pct_ath:   pool._rugSignals?.bundler_pct_ath ?? null,
+    rug_dev_mints:         pool._rugSignals?.dev_mints       ?? null,
+    rug_dev_migrations:    pool._rugSignals?.dev_migrations  ?? null,
+    rug_permanent_control: pool._rugSignals?.permanent_control ?? null,
+    rug_liq_burnt:         pool._rugSignals?.liq_burnt       ?? null,
+    // Which checks WOULD have rejected this deploy at the current thresholds —
+    // recorded even while the gate is off, so the counterfactual is measurable.
+    rug_checks_tripped:    pool._rugVerdict?.tripped?.map((t) => t.check).join(",") || null,
+    cri_score:             pool.cri?.cri                     ?? null,
+    cri_risk_level:        pool.cri?.risk_level              ?? null,
+    cri_concentration:     pool.cri?.concentration           ?? null,
+    smart_flow_ratio:      pool._intelScore?.breakdown?.smart_flow_ratio ?? null,
+    // Intel score dimensions
+    intel_safety:          pool._intelScore?.safety   ?? null,
+    intel_yield:           pool._intelScore?.yield    ?? null,
+    intel_momentum:        pool._intelScore?.momentum ?? null,
+    intel_trust:           pool._intelScore?.trust    ?? null,
+    intel_total:           pool._intelScore?.total    ?? null,
+    intel_safety_enriched: pool._intelSafetyEnriched  ?? null,
+    intel_total_enriched:  pool._intelTotalEnriched   ?? null,
+    // LPAgent winning-LPer signal (plan #3) — for later "did matching style help?" validation
+    lper_suggested_style:  lpStudy?.patterns?.suggested_style ?? null,
+    lper_consensus_style:  lperConsensusStyle(lpStudy)?.name ?? null,
+  });
 }
 
 function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {

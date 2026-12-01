@@ -223,6 +223,26 @@ async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
 }
 
 /**
+ * Whether the system prompt for this role reads the wallet snapshot and the open positions.
+ * The SCREENER branch of buildSystemPrompt (prompt.js) returns before it uses them (the
+ * screening cycle's goal carries the position count and the SOL balance from the cycle's own
+ * pre-check), the CLI backend builds its prompt from the role and tool list only, and nothing
+ * else in agentLoop reads them — so for SCREENER the two reads (a wallet snapshot with a forced
+ * position recompute inside getWalletBalances, plus getMyPositions) were done for nothing
+ * (efficiency review L1, 2026-12-01). Tools the model calls still do their own reads;
+ * deploy_position's safety check reads positions (force) and the balance itself.
+ */
+export function promptReadsPortfolio(agentType) {
+  return agentType !== "SCREENER";
+}
+
+/** [portfolio, positions] for buildSystemPrompt: read for MANAGER / GENERAL, null for SCREENER. */
+export async function loadPromptPortfolio(agentType, readers = { getWalletBalances, getMyPositions }) {
+  if (!promptReadsPortfolio(agentType)) return [null, null];
+  return Promise.all([readers.getWalletBalances(), readers.getMyPositions()]);
+}
+
+/**
  * Core ReAct agent loop.
  *
  * @param {string} goal - The task description for the agent
@@ -232,8 +252,9 @@ async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null, options = {}) {
   const { interactive = false, onToolStart = null, onToolFinish = null } = options;
   const resolvedModel = normalizeLlmModel(model) || DEFAULT_MODEL;
-  // Build dynamic system prompt with current portfolio state
-  const [portfolio, positions] = await Promise.all([getWalletBalances(), getMyPositions()]);
+  // Build dynamic system prompt with the current wallet and position state (not read for
+  // SCREENER — see loadPromptPortfolio)
+  const [portfolio, positions] = await loadPromptPortfolio(agentType);
   const stateSummary = getStateSummary();
   const lessons = getLessonsForPrompt({ agentType });
   const perfSummary = getPerformanceSummary();
