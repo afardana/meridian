@@ -100,6 +100,7 @@ import { latestBalanceTs, recordBalanceEntry } from "./balance-history.js";
 import { isBalanceJump } from "./balance-jump.js";
 import { countPositionsTowardCap } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
+import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict } from "./settings-menu.js";
@@ -3239,6 +3240,14 @@ export function startCronJobs() {
     try {
       const result = await getMyPositions({ force: true, silent: true }).catch(() => null);
       if (!result?.positions) return;
+      // Backstop for efficiency review C2: a read older than two poll intervals is not a current
+      // valuation, whatever handed it over (the read coordinator no longer gives the fast path a
+      // reused discovery result). Skip the tick: nothing is confirmed and nothing is cleared.
+      const snapshotAge = snapshotAgeMs(result);
+      if (snapshotAge != null && snapshotAge > Math.max(2 * pnlPollMs, 15_000)) {
+        log("pnl_warn", `[STALE_SNAPSHOT] poller read is ${Math.round(snapshotAge / 1000)} s old (source ${result.source ?? "?"}) — tick skipped`);
+        return;
+      }
       // The fast path intentionally contains tracked positions only. Do not
       // pass it through observeOrphanPositions: its cleanup treats an absent
       // address as no longer on-chain, which would erase a manual orphan's
