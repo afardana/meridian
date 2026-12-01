@@ -67,6 +67,7 @@ const KEYS = {
   harvestStraddleTrendCeilingMode: [["off", "shadow", "enforce"],        "shadow",    "shadow",   true],
   holdDownsideMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   adoptionPnlShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
+  exitPriorityFeeFloorMode:        [["off", "shadow", "enforce"],        "off",       "shadow",   false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
   criFilterMode:                   [["off", "log_only", "enforce"],      "log_only",  "log_only", true],
 };
@@ -120,6 +121,8 @@ const LEGACY = {
   tvlFloorExitDistressMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "enforce"),
   // added 2026-11-29 (tvl-floor-liquidity.js): no earlier parse; absent and unknown → enforce
   tvlFloorExitLiquidityMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "enforce"),
+  // added 2026-12-01 (exit-fee-floor.js): no earlier parse; absent → off, unknown → shadow
+  exitPriorityFeeFloorMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
   pumpGateMode: (x) => effOSE(String(x ?? "shadow")),
   reentryGateMode: (x) => effOSE(String(x ?? "shadow")),
   feeEdgeGateMode: (x) => effOS(String(x ?? "shadow")),
@@ -163,8 +166,10 @@ const { holdLimitBounceConfig } = await import("../hold-limit-bounce-shadow.js")
 const { freshLaneConfig } = await import("../fresh-lane.js");
 const { tvlFloorDistressConfig } = await import("../tvl-floor-distress.js");
 const { tvlFloorLiquidityConfig } = await import("../tvl-floor-liquidity.js");
+const { exitFeeFloorSettings } = await import("../exit-fee-floor.js");
 for (const x of RAW) {
   assert.equal(readingGuardMode({ readingGuardMode: x }), LEGACY.readingGuardMode(x));
+  assert.equal(exitFeeFloorSettings({ exitPriorityFeeFloorMode: x }).mode, LEGACY.exitPriorityFeeFloorMode(x));
   assert.equal(holdLimitBounceConfig({ holdLimitBounceMode: x }).mode, LEGACY.holdLimitBounceMode(x));
   assert.equal(freshLaneConfig({ freshLaneMode: x }).mode, LEGACY.freshLaneMode(x));
   assert.equal(profitGraceStopLossMode({ profitGraceStopLossMode: x }), LEGACY.profitGraceStopLossMode(x));

@@ -1,5 +1,6 @@
 import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
+import { exitFeeFloorSettings, selectExitFee, buildLbPairIndexTable, exitFeePoolKey, exitFeeFloorShadowLine, providerFeeEstimate } from "../exit-fee-floor.js"; // exit fee floor (efficiency S4)
 import {
   ComputeBudgetProgram,
   Connection,
@@ -160,6 +161,9 @@ function getConnection() {
 // Priority-fee cache, keyed by urgency + the first locked writable account (fee
 // markets on Solana are PER-ACCOUNT, so a hot rugging pool and a calm pool have
 // wildly different clearing fees — one global cache entry hid exactly that).
+// ⚠️ On close transactions the first writable account is the fee payer (the wallet), so this key
+// is in practice one entry for all pools; exitPriorityFeeFloorMode=enforce keys exits on the
+// pool's lb_pair instead (efficiency review S4, exit-fee-floor.js).
 const _priorityFeeCache = new Map(); // `${urgency}:${account|global}` -> { value, fetchedAt }
 const PRIORITY_FEE_CACHE_MS = 30_000; // cache for 30s to avoid hammering RPC
 const PRIORITY_FEE_CACHE_MAX = 16;
@@ -219,7 +223,30 @@ export function computePriorityFee(fees, { percentile = 0.5, multiplier = 1.2, c
   return Math.min(Math.round(base * multiplier), cap);
 }
 
-async function getDynamicPriorityFee(urgency = "normal", lockedWritableAccounts = []) {
+// The getRecentPrioritizationFees read. A seam for tests only (efficiency S4): production always
+// uses the default, which is exactly the call this function made before.
+const defaultPriorityFeeReader = (lockedWritableAccounts) => {
+  const conn = getConnection();
+  return conn.getRecentPrioritizationFees(
+    lockedWritableAccounts.length ? { lockedWritableAccounts } : undefined
+  );
+};
+let _priorityFeeReader = defaultPriorityFeeReader;
+/** Tests only: replace the fee read (null restores the real one) and empty the fee cache. */
+export function setPriorityFeeReaderForTests(fn) {
+  _priorityFeeReader = typeof fn === "function" ? fn : defaultPriorityFeeReader;
+  _priorityFeeCache.clear();
+}
+
+/**
+ * `opts.cacheKeyAccount` (exit fee floor in enforce, efficiency S4) replaces the cache key's
+ * account part; the accounts the fee read queries are unchanged. Absent: today's key.
+ * `opts.staleAnyExit` (enforce only): when the fee read fails and the key has no cached value,
+ * answer with the highest cached value of any `exit:` key, at any age — mode off's rule ("stale
+ * cache on error, at any age") applied across pools, because off keys every exit on the wallet
+ * and so a close in pool B during an RPC failure is priced from an earlier close in pool A.
+ */
+async function getDynamicPriorityFee(urgency = "normal", lockedWritableAccounts = [], opts = undefined) {
   const isExit = urgency === "exit";
   if (isExit) {
     if (!config.tx?.exitPriorityFeeEnabled) return getDynamicPriorityFee("normal", lockedWritableAccounts);
@@ -231,16 +258,13 @@ async function getDynamicPriorityFee(urgency = "normal", lockedWritableAccounts 
   // accounts returns the fee to lock NOTHING — ~0 on Solana outside global congestion.
   // That made this function return 0 (and prependPriorityFee silently skip) for
   // nearly every tx from 2026-06-22 to 2026-08-19: the bot paid base fee only.
-  const cacheKey = `${urgency}:${lockedWritableAccounts[0]?.toString() ?? "global"}`;
+  const cacheKey = `${urgency}:${opts?.cacheKeyAccount ?? lockedWritableAccounts[0]?.toString() ?? "global"}`;
   const cached = _priorityFeeCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < PRIORITY_FEE_CACHE_MS) {
     return cached.value;
   }
   try {
-    const conn = getConnection();
-    const fees = await conn.getRecentPrioritizationFees(
-      lockedWritableAccounts.length ? { lockedWritableAccounts } : undefined
-    );
+    const fees = await _priorityFeeReader(lockedWritableAccounts);
     const fee = isExit
       ? computePriorityFee(fees, {
           percentile: 0.75,
@@ -260,7 +284,15 @@ async function getDynamicPriorityFee(urgency = "normal", lockedWritableAccounts 
     return fee;
   } catch (e) {
     log("tx_priority", `Priority fee fetch failed (${urgency}): ${e.message}`);
-    return cached?.value ?? 0; // stale cache (or nothing) on error
+    if (cached) return cached.value; // stale cache on error
+    if (isExit && opts?.staleAnyExit) {
+      let best = 0;
+      for (const [k, v] of _priorityFeeCache) {
+        if (k.startsWith("exit:") && Number.isFinite(v?.value) && v.value > best) best = v.value;
+      }
+      return best;
+    }
+    return 0; // nothing cached on error
   }
 }
 
@@ -271,10 +303,81 @@ async function getDynamicPriorityFee(urgency = "normal", lockedWritableAccounts 
  */
 const COMPUTE_UNIT_PRICE_DISCRIMINATOR = 3; // ComputeBudgetProgram: 2=SetComputeUnitLimit, 3=SetComputeUnitPrice
 
+// ── Exit fee floor + pool cache key (efficiency review S4, exit-fee-floor.js) ──────────────
+// DLMM program ids + discriminator → lb_pair index, from the SDK's own IDL (loaded once; only in
+// shadow / enforce — mode off never touches it).
+let _lbPairKeyContext = null;
+async function lbPairKeyContext() {
+  if (_lbPairKeyContext) return _lbPairKeyContext;
+  try {
+    const mod = await import("@meteora-ag/dlmm");
+    _lbPairKeyContext = {
+      table: buildLbPairIndexTable(mod.IDL),
+      programIds: Object.values(mod.LBCLMM_PROGRAM_IDS ?? {}),
+    };
+  } catch (e) {
+    log("tx_priority", `exit fee floor: DLMM IDL unavailable (${e?.message || e}) — pool cache key falls back to the writable-set hash`);
+    _lbPairKeyContext = { table: null, programIds: [] };
+  }
+  return _lbPairKeyContext;
+}
+
+// Log-only provider estimate (exitPriorityFeeEstimateShadow). Seam for tests only.
+let _providerFeeEstimator = (accountKeys) => providerFeeEstimate({ url: process.env.RPC_URL, accountKeys });
+/** Tests only: replace the provider estimate request (null restores the real one). */
+export function setProviderFeeEstimatorForTests(fn) {
+  _providerFeeEstimator = typeof fn === "function"
+    ? fn
+    : (accountKeys) => providerFeeEstimate({ url: process.env.RPC_URL, accountKeys });
+}
+function fireProviderEstimateShadow(accounts, ours, send) {
+  // Fire-and-forget: never awaited by the send, never throws, at most one request per exit send.
+  Promise.resolve()
+    .then(() => _providerFeeEstimator(accounts.map((a) => a.toString())))
+    .catch(() => null)
+    .then((provider) => {
+      log("tx_priority", `exit fee estimate (shadow): ours ${ours} µL (sent ${send} µL) vs provider ${provider == null ? "unavailable" : `${provider} µL`}`);
+    })
+    .catch(() => {});
+}
+
+/**
+ * The fee of an exit transaction's FIRST attempt. Mode off (default): exactly today's call,
+ * getDynamicPriorityFee("exit", writable accounts). shadow: the same, plus one log line saying what
+ * the floor and the pool cache key would change. enforce: the cache is keyed on the pool and the
+ * fee is max(estimate, floor) (floor ≤ the exit cap). With exitPriorityFeeEnabled off, exits are
+ * priced as normal transactions and nothing here applies.
+ */
+async function exitFirstAttemptFee(tx) {
+  const accounts = writableAccountsFromTx(tx);
+  const s = exitFeeFloorSettings(config.tx);
+  const masterOn = !!config.tx?.exitPriorityFeeEnabled;
+  if (s.mode === "off" || !masterOn) {
+    const fee = await getDynamicPriorityFee("exit", accounts);
+    if (s.estimateShadow && masterOn) fireProviderEstimateShadow(accounts, fee, fee);
+    return fee;
+  }
+  let poolKey;
+  try {
+    poolKey = exitFeePoolKey(tx, accounts, await lbPairKeyContext());
+  } catch {
+    poolKey = exitFeePoolKey(tx, accounts);
+  }
+  const estimate = await getDynamicPriorityFee("exit", accounts, s.mode === "enforce" ? { cacheKeyAccount: poolKey.key, staleAnyExit: true } : undefined);
+  const sel = selectExitFee({ estimate, mode: s.mode, floor: s.floor });
+  if (s.mode === "shadow") {
+    log("tx_priority", exitFeeFloorShadowLine({ sel, floor: s.floor, todayKey: accounts[0]?.toString() ?? "global", poolKey }));
+  }
+  if (s.estimateShadow) fireProviderEstimateShadow(accounts, estimate, sel.send);
+  return sel.send;
+}
+
 async function prependPriorityFee(tx, urgency = "normal", overrideMicroLamports = null) {
   if (!(tx instanceof Transaction)) return; // skip VersionedTransaction
-  const microLamports = overrideMicroLamports ?? (await getDynamicPriorityFee(urgency, writableAccountsFromTx(tx)));
-  if (microLamports <= 0) return;
+  const microLamports = overrideMicroLamports ?? (urgency === "exit"
+    ? await exitFirstAttemptFee(tx)
+    : await getDynamicPriorityFee(urgency, writableAccountsFromTx(tx)));
+  if (microLamports <= 0) return 0;
   // Match only an existing SetComputeUnitPrice ix (not SetComputeUnitLimit, which the
   // DLMM SDK sometimes prepends itself) — matching on programId alone would either
   // wrongly skip adding our price ix or clobber the SDK's CU limit ix.
@@ -288,6 +391,7 @@ async function prependPriorityFee(tx, urgency = "normal", overrideMicroLamports 
     tx.instructions.unshift(priceIx);
   }
   log("tx_priority", `Set priority fee (${urgency}): ${microLamports} µL`);
+  return microLamports; // the fee actually set (0 = no instruction); the exit retry floor reads it
 }
 
 /**
@@ -344,10 +448,11 @@ async function settledSend(conn, txHash, label, { deferFee = false, slot = null 
   return { txHash, fee: await read, slot };
 }
 
+let _retryPoolKeyWarned = false; // the retry's pool-key lookup failure is logged once per process
 async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries, opts = {}) {
   const retries = maxRetries ?? config.tx?.txMaxRetries ?? 2;
   const urgency = urgencyForLabel(label);
-  await prependPriorityFee(tx, urgency);
+  let prevFee = await prependPriorityFee(tx, urgency) ?? 0; // fee set on the previous attempt (exit enforce: a retry never bids less)
   let lastSig = null; // signature broadcast by the most recent attempt, if the error surfaced it
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
@@ -380,15 +485,41 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         if (urgency === "exit" && config.tx?.exitPriorityFeeEnabled) {
           // Escalate from at least the retry floor: 0 × 1.5^attempt is still 0,
           // and a close that just failed must bid MORE than the attempt before.
-          const baseFee = Math.max(
-            await getDynamicPriorityFee("exit", writableAccountsFromTx(tx)),
-            EXIT_RETRY_FLOOR_MICROLAMPORTS,
-          );
-          const bumped = Math.min(
-            Math.round(baseFee * Math.pow(1.5, attempt)),
-            config.tx?.maxExitPriorityFeeMicroLamports ?? 3_000_000,
-          );
-          await prependPriorityFee(tx, urgency, bumped);
+          // Exit fee floor in enforce (efficiency S4): the same pool cache key as the first
+          // attempt, and never under the configured floor (so a floor above 10,000 can never
+          // make a retry bid less than the first attempt). off / shadow: today's lines exactly.
+          const floorCfg = exitFeeFloorSettings(config.tx);
+          let bumped;
+          if (floorCfg.mode === "enforce") {
+            const accts = writableAccountsFromTx(tx);
+            let poolKey;
+            try {
+              poolKey = exitFeePoolKey(tx, accts, await lbPairKeyContext());
+            } catch (keyErr) {
+              if (!_retryPoolKeyWarned) { _retryPoolKeyWarned = true; log("tx_retry", `${label}: pool key lookup failed (${keyErr?.message || keyErr}) — using the writable-set key`); }
+              poolKey = exitFeePoolKey(tx, accts);
+            }
+            const baseFee = Math.max(
+              await getDynamicPriorityFee("exit", accts, { cacheKeyAccount: poolKey.key, staleAnyExit: true }),
+              EXIT_RETRY_FLOOR_MICROLAMPORTS,
+              floorCfg.floor,
+            );
+            // Enforce: never bid less than 1.5 × what the previous attempt of this send set.
+            bumped = Math.min(
+              Math.max(Math.round(baseFee * Math.pow(1.5, attempt)), Math.round(prevFee * 1.5)),
+              config.tx?.maxExitPriorityFeeMicroLamports ?? 3_000_000,
+            );
+          } else {
+            const baseFee = Math.max(
+              await getDynamicPriorityFee("exit", writableAccountsFromTx(tx)),
+              EXIT_RETRY_FLOOR_MICROLAMPORTS,
+            );
+            bumped = Math.min(
+              Math.round(baseFee * Math.pow(1.5, attempt)),
+              config.tx?.maxExitPriorityFeeMicroLamports ?? 3_000_000,
+            );
+          }
+          prevFee = await prependPriorityFee(tx, urgency, bumped) ?? 0;
           log("tx_retry", `${label}: retry ${attempt}/${retries}, new blockhash, escalated fee to ${bumped} µL`);
         } else {
           log("tx_retry", `${label}: retry ${attempt}/${retries}, new blockhash`);
