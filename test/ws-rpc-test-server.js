@@ -9,9 +9,11 @@ const realSetTimeout = globalThis.setTimeout;
 
 export async function startRpcWsServer({ rttMs = 5 } = {}) {
   const live = new Map(); // server subscription id -> { method, arg, socket }
-  const stats = { upgrades: 0, connections: 0, refused: 0 };
+  const stats = { upgrades: 0, connections: 0, refused: 0, subscribeCalls: 0, accountSubscribeCalls: 0, programSubscribeCalls: 0, unsubscribeCalls: 0, notificationsSent: 0, notificationsDropped: 0 };
+  const muted = new Set(); // server subscription ids acknowledged but never served
   const sockets = new Set();
   let refuse = false;
+  let closeOnSubscribe = false; // a server that answers a subscribe and then closes with 1000 (a subscription cap)
   let nextId = 1000;
   const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
   const wss = new WebSocketServer({ noServer: true });
@@ -34,14 +36,22 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
         }
         let result = true;
         if (/Subscribe$/.test(m.method)) {
+          stats.subscribeCalls++;
+          if (m.method === "accountSubscribe") stats.accountSubscribeCalls++;
+          if (m.method === "programSubscribe") stats.programSubscribeCalls++;
           result = ++nextId;
           live.set(result, { method: m.method, arg: m.params?.[0], socket: ws });
           mine.add(result);
         } else if (/Unsubscribe$/.test(m.method)) {
+          stats.unsubscribeCalls++;
           live.delete(m.params?.[0]);
           mine.delete(m.params?.[0]);
         }
-        realSetTimeout(() => { try { ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result })); } catch { /* closed */ } }, rttMs);
+        const isSubscribe = /Subscribe$/.test(m.method) && !/Unsubscribe$/.test(m.method);
+        realSetTimeout(() => {
+          try { ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result })); } catch { /* closed */ }
+          if (isSubscribe && closeOnSubscribe) { try { ws.close(1000); } catch { /* gone */ } }
+        }, rttMs);
       });
     });
   });
@@ -58,8 +68,25 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
     programSubs: () => [...live.values()].filter((v) => v.method === "programSubscribe").length,
     openSockets: () => sockets.size,
     setRefuse(v) { refuse = v === true; },
+    /** Close every socket with 1000 right after answering any subscribe on it. */
+    setCloseOnSubscribe(v) { closeOnSubscribe = v === true; },
+    /** Live accountSubscribe server ids of a pool. */
+    subIds: (pool) => [...live.entries()].filter(([, v]) => v.method === "accountSubscribe" && v.arg === pool).map(([id]) => id),
     /** Live accountSubscribe count per pool (a value > 1 is a duplicate). */
     accountCounts: () => { const c = new Map(); for (const v of live.values()) if (v.method === "accountSubscribe") c.set(v.arg, (c.get(v.arg) || 0) + 1); return c; },
+    /** Silently stop serving the pool's CURRENT subscriptions (acknowledged, notifications dropped). */
+    mutePool(pool) { for (const [id, v] of live) if (v.method === "accountSubscribe" && v.arg === pool) muted.add(id); },
+    /** Send an accountNotification to every live, unmuted subscription of the pool; returns how many. */
+    notify(pool) {
+      let n = 0;
+      for (const [id, v] of live) {
+        if (v.method !== "accountSubscribe" || v.arg !== pool) continue;
+        if (muted.has(id)) { stats.notificationsDropped++; continue; }
+        const value = { data: [Buffer.alloc(8).toString("base64"), "base64"], executable: false, lamports: 1, owner: "11111111111111111111111111111111", rentEpoch: 0 };
+        try { v.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: id, result: { context: { slot: 1 }, value } } })); n++; stats.notificationsSent++; } catch { /* closed */ }
+      }
+      return n;
+    },
     /** Server-initiated close with `code` (e.g. 1000 normal, 1001 going away) of every open socket. */
     closeAll(code) { for (const s of sockets) { try { s.close(code); } catch { /* gone */ } } },
     /** Abnormal close (1006 on the client) of every open socket. */
