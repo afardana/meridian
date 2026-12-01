@@ -91,10 +91,27 @@ test("A: a deploy from a SCREENER loop still triggers the executor's own fresh r
 //  PART B — skip checks before the work that cannot change them
 // ═══════════════════════════════════════════
 
-// Reference: the inline code runScreeningCycle had before this change, copied verbatim
-// (config / Date.now() / the module map turned into parameters). `cache` is mutated (prune).
+// The fingerprint expression of the code BEFORE the 2026-12-01 fix (candidate OBJECTS stringify,
+// so it encodes only the count) and the corrected reference (sorted pool addresses; null when
+// any candidate has no usable address or the set is empty).
+const oldBuggyFingerprint = (passing) => passing.map((p) => p.pool).sort().join(",");
+function refFingerprint(passing) {
+  if (!passing.length) return null;
+  const addrs = [];
+  for (const p of passing) {
+    const a = p?.pool?.pool;
+    if (typeof a !== "string" || a.trim() === "") return null;
+    addrs.push(a);
+  }
+  return addrs.sort().join(",");
+}
+
+// Reference: the inline code runScreeningCycle had before the L1 change, copied verbatim
+// (config / Date.now() / the module map turned into parameters), with the fingerprint expression
+// corrected (refFingerprint) — the L1 tests compare the extraction against it, not the old bug.
+// `cache` is mutated (prune).
 function oldInlineChecks({ passing, last, cache, cfg, nowFp, nowVc }) {
-  const candidateFp = passing.map((p) => p.pool).sort().join(",");
+  const candidateFp = refFingerprint(passing);
   {
     const cooldownMs = Math.max(0, Number(cfg.retriggerCooldownMin ?? 30)) * 60 * 1000;
     const age = nowFp - last.at;
@@ -182,9 +199,17 @@ function randCase(r, now) {
   const n = 1 + Math.floor(r() * 5);
   const shuffled = [...ADDRS].sort(() => r() - 0.5).slice(0, n);
   const candidates = shuffled.map((a) => ({ pool: randPool(r, a) }));
-  const lastCount = pick(r, [0, 1, 2, n, n, n]);
+  // The stored declined set: the same pools (any order), a same-size set with one pool swapped,
+  // a smaller / larger prefix, or nothing — so sets differ in pools but not in count.
+  const mode = pick(r, ["same", "same", "same", "swap", "swap", "smaller", "larger", "none"]);
+  const others = ADDRS.filter((a) => !shuffled.includes(a));
+  let lastAddrs = [...shuffled].sort(() => r() - 0.5);
+  if (mode === "swap" && others.length) lastAddrs[Math.floor(r() * lastAddrs.length)] = pick(r, others);
+  else if (mode === "smaller") lastAddrs = lastAddrs.slice(0, Math.max(0, lastAddrs.length - 1));
+  else if (mode === "larger" && others.length) lastAddrs = [...lastAddrs, others[0]];
+  else if (mode === "none") lastAddrs = [];
   const last = r() < 0.15 ? { fp: null, at: 0 }
-    : { fp: lastCount ? candidateFingerprint(Array.from({ length: lastCount }, () => ({ pool: {} }))) : "", at: now - pick(r, [0, 1, 5, 20, 24, 25, 25.5, 28.5, 29, 29.5, 30, 31, 45]) * MIN - Math.floor(r() * 30_000) };
+    : { fp: lastAddrs.length ? candidateFingerprint(lastAddrs.map((a) => ({ pool: { pool: a } }))) : "", at: now - pick(r, [0, 1, 5, 20, 24, 25, 25.5, 28.5, 29, 29.5, 30, 31, 45]) * MIN - Math.floor(r() * 30_000) };
   const cfg = {
     retriggerCooldownMin: pick(r, [undefined, 30, 30, 10, 5, 1, 0, -3, "abc", null]),
     verdictCacheEnabled: pick(r, [undefined, true, true, false]),
@@ -194,7 +219,7 @@ function randCase(r, now) {
 }
 const cloneCache = (m) => new Map([...m].map(([k, v]) => [k, { ...v }]));
 
-test("B: the extracted checks equal the old inline code (≥ 3,000 seeded cases, margin 0)", () => {
+test("B: the extracted checks equal the old inline code with the corrected fingerprint (≥ 3,000 seeded cases, margin 0)", () => {
   const r = rng(20261201);
   const now0 = Date.parse("2026-12-01T05:00:00Z");
   let skips = { declined_set: 0, verdict_cache: 0, partial: 0 };
@@ -215,11 +240,13 @@ test("B: the extracted checks equal the old inline code (≥ 3,000 seeded cases,
   assert.ok(skips.declined_set > 50 && skips.verdict_cache > 50 && skips.partial > 50, JSON.stringify(skips));
 });
 
-test("B: the fingerprint keeps its old form — it encodes the number of candidates, not which pools", () => {
+test("B: the pre-fix fingerprint expression gives equal values for different same-size sets (the bug)", () => {
   const a = [{ pool: { pool: "PoolA" } }, { pool: { pool: "PoolB" } }];
   const b = [{ pool: { pool: "PoolC" } }, { pool: { pool: "PoolD" } }];
-  assert.equal(candidateFingerprint(a), "[object Object],[object Object]");
-  assert.equal(candidateFingerprint(a), candidateFingerprint(b)); // preserved as found (reported, not fixed here)
+  assert.equal(oldBuggyFingerprint(a), "[object Object],[object Object]");
+  assert.equal(oldBuggyFingerprint(a), oldBuggyFingerprint(b));
+  assert.notEqual(candidateFingerprint(a), candidateFingerprint(b)); // the fix
+  assert.equal(candidateFingerprint(a), "PoolA,PoolB");
 });
 
 // The screening cycle after the token lookups, as a model with request counters.
@@ -280,7 +307,8 @@ test("B: seeded property — the early skip fires only where the old order skips
       else tally.lone++;
     }
   }
-  assert.ok(tally.early > 200 && tally.fellThrough > 50 && tally.llm > 300 && tally.noCand > 50 && tally.lone > 50, JSON.stringify(tally));
+  // observed with the address-based generator: early 231, fellThrough 98, llm 3685, noCand 599, lone 387
+  assert.ok(tally.early > 150 && tally.fellThrough > 50 && tally.llm > 300 && tally.noCand > 50 && tally.lone > 50, JSON.stringify(tally));
 });
 
 test("B: table — candidate sets × cache states × gate outcomes", () => {

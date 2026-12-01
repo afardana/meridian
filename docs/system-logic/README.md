@@ -96,7 +96,7 @@ and the Meteora **Top Performers** tab (10, 24h-ranked, *not* re-fetched). Then,
    pool memory; post-recon drops: launchpad lists, bot holders > 38%, `[RUG_FILTER]`/`[CRI]` (log only).
 6. **Lone candidate** — 0 → no-deploy report + starvation counter; 1 → `getLoneCandidateSkipReason`
    (fees < 30 SOL, top10 > 60%, narrative/degen ≥ 50) decides without the LLM.
-7. **LLM suppressors** — identical-set fingerprint (30 min), per-pool verdict cache (reads fields the
+7. **LLM suppressors** — identical-set fingerprint (30 min; compared only the COUNT of passing candidates from 2c81df0 until the 2026-12-01 fix, now the pool addresses), per-pool verdict cache (reads fields the
    condensed candidate does not carry → effectively never skips).
 8. **SCREENER prompt** — pick ≤1 pool, `bins_below = round(45 + vol/5·24)` clamped [45,69], `bins_above=0`,
    SOL only, optional `conviction=low` (minimum size), lane width line wins when present, ANTI-LVR judgment on

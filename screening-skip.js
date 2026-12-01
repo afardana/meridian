@@ -24,15 +24,28 @@
  *    of a window is skipped where the late call would have asked the model; nothing is
  *    re-stamped, so the next trigger asks and the delay never extends.
  *
- * Kept as-is on purpose (behaviour-preserving extraction): the fingerprint is
+ * Fingerprint fix (2026-12-01): from commit 2c81df0 until this fix the fingerprint was
  * `passing.map((p) => p.pool).sort().join(",")` where `p.pool` is the candidate OBJECT, so it
- * stringifies to "[object Object],…" — it encodes only the NUMBER of passing candidates, not
- * which pools. Fixing it changes which cycles reach the model; that is a separate decision.
+ * stringified to "[object Object],…" and encoded only the NUMBER of passing candidates: any
+ * different set of the same size within the cooldown of a decline was skipped unseen. It is now
+ * the sorted pool ADDRESSES (`p.pool.pool`); a candidate with no usable address makes the whole
+ * fingerprint null, and a null fingerprint is never suppressed and never stored.
  */
 
-/** The declined-set fingerprint, exactly as runScreeningCycle has always computed it. */
+/**
+ * The declined-set fingerprint: the sorted, comma-joined pool addresses of the passing set, or
+ * null when it cannot be told apart (empty set, or any candidate whose address is missing, empty
+ * or not a string). null never matches anything and is never stored as a declined fingerprint.
+ */
 export function candidateFingerprint(passing) {
-  return passing.map((p) => p.pool).sort().join(",");
+  if (!Array.isArray(passing) || passing.length === 0) return null;
+  const addrs = [];
+  for (const p of passing) {
+    const a = p?.pool?.pool;
+    if (typeof a !== "string" || a.trim() === "") return null;
+    addrs.push(a);
+  }
+  return addrs.sort().join(",");
 }
 
 /**
