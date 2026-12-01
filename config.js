@@ -906,6 +906,18 @@ export const config = {
     exitPriorityFeeEnabled:         u.exitPriorityFeeEnabled         ?? true,
     exitPriorityFeeMultiplier:      u.exitPriorityFeeMultiplier      ?? 1.5,
     maxExitPriorityFeeMicroLamports: u.maxExitPriorityFeeMicroLamports ?? 3_000_000,
+    // ── Exit priority-fee floor + per-pool fee cache key (efficiency review S4, exit-fee-floor.js).
+    //    off (default) = today exactly; shadow = one [TX_PRIORITY] line per exit send, nothing
+    //    changed and no extra request; enforce = the first attempt of an exit pays
+    //    max(estimate, floor) and the 30 s fee cache is keyed on the pool (lb_pair). Unknown mode
+    //    → shadow. Floor 1,000–100,000 µL/CU (invalid → 10,000), never above the exit cap. Only
+    //    while exitPriorityFeeEnabled is on (off: exits are priced as normal transactions).
+    exitPriorityFeeFloorMode:       u.exitPriorityFeeFloorMode       ?? "off",
+    exitPriorityFeeFloorMicroLamports: u.exitPriorityFeeFloorMicroLamports ?? 10_000,
+    //    Log-only comparison with the provider's getPriorityFeeEstimate: one extra request per
+    //    exit send while on, fire-and-forget, never used for the send. Operator only (spends RPC
+    //    credits on a free plan): not an update_config key.
+    exitPriorityFeeEstimateShadow:  u.exitPriorityFeeEstimateShadow  ?? false,
     // ── Re-broadcast of close transactions (efficiency review S1, tx-resend.js). Off = the
     //    web3.js send-once-and-wait call. On: sign once with a fresh blockhash and send the
     //    SAME signed bytes again every closeResendIntervalMs until confirmed or expired (one

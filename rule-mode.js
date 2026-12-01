@@ -9,6 +9,7 @@
 //   - rugFilterMode: missing → off, but an unknown string acted like log_only (it is neither
 //     "off" nor "enforce" where it is read), so unknown → log_only;
 //   - profitGraceStopLossMode: anything but "active" → paused;
+//   - exitPriorityFeeFloorMode: absent → off, a present unknown value → shadow (log only);
 //   - most of the others: missing / unknown → shadow.
 // Case handling is kept per key too: most keys are case-sensitive ("ENFORCE" does NOT enforce),
 // five are lower-cased before the comparison (harvestStraddleMode,
@@ -130,6 +131,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   // (enforce not built); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   holdDownsideMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
   adoptionPnlShadowMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
+  // exit-fee-floor.js exitFeeFloorSettings() (2026-12-01, efficiency review S4; no earlier parse).
+  // The exit priority-fee floor + pool cache key: absent → off (today's behaviour, the default);
+  // any other value outside the set ("" included) → shadow (log only — a typo never enforces).
+  exitPriorityFeeFloorMode: spec({ allowed: OSE, fallback: "off", unknown: "shadow", normalize: "strict", missing: "nullish" }),
   // rug-signals.js getRugFilterConfig(): String(x || "off").toLowerCase(), read as !== "off" /
   // === "enforce" — so a falsy value is off and an unknown string behaves as log_only.
   // (config.js default when the key is absent: "log_only".)

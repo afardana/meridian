@@ -61,6 +61,7 @@ import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
 import { isValidLowYieldMinutes, isValidLowYieldCooldownHours } from "../low-yield-guard.js";
+import { isValidExitFeeFloor } from "../exit-fee-floor.js";
 import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML } from "../telegram.js";
 import { modeFor } from "../rule-mode.js";
 
@@ -1107,6 +1108,10 @@ const toolMap = {
       exitPriorityFeeEnabled: ["tx", "exitPriorityFeeEnabled"],
       exitPriorityFeeMultiplier: ["tx", "exitPriorityFeeMultiplier"],
       maxExitPriorityFeeMicroLamports: ["tx", "maxExitPriorityFeeMicroLamports"],
+      // exit priority-fee floor (efficiency review S4): bounded by the exit cap, same class as the
+      // keys above. exitPriorityFeeEstimateShadow is deliberately NOT here (spends RPC credits).
+      exitPriorityFeeFloorMode: ["tx", "exitPriorityFeeFloorMode"],
+      exitPriorityFeeFloorMicroLamports: ["tx", "exitPriorityFeeFloorMicroLamports"],
       // GMGN token-info client (the GMGN discovery source was removed 2026-09-25)
       gmgnFeeSource: ["gmgn", "feeSource"],
       gmgnApiKey: ["gmgn", "apiKey"],
@@ -1167,6 +1172,12 @@ const toolMap = {
         }
       }
       if (match[0] === "closeAuditGroupMode" && !["off", "shadow", "enforce"].includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "exitPriorityFeeFloorMode" && !["off", "shadow", "enforce"].includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "exitPriorityFeeFloorMicroLamports") {
+        // µL/CU, finite, 1,000 … 100,000; capped at maxExitPriorityFeeMicroLamports where it is used.
+        if (!isValidExitFeeFloor(val)) { unknown.push(key); continue; }
+        normalizedVal = Math.round(Number(val));
+      }
       if (match[0] === "rugPersistMode" && !RUG_PERSIST_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "profitGraceStopLossMode" && !PROFIT_GRACE_STOP_LOSS_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "profitGraceRugMode" && !PROFIT_GRACE_RUG_MODES.includes(val)) { unknown.push(key); continue; }
