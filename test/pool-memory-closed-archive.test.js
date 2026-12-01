@@ -208,7 +208,7 @@ test("wiring: a close schedules the move, startup registers the resolver, the ke
   const src = read("../pool-memory.js");
   const deploy = src.slice(src.indexOf("export function recordPoolDeploy("), src.indexOf("// ─── Closed positions' snapshots"));
   assert.match(deploy, /save\(db\);[\s\S]*scheduleClosedSnapshotArchive\(poolAddress\);/);
-  assert.match(read("../index.js"), /setOpenPositionResolver\(\(address\) => openStateForArchive\(getTrackedPosition\(address\)\)\);/);
+  assert.match(read("../index.js"), /setOpenPositionResolver\(\(address\) => openStateForArchive\(peekTrackedPosition\(address\)\)\);/); // read-only lookup (P2: no persistence mark)
   assert.match(read("../config.js"), /poolMemoryArchiveClosedSnapshots: u\.poolMemoryArchiveClosedSnapshots \?\? false,/);
   assert.match(read("../scripts/replay/extract.js"), /mergeSnapshotSources\(archivedByPool\.get\(pool\) \|\| \[\], getPoolSnapshots\(pool\) \|\| \[\]\)/);
 });
