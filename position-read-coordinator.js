@@ -97,8 +97,28 @@ export function createPositionReadCoordinator({ maxReusedRetries = 3 } = {}) {
     return entry.promise.then((result) => deliver(result, entry.kind, discovery));
   }
 
+  /**
+   * NEW (efficiency review Q1): resolve once no read is in flight, at most `maxMs` — so a caller
+   * that must not SHARE a read started before now (the screening cycle's deploy check) can let it
+   * finish first. A read queued behind the one in flight (a discovery upgrade) counts as in flight
+   * once it starts. Never rejects: { idle: true } or { idle: false } at the bound.
+   */
+  async function waitIdle({ maxMs = 5_000, now = Date.now, timeout = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }) } = {}) {
+    const deadline = now() + Math.max(0, Number(maxMs) || 0);
+    for (;;) {
+      const current = inflight;
+      if (!current) return { idle: true };
+      const left = deadline - now();
+      if (!(left > 0)) return { idle: false };
+      await Promise.race([current.promise.then(() => {}, () => {}), timeout(left)]);
+      // let a queued upgrade (registered on the same promise) start before looking again
+      await Promise.resolve();
+    }
+  }
+
   return {
     request,
+    waitIdle,
     /** "known" | "discovery" | null — for tests and diagnostics. */
     inflightKind: () => inflight?.kind ?? null,
   };

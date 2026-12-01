@@ -51,9 +51,12 @@ test("(4) a candidate without an address makes the fingerprint null: never suppr
   assert.equal(d.skip, false);
   assert.equal(d.matches, false);
   assert.equal(decide(withUnknown, { fp: "PoolA", at: now - MIN }).skip, false);
-  // the stored value in index.js is guarded
+  // the stored value is guarded — since efficiency Q1 (2026-12-01) it is computed by
+  // screening-poller.js screeningOutcomeBookkeeping and index.js stores what that returns
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.match(idx, /_lastDeclinedCandidates = candidateFp \? \{ fp: candidateFp, at: Date\.now\(\) \} : \{ fp: null, at: 0 \};/);
+  const sp = fs.readFileSync(new URL("../screening-poller.js", import.meta.url), "utf8");
+  assert.match(sp, /declined = candidateFp \? \{ fp: candidateFp, at: now\(\) \} : \{ fp: null, at: 0 \};/);
+  assert.match(idx, /if \(outcome\.declined !== "keep"\) _lastDeclinedCandidates = outcome\.declined;/);
 });
 
 test("(5) a fingerprint stored by the pre-fix code can never match an address fingerprint", () => {

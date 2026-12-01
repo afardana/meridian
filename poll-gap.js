@@ -42,10 +42,19 @@ export const POLL_GAP_CAUSES = [
   ["stale_snapshot", "stale snapshot"],
   ["unknown", "never reached the poller"],
 ];
-const CAUSE_NAME = Object.fromEntries(POLL_GAP_CAUSES);
+// Causes that exist only when a non-default mode is on (efficiency review Q1: the screening
+// cycle's deploy section, screeningPollerMode=enforce). They enter a gap's counts, the log line and
+// the stats buckets only once one of them actually refused a tick, so with the mode off every
+// line, count object and stats answer is exactly what it was.
+export const POLL_GAP_EXTRA_CAUSES = [
+  ["screening_deploy", "screening deploy"],
+];
+const CAUSE_NAME = Object.fromEntries([...POLL_GAP_CAUSES, ...POLL_GAP_EXTRA_CAUSES]);
 const CAUSE_KEYS = POLL_GAP_CAUSES.map(([k]) => k);
+const EXTRA_KEYS = POLL_GAP_EXTRA_CAUSES.map(([k]) => k);
 
 const emptyBuckets = () => Object.fromEntries(CAUSE_KEYS.map((k) => [k, { count: 0, total_s: 0, max_s: 0 }]));
+const bucketFor = (buckets, k) => (buckets[k] ??= { count: 0, total_s: 0, max_s: 0 });
 const round1 = (x) => Math.round(x * 10) / 10;
 
 export function createPollGapTracker({ pollMs = 5000, now = Date.now, log = () => {} } = {}) {
@@ -92,21 +101,23 @@ export function createPollGapTracker({ pollMs = 5000, now = Date.now, log = () =
     let rec = null;
     if (gap > threshold) {
       const counts = Object.fromEntries(CAUSE_KEYS.map((k) => [k, refused[k] || 0]));
+      for (const k of EXTRA_KEYS) if (refused[k] > 0) counts[k] = refused[k];
       // interval firings strictly between the two reads that the poller never saw
       const expected = Math.max(0, Math.round(gap / interval) - 1);
       counts.unknown += Math.max(0, expected - attempts);
       let cause = "unknown";
       let best = 0;
-      for (const k of CAUSE_KEYS) if (counts[k] > best) { best = counts[k]; cause = k; }
+      for (const k of [...CAUSE_KEYS, ...EXTRA_KEYS]) if ((counts[k] || 0) > best) { best = counts[k]; cause = k; }
       rec = { at: t, gap_ms: gap, cause, counts };
-      const s = sinceStart[cause];
+      const s = bucketFor(sinceStart, cause);
       const gs = gap / 1000;
       s.count++; s.total_s = round1(s.total_s + gs); s.max_s = Math.max(s.max_s, round1(gs));
       records.push({ at: t, gap_ms: gap, cause });
       recordedTotal++;
       prune(t);
       // the cause first (most refused ticks), then every other cause in the fixed order
-      const others = POLL_GAP_CAUSES.filter(([k]) => k !== cause).map(([k, name]) => `${name} ${counts[k]}`).join(", ");
+      const others = [...POLL_GAP_CAUSES, ...POLL_GAP_EXTRA_CAUSES.filter(([k]) => counts[k] > 0)]
+        .filter(([k]) => k !== cause).map(([k, name]) => `${name} ${counts[k]}`).join(", ");
       log(`[PNL_POLL_GAP] positions unread for ${Math.round(gs)} s (threshold ${Math.round(threshold / 1000)} s) — ${CAUSE_NAME[cause]} ${counts[cause]} ticks, ${others}`);
     }
     resetWindow(t);
@@ -119,7 +130,7 @@ export function createPollGapTracker({ pollMs = 5000, now = Date.now, log = () =
     prune(t);
     const last24h = emptyBuckets();
     for (const r of records) {
-      const b = last24h[r.cause];
+      const b = bucketFor(last24h, r.cause);
       const gs = r.gap_ms / 1000;
       b.count++; b.total_s = round1(b.total_s + gs); b.max_s = Math.max(b.max_s, round1(gs));
     }

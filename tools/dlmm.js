@@ -1578,6 +1578,8 @@ function markPositionsMutated() {
 // prevents duplicate account/API reads without allowing an untracked wallet position, or a
 // stale valuation, to enter the fast exit path. Rules and tests: position-read-coordinator.js.
 const _positionReads = createPositionReadCoordinator();
+/** Efficiency review Q1: wait ≤ maxMs until no position read is in flight ({ idle }). */
+export function waitForPositionReadsIdle(maxMs = 5_000) { return _positionReads.waitIdle({ maxMs }); }
 
 let _positionDiscoveryTrigger = null;
 

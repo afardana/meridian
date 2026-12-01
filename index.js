@@ -3,6 +3,7 @@ process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakar
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
+import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
 import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
 import cron from "node-cron";
@@ -33,7 +34,7 @@ import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuard
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
-import { getPoolActiveBinFresh } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, waitForPositionReadsIdle } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -49,7 +50,7 @@ import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, PERF_RECORD_CHANGED } from "./lessons.js";
-import { executeTool, registerCronRestarter, sweepWalletDust } from "./tools/executor.js";
+import { executeTool, registerCronRestarter, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -715,6 +716,60 @@ let _pnlPollTickActive = false;
 let _skimSendInFlight = false; // set by sendSkim's pre-broadcast claim until the broadcast: no new poller tick starts
 let _skimOwnsCloseSlot = false; // the skimmer (not a dashboard close) holds _commandCloseInFlight
 let _lastBaselineScanResult = { at: 0, ok: false };
+
+// Efficiency review Q1 (screening-poller.js): the PnL poller during a screening cycle.
+// `_screeningCycleMode` is the mode the running (or last) cycle took at its start — off (default,
+// the poller is refused for the whole cycle), shadow (the same + [SCREEN_POLL_SHADOW] measurement)
+// or enforce (the poller runs except inside `_screeningExclusive`, the deploy section). The mode is
+// read from config.pnl.screeningPollerMode, which config.js sets at startup only.
+let _screeningCycleMode = "off";
+const _screeningExclusive = createScreeningExclusive({
+  isPollerTickActive: () => _pnlPollTickActive, // set and cleared with the tick flag, a close it fires included
+  // The deploy check's forced position read must not JOIN a read that started before the section
+  // (a close-and-reopen straddle's in-between read lists neither position): wait ≤ 5 s for the
+  // read in flight to finish, then proceed (the executor's own check still runs).
+  beforeRun: async (kind) => {
+    const w = await waitForPositionReadsIdle(SCREENING_EXCLUSIVE_READ_IDLE_MS);
+    if (!w?.idle) log("screening", `[SCREEN_POLL] ${kind}: a position read was still in flight after ${Math.round(SCREENING_EXCLUSIVE_READ_IDLE_MS / 1000)} s — the deploy check may share it`);
+  },
+  log: (line) => log("screening", line),
+});
+const _screenPollShadow = createScreenPollShadow({ log: (line) => log("screen_poll_shadow", line) });
+/** Q1 shadow counters (cycles, paused seconds by phase, first-tick exit signals by family). */
+export function getScreenPollShadowStats() { return _screenPollShadow.stats(); }
+/** The screening cycle moved to another phase — shadow bookkeeping only. */
+function screenPollPhase(phase) {
+  if (_screeningCycleMode === "shadow") _screenPollShadow.setPhase(phase);
+}
+/** Every place the screening cycle clears its flag (mode off: exactly `_screeningBusy = false`). */
+function releaseScreeningBusy() {
+  _screeningBusy = false;
+  if (_screeningCycleMode === "shadow") _screenPollShadow.endCycle();
+}
+/**
+ * agentLoop toolGate for a screening cycle in mode enforce: a transaction-sending tool runs inside
+ * the exclusive section (no poller tick starts; it waits ≤ SCREENING_EXCLUSIVE_MAX_WAIT_MS for a tick
+ * in flight and is refused past that — `onRefused` tells the cycle, which records deploy_deferred);
+ * every other tool runs directly. The deploy's checks then re-read positions and balance; the
+ * AMOUNT is the model's (the goal text's computeDeployAmount from the cycle's pre-read). A plain
+ * close only raises free SOL, but the pre-read can land mid-straddle (stage A's SOL in the wallet,
+ * stage B not yet spent), so the amount may be sized from a balance about to drop — the executor's
+ * fresh balance check (amount + gasReserve) and maxDeployAmount still bound it. A management-cycle
+ * straddle does the same in the parent.
+ */
+async function screeningToolGate(name, run, onRefused = null) {
+  if (!TX_TOOLS.has(name)) return run();
+  const r = await _screeningExclusive.run(name, run);
+  if (r.ran) return r.value;
+  const waitedS = Math.round((r.waited_ms ?? SCREENING_EXCLUSIVE_MAX_WAIT_MS) / 1000);
+  try { onRefused?.({ tool: name, waited_ms: r.waited_ms ?? null }); } catch { /* bookkeeping only */ }
+  log("screening", `[SCREEN_POLL] ${name} deferred to the next screening cycle — recorded as deploy_deferred (no declined fingerprint, no verdict entries)`);
+  return {
+    blocked: true,
+    deferred: true,
+    reason: `DEFERRED by the system: ${name} was not started because a position close by the PnL poller was still running after ${waitedS} s. This is not a judgment on the pool — the next screening cycle will evaluate it again. The deploy attempt for this cycle is used; state in your report that the deploy was deferred by the system.`,
+  };
+}
 
 let _screeningLastTriggered = 0; // epoch ms — prevents management from spamming screening
 // Declined-candidates suppressor: when a screening LLM decision declines a candidate set,
@@ -2074,6 +2129,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
   }
   _screeningBusy = true; // set immediately — prevents TOCTOU race with concurrent callers
   _screeningLastTriggered = Date.now();
+  _screeningCycleMode = parseScreeningPollerMode(config.pnl); // Q1: one mode for the whole cycle
+  if (_screeningCycleMode === "shadow") _screenPollShadow.beginCycle();
   writeHeartbeat("screening");
 
   // Hard guards — don't even run the agent if preconditions aren't met
@@ -2103,7 +2160,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       log("cron", `Screening skipped — SOL volatility guard: ${solVol.changePct.toFixed(1)}% ${solVol.direction} move in 1h`);
       screenReport = `Screening skipped — SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}`;
       appendDecision({ type: "skip", actor: "SCREENER", summary: `SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}` });
-      _screeningBusy = false;
+      releaseScreeningBusy();
       return screenReport;
     }
 
@@ -2132,7 +2189,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         summary: "Screening skipped",
         reason: skipReason,
       });
-      _screeningBusy = false;
+      releaseScreeningBusy();
       return screenReport;
     }
     const minRequired = config.management.deployAmountSol + config.management.gasReserve;
@@ -2162,13 +2219,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
         summary: "Screening skipped",
         reason: skipReason,
       });
-      _screeningBusy = false;
+      releaseScreeningBusy();
       return screenReport;
     }
   } catch (e) {
     log("cron_error", `Screening pre-check failed: ${e.message}`);
     screenReport = `🚨 <b>Screening pre-check failed:</b> <code>${escapeHTML(e.message)}</code>`;
-    _screeningBusy = false;
+    releaseScreeningBusy();
     return screenReport;
   }
   if (!silent && telegramEnabled()) {
@@ -2516,6 +2573,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
 
     let deployAttempted = false;
     let deploySucceeded = false;
+    let gateRefusal = null; // Q1: set when the exclusive section deferred a deploy (enforce only)
     candidatesReachedLLM = true; // ≥1 candidate survived the funnel and is being evaluated by the LLM
 
     // Declined-candidates suppressor — identical set was declined by the LLM within the
@@ -2549,6 +2607,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         log("cron", `[VERDICT_CACHE] ${passing.length - verdict.needsJudgment.length}/${passing.length} candidate(s) cached NO-DEPLOY, ${verdict.needsJudgment.length} changed/new — running LLM on the full set`);
       }
     }
+    screenPollPhase("llm"); // Q1 shadow bookkeeping
     const { content, noToolFallback } = await agentLoop(`
 SCREENING CYCLE
 ${strategyBlock}
@@ -2623,7 +2682,10 @@ STEPS:
 IMPORTANT:
 - Keep the whole report compact and highly scannable for Telegram.
       `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+        // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
+        ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
         onToolStart: async ({ name, input }) => {
+          if (TX_TOOLS.has(name)) screenPollPhase("deploy"); // Q1 shadow bookkeeping
           if (name === "deploy_position") deployAttempted = true;
           let poolName = null;
           if (input?.pool_address) {
@@ -2632,6 +2694,7 @@ IMPORTANT:
           await liveMessage?.toolStart(name, { poolName, amountSol: input?.amount_y || input?.amount_sol });
         },
         onToolFinish: async ({ name, input, result, success }) => {
+          if (TX_TOOLS.has(name)) screenPollPhase("llm"); // Q1 shadow bookkeeping
           if (name === "deploy_position") {
             deployAttempted = true;
             deploySucceeded = Boolean(success && result?.success !== false && !result?.error && !result?.blocked);
@@ -2647,28 +2710,21 @@ IMPORTANT:
           await liveMessage?.toolFinish(name, result, success, { poolName, amountSol: input?.amount_y || input?.amount_sol });
         },
       });
-    if (deploySucceeded) {
-      _lastDeclinedCandidates = { fp: null, at: 0 }; // set changed by the deploy — next cycle re-evaluates
-      _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
-    } else {
-      // declined (incl. structured NO DEPLOY / no-tool fallback). candidateFp is the sorted pool
-      // addresses (screening-skip.js); null (a candidate without an address) is never stored.
-      _lastDeclinedCandidates = candidateFp ? { fp: candidateFp, at: Date.now() } : { fp: null, at: 0 };
-      // Cache per-pool NO-DEPLOY verdicts — only on a genuine judgment decline.
-      // A no-tool fallback is a model failure, not a verdict; a failed deploy
-      // attempt means the model WANTED one of these pools (executor blocked it).
-      if (!noToolFallback && !deployAttempted && config.screening.verdictCacheEnabled !== false) {
-        for (const { pool } of passing) {
-          _verdictCache.set(pool.pool, {
-            at: Date.now(),
-            mcap: Number(pool.mcap) || 0,
-            holders: Number(pool.holders) || 0,
-            fee_tvl: Number(pool.fee_active_tvl_ratio) || 0,
-            name: pool.name || null,
-          });
-        }
-      }
-    }
+    screenPollPhase("other"); // Q1 shadow bookkeeping
+    // Declined fingerprint, verdict cache and decision log (screening-poller.js
+    // screeningOutcomeBookkeeping — the parent's inline logic, plus the Q1 gate refusal).
+    // candidateFp is the sorted pool addresses (screening-skip.js); null is never stored. Per-pool
+    // NO-DEPLOY verdicts only on a genuine judgment decline: a no-tool fallback is a model
+    // failure, a failed deploy attempt means the model WANTED one of these pools. A deploy the
+    // exclusive section deferred (screeningPollerMode=enforce) writes neither and is logged as
+    // deploy_deferred.
+    const outcome = screeningOutcomeBookkeeping({
+      deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, candidateFp,
+      verdictCacheEnabled: config.screening.verdictCacheEnabled, passing, content, now: Date.now,
+    });
+    if (outcome.declined !== "keep") _lastDeclinedCandidates = outcome.declined;
+    if (outcome.clearVerdictCache) _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
+    for (const [k, v] of outcome.verdictEntries) _verdictCache.set(k, v);
     const funnelAppend = buildFunnelReport(funnelStageCounts, funnelAllFiltered);
     if (noToolFallback) {
       // Model declined to emit a tool call this cycle — present as a calm info
@@ -2678,32 +2734,12 @@ IMPORTANT:
     } else {
       screenReport = funnelAppend ? `${content}\n\n─────────────\n${funnelAppend}` : content;
     }
-    if (/⛔\s*NO DEPLOY/i.test(content)) {
+    if (outcome.decision) {
       appendDecision({
-        type: "no_deploy",
+        type: outcome.decision.type,
         actor: "SCREENER",
-        summary: "LLM chose no deploy",
-        reason: stripThink(content).slice(0, 500),
-        metrics: {
-          candidates: passing.map(p => ({
-            name: p.pool?.name,
-            pool: p.pool?.pool,
-            intel_score: p.pool?._intelScore ? {
-              total: p.pool._intelScore.total,
-              safety: p.pool._intelScore.safety,
-              yield: p.pool._intelScore.yield,
-              momentum: p.pool._intelScore.momentum,
-              trust: p.pool._intelScore.trust,
-            } : null
-          }))
-        }
-      });
-    } else if (!deploySucceeded) {
-      appendDecision({
-        type: "no_deploy",
-        actor: "SCREENER",
-        summary: deployAttempted ? "Deploy attempt did not succeed" : "No successful deploy in screening cycle",
-        reason: stripThink(content).slice(0, 500),
+        summary: outcome.decision.summary,
+        reason: outcome.decision.useContent ? stripThink(content).slice(0, 500) : outcome.decision.reason,
         metrics: {
           candidates: passing.map(p => ({
             name: p.pool?.name,
@@ -2737,7 +2773,7 @@ IMPORTANT:
     recordError("llm_error", `Screening cycle failed: ${error.message}`);
     screenReport = `🚨 <b>Screening cycle failed:</b> <code>${escapeHTML(error.message)}</code>`;
   } finally {
-    _screeningBusy = false;
+    releaseScreeningBusy();
     // Cycle-based starvation tracking + relaxer (deadlock breaker). Never allowed
     // to break the cycle — fully try/catch-isolated.
     if (candidatesReachedLLM || funnelRan) {
@@ -3359,12 +3395,18 @@ export function startCronJobs() {
 
     // Q2: post-close maintenance reads are deliberately not a reason to skip (management-tail.js).
     // The _pollGap calls are bookkeeping only ([PNL_POLL_GAP], poll-gap.js; they never throw).
-    const pollSkip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight });
+    // Q1 (screening-poller.js): in mode enforce the screening flag refuses a tick only while the
+    // cycle's deploy section is active; in off / shadow the two extra flags are always false.
+    const pollSkip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
     if (pollSkip) {
       _pollGap.noteRefused(pollSkip === "management_cycle" && _managementPhase ? _managementPhase : pollSkip);
+      if (pollSkip === "screening_cycle" && _screeningCycleMode === "shadow") {
+        try { if (getTrackedPositions(true).length > 0) _screenPollShadow.noteRefusedTick(); } catch { /* bookkeeping only */ }
+      }
       return;
     }
     if (getTrackedPositions(true).length === 0) { _pollGap.noteIdle(); return; }
+    let screenFirstTick = false; // Q1 shadow: this tick is the first read after a screening cycle that refused ticks
     _pnlPollBusy = true;
     _pnlPollTickActive = true;
     const pollReadStartedAt = Date.now();
@@ -3381,6 +3423,7 @@ export function startCronJobs() {
         return;
       }
       _pollGap.noteRead(pollReadStartedAt); // positions read: the unread clock restarts at this read's start
+      if (_screenPollShadow.hasPending()) screenFirstTick = _screenPollShadow.beginFirstTick(pollReadStartedAt) === true;
       // The fast path intentionally contains tracked positions only. Do not
       // pass it through observeOrphanPositions: its cleanup treats an absent
       // address as no longer on-chain, which would erase a manual orphan's
@@ -3408,6 +3451,7 @@ export function startCronJobs() {
         if (operatorHold) {
           // Hold branch (hold-observer.js): record-only trackers + the thin-pool hold limit.
           const holdLimitExit = observeHeldPosition(p, heldRow, { source: "poller", confirmTicks, deps: holdObserverDeps() });
+          if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: holdLimitExit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!holdLimitExit, fired: !!holdLimitExit });
           if (holdLimitExit) {
             const actionSpec = await buildExitAction(p, holdLimitExit);
             log("state", `[PnL poll] ${holdLimitExit.action} confirmed: ${p.pair} — ${holdLimitExit.reason} — closing directly`);
@@ -3621,6 +3665,7 @@ export function startCronJobs() {
         // materially overshot trailing breach, which is safe to act on now.
         const registration = registerExitSignal(p.position, exit?.action ?? null, effectiveConfirm, signalContext, { fresh: valuation.fresh });
         readingGuardAfter(p, rgBefore, valuation, { exit, registration, source: "poller" });
+        if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: exit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!exit?.action && Number(registration?.count) >= 1, fired: !!(exit?.action && registration?.fire) });
         const firstContext = registration.first_context || signalContext;
         if (exit?.action === "TRAILING_TP" && registration.count === 1) {
           log(
@@ -3769,6 +3814,7 @@ export function startCronJobs() {
         log("cron_warn", `tick notify build error (ignored): ${e.message}`);
       }
     } finally {
+      if (screenFirstTick) _screenPollShadow.finishFirstTick(); // Q1 shadow summary line (never throws)
       _pnlPollBusy = false;
       _pnlPollTickActive = false;
       // If the discovery timer fired during this tick, run that scan as soon

@@ -27,11 +27,18 @@ export const MAINTENANCE_SKIP_LOG_MS = 10 * 60_000;
  * they run. Skips exactly when the inline guard it replaces did (any flag set); the returned name
  * is only the poll-gap label (poll-gap.js). `pollBusy` is named first: a close the poller fires
  * itself holds both its own tick flag and `_managementBusy`, and belongs to "the poller's tick".
+ *
+ * Efficiency review Q1 (screening-poller.js, screeningPollerMode): `screeningExclusive` — the
+ * screening cycle's deploy section is active (only ever set in mode enforce) — always refuses
+ * ("screening_deploy"); `screeningPollerEnforce` — the running cycle is in mode enforce — lifts
+ * the refusal for the rest of the cycle. Both default to false, which is the parent's function
+ * exactly (mode off and shadow never set either).
  */
-export function pollerSkipReason({ managementBusy = false, screeningBusy = false, pollBusy = false, discoveryBusy = false, skimSendInFlight = false } = {}) {
+export function pollerSkipReason({ managementBusy = false, screeningBusy = false, pollBusy = false, discoveryBusy = false, skimSendInFlight = false, screeningExclusive = false, screeningPollerEnforce = false } = {}) {
   if (pollBusy) return "poll_tick";
   if (managementBusy) return "management_cycle";
-  if (screeningBusy) return "screening_cycle";
+  if (screeningExclusive) return "screening_deploy";
+  if (screeningBusy && !screeningPollerEnforce) return "screening_cycle";
   if (discoveryBusy) return "discovery";
   if (skimSendInFlight) return "skim_broadcast";
   return null;

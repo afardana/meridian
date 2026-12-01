@@ -83,7 +83,9 @@ function assertNewOrderingWiring() {
   // the runner wraps the read part only
   assert.match(IDX, /const _postCloseReads = createPostCloseReads\(\{\s+run: runPostCloseReadMaintenance,/);
   // the poller's guard is pollerSkipReason over the same flags; post-close reads are not one of them
-  assert.match(IDX, /const pollSkip = pollerSkipReason\(\{ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight \}\);\n\s+if \(pollSkip\) \{\n\s+_pollGap\.noteRefused\([^\n]+\);\n\s+return;\n\s+\}/);
+  // (Q1, 2026-12-01: two screening-mode flags joined the call; both are false in modes off / shadow,
+  // and the shadow bookkeeping line between noteRefused and return changes no decision.)
+  assert.match(IDX, /const pollSkip = pollerSkipReason\(\{ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive\.active\(\), screeningPollerEnforce: _screeningCycleMode === "enforce" \}\);\n\s+if \(pollSkip\) \{\n\s+_pollGap\.noteRefused\([^\n]+\);\n(\s+if \(pollSkip === "screening_cycle" && _screeningCycleMode === "shadow"\) \{\n[^\n]+\n\s+\}\n)?\s+return;\n\s+\}/);
   assert.ok(!/_managementBusy \|\| _screeningBusy \|\| _pnlPollBusy \|\| _pnlDiscoveryBusy \|\| _skimSendInFlight\) return;/.test(IDX), "old inline poller guard still present");
 }
 
