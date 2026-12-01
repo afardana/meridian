@@ -132,3 +132,117 @@ test("wiring in closePosition: only with the key, only the two closing transacti
   assert.match(read("config.js"), /closeFastSettle:\s+u\.closeFastSettle\s+\?\? false,/);
   assert.match(read("tools/executor.js"), /closeFastSettle: \["management", "closeFastSettle"\],/);
 });
+
+// ── A two-transaction close, key on vs off (S3 review follow-up) ──────────────────────────────
+// The fee promises, the per-transaction slot and the close-slot lookup sit in closePositionUnchecked
+// BEFORE the post-landing skeleton (runPostLanding, exit-swap-early.js), which does not cover them;
+// closePosition itself cannot run without the chain. So this drives the REAL sends
+// (sendAndConfirmWithRetry, two removeLiquidity transactions, real sumCloseFeesLamports) and replays
+// closePosition's own bookkeeping statements, pinned verbatim against tools/dlmm.js below.
+
+/** A connection where each transaction gets its own fee and confirmation slot (in send order). */
+function twoTxConn({ fees = [11_000, 22_500], slots = [1001, 1002] } = {}) {
+  const bySig = new Map();
+  let n = 0;
+  const assign = (sig) => { if (!bySig.has(sig)) { const i = n++; bySig.set(sig, { fee: fees[i], slot: slots[i] }); } return sig; };
+  return {
+    commitment: "confirmed",
+    statusReads: [],
+    async getLatestBlockhash() { return { blockhash: newBlockhash(), lastValidBlockHeight: 1000 }; },
+    async sendTransaction(tx, signers) { tx.recentBlockhash = newBlockhash(); tx.lastValidBlockHeight = 1000; tx.sign(...signers); return assign(bs58.encode(tx.signature)); },
+    async confirmTransaction() { return { context: { slot: 111 }, value: { err: null } }; },
+    async sendRawTransaction(raw) { return assign(bs58.encode(Transaction.from(raw).signature)); },
+    async getSignatureStatuses(sigs) {
+      this.statusReads.push(sigs[0]);
+      const e = bySig.get(sigs[0]);
+      return { context: { slot: 5000 }, value: [e ? { slot: e.slot, err: null, confirmationStatus: "confirmed" } : null] };
+    },
+    async getEpochInfo() { return { absoluteSlot: 400, blockHeight: 900 }; },
+    async getTransaction(sig) { return { meta: { fee: bySig.get(sig)?.fee } }; },
+  };
+}
+
+/** closePosition's statements from the send loop to `close_gas_sol` (see the source pin below). */
+async function replayCloseBookkeeping({ fastSettle, closeConnection, sends }) {
+  const closeSendOpts = fastSettle ? { deferFee: true } : undefined;
+  const closeTxHashes = [];
+  const closeFeePromises = [];
+  let closeGasLamports = 0;
+  let lastCloseSendSlot = null;
+  for (const send of sends) {
+    const { txHash, fee, feePromise, slot } = await send(closeSendOpts);
+    if (txHash) closeTxHashes.push(txHash);
+    if (feePromise) closeFeePromises.push(feePromise); else closeGasLamports += fee;
+    lastCloseSendSlot = slot ?? null;
+  }
+  let closeSlot = null;
+  const lastCloseTx = closeTxHashes[closeTxHashes.length - 1] || null;
+  const readCloseSlot = async () => {
+    if (!lastCloseTx) return;
+    if (fastSettle && Number.isFinite(lastCloseSendSlot) && lastCloseSendSlot > 0) { closeSlot = lastCloseSendSlot; return; }
+    try {
+      const { value } = await closeConnection.getSignatureStatuses([lastCloseTx]);
+      const slot = Number(value?.[0]?.slot);
+      if (Number.isFinite(slot) && slot > 0) closeSlot = slot;
+    } catch { /* non-blocking */ }
+  };
+  await readCloseSlot();
+  if (closeFeePromises.length) closeGasLamports += sumCloseFeesLamports(await Promise.all(closeFeePromises));
+  return { close_gas_sol: closeGasLamports / 1e9, close_slot: closeSlot, closeTxHashes, closeConnection };
+}
+
+test("two-transaction close (copy of the bookkeeping lines, not closePosition end to end): gas for the record and close_slot are identical with closeFastSettle on and off; close_slot is the LAST transaction's slot", async (t) => {
+  for (const resend of [false, true]) {
+    config.tx.closeResendEnabled = resend;
+    const out = {};
+    for (const fastSettle of [false, true]) {
+      const c = twoTxConn();
+      const send = (opts) => sendAndConfirmWithRetry(c, transferTx(), [payer], "close:removeLiquidity", undefined, opts);
+      out[fastSettle] = await replayCloseBookkeeping({ fastSettle, closeConnection: c, sends: [send, send] });
+      if (fastSettle && resend) assert.deepEqual(c.statusReads.filter((s) => s === out[fastSettle].closeTxHashes[1]).length, 1, "only the resend's own status read for tx 2; no extra close-slot lookup");
+    }
+    assert.equal(out[false].close_gas_sol, (11_000 + 22_500) / 1e9, `resend=${resend}`);
+    assert.equal(out[true].close_gas_sol, out[false].close_gas_sol, `resend=${resend}: same gas`);
+    assert.equal(out[false].close_slot, 1002, `resend=${resend}: the last transaction's slot`);
+    assert.equal(out[true].close_slot, out[false].close_slot, `resend=${resend}: same close_slot`);
+  }
+  config.tx.closeResendEnabled = false;
+  t.after(() => { config.tx.closeResendEnabled = false; });
+});
+
+test("two-transaction close (copy of the bookkeeping lines, not closePosition end to end): the last send returns slot null after an earlier one returned a slot — the close slot comes from the status lookup of the last transaction", async () => {
+  const c = twoTxConn({ slots: [1001, 1002] });
+  const [h1, h2] = ["SIG1", "SIG2"];
+  const statuses = { SIG1: 1001, SIG2: 1002 };
+  c.getSignatureStatuses = async (sigs) => { c.statusReads.push(sigs[0]); return { value: [{ slot: statuses[sigs[0]] }] }; };
+  const sends = [
+    async () => ({ txHash: h1, fee: null, feePromise: Promise.resolve(11_000), slot: 1001 }),
+    async () => ({ txHash: h2, fee: null, feePromise: Promise.resolve(22_500), slot: null }),
+  ];
+  const r = await replayCloseBookkeeping({ fastSettle: true, closeConnection: c, sends });
+  assert.equal(r.close_slot, 1002, "not the earlier send's 1001");
+  assert.deepEqual(c.statusReads, ["SIG2"]);
+  assert.equal(r.close_gas_sol, 33_500 / 1e9);
+});
+
+test("the replay above is closePosition's own code (source pin)", () => {
+  const dlmm = read("tools/dlmm.js");
+  const body = dlmm.slice(dlmm.indexOf("async function closePositionUnchecked("), dlmm.indexOf("export async function rebalancePosition("));
+  for (const line of [
+    "const closeSendOpts = fastSettle ? { deferFee: true } : undefined;",
+    "if (txHash) closeTxHashes.push(txHash);",
+    "if (feePromise) closeFeePromises.push(feePromise); else closeGasLamports += fee;",
+    "lastCloseSendSlot = slot ?? null;",
+    "const lastCloseTx = closeTxHashes[closeTxHashes.length - 1] || null;",
+    "if (!lastCloseTx) return;",
+    "if (fastSettle && Number.isFinite(lastCloseSendSlot) && lastCloseSendSlot > 0) { closeSlot = lastCloseSendSlot; return; }",
+    "const { value } = await closeConnection.getSignatureStatuses([lastCloseTx]);",
+    "const slot = Number(value?.[0]?.slot);",
+    "if (Number.isFinite(slot) && slot > 0) closeSlot = slot;",
+    "closeGasLamports += sumCloseFeesLamports(await Promise.all(closeFeePromises));",
+    "close_gas_sol = closeGasLamports / 1e9;",
+    "close_slot: closeSlot,",
+  ]) assert.ok(body.includes(line), `missing in closePositionUnchecked: ${line}`);
+  // The removeLiquidity loop assigns the slot per transaction (the last one wins, a null resets it).
+  assert.match(body, /for \(const tx of Array\.isArray\(closeTx\) \? closeTx : \[closeTx\]\) \{[\s\S]{0,600}lastCloseSendSlot = slot \?\? null;\n[\s\S]{0,200}\}/);
+});

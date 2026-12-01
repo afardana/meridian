@@ -1,6 +1,7 @@
 import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
 import { exitFeeFloorSettings, selectExitFee, buildLbPairIndexTable, exitFeePoolKey, exitFeeFloorShadowLine, providerFeeEstimate } from "../exit-fee-floor.js"; // exit fee floor (efficiency S4)
+import { exitSwapEarlyEnabled, earlyExitSwapDecision, earlyDeclinedLine, settleSleepMs, closedPnlHoldMs, runPostLanding, verifyPositionClosed, cacheFallbackRow } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
 import {
   ComputeBudgetProgram,
   Connection,
@@ -2926,7 +2927,7 @@ export async function closePosition(args) {
   }
 }
 
-async function closePositionUnchecked({ position_address, reason, urgent = false, exit_context = null, _operator_override = false, hold_override = null, skip_claim = false, skip_swap = false, onProgress = null }) {
+async function closePositionUnchecked({ position_address, reason, urgent = false, exit_context = null, _operator_override = false, hold_override = null, skip_claim = false, skip_swap = false, onProgress = null, on_close_landed = null }) {
   position_address = normalizeMint(position_address);
   const tracked = getTrackedPosition(position_address);
   // HOLD blocks every automatic close except a confirmed TVL exit / thin-pool hold limit (hold-override.js).
@@ -3149,76 +3150,100 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       route: "local",
       fast_settle: fastSettle,
     });
-    // For auto-swap exits, give RPC a short moment to reflect balance; skip on manual/no-swap
-    if (!skip_swap && !isManual) {
-      await new Promise(r => setTimeout(r, 2000));
+    // For auto-swap exits, give RPC a short moment to reflect balance; skip on manual/no-swap.
+    // Efficiency review S3 (exitSwapEarly, default off): when the close's slot AND the expected base
+    // tokens are known — together they make the swap's balance read wait for the close
+    // (exit-swap-wait.js) — the sleep is skipped, the verification reads at the close's slot, and
+    // the exit swap starts as soon as the account is verified closed, before the closed-PnL record
+    // below. Either unknown: declined (logged), today's sequence.
+    const successAtMs = Date.now();
+    const exitSwapEarly = exitSwapEarlyEnabled(config.management);
+    const earlyLabel = tracked?.pool_name || poolMeta.name || position_address.slice(0, 8);
+    const earlyDecision = earlyExitSwapDecision({ exitSwapEarly, skipSwap: skip_swap, closeSlot, expectedBaseTokens: exitTokenHint.expected_base_tokens, refPriceSol: exitRefPriceSol });
+    if (exitSwapEarly && !skip_swap && typeof on_close_landed === "function" && !earlyDecision.early) {
+      log("close", earlyDeclinedLine(earlyLabel, earlyDecision.why));
     }
-    markPositionsMutated();
-    invalidatePositionPnlCache(position_address, {
-      poolAddress,
-      signatures: txHashes,
-    });
-
-    // Fast-path: Check directly on-chain first. If getAccountInfo is null, the position
-    // account was closed in-transaction and rent reclaimed — authoritative on-chain confirmation!
-    let closedConfirmed = false;
-    try {
-      const directInfo = await closeConnection.getAccountInfo(positionPubKey);
-      if (directInfo === null) {
-        closedConfirmed = true;
-        log("close", `Position account ${position_address} confirmed closed on-chain directly`);
-      }
-    } catch (e) {
-      log("close_warn", `Direct on-chain check error: ${e.message}`);
-    }
-
-    if (!closedConfirmed) {
-      const maxVerifyAttempts = isManual ? 2 : 4;
-      const verifySleepMs = isManual ? 1000 : 3000;
-      for (let attempt = 0; attempt < maxVerifyAttempts; attempt++) {
-        try {
-          const directInfo = await closeConnection.getAccountInfo(positionPubKey);
-          if (directInfo === null) {
-            closedConfirmed = true;
-            break;
-          }
-          const refreshed = await getMyPositions({ force: true, silent: true });
-          const stillOpen = refreshed?.positions?.some((p) => p.position === position_address);
-          if (!stillOpen) {
-            closedConfirmed = true;
-            break;
-          }
-          log("close_warn", `Position ${position_address} still appears open after close txs (attempt ${attempt + 1}/${maxVerifyAttempts})`);
-        } catch (e) {
-          log("close_warn", `Close verification failed (attempt ${attempt + 1}/${maxVerifyAttempts}): ${e.message}`);
+    const settleMs = settleSleepMs({ exitSwapEarly, skipSwap: skip_swap, isManual, closeSlot, expectedBaseTokens: exitTokenHint.expected_base_tokens, refPriceSol: exitRefPriceSol });
+    // The exit-market baseline (exit_mcap / exit_tvl / exit_volume, read by the post-close probes'
+    // exit_quality scoring). Key off / declined: read once, after the bookkeeping, as before. Early
+    // path (S-C): started right before our own sale so it does not include our exit impact, and the
+    // same promise is awaited at the same point below — one request per close either way. Never rejects.
+    const fetchExitMarket = async () => {
+      let exitMarket = {};
+      try {
+        const exitDetail = await fetchWithDeadline(`https://pool-discovery-api.datapi.meteora.ag/pools?page_size=1&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}&timeframe=${encodeURIComponent(config.screening?.timeframe || "5m")}`, {}, { timeoutMs: EXIT_MARKET_TIMEOUT_MS, label: "Exit market row" }).then(r => r.json()).catch(() => null);
+        const ep = exitDetail?.data?.[0];
+        if (ep) {
+          exitMarket = {
+            exit_mcap: parseFloat(ep?.token_x?.market_cap) || null,
+            exit_tvl: parseFloat(ep?.tvl ?? ep?.active_tvl) || null,
+            exit_volume: parseFloat(ep?.volume) || null,
+          };
         }
-        if (attempt < maxVerifyAttempts - 1) await new Promise((r) => setTimeout(r, verifySleepMs));
-      }
-    }
-
-    // Authoritative on-chain confirmation: the indexer loop above (getMyPositions)
-    // reads the datapi PnL API, which can report a position gone before the account
-    // is actually closed (a partial remove or unconfirmed close leaves the account
-    // alive). Read the account directly before recording a win — if it still exists,
-    // do NOT record performance / mark closed / auto-swap; the next cycle retries.
-    const onChainInfo = await closeConnection.getAccountInfo(positionPubKey);
-    if (onChainInfo !== null) {
-      log("close_warn", `Close txs confirmed but position account ${position_address} still exists on-chain — not recording as closed`);
-      return {
-        success: false,
-        status: "close_unconfirmed",
-        error: "Close txs sent but position account still exists on-chain — verify/retry",
-        position: position_address,
-        pool: poolAddress,
-        claim_txs: claimTxHashes,
-        close_txs: closeTxHashes,
-        txs: txHashes,
-      };
-    }
-
-    recordClose(position_address, reason || "agent decision");
-    invalidatePositionDiscovery(position_address);
-    requestPositionDiscovery("local close");
+      } catch { /* non-blocking */ }
+      return exitMarket;
+    };
+    const landed = await runPostLanding({
+      sleepMs: settleMs,
+      sleep: (ms) => new Promise(r => setTimeout(r, ms)),
+      afterSleep: () => {
+        markPositionsMutated();
+        invalidatePositionPnlCache(position_address, {
+          poolAddress,
+          signatures: txHashes,
+        });
+      },
+      // Key off / declined: today's reads (exit-swap-early.js verifyPositionClosed). Early path: at
+      // the close's slot, so a node behind the close refuses instead of answering "still open".
+      verifyClosed: () => verifyPositionClosed({
+        conn: closeConnection,
+        pubkey: positionPubKey,
+        positionAddress: position_address,
+        isManual,
+        minContextSlot: earlyDecision.early ? closeSlot : null,
+        getMyPositions,
+        log,
+      }),
+      onUnconfirmed: () => {
+        log("close_warn", `Close txs confirmed but position account ${position_address} still exists on-chain — not recording as closed`);
+        return {
+          success: false,
+          status: "close_unconfirmed",
+          error: "Close txs sent but position account still exists on-chain — verify/retry",
+          position: position_address,
+          pool: poolAddress,
+          claim_txs: claimTxHashes,
+          close_txs: closeTxHashes,
+          txs: txHashes,
+        };
+      },
+      markClosed: () => {
+        recordClose(position_address, reason || "agent decision");
+        invalidatePositionDiscovery(position_address);
+        requestPositionDiscovery("local close");
+      },
+      // Early path only (runPostLanding calls it right before startExitSwap): the baseline read
+      // goes out before our sale (S-C). Only for a tracked position — the only one that reads it.
+      startBaseline: tracked ? fetchExitMarket : null,
+      // The early swap's own wallet read refreshes the positions cache without this position:
+      // keep its row for the cache fallback below (S3 review S2).
+      beforeExitSwap: () => preCloseCachedPos || _positionsCache?.positions?.find(p => p.position === position_address) || null,
+      // The executor's "after close" swap, with the same hint the result carries below (its
+      // outcome is processed by the executor after this function returns, i.e. after the record).
+      startExitSwap: (earlyDecision.early && typeof on_close_landed === "function")
+        ? () => on_close_landed({
+          position: position_address,
+          pool: poolAddress,
+          pool_name: tracked?.pool_name || poolMeta.name || null,
+          base_mint: pool.lbPair.tokenXMint.toString(),
+          exit_ref_price_sol: exitRefPriceSol,
+          ...exitTokenHint,
+        })
+        : null,
+      log,
+      label: earlyLabel,
+    });
+    if (!landed.proceed) return landed.result;
 
     if (closeFeePromises.length) {
       // The reads started when each transaction was confirmed; by now they have had seconds.
@@ -3261,6 +3286,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       let depSolTrue = 0, depUsdTrue = 0, feesSolTrue = 0, feesUsdTrue = 0;
       const maxClosedAttempts = isManual ? (preCloseCachedPos ? 0 : 1) : (urgent ? 1 : 6);
       const closedSleepMs = (isManual || urgent) ? 1000 : 5000;
+      // S3: when the settle sleep was skipped for the early swap, the first closed-PnL read still
+      // comes no earlier than 2 s after the landing (key off: 0, nothing waits here).
+      const closedPnlHold = closedPnlHoldMs({ sleptMs: settleMs, skipSwap: skip_swap, isManual, successAtMs, nowMs: Date.now() });
+      if (closedPnlHold > 0) await new Promise((r) => setTimeout(r, closedPnlHold));
       try {
         const closedUrl = `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl?user=${wallet.publicKey.toString()}&status=closed&pageSize=50&page=1`;
         for (let attempt = 0; attempt < maxClosedAttempts; attempt++) {
@@ -3317,7 +3346,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       }
       // Fallback to pre-close cache snapshot if closed API had no data
       if (finalValueUsd === 0) {
-        const cachedPos = preCloseCachedPos || _positionsCache?.positions?.find(p => p.position === position_address);
+        const cachedPos = cacheFallbackRow({ snapshot: landed.snapshot, preCloseCachedPos, liveRow: () => _positionsCache?.positions?.find(p => p.position === position_address) });
         if (cachedPos) {
           pnlTrueUsd    = cachedPos.pnl_true_usd ?? (config.management.solMode ? 0 : cachedPos.pnl_usd) ?? 0;
           pnlSol        = cachedPos.pnl_sol ?? (config.management.solMode ? cachedPos.pnl_usd : 0) ?? 0;
@@ -3359,7 +3388,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       let adoptionRebaseSkipped = null;
       if (tracked?.adoption_basis && (realizedPnlSource === "closed_api" || realizedPnlSource === "cache_fallback")) {
         const fromCache = realizedPnlSource === "cache_fallback";
-        const cachedForBasis = fromCache ? (preCloseCachedPos || _positionsCache?.positions?.find(p => p.position === position_address)) : null;
+        const cachedForBasis = fromCache ? cacheFallbackRow({ snapshot: landed.snapshot, preCloseCachedPos, liveRow: () => _positionsCache?.positions?.find(p => p.position === position_address) }) : null;
         adoptionRebaseSkipped = adoptionRebaseSkipReason(tracked.adoption_basis, { fromCache, cachedPos: cachedForBasis });
         if (adoptionRebaseSkipped === "cache_not_lifetime") {
           log("close", `[ADOPTION_BASIS] ${position_address.slice(0, 8)} (cache fallback): cached valuation carries no Meteora lifetime deposits — already on the tracked capital, not rebased`);
@@ -3437,23 +3466,14 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
         tracked,
       });
 
-      let exitMarket = {};
-      try {
-        const exitDetail = await fetchWithDeadline(`https://pool-discovery-api.datapi.meteora.ag/pools?page_size=1&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}&timeframe=${encodeURIComponent(config.screening?.timeframe || "5m")}`, {}, { timeoutMs: EXIT_MARKET_TIMEOUT_MS, label: "Exit market row" }).then(r => r.json()).catch(() => null);
-        const ep = exitDetail?.data?.[0];
-        if (ep) {
-          exitMarket = {
-            exit_mcap: parseFloat(ep?.token_x?.market_cap) || null,
-            exit_tvl: parseFloat(ep?.tvl ?? ep?.active_tvl) || null,
-            exit_volume: parseFloat(ep?.volume) || null,
-          };
-        }
-      } catch { /* non-blocking */ }
+      // S-C: the early path's baseline read was started before our sale; await that same promise.
+      const exitMarket = landed.baseline ? await landed.baseline : await fetchExitMarket();
 
       await recordPerformance(closePositionPerfRecord({
         tracked, position_address, poolAddress, poolMeta, closeBaseMint, pnlSol, pnlTrueUsd, feesSolTrue,
         feesUsdTrue, depSolTrue, depUsdTrue, adoptionLifetime, realizedPnlSource, adoptionRebaseSkipped,
         feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol,
+        exitSwapEarly: landed.exit_swap_started === true,
         exitMarket,
       }));
       startHoldLimitBounceFollowerAfterClose(tracked, position_address, poolAddress, reason); // log only; schedules a timer, never awaited
@@ -3511,6 +3531,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
         total_gas_sol: (tracked.total_gas_sol ?? tracked.gas_cost_sol ?? 0) + close_gas_sol,
         exit_ref_price_sol: exitRefPriceSol,
         ...exitTokenHint,
+        ...(landed.exit_swap_started === true ? { exit_swap_early: true } : {}),
       };
     }
 
@@ -3537,6 +3558,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       asset_mints: [pool.lbPair.tokenXMint.toString(), pool.lbPair.tokenYMint.toString()],
       exit_ref_price_sol: exitRefPriceSol,
       ...exitTokenHint,
+      ...(landed.exit_swap_started === true ? { exit_swap_early: true } : {}),
     };
   } catch (error) {
     log("close_error", error.message);

@@ -296,7 +296,7 @@ export function externalReconcilePerfRecord({ tracked, recovered, position_addre
 }
 
 /** The bot's own close (closePosition). Zero realized fees / deposits are stored as null here. */
-export function closePositionPerfRecord({ tracked, position_address, poolAddress, poolMeta, closeBaseMint, pnlSol, pnlTrueUsd, feesSolTrue, feesUsdTrue, depSolTrue, depUsdTrue, adoptionLifetime, realizedPnlSource, adoptionRebaseSkipped, feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol, exitMarket }) {
+export function closePositionPerfRecord({ tracked, position_address, poolAddress, poolMeta, closeBaseMint, pnlSol, pnlTrueUsd, feesSolTrue, feesUsdTrue, depSolTrue, depUsdTrue, adoptionLifetime, realizedPnlSource, adoptionRebaseSkipped, feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol, exitMarket, exitSwapEarly = false }) {
   return buildPerfRecord({
     source: realizedPnlSource,
     tracked,
@@ -322,6 +322,8 @@ export function closePositionPerfRecord({ tracked, position_address, poolAddress
       signal_snapshot: signalSnapshot,
       gas_sol: close_gas_sol,
     },
-    extra: { ...exitMarket }, // exit_mcap / exit_tvl / exit_volume when the pool read succeeded
+    // exit_mcap / exit_tvl / exit_volume when the pool read succeeded; exit_swap_early only when the
+    // exit swap was started before the bookkeeping (efficiency S3; absent otherwise).
+    extra: { ...exitMarket, ...(exitSwapEarly === true ? { exit_swap_early: true } : {}) },
   });
 }

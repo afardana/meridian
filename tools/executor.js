@@ -1,4 +1,5 @@
 import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { exitSwapEarlyEnabled, createEarlyExitSwap, unwrapSettled, processEarlySwapAfterFailedClose, swapSolReceivedRaw } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
 import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
 import {
   getActiveBin,
@@ -62,7 +63,7 @@ import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } fro
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
 import { isValidLowYieldMinutes, isValidLowYieldCooldownHours } from "../low-yield-guard.js";
 import { isValidExitFeeFloor } from "../exit-fee-floor.js";
-import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML } from "../telegram.js";
+import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML, solscanTx } from "../telegram.js";
 import { modeFor } from "../rule-mode.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
@@ -1659,6 +1660,83 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
   return out;
 }
 
+// Tests only (efficiency S3): the swap function behind afterCloseSwapCall, and a tool of toolMap.
+// Each setter returns its restore function. They refuse unless MERIDIAN_DATA_DIR is set — the test
+// runner always sets it (scripts/run-tests.js), production never does — so no production code path
+// can rewrite the tool map through them.
+function assertTestHookAllowed(name) {
+  if (!process.env.MERIDIAN_DATA_DIR) throw new Error(`${name} is a test hook: refused (MERIDIAN_DATA_DIR is not set)`);
+}
+let _afterCloseSwapForTests = null;
+export function _setAfterCloseSwapForTests(fn) {
+  assertTestHookAllowed("_setAfterCloseSwapForTests");
+  _afterCloseSwapForTests = typeof fn === "function" ? fn : null;
+  return () => { _afterCloseSwapForTests = null; };
+}
+export function _setToolForTests(name, fn) {
+  assertTestHookAllowed("_setToolForTests");
+  const prev = toolMap[name];
+  toolMap[name] = fn;
+  return () => { toolMap[name] = prev; };
+}
+
+/**
+ * The fields recordExitSwapOutcome gets from an exit swap — the same as the success path below
+ * builds inline (kept inline there so the key-off path is untouched; a test compares the two), or
+ * null when the swap landed no figure. Used only for an early swap's untaken outcome (S4).
+ */
+function exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol }) {
+  const { outRaw, source } = swapSolReceivedRaw(swapResult);
+  if (!outRaw) return null;
+  const solReceived = Number(outRaw) / 1e9; // SOL output is lamports (9 dp)
+  const solPrice = Number(balances?.sol_price) || 0;
+  return {
+    sol_received: solReceived,
+    sol_received_source: source,
+    sol_received_quoted: swapResult.amount_out != null && Number.isFinite(Number(swapResult.amount_out)) ? Number(swapResult.amount_out) / 1e9 : null,
+    gas_sol: swapResult.gas_cost_sol ?? null,
+    market_usd: token?.usd ?? null,
+    value_usd: solPrice > 0 ? solReceived * solPrice : null,
+    tokens_swapped: token?.balance ?? null,
+    ref_price_sol: refPriceSol ?? null,
+  };
+}
+
+/**
+ * S3 review S4: an early exit swap whose outcome the success block never took (it threw before),
+ * on a close that reported success — so its record exists. Applies the swap's outcome to that
+ * record (recordExitSwapOutcome, once). true = applied, false = nothing to apply / no record.
+ */
+async function applyUntakenEarlySwapOutcome(s, hint) {
+  if (!s?.ok || !hint?.position) return false;
+  const { swapped, result: swapResult, token, balances } = s.value || {};
+  if (!swapped) return false;
+  const fields = exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol: hint.exit_ref_price_sol });
+  if (!fields) return false;
+  const { recordExitSwapOutcome } = await import("../lessons.js");
+  return recordExitSwapOutcome(hint.position, fields) === true;
+}
+
+/**
+ * The "after close" exit swap of a close's base token: ONE place builds its arguments, from the
+ * close's hint — the close result (exitSwapEarly off) or the identical hint closePosition hands
+ * over once the account is verified closed (exitSwapEarly on, efficiency review S3). `swapFn` is
+ * for tests.
+ */
+export function afterCloseSwapCall(hint, args, swapFn = _afterCloseSwapForTests || swapBaseToSolWithRetry) {
+  if (!isSolMint(hint.base_mint)) args.onProgress?.("swapping", `Auto-swapping ${hint.base_mint.slice(0, 8)} back to SOL via Jupiter…`);
+  return swapFn(hint.base_mint, "after close", {
+    urgent: args.urgent === true,
+    // wait for the close's own tokens before selling (exit-swap-wait.js, CLAUDIA-SOL 2026-10-18)
+    expectedTokens: hint.expected_base_tokens ?? null,
+    expectedSource: hint.expected_base_source ?? null,
+    minContextSlot: hint.close_slot ?? null,
+    refPriceSol: hint.exit_ref_price_sol ?? null,
+    checkRemainder: true,
+    pair: hint.pool_name || null,
+  });
+}
+
 /**
  * After an exit swap: what is left of the mint in the wallet, and is it above the dust-sweeper
  * ceiling (which never sells it)? Warns once (log + one Telegram line) and returns
@@ -1870,10 +1948,34 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
   }
 
   // ─── Execute ──────────────────────────────
+  // Efficiency review S3 (exitSwapEarly, default off): closePosition starts the after-close swap
+  // through this handle once the account is verified closed; its outcome is processed below, after
+  // closePosition has returned (so after the record it amends exists). Off: no handle, no callback.
+  const earlyExitSwap = (name === "close_position" && exitSwapEarlyEnabled(config.management) && !args.skip_swap)
+    ? createEarlyExitSwap((hint) => afterCloseSwapCall(hint, args))
+    : null;
+  // S3 review S4: the close reported success (its record exists) — the finally applies an early
+  // swap's outcome nobody took. Only set with an early-swap handle.
+  let closeReportedSuccess = false;
   try {
-    const result = await fn(operatorOverride ? { ...args, _operator_override: true } : args);
+    const callArgs = operatorOverride ? { ...args, _operator_override: true } : args;
+    const result = await fn(earlyExitSwap ? { ...callArgs, on_close_landed: earlyExitSwap.start } : callArgs);
     const duration = Date.now() - startTime;
     const success = result?.success !== false && !result?.error;
+    if (earlyExitSwap) {
+      closeReportedSuccess = success;
+      // S3 review S3: the close failed after its early swap had started (e.g. the record write
+      // threw) — the sale goes on the failed result and to Telegram before the result is returned.
+      if (!success && earlyExitSwap.started()) {
+        await processEarlySwapAfterFailedClose({
+          handle: earlyExitSwap, result, log,
+          context: `close_position ${String(args?.position_address || "").slice(0, 8)}`,
+          maxImpactPct: config.management.exitSwapMaxImpactPct,
+          notify: (html) => sendHTML(html).catch((e) => log("telegram_error", `[EXIT_SWAP_EARLY] notice failed: ${e.message}`)),
+          escape: escapeHTML, txUrl: solscanTx,
+        });
+      }
+    }
 
     logAction({
       tool: name,
@@ -1950,24 +2052,21 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           gasSol: result.total_gas_sol ?? result.gas_cost_sol ?? null,
           peakPnlPct: result.peak_pnl_pct ?? null,
         }).catch((e) => log("telegram_error", `notifyClose failed: ${e.message}`));
-        // Note low-yield closes in pool memory so screener avoids redeploying
-        if (args.reason && args.reason.toLowerCase().includes("yield")) {
+        // Note low-yield closes in pool memory so screener avoids redeploying. With an early-swap
+        // handle a non-string reason cannot throw here before the swap's outcome is taken (S4).
+        const lowYieldReason = earlyExitSwap ? (typeof args.reason === "string" ? args.reason : "") : args.reason;
+        if (lowYieldReason && lowYieldReason.toLowerCase().includes("yield")) {
           const poolAddr = result.pool || args.pool_address;
           if (poolAddr) addPoolNote({ pool_address: poolAddr, note: `Closed: low yield (fee/TVL below threshold) at ${new Date().toISOString().slice(0,10)}` }).catch?.(() => {});
         }
         // Auto-swap base token back to SOL unless user said to hold (retried).
         if (!args.skip_swap && result.base_mint) {
-          if (!isSolMint(result.base_mint)) args.onProgress?.("swapping", `Auto-swapping ${result.base_mint.slice(0, 8)} back to SOL via Jupiter…`);
-          const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling } = await swapBaseToSolWithRetry(result.base_mint, "after close", {
-            urgent: args.urgent === true,
-            // wait for the close's own tokens before selling (exit-swap-wait.js, CLAUDIA-SOL 2026-10-18)
-            expectedTokens: result.expected_base_tokens ?? null,
-            expectedSource: result.expected_base_source ?? null,
-            minContextSlot: result.close_slot ?? null,
-            refPriceSol: result.exit_ref_price_sol ?? null,
-            checkRemainder: true,
-            pair: result.pool_name || null,
-          });
+          // An early swap (started by closePosition after the landing) is the same call; its
+          // outcome — or its throw — lands here exactly where the late one's does.
+          const earlySwap = earlyExitSwap?.take() ?? null;
+          const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling } = earlySwap
+            ? unwrapSettled(await earlySwap)
+            : await afterCloseSwapCall(result, args);
           if (remainder_above_ceiling) result.exit_remainder_unsold = remainder_above_ceiling;
           if (skipped_high_impact) {
             // Guard held the token — steer the LLM away from re-selling it manually
@@ -2125,6 +2224,16 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
       error: error.message,
       tool: name,
     };
+  } finally {
+    // An early exit swap nobody processed: wait for it, so the tool's in-flight activity covers it,
+    // and log its outcome. The close reported success but the handling above threw before it took
+    // the outcome (S4): the record exists — apply the outcome to it now (once). Never throws.
+    if (earlyExitSwap) {
+      await earlyExitSwap.drain(log, `close_position ${String(args?.position_address || "").slice(0, 8)}`, {
+        closeSucceeded: closeReportedSuccess,
+        onUnprocessed: (s, hint) => applyUntakenEarlySwapOutcome(s, hint),
+      });
+    }
   }
 }
 
