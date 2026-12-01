@@ -64,6 +64,7 @@ import { isValidLowYieldMinutes, isValidLowYieldCooldownHours } from "../low-yie
 import { isValidExitFeeFloor } from "../exit-fee-floor.js";
 import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML } from "../telegram.js";
 import { modeFor } from "../rule-mode.js";
+import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
 const SENSITIVE_CONFIG_KEYS = new Set([
   "gmgnApiKey",
@@ -135,7 +136,9 @@ async function fetchFreshPoolDetail(poolAddress, timeframe = config.screening.ti
   const encodedTimeframe = encodeURIComponent(timeframe);
   const filter = encodeURIComponent(`pool_address=${poolAddress}`);
   const url = `${POOL_DISCOVERY_BASE}/pools?page_size=1&filter_by=${filter}&timeframe=${encodedTimeframe}`;
-  const res = await fetch(url);
+  // 5 s deadline (2026-12-01, efficiency review T1): also run by the straddle re-check inside the
+  // management cycle; a timeout throws like any failed request (the deploy / straddle is refused).
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Pool detail (deploy check)" });
   if (!res.ok) throw new Error(`Pool Discovery API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   return (data?.data || [])[0] ?? null;

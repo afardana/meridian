@@ -1,4 +1,9 @@
 import { config } from "../config.js";
+import { fetchWithDeadline } from "../http-deadline.js";
+
+// 8 s per request (2026-12-01, efficiency review T1): screening-cycle enrichment; a timeout throws
+// like a failed request (lper-signal.js degrades silently on any error).
+const STUDY_TIMEOUT_MS = 8000;
 
 const AGENT_MERIDIAN_API = config.api.url;
 const AGENT_MERIDIAN_PUBLIC_KEY =
@@ -7,8 +12,8 @@ const AGENT_MERIDIAN_PUBLIC_KEY =
 export async function studyTopLPers({ pool_address, limit = 4 }) {
   const headers = { "x-api-key": AGENT_MERIDIAN_PUBLIC_KEY };
   const [poolRes, signalRes] = await Promise.all([
-    fetch(`${AGENT_MERIDIAN_API}/top-lp/${pool_address}`, { headers }),
-    fetch(`${AGENT_MERIDIAN_API}/study-top-lp/${pool_address}`, { headers }),
+    fetchWithDeadline(`${AGENT_MERIDIAN_API}/top-lp/${pool_address}`, { headers }, { timeoutMs: STUDY_TIMEOUT_MS, label: "LP study top-lp" }),
+    fetchWithDeadline(`${AGENT_MERIDIAN_API}/study-top-lp/${pool_address}`, { headers }, { timeoutMs: STUDY_TIMEOUT_MS, label: "LP study signal" }),
   ]);
 
   if (!poolRes.ok) {

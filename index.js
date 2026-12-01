@@ -119,7 +119,8 @@ import { getCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper
 import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
-import { getPoolDetail, fetchPoolDiscoveryDetail, TIMEFRAME_MINUTES } from "./tools/screening.js";
+import { getPoolDetail, fetchAdoptionPoolDetail, isPoolNotFoundError, TIMEFRAME_MINUTES } from "./tools/screening.js";
+import { isHttpDeadlineError } from "./http-deadline.js";
 
 // Young-token exemption (2026-11-28), per process: positions a management cycle has passed
 // (pool-row step, where a missing creation time is backfilled) and positions whose "creation
@@ -134,10 +135,15 @@ export function _noteMgmtPoolRowSeenForTest(position) { _mgmtPoolRowSeen.add(pos
 // engine (similar_past, evolution, TVL-band tables) was blind to the operator's
 // cohort. Registered into state.js at boot; runs fire-and-forget after every
 // adoption (poller auto-adopt, reconcile cron, /adopt). One discovery GET.
-async function captureAdoptedEntryMetrics(positionAddress, poolAddress, observedPosition = null) {
+export async function captureAdoptedEntryMetrics(positionAddress, poolAddress, observedPosition = null) {
   if (!positionAddress || !poolAddress) return;
   const tf = config.screening.timeframe || "1h";
-  const detail = await fetchPoolDiscoveryDetail({ poolAddress, timeframe: tf });
+  // Review S2 (2026-12-01): fire-and-forget with no busy flag, so a long deadline (15 s) and up to
+  // 3 attempts 5 s apart — a single failed read left entry_tvl null for the position's whole life
+  // (thin-pool hold limit and adoption warning off for it). Never throws.
+  const got = await fetchAdoptionPoolDetail({ poolAddress, timeframe: tf });
+  if (!got.ok) { log("state", `[ADOPT_ENRICH] pool detail for ${poolAddress.slice(0, 8)} unavailable after ${got.attempts} attempts (${got.error}) — entry metrics left null`); return; }
+  const detail = got.detail;
   if (!detail) { log("state", `[ADOPT_ENRICH] no pool detail for ${poolAddress.slice(0, 8)} — entry metrics left null`); return; }
   const tokenXMint = observedPosition?.token_x_mint || detail?.token_x?.address || null;
   const tokenYMint = observedPosition?.token_y_mint || detail?.token_y?.address || null;
@@ -873,7 +879,10 @@ function stopCronJobs() {
  * configured slot. Slots that missed their grace window (restart gap) are
  * marked stale rather than retried forever. Exit-review Telegram notification
  * is emitted when the m60 anchor is written (or m180 fallback), while longer
- * slots remain analytics-only. 0–2 fetches/cycle in steady state.
+ * slots remain analytics-only. 0–2 fetches/cycle in steady state. A slot is marked
+ * `delisted` only when the API answers that the pool is not there; a timeout or other
+ * failure leaves it open for the next cycle (review S1), and a timeout, an HTTP 429 or a 5xx
+ * answer ends this cycle's probing (at most one such failed request per cycle).
  */
 async function runPostCloseProbes() {
   const mins = (Array.isArray(config.management.postCloseProbeMinutes) && config.management.postCloseProbeMinutes.length)
@@ -901,18 +910,49 @@ async function runPostCloseProbes() {
         recordPostCloseProbe(perf.position, m, { status: "stale", minutes: mins });
         continue;
       }
-      try {
-        const detail = await getPoolDetail({ pool_address: perf.pool, timeframe: "5m" });
-        const mcap = parseFloat(detail?.token_x?.market_cap) || null;
-        recordPostCloseProbe(perf.position, m, { mcap, minutes: mins });
-        log("probe", `Post-close m${m} for ${perf.pool_name || perf.pool.slice(0, 8)}: mcap ${mcap ?? "n/a"} (exit ${perf.exit_mcap})`);
-      } catch {
+      const outcome = await postCloseProbeOutcome(() => getPoolDetail({ pool_address: perf.pool, timeframe: "5m" }));
+      const tag = perf.pool_name || perf.pool.slice(0, 8);
+      if (outcome.kind === "mcap") {
+        recordPostCloseProbe(perf.position, m, { mcap: outcome.mcap, minutes: mins });
+        log("probe", `Post-close m${m} for ${tag}: mcap ${outcome.mcap ?? "n/a"} (exit ${perf.exit_mcap})`);
+      } else if (outcome.kind === "delisted") {
         recordPostCloseProbe(perf.position, m, { status: "delisted", minutes: mins });
-        log("probe", `Post-close m${m} for ${perf.pool_name || perf.pool.slice(0, 8)}: pool gone from discovery API → delisted`);
+        log("probe", `Post-close m${m} for ${tag}: pool gone from discovery API → delisted`);
+      } else {
+        // Review S1 (2026-12-01): a timeout or any other failure is NOT a verdict. The slot stays
+        // unset and the next cycle asks again inside its grace window; once the window has
+        // passed the slot is marked stale (above), so it never retries forever. After a TIMEOUT
+        // no further probe runs this cycle (each one can cost the whole 5 s deadline), and the same
+        // after an HTTP 429 / 5xx answer, so a slow or rate-limiting API adds at most one failed
+        // request per cycle; any other fast failure moves on.
+        log("probe", `Post-close m${m} for ${tag}: pool detail unavailable (${outcome.error}) — slot left open, retried next cycle within ${graceMin} min of m${m}`);
+        if (outcome.error === "timeout" || outcome.rate_limited_or_server_error) return;
       }
     }
   }
 }
+
+/**
+ * One post-close probe read → { kind: "mcap", mcap } | { kind: "delisted" } | { kind: "error", error }.
+ * "delisted" only when the discovery API ANSWERED that the pool is not there (no row for the
+ * address, or HTTP 404 — isPoolNotFoundError); a timeout, a network error or any other HTTP status
+ * is "error" (review S1). Never throws. Exported for tests.
+ */
+export async function postCloseProbeOutcome(readDetail) {
+  try {
+    const detail = await readDetail();
+    return { kind: "mcap", mcap: parseFloat(detail?.token_x?.market_cap) || null };
+  } catch (e) {
+    if (isPoolNotFoundError(e)) return { kind: "delisted" };
+    const error = isHttpDeadlineError(e) ? "timeout" : String(e?.message || e).slice(0, 120);
+    // HTTP 429 / 5xx (the pool-detail read names the status: "Pool detail API error: 429 …"):
+    // like a timeout it ends this cycle's probing.
+    const status = Number(e?.status ?? e?.statusCode) || Number(/API error: (\d{3})\b/.exec(String(e?.message || ""))?.[1]) || null;
+    return { kind: "error", error, ...(status === 429 || (status >= 500 && status <= 599) ? { rate_limited_or_server_error: true } : {}) };
+  }
+}
+/** Test hook. */
+export const runPostCloseProbesForTests = () => runPostCloseProbes();
 
 /**
  * End-of-cycle maintenance, shared by BOTH management-cycle paths (with

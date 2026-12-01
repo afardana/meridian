@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import { setDefaultResultOrder } from "dns";
 import { config } from "../config.js";
 import { log } from "../logger.js";
+import { fetchWithDeadline, isHttpDeadlineError } from "../http-deadline.js";
 
 // Force IPv4 — GMGN OpenAPI does not support IPv6
 setDefaultResultOrder("ipv4first");
@@ -77,6 +78,8 @@ function appendParams(url, params = {}) {
   }
 }
 
+const GMGN_TIMEOUT_MS = 5000;
+
 async function gmgnFetch(pathname, { method = "GET", params = {}, body = null } = {}) {
   const baseUrl = String(config.gmgn?.baseUrl || "https://openapi.gmgn.ai").replace(/\/+$/, "");
   const url = new URL(`${baseUrl}${pathname}`);
@@ -92,15 +95,18 @@ async function gmgnFetch(pathname, { method = "GET", params = {}, body = null } 
   const maxRetries = Math.max(0, Number(config.gmgn?.maxRetries ?? 2));
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     await paceGmgnRequest(weight);
-    const res = await fetch(url, {
+    // 5 s deadline (2026-12-01, efficiency review T1): GMGN reads run in the management cycle and
+    // the poller (smart-money exodus) as well as screening. A timeout throws like a failed request
+    // (never retried here: only a 429 answer is); the API key header never reaches the message.
+    const res = await fetchWithDeadline(url, {
       method,
       headers: {
         "X-APIKEY": getApiKey(),
         "Content-Type": "application/json",
       },
       body: body ? JSON.stringify(body) : null,
-    });
-    const text = await res.text().catch(() => "");
+    }, { timeoutMs: GMGN_TIMEOUT_MS, label: `GMGN ${pathname}` });
+    const text = await res.text().catch((e) => { if (isHttpDeadlineError(e)) throw e; return ""; });
     let payload = {};
     try {
       payload = text ? JSON.parse(text) : {};
