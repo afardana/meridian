@@ -3,6 +3,7 @@ process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakar
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
+import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
 import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
 import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
@@ -696,6 +697,12 @@ function buildPrompt() {
 let _cronTasks = [];
 let _pnlDiscoveryRetryTimer = null;
 let _managementBusy = false; // prevents overlapping management cycles
+// The only writer of `_managementBusy` (busy-flag.js): take() → own release; true while ANY holder
+// (a management cycle, the health check, a close fired by the PnL poller) still holds it.
+const _managementFlag = createBusyFlag("managementBusy", {
+  onChange: (isBusy) => { _managementBusy = isBusy; },
+  log: (line) => log("busy_flag", line),
+});
 let _mgmtCycleCount = 0; // drives the periodic dust-sweep cadence (every ~10th cycle)
 // Q2: which part of a `_managementBusy` holder refused a poller tick (poll-gap.js causes): null =
 // the management cycle's deciding part; "dust_sweep" = its dust sweep; "health_check".
@@ -1534,24 +1541,9 @@ After evaluating, write a brief one-line result per position.
 // neither: always notify (manual /forcesync, explicit runs).
 export async function runManagementCycle({ silent = false, quiet = false } = {}) {
   if (_managementBusy || _commandCloseInFlight || busy) return null;
-  _managementBusy = true;
-  timers.managementLastRun = Date.now();
-  writeHeartbeat("management");
-
-  // Log heap usage and telemetry warning if > 70% of 2048MB
-  const mem = process.memoryUsage();
-  const heapUsedMb = Math.round(mem.heapUsed / 1024 / 1024);
-  log("memory", `Heap usage: ${heapUsedMb} MB / 2048 MB (limit)`);
-  if (heapUsedMb > 1433) {
-    log("memory_warn", `Heap usage is high: ${heapUsedMb} MB (> 70% of limit)`);
-    recordError("memory_warning", `High memory usage: ${heapUsedMb} MB`);
-  }
-
-  // Tag the model, mirroring the screening cycle line. Without it there is no
-  // per-cycle record of which model handled a management decision — which matters
-  // now that this role routes through the claude-cli backend, where a rate limit or
-  // error_during_execution silently falls back to claudeCliFallbackModel.
-  log("cron", `Starting management cycle [model: ${config.llm.managementModel}]`);
+  // Taken immediately after the check (check-and-take is one synchronous step: no second cycle can
+  // pass the check meanwhile); released only by this cycle's own release, first thing in the finally.
+  const releaseManagementFlag = _managementFlag.take("management_cycle");
   let mgmtReport = null;
   let positions = [];
   let liveMessage = null;
@@ -1568,6 +1560,24 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
   const screeningCooldownMs = 5 * 60 * 1000;
 
   try {
+    // Inside the try since 2026-12-01 (busy-flag.js), in their old order: a throw here releases the flag.
+    timers.managementLastRun = Date.now();
+    writeHeartbeat("management");
+
+    // Log heap usage and telemetry warning if > 70% of 2048MB
+    const mem = process.memoryUsage();
+    const heapUsedMb = Math.round(mem.heapUsed / 1024 / 1024);
+    log("memory", `Heap usage: ${heapUsedMb} MB / 2048 MB (limit)`);
+    if (heapUsedMb > 1433) {
+      log("memory_warn", `Heap usage is high: ${heapUsedMb} MB (> 70% of limit)`);
+      recordError("memory_warning", `High memory usage: ${heapUsedMb} MB`);
+    }
+
+    // Tag the model, mirroring the screening cycle line. Without it there is no
+    // per-cycle record of which model handled a management decision — which matters
+    // now that this role routes through the claude-cli backend, where a rate limit or
+    // error_during_execution silently falls back to claudeCliFallbackModel.
+    log("cron", `Starting management cycle [model: ${config.llm.managementModel}]`);
     if (!silent && telegramEnabled()) {
       // Reuse (edit) the previous management bubble when the chat still ends in
       // the rolling-bubble pair (mgmt or screening); start a fresh one if anything
@@ -2035,7 +2045,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Q2: the flag goes FIRST, then the post-close reads start (own single-flight), beside the
     // Telegram finalize and alerts below; the cycle awaits them at the end of this block.
     const maintenanceReads = releaseManagementCycle({
-      release: () => { _managementBusy = false; },
+      release: releaseManagementFlag, // this cycle's own hold only (a poller close may still hold the flag)
       readsDue: maintenanceDue,
       reads: _postCloseReads,
     });
@@ -2224,23 +2234,28 @@ export async function runScreeningCycle({ silent = false } = {}) {
       return screenReport;
     }
   } catch (e) {
-    log("cron_error", `Screening pre-check failed: ${e.message}`);
-    screenReport = `🚨 <b>Screening pre-check failed:</b> <code>${escapeHTML(e.message)}</code>`;
-    releaseScreeningBusy();
+    try {
+      log("cron_error", `Screening pre-check failed: ${e.message}`);
+      screenReport = `🚨 <b>Screening pre-check failed:</b> <code>${escapeHTML(e.message)}</code>`;
+    } finally {
+      releaseScreeningBusy(); // same order as before; also when log() throws (it appends to a file)
+    }
     return screenReport;
   }
-  if (!silent && telegramEnabled()) {
-    // Same rolling-bubble reuse as the management cycle (see isRollingBubbleLast).
-    const canReuse = _lastScreenMsgId != null && isRollingBubbleLast();
-    liveMessage = await createLiveMessage("🔍 Screening Cycle", "Scanning candidates...", {
-      role: "screening",
-      reuseMessageId: canReuse ? _lastScreenMsgId : null,
-    });
-    rememberRollingMessage("screening", liveMessage?.getMessageId?.());
-  }
-  timers.screeningLastRun = Date.now();
-  log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
   try {
+    // First in the main try since 2026-12-01 (its finally releases `_screeningBusy`): a rejected
+    // createLiveMessage or a throw here used to leave the flag set — and the poller stopped — for good.
+    if (!silent && telegramEnabled()) {
+      // Same rolling-bubble reuse as the management cycle (see isRollingBubbleLast).
+      const canReuse = _lastScreenMsgId != null && isRollingBubbleLast();
+      liveMessage = await createLiveMessage("🔍 Screening Cycle", "Scanning candidates...", {
+        role: "screening",
+        reuseMessageId: canReuse ? _lastScreenMsgId : null,
+      });
+      rememberRollingMessage("screening", liveMessage?.getMessageId?.());
+    }
+    timers.screeningLastRun = Date.now();
+    log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
     // Reuse pre-fetched balance — no extra RPC call needed
     const currentBalance = preBalance;
     let deployAmount = computeDeployAmount(currentBalance.sol);
@@ -3042,10 +3057,10 @@ export function startCronJobs() {
     : `*/${healthEveryMin} * * * *`;
   const healthTask = cron.schedule(healthCron, async () => {
     if (_managementBusy) return;
-    _managementBusy = true;
-    _managementPhase = "health_check"; // poll-gap cause label only
-    log("cron", "Starting health check");
+    const releaseManagementFlag = _managementFlag.take("health_check");
     try {
+      _managementPhase = "health_check"; // poll-gap cause label only
+      log("cron", "Starting health check");
       // Health telemetry must be read-only. A MANAGER agent exposes close/claim
       // tools, so using agentLoop here allowed a health summary to become an
       // autonomous close (Qenis-SOL, 2026-08-30). Keep the hourly check useful
@@ -3063,7 +3078,7 @@ export function startCronJobs() {
     } catch (error) {
       log("cron_error", `Health check failed: ${error.message}`);
     } finally {
-      _managementBusy = false;
+      releaseManagementFlag();
       _managementPhase = null;
     }
   });
@@ -3370,6 +3385,8 @@ export function startCronJobs() {
 
   const pnlPollInterval = setInterval(async () => {
     writeHeartbeat("pnl_poll");
+    // Diagnostics only (busy-flag.js): one [BUSY_FLAG] line per hold older than 30 min; never releases.
+    try { _managementFlag.checkLongHolds(); _busyFlag.checkLongHolds(); } catch { /* log only */ }
     // R1: Live Force Sync check
     const forceSyncFile = repoPath(".force-sync");
     if (fs.existsSync(forceSyncFile)) {
@@ -3463,7 +3480,7 @@ export function startCronJobs() {
           if (holdLimitExit) {
             const actionSpec = await buildExitAction(p, holdLimitExit);
             log("state", `[PnL poll] ${holdLimitExit.action} confirmed: ${p.pair} — ${holdLimitExit.reason} — closing directly`);
-            _managementBusy = true;
+            const releaseManagementFlag = _managementFlag.take("poller_hold_limit_close");
             try {
               const rpt = await executeManagementActions([p], new Map([[p.position, actionSpec]]), {});
               if (getTrackedPosition(p.position)?.closed) clearPriceHistory(p.position);
@@ -3471,7 +3488,7 @@ export function startCronJobs() {
             } catch (e) {
               log("cron_error", `Poll-triggered hold-limit close failed: ${e.message}`);
             } finally {
-              _managementBusy = false;
+              releaseManagementFlag(); // only this close's hold: a management cycle started mid-tick keeps the flag
             }
             break; // one action per tick
           }
@@ -3728,7 +3745,7 @@ export function startCronJobs() {
         const actionSpec = await buildExitAction(p, exit, { exit_context: exitContext });
         log("state", `[PnL poll] ${exit.action} confirmed (${effectiveConfirm} ticks${exit.bypass_confirmation ? "; overshoot-immediate" : ""}): ${p.pair} — ${exit.reason} — ${actionSpec.action === "STRADDLE" ? "straddling" : "closing directly"}`);
         // Hold the management lock so the cron cycle can't double-act on this position.
-        _managementBusy = true;
+        const releaseManagementFlag = _managementFlag.take("poller_exit_close");
         try {
           const actMap = new Map([[p.position, actionSpec]]);
           const rpt = await executeManagementActions([p], actMap, {});
@@ -3737,7 +3754,7 @@ export function startCronJobs() {
         } catch (e) {
           log("cron_error", `Poll-triggered close failed: ${e.message}`);
         } finally {
-          _managementBusy = false;
+          releaseManagementFlag(); // only this close's hold: a management cycle started mid-tick keeps the flag
         }
         break; // one action per tick
       }
@@ -5401,6 +5418,12 @@ function computeBinsBelow(volatility) {
 const isTTY = process.stdin.isTTY;
 let cronStarted = false;
 let busy = false;
+// The only writer of `busy` (busy-flag.js): true while ANY holder (the Telegram agent, an agy
+// command, the REPL, a dashboard close) still holds it; each holder releases only its own hold.
+const _busyFlag = createBusyFlag("busy", {
+  onChange: (isBusy) => { busy = isBusy; },
+  log: (line) => log("busy_flag", line),
+});
 const _telegramQueue = []; // queued messages received while agent was busy
 const sessionHistory = []; // persists conversation across REPL turns
 const MAX_HISTORY = 20;    // keep last 20 messages (10 exchanges)
@@ -5512,21 +5535,14 @@ async function handleCommandClose(req, res) {
     return commandJson(res, 400, { success: false, error: "Missing or malformed `position` (base58 address expected)" });
   }
 
+  const isStreaming = req.headers["accept"]?.includes("application/x-ndjson");
   if (_commandCloseInFlight) {
     return commandJson(res, 503, { success: false, error: "A close is already in progress" });
   }
-
-  // Reserve the command slot before any asynchronous lookup/wait.
+  // Reserve the command slot before any asynchronous lookup/wait. Everything after it runs inside
+  // the try whose finally clears it (2026-12-01: the response head and the first progress line used
+  // to sit between the two, so a throw there would have kept every cycle out for good).
   _commandCloseInFlight = true;
-  const isStreaming = req.headers["accept"]?.includes("application/x-ndjson");
-  if (isStreaming) {
-    res.writeHead(200, {
-      "Content-Type": "application/x-ndjson",
-      "Cache-Control": "no-cache, no-transform",
-      "Connection": "keep-alive",
-    });
-  }
-
   const sendProgress = (stage, step, pct, message, meta = {}) => {
     if (isStreaming) {
       try {
@@ -5535,9 +5551,16 @@ async function handleCommandClose(req, res) {
     }
   };
 
-  sendProgress("initiating", 0, 15, "Contacting bot engine & verifying position…");
-
   try {
+    if (isStreaming) {
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+      });
+    }
+    sendProgress("initiating", 0, 15, "Contacting bot engine & verifying position…");
+
     const tracked = getTrackedPosition(positionAddress);
     if (tracked && tracked.closed) {
       const err = "Position is already closed in the bot";
@@ -5552,8 +5575,9 @@ async function handleCommandClose(req, res) {
     }
 
     // Make inbound Telegram commands queue (index.js telegramHandler gate) instead
-    // of interleaving with the close.
-    busy = true;
+    // of interleaving with the close. Released below without touching another holder's `busy`
+    // (a Telegram agent or REPL command still running keeps it set).
+    const releaseBusy = _busyFlag.take("dashboard_close");
     let result;
     try {
       sendProgress("withdrawing", 1, 35, "Withdrawing liquidity & claiming fees on Solana…");
@@ -5570,7 +5594,7 @@ async function handleCommandClose(req, res) {
         },
       }, { operatorOverride: true });
     } finally {
-      busy = false;
+      releaseBusy();
     }
 
     if (result?.blocked === true) {
@@ -7417,7 +7441,7 @@ function paginateForTelegram(text, max = AGY_PAGE_CHARS) {
   return out.length ? out : [""];
 }
 
-async function runAgyCommand(promptText, isContinuation) {
+async function runAgyCommand(promptText, isContinuation, releaseBusy = () => {}) {
   let args = ["--dangerously-skip-permissions", "--print"];
   
   if (isContinuation && _agyActiveConversationId) {
@@ -7576,27 +7600,31 @@ async function runAgyCommand(promptText, isContinuation) {
 
   const updateTimer = setInterval(() => { render(false).catch(() => {}); }, 1500);
 
-  const killTimeout = setTimeout(() => {
-    child.kill("SIGKILL");
-    if (updateTimer) clearInterval(updateTimer);
-    typingIndicator.stop();
-    sendMessage("⚠️ Google Antigravity CLI execution timed out (5 minutes). Process killed.").catch(() => {});
-  }, 300000);
+  // `busy` (this command's hold only) is released on the child's 'exit', 'error' or 'close' — 'close'
+  // waits for every stdio pipe, which a grandchild that inherited stdout can keep open — and at the
+  // latest when the 5-minute kill timeout fires (busy-flag.js bindChildHold; release is idempotent).
+  const childHold = bindChildHold(child, releaseBusy, {
+    timeoutMs: 300000,
+    onTimeout: () => {
+      child.kill("SIGKILL");
+      if (updateTimer) clearInterval(updateTimer);
+      typingIndicator.stop();
+      sendMessage("⚠️ Google Antigravity CLI execution timed out (5 minutes). Process killed.").catch(() => {});
+    },
+  });
 
   child.on("error", async (err) => {
-    clearTimeout(killTimeout);
+    childHold.cancelTimeout();
     if (updateTimer) clearInterval(updateTimer);
     typingIndicator.stop();
-    busy = false;
     const errMessage = `❌ Process error: ${err.message}`;
     await sendMessage(errMessage).catch(() => {});
   });
 
   child.on("close", async (code) => {
-    clearTimeout(killTimeout);
+    childHold.cancelTimeout();
     if (updateTimer) clearInterval(updateTimer);
     typingIndicator.stop();
-    busy = false;
 
     // Let any in-flight timer render finish so the final render isn't skipped by
     // the re-entrancy guard.
@@ -7764,14 +7792,14 @@ async function telegramHandler(msg) {
 
   // Auto-route non-command messages if session is active
   if (_agySessionActive && !msg.isCallback && !text.startsWith("/")) {
-    busy = true;
+    const releaseBusy = _busyFlag.take("agy");
     _agyLastActiveTime = Date.now();
-    try {
-      runAgyCommand(text, true);
-    } catch (e) {
+    // Released by the child's 'error' / 'close' handler, or here when runAgyCommand rejects before
+    // the child exists (an async function never throws synchronously, so a try/catch caught nothing).
+    runAgyCommand(text, true, releaseBusy).catch((e) => {
       sendMessage(`Error: ${e.message}`).catch(() => {});
-      busy = false;
-    }
+      releaseBusy();
+    });
     return;
   }
 
@@ -7942,14 +7970,13 @@ async function telegramHandler(msg) {
       _agyActiveConversationId = null;
     }
 
-    busy = true;
-    try {
-      const isContinuation = _agySessionActive && _agyActiveConversationId !== null;
-      runAgyCommand(actualPrompt, isContinuation);
-    } catch (e) {
+    const releaseBusy = _busyFlag.take("agy");
+    const isContinuation = _agySessionActive && _agyActiveConversationId !== null;
+    // Released by the child's 'error' / 'close' handler, or here when runAgyCommand rejects.
+    runAgyCommand(actualPrompt, isContinuation, releaseBusy).catch((e) => {
       sendMessage(`Error: ${e.message}`).catch(() => {});
-      busy = false;
-    }
+      releaseBusy();
+    });
     return;
   }
 
@@ -8576,7 +8603,7 @@ async function telegramHandler(msg) {
     return;
   }
 
-  busy = true;
+  const releaseBusy = _busyFlag.take("telegram_agent");
   let liveMessage = null;
   try {
     log("telegram", `Incoming: ${skimSafeLogText(text)}`);
@@ -8603,7 +8630,7 @@ async function telegramHandler(msg) {
     if (liveMessage) await liveMessage.fail(e.message).catch(() => {});
     else await sendMessage(`Error: ${e.message}`).catch(() => {});
   } finally {
-    busy = false;
+    releaseBusy();
     refreshPrompt();
     drainTelegramQueue().catch(() => {});
   }
@@ -8643,10 +8670,11 @@ if (isMain && isTTY) {
 
   async function runBusy(fn) {
     if (busy) { console.log("Agent is busy, please wait..."); rl.prompt(); return; }
-    busy = true; rl.pause();
+    rl.pause();
+    const releaseBusy = _busyFlag.take("repl");
     try { await fn(); }
     catch (e) { console.error(`Error: ${e.message}`); }
-    finally { busy = false; rl.setPrompt(buildPrompt()); rl.resume(); rl.prompt(); }
+    finally { releaseBusy(); rl.setPrompt(buildPrompt()); rl.resume(); rl.prompt(); }
   }
 
   // ── Startup: show wallet + top candidates ──
@@ -8658,7 +8686,7 @@ if (isMain && isTTY) {
 
   console.log("Fetching wallet and top pool candidates...\n");
 
-  busy = true;
+  const releaseStartupBusy = _busyFlag.take("repl_startup");
   try {
     const [wallet, positions, { candidates, total_eligible, total_screened }] = await Promise.all([
       getWalletBalances(),
@@ -8686,7 +8714,7 @@ if (isMain && isTTY) {
   } catch (e) {
     console.error(`Startup fetch failed: ${e.message}`);
   } finally {
-    busy = false;
+    releaseStartupBusy();
   }
 
   // Always start autonomous cycles on launch
