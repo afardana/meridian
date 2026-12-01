@@ -2,6 +2,8 @@
 process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta";
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
+import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
+import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
 import cron from "node-cron";
 import readline from "readline";
@@ -46,7 +48,7 @@ import { formatFeeEfficiency } from "./fee-efficiency.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
-import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver } from "./lessons.js";
+import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, PERF_RECORD_CHANGED } from "./lessons.js";
 import { executeTool, registerCronRestarter, sweepWalletDust } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
@@ -692,6 +694,14 @@ let _cronTasks = [];
 let _pnlDiscoveryRetryTimer = null;
 let _managementBusy = false; // prevents overlapping management cycles
 let _mgmtCycleCount = 0; // drives the periodic dust-sweep cadence (every ~10th cycle)
+// Q2: which part of a `_managementBusy` holder refused a poller tick (poll-gap.js causes): null =
+// the management cycle's deciding part; "dust_sweep" = its dust sweep; "health_check".
+let _managementPhase = null;
+// Q2: poller gap measurement (bookkeeping only). Re-configured with the poll interval when the
+// cron jobs start; read through getPnlPollGapStats() (not in /command/health: that answer carries
+// no diagnostic counters).
+const _pollGap = createPollGapTracker({ pollMs: 5000, log: (line) => log("pnl_poll_gap", line) });
+export function getPnlPollGapStats() { return _pollGap.stats(); }
 let _screeningBusy = false;  // prevents overlapping screening cycles
 
 // Profit skimmer (2026-11-25): proposals bound to amount + destination + expiry + a
@@ -893,7 +903,13 @@ async function runPostCloseProbes() {
   const maxAgeMin = Math.max(...mins) + 60;
   const graceMin = 20;
   const now = Date.now();
+  // Efficiency Q2: only the LAST record of a position address (by array position, as
+  // findPerfByPosition) can be written; an older duplicate is skipped.
+  const seen = new Set();
   for (const perf of [...getAllPerformance()].reverse()) { // newest-first
+    const olderDuplicate = perf?.position != null && seen.has(perf.position);
+    if (perf?.position != null) seen.add(perf.position);
+    if (olderDuplicate) continue;
     const ageMin = (now - Date.parse(perf.recorded_at)) / 60000;
     if (!Number.isFinite(ageMin)) continue;
     if (ageMin > maxAgeMin) break; // append-ordered → everything older is done or out of scope
@@ -902,23 +918,23 @@ async function runPostCloseProbes() {
       // A reconciled external close whose baseline read is still in flight (exit-baseline.js):
       // look again next cycle instead of marking it unprobeable. No request is made here.
       if (isExitBaselinePending(perf.position)) continue;
-      markPostCloseUnprobeable(perf.position);
+      markPostCloseUnprobeable(perf.position, { recordedAt: perf.recorded_at });
       continue;
     }
     for (const m of mins) {
       if (perf.post_close?.[`m${m}`] != null) continue; // idempotent
       if (ageMin < m) continue;                          // not due yet
       if (ageMin >= m + graceMin) {                      // missed its window (restart gap)
-        recordPostCloseProbe(perf.position, m, { status: "stale", minutes: mins });
+        recordPostCloseProbe(perf.position, m, { status: "stale", minutes: mins, recordedAt: perf.recorded_at });
         continue;
       }
       const outcome = await postCloseProbeOutcome(() => getPoolDetail({ pool_address: perf.pool, timeframe: "5m" }));
       const tag = perf.pool_name || perf.pool.slice(0, 8);
       if (outcome.kind === "mcap") {
-        recordPostCloseProbe(perf.position, m, { mcap: outcome.mcap, minutes: mins });
+        recordPostCloseProbe(perf.position, m, { mcap: outcome.mcap, minutes: mins, recordedAt: perf.recorded_at });
         log("probe", `Post-close m${m} for ${tag}: mcap ${outcome.mcap ?? "n/a"} (exit ${perf.exit_mcap})`);
       } else if (outcome.kind === "delisted") {
-        recordPostCloseProbe(perf.position, m, { status: "delisted", minutes: mins });
+        recordPostCloseProbe(perf.position, m, { status: "delisted", minutes: mins, recordedAt: perf.recorded_at });
         log("probe", `Post-close m${m} for ${tag}: pool gone from discovery API → delisted`);
       } else {
         // Review S1 (2026-12-01): a timeout or any other failure is NOT a verdict. The slot stays
@@ -1007,6 +1023,14 @@ async function runCloseAudits() {
       ? (_closeAuditBackfillAttempts.get(rec.position) ?? 0) + 1
       : (rec.chain_audit?.version === CLOSE_AUDIT_VERSION ? (rec.chain_audit?.attempts ?? 0) : 0) + 1;
     const tag = `${rec.pool_name || rec.position.slice(0, 8)} ${String(rec.position).slice(0, 8)}`;
+    // Q2: the identity of the record evaluated here — the writers refuse a newer record of the same
+    // address pushed while the reads below run (nothing written, attempts unchanged, not counted).
+    const recordedAt = rec.recorded_at;
+    const recordChanged = (stored) => {
+      if (stored !== PERF_RECORD_CHANGED) return false;
+      log("close_audit", `[CLOSE_AUDIT] ${tag}: the record changed while it was being audited — verdict not written, will be audited again`);
+      return true;
+    };
     try {
       // A pool that is not SOL-quoted gets a non-verdict before any chain read (close-audit.js).
       const notSolQuoted = nonSolQuotedReason(rec) != null;
@@ -1027,18 +1051,20 @@ async function runCloseAudits() {
           _closeAuditBackfillAttempts.set(rec.position, attempts);
           log("close_audit", `[CLOSE_AUDIT] backfill ${tag}: ${verdict.why || "short read"} — retry (${attempts}/3)`);
         } else if (outcome === "keep") {
-          markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION);
+          if (recordChanged(markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION, { recordedAt }))) continue;
           _closeAuditBackfillProcessed++;
           log("close_audit", `[CLOSE_AUDIT] backfill ${tag}: ${verdict.why || "wallet history not readable"} — stored verdict kept (${was})`);
         } else {
-          const stored = recordCloseAuditBackfill(rec.position, { ...verdict, attempts: 1, version: CLOSE_AUDIT_VERSION }, { txWindow });
+          const stored = recordCloseAuditBackfill(rec.position, { ...verdict, attempts: 1, version: CLOSE_AUDIT_VERSION }, { txWindow, recordedAt });
+          if (recordChanged(stored)) continue;
           _closeAuditBackfillProcessed++;
           log("close_audit", `[CLOSE_AUDIT] backfill ${verdict.status} ${tag}${verdict.booked_sol != null ? `: booked ◎${verdict.booked_sol} vs wallet ◎${verdict.net_sol} (diff ◎${verdict.diff_sol})` : ""}${verdict.why ? ` — ${verdict.why}` : ""} (${was}; ${stored?.backfill?.changed ? `changed, ledger ◎${stored.backfill.ledger_delta_sol}` : "unchanged"}; no alert)`);
         }
         continue;
       }
       const repeat = isRepeatVerdict(rec.chain_audit ? { ...rec.chain_audit } : null, verdict);
-      const stored = recordCloseAudit(rec.position, { ...verdict, attempts, version: CLOSE_AUDIT_VERSION }, { force: true, txWindow });
+      const stored = recordCloseAudit(rec.position, { ...verdict, attempts, version: CLOSE_AUDIT_VERSION }, { force: true, txWindow, recordedAt });
+      if (recordChanged(stored)) continue;
       if (verdict.status === "mismatch") {
         log("close_audit", `[CLOSE_AUDIT] MISMATCH ${tag}: booked ◎${verdict.booked_sol} vs wallet ◎${verdict.net_sol} (diff ◎${verdict.diff_sol}, tolerance ◎${verdict.tolerance_sol}, ${verdict.tx_count} txs)${repeat ? " — unchanged from the stored verdict, no alert" : ""}`);
         const applied = stored?.applied === true;
@@ -1051,11 +1077,11 @@ async function runCloseAudits() {
       if (isBackfill) {
         // An RPC failure never overwrites a stored verdict: retry, then keep it.
         _closeAuditBackfillAttempts.set(rec.position, attempts);
-        if (attempts >= 3) { markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION); _closeAuditBackfillProcessed++; }
+        if (attempts >= 3 && !recordChanged(markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION, { recordedAt }))) _closeAuditBackfillProcessed++;
         log("close_audit_warn", `[CLOSE_AUDIT] backfill ${tag}: ${e.message} (attempt ${attempts}/3${attempts >= 3 ? ", stored verdict kept" : ""})`);
         continue;
       }
-      recordCloseAudit(rec.position, { status: attempts >= 3 ? "error" : "pending", attempts, version: CLOSE_AUDIT_VERSION, error: String(e.message).slice(0, 160) }, { force: true });
+      if (recordChanged(recordCloseAudit(rec.position, { status: attempts >= 3 ? "error" : "pending", attempts, version: CLOSE_AUDIT_VERSION, error: String(e.message).slice(0, 160) }, { force: true, recordedAt }))) continue;
       log("close_audit_warn", `[CLOSE_AUDIT] ${rec.pool_name || rec.position.slice(0, 8)}: ${e.message} (attempt ${attempts}/3)`);
     }
   }
@@ -1082,15 +1108,18 @@ async function runMaxHoldCfCapture() {
       try {
         const ticks = await getPositionTickPath(rec.position, maxHoldCfTickWindow(rec) || {});
         const cf = computeMaxHoldCf(rec, ticks);
-        recordMaxHoldCf(rec.position, cf);
+        // Q2: not written on a newer record of the address — then nothing is logged (the next pass
+        // does not select this record again: maxHoldCfQueue skips an older duplicate)
+        const stored = recordMaxHoldCf(rec.position, cf, { recordedAt: rec.recorded_at });
         _maxHoldCfAttempts.delete(rec.position);
+        if (!stored) continue;
         const cells = cf.grid ? Object.entries(cf.grid).filter(([, c]) => c.affected).map(([T, c]) => `${T}:${c.delta_sol >= 0 ? "+" : ""}${c.delta_sol}`) : [];
         log("max_hold", `[MAX_HOLD_CF] ${tag}: ${cf.unavailable ? `unavailable (${cf.unavailable})` : `${cf.ticks} ticks, affected ${cells.length ? cells.join(" ") : "none"}`}`);
       } catch (e) {
         const attempts = (_maxHoldCfAttempts.get(rec.position) ?? 0) + 1;
         _maxHoldCfAttempts.set(rec.position, attempts);
         if (attempts >= 3) {
-          recordMaxHoldCf(rec.position, { version: MAX_HOLD_CF_VERSION, computed_at: new Date().toISOString(), unavailable: `read_error: ${String(e.message).slice(0, 120)}`, source: "price_ticks" });
+          recordMaxHoldCf(rec.position, { version: MAX_HOLD_CF_VERSION, computed_at: new Date().toISOString(), unavailable: `read_error: ${String(e.message).slice(0, 120)}`, source: "price_ticks" }, { recordedAt: rec.recorded_at });
           _maxHoldCfAttempts.delete(rec.position);
         }
         log("max_hold", `[MAX_HOLD_CF] ${tag}: ${e.message} (attempt ${attempts}/3${attempts >= 3 ? ", stamped unavailable" : ""})`);
@@ -1101,7 +1130,31 @@ async function runMaxHoldCfCapture() {
   }
 }
 
-async function runPostCloseMaintenance({ closedCount = 0 } = {}) {
+/**
+ * Efficiency review Q2 (2026-12-01): end-of-cycle maintenance is split in two.
+ *
+ * runPostCloseTxMaintenance — the part that can SEND transactions (the dust sweep, which also
+ * sells the deferred exit-swap remainders and reclaims empty token accounts). It stays inside the
+ * management cycle, under `_managementBusy`, so the poller, the opportunity poll, the skimmer and a
+ * dashboard close still cannot start alongside it — exactly as before. Same cadence counter.
+ *
+ * runPostCloseReadMaintenance — reads + perf-record writes only (post-close probes, the max-hold
+ * counterfactual, the close audits, the group audit). It runs after the cycle has released
+ * `_managementBusy`, through the single-flight `_postCloseReads` (management-tail.js), so the PnL
+ * poller keeps reading positions and running the exit rules while it runs. It used to hold the
+ * flag for 25–100 s at cycle boundaries.
+ */
+async function runPostCloseTxMaintenance({ closedCount = 0 } = {}) {
+  _mgmtCycleCount++;
+  if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
+    _managementPhase = "dust_sweep"; // poll-gap cause label only
+    try { await sweepWalletDust(); }
+    catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
+    finally { _managementPhase = null; }
+  }
+}
+
+async function runPostCloseReadMaintenance() {
   if (config.management.postCloseProbeEnabled) {
     try { await runPostCloseProbes(); }
     catch (e) { log("probe_warn", `Post-close probe pass failed (non-fatal): ${e.message}`); }
@@ -1122,12 +1175,15 @@ async function runPostCloseMaintenance({ closedCount = 0 } = {}) {
       catch (e) { log("close_audit_warn", `[CLOSE_AUDIT_GROUP] pass failed (non-fatal): ${e.message}`); }
     }
   }
-  _mgmtCycleCount++;
-  if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
-    try { await sweepWalletDust(); }
-    catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
-  }
 }
+
+// One maintenance read pass at a time: a cycle that finds the previous cycle's pass still running
+// does not start another (rate-limited [MAINTENANCE] line). Not started while shutdown drains.
+const _postCloseReads = createPostCloseReads({
+  run: runPostCloseReadMaintenance,
+  log: (line) => log("cron", line),
+  isDraining,
+});
 
 /**
  * Group audit (close-audit-group.js, 2026-10-12): positions of one token whose lifetimes
@@ -1440,6 +1496,9 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
   // NEW Telegram message (which pushes a notification) — the default in-place
   // bubble edit is silent, which is why real closes went unannounced.
   let stateChanged = false;
+  // Set once the cycle has reached its post-close maintenance: the read part then starts AFTER
+  // `_managementBusy` is released (releaseManagementCycle in the finally, efficiency review Q2).
+  let maintenanceDue = false;
   const screeningCooldownMs = 5 * 60 * 1000;
 
   try {
@@ -1475,7 +1534,9 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       publishReportTracked({ positions: [], actions: null, nextScreenSec: null, aum: _lastSampledAum });
       // Maintenance still runs with an empty book — post-close probes are due
       // precisely AFTER closes empty it, and orphaned dust needs sweeping.
-      await runPostCloseMaintenance();
+      // The dust sweep (sends transactions) here, under the flag; the reads after its release.
+      await runPostCloseTxMaintenance();
+      maintenanceDue = true;
       return mgmtReport;
     }
 
@@ -1882,9 +1943,11 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       clearPriceHistory(posAddr);
     }
 
-    // Post-close probes + dust sweep — shared with the zero-positions early
-    // return above so an empty book still gets maintained.
-    await runPostCloseMaintenance({ closedCount: closedActions.length });
+    // Dust sweep (sends transactions) — under the flag, as before. The post-close reads (probes,
+    // max-hold counterfactual, close audits, group audit) run after the flag is released, in the
+    // finally below (efficiency review Q2). Shared with the zero-positions early return above.
+    await runPostCloseTxMaintenance({ closedCount: closedActions.length });
+    maintenanceDue = true;
 
     // Display-only cost estimates (net-cost.js). Never while this cycle acted on a position.
     await runNetCostMaintenance({ positions: positionData, acted: actionPositions.length })
@@ -1903,7 +1966,13 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     mgmtReport = `🚨 <b>Management cycle failed:</b> <code>${escapeHTML(error.message)}</code>`;
     cycleFailed = true;
   } finally {
-    _managementBusy = false;
+    // Q2: the flag goes FIRST, then the post-close reads start (own single-flight), beside the
+    // Telegram finalize and alerts below; the cycle awaits them at the end of this block.
+    const maintenanceReads = releaseManagementCycle({
+      release: () => { _managementBusy = false; },
+      readsDue: maintenanceDue,
+      reads: _postCloseReads,
+    });
     // Notify decision (for the separate OOR alerts + the silent-cycle one-off):
     // silent → actions only; quiet → actions or a state change; otherwise → always.
     const changed = mgmtSig !== _lastNotifiedMgmtSig;
@@ -1965,6 +2034,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Remember the state we last surfaced (bubble edit counts), so the next
     // cycle's `changed` check compares against what the user last saw.
     if (mgmtSig != null && (liveMessage || shouldNotify)) _lastNotifiedMgmtSig = mgmtSig;
+    if (maintenanceReads) await maintenanceReads; // never rejects (createPostCloseReads)
   }
   return mgmtReport;
 }
@@ -2968,6 +3038,7 @@ export function startCronJobs() {
   const healthTask = cron.schedule(healthCron, async () => {
     if (_managementBusy) return;
     _managementBusy = true;
+    _managementPhase = "health_check"; // poll-gap cause label only
     log("cron", "Starting health check");
     try {
       // Health telemetry must be read-only. A MANAGER agent exposes close/claim
@@ -2988,6 +3059,7 @@ export function startCronJobs() {
       log("cron_error", `Health check failed: ${error.message}`);
     } finally {
       _managementBusy = false;
+      _managementPhase = null;
     }
   });
 
@@ -3011,6 +3083,7 @@ export function startCronJobs() {
   setTickPollerCadenceMs(pnlPollMs);
   setLiquidityTickCadenceMs(pnlPollMs);
   const confirmTicks = Math.max(1, Number(config.pnl.confirmTicks ?? 2));
+  _pollGap.configure({ pollMs: pnlPollMs }); // Q2: threshold max(3 × interval, 20 s); no gap across a restart of the jobs
   let _pnlPollBusy = false;
   // Keep a short dwell before adopting an untracked on-chain position so a
   // deploy that is still finishing its local trackPosition write is not
@@ -3316,21 +3389,30 @@ export function startCronJobs() {
       }
     }
 
-    if (_managementBusy || _screeningBusy || _pnlPollBusy || _pnlDiscoveryBusy || _skimSendInFlight) return;
-    if (getTrackedPositions(true).length === 0) return;
+    // Q2: post-close maintenance reads are deliberately not a reason to skip (management-tail.js).
+    // The _pollGap calls are bookkeeping only ([PNL_POLL_GAP], poll-gap.js; they never throw).
+    const pollSkip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight });
+    if (pollSkip) {
+      _pollGap.noteRefused(pollSkip === "management_cycle" && _managementPhase ? _managementPhase : pollSkip);
+      return;
+    }
+    if (getTrackedPositions(true).length === 0) { _pollGap.noteIdle(); return; }
     _pnlPollBusy = true;
     _pnlPollTickActive = true;
+    const pollReadStartedAt = Date.now();
     try {
       const result = await getMyPositions({ force: true, silent: true }).catch(() => null);
-      if (!result?.positions) return;
+      if (!result?.positions) { _pollGap.noteRefused("read_failed"); return; }
       // Backstop for efficiency review C2: a read older than two poll intervals is not a current
       // valuation, whatever handed it over (the read coordinator no longer gives the fast path a
       // reused discovery result). Skip the tick: nothing is confirmed and nothing is cleared.
       const snapshotAge = snapshotAgeMs(result);
       if (snapshotAge != null && snapshotAge > Math.max(2 * pnlPollMs, 15_000)) {
         log("pnl_warn", `[STALE_SNAPSHOT] poller read is ${Math.round(snapshotAge / 1000)} s old (source ${result.source ?? "?"}) — tick skipped`);
+        _pollGap.noteRefused("stale_snapshot");
         return;
       }
+      _pollGap.noteRead(pollReadStartedAt); // positions read: the unread clock restarts at this read's start
       // The fast path intentionally contains tracked positions only. Do not
       // pass it through observeOrphanPositions: its cleanup treats an absent
       // address as no longer on-chain, which would erase a manual orphan's
@@ -5258,6 +5340,9 @@ function inFlightKinds() {
   const kinds = activitiesInFlight();
   if (_managementBusy) kinds.push("management_cycle");
   if (_screeningBusy) kinds.push("screening_cycle");
+  // Q2: post-close maintenance reads (no transaction, not `busy`: a restart mid-audit is safe —
+  // an unfinished audit leaves no verdict and is taken again after the restart).
+  if (_postCloseReads.isRunning()) kinds.push("post_close_maintenance");
   if (busy) kinds.push("agent");
   if (_commandCloseInFlight) kinds.push("close_slot");
   if (_skimSendInFlight) kinds.push("skim_broadcast");
