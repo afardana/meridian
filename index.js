@@ -3,6 +3,7 @@ process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakar
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
+import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
 import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
 import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
@@ -764,7 +765,7 @@ let _managementBusy = false; // prevents overlapping management cycles
 // The only writer of `_managementBusy` (busy-flag.js): take() → own release; true while ANY holder
 // (a management cycle, the health check, a close fired by the PnL poller) still holds it.
 const _managementFlag = createBusyFlag("managementBusy", {
-  onChange: (isBusy) => { _managementBusy = isBusy; },
+  onChange: (isBusy) => { _managementBusy = isBusy; if (!isBusy) requestTelegramQueueDrain(); }, // the write first; the drain is only scheduled (never runs here)
   log: (line) => log("busy_flag", line),
 });
 let _mgmtCycleCount = 0; // drives the periodic dust-sweep cadence (every ~10th cycle)
@@ -816,6 +817,7 @@ function screenPollPhase(phase) {
 /** Every place the screening cycle clears its flag (mode off: exactly `_screeningBusy = false`). */
 function releaseScreeningBusy() {
   _screeningBusy = false;
+  requestTelegramQueueDrain(); // scheduled on a later macrotask, never throws
   if (_screeningCycleMode === "shadow") _screenPollShadow.endCycle();
 }
 /**
@@ -5494,10 +5496,29 @@ let busy = false;
 // The only writer of `busy` (busy-flag.js): true while ANY holder (the Telegram agent, an agy
 // command, the REPL, a dashboard close) still holds it; each holder releases only its own hold.
 const _busyFlag = createBusyFlag("busy", {
-  onChange: (isBusy) => { busy = isBusy; },
+  onChange: (isBusy) => { busy = isBusy; if (!isBusy) requestTelegramQueueDrain(); },
   log: (line) => log("busy_flag", line),
 });
-const _telegramQueue = []; // queued messages received while agent was busy
+const _telegramQueue = []; // queued messages received while agent was busy: { msg, queuedAt }
+// Drains the queue whenever the bot BECOMES free (any of the three flags clears), whoever held it —
+// not only after a Telegram agent turn. Single-flight, scheduled on a later macrotask (telegram-queue-drain.js).
+const _telegramQueueDrainer = createQueueDrainer({
+  canDrain: () => _telegramQueue.length > 0 && !_managementBusy && !_screeningBusy && !busy,
+  takeNext: () => _telegramQueue.shift(),
+  // Announce the run BEFORE any branch handles it (a queued /close, /deploy … acts on its own): fire-and-forget,
+  // never delays or blocks the message. If the gate then bounces it (rare), it is announced again when it really runs.
+  beforeHandle: (entry) => { sendMessage(queuedRunNoticeText({ text: entry.msg?.text?.trim(), queuedAt: entry.queuedAt, sanitize: skimSafeLogText })).catch(() => {}); },
+  maxAgeMs: QUEUED_MESSAGE_MAX_AGE_MS, // an old message is not run by itself
+  onExpired: (entry) => { sendMessage(queuedExpiredNoticeText({ text: entry.msg?.text?.trim(), queuedAt: entry.queuedAt, sanitize: skimSafeLogText })).catch(() => {}); },
+  // The message goes to the handler marked as a drained delivery (an argument, not a property of the Telegram message).
+  handle: (entry) => telegramHandler(entry.msg, { drained: true, queuedAt: entry.queuedAt }),
+  isShuttingDown: () => _shuttingDown || isDraining(),
+  onError: (e) => { try { log("telegram", `[QUEUE_DRAIN] ${e?.message || e}`); } catch { /* ignore */ } },
+});
+/** Called from the three flag-release paths, after the flag variable is written; never throws. */
+function requestTelegramQueueDrain() {
+  try { _telegramQueueDrainer.request(); } catch { /* a broken drainer must not break a release */ }
+}
 const sessionHistory = []; // persists conversation across REPL turns
 const MAX_HISTORY = 20;    // keep last 20 messages (10 exchanges)
 let _ttyInterface = null;
@@ -7747,13 +7768,6 @@ async function runAgyCommand(promptText, isContinuation, releaseBusy = () => {})
 }
 
 
-async function drainTelegramQueue() {
-  while (_telegramQueue.length > 0 && !_managementBusy && !_screeningBusy && !busy) {
-    const queued = _telegramQueue.shift();
-    await telegramHandler(queued);
-  }
-}
-
 function isExplicitHoldRequest(text) {
   const value = String(text || "").trim();
   if (!value || /^\/(?:hold|unhold)\b/i.test(value)) return false;
@@ -7837,7 +7851,7 @@ async function handleTelegramHoldControl(text) {
   return true;
 }
 
-async function telegramHandler(msg) {
+async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
   const text = msg?.text?.trim();
   if (!text) return;
 
@@ -7978,10 +7992,18 @@ async function telegramHandler(msg) {
   if (await handleSkimTextCommand(text, msg)) {
     return;
   }
-  if (_managementBusy || _screeningBusy || busy) {
+  // A NEW message never overtakes queued ones (FIFO); a message the drainer is delivering passes this clause.
+  if (_managementBusy || _screeningBusy || busy || (!drained && _telegramQueue.length > 0)) {
+    if (drained && Number.isFinite(queuedAt)) {
+      // A drained message that meets a busy flag in the window before this gate goes back to the FRONT with its
+      // original age: no cap (it was already counted), no second notice (its 'Running' notice is sent again when it really runs).
+      _telegramQueue.unshift({ msg, queuedAt });
+      return;
+    }
     if (_telegramQueue.length < 5) {
-      _telegramQueue.push(msg);
+      _telegramQueue.push({ msg, queuedAt: Date.now() });
       sendMessage(`⏳ Queued (${_telegramQueue.length} in queue): "${skimSafeLogText(text).slice(0, 60)}"`).catch(() => {});
+      requestTelegramQueueDrain(); // nothing may be left behind when the bot is already free
     } else {
       sendMessage("Queue is full (5 messages). Wait for the agent to finish.").catch(() => {});
     }
@@ -8705,7 +8727,7 @@ async function telegramHandler(msg) {
   } finally {
     releaseBusy();
     refreshPrompt();
-    drainTelegramQueue().catch(() => {});
+    requestTelegramQueueDrain();
   }
 }
 

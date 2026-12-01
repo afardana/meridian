@@ -558,8 +558,8 @@ test("index.js: `_managementBusy` and `busy` are written ONLY by their busy-flag
   checkFlagWrites(IDX);
   // regex backstop (text level, comments included)
   const rest = IDX.replace(/^let _managementBusy = false;.*$/m, "").replace(/^let busy = false;$/m, "");
-  assert.ok(!/(^|[^\w.$])_managementBusy\s*=(?!=)/m.test(rest.replace("{ _managementBusy = isBusy; }", "")), "a direct _managementBusy assignment came back");
-  assert.ok(!/(^|[^\w.$])busy\s*=(?!=)/m.test(rest.replace("{ busy = isBusy; }", "")), "a direct busy assignment came back");
+  assert.ok(!/(^|[^\w.$])_managementBusy\s*=(?!=)/m.test(rest.replace("_managementBusy = isBusy;", "")), "a direct _managementBusy assignment came back");
+  assert.ok(!/(^|[^\w.$])busy\s*=(?!=)/m.test(rest.replace("busy = isBusy;", "")), "a direct busy assignment came back");
 });
 
 test("index.js: every take is released by its own holder in a finally, or bound to the agy child (structural)", tsOpt, () => {
@@ -610,7 +610,7 @@ test("index.js readers are unchanged: they read the mirrored booleans, nothing e
     /if \(_managementBusy\) kinds\.push\("management_cycle"\);/,
     /if \(busy\) kinds\.push\("agent"\);/,
     /managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive,/,
-    /while \(_telegramQueue\.length > 0 && !_managementBusy && !_screeningBusy && !busy\)/,
+    /canDrain: \(\) => _telegramQueue\.length > 0 && !_managementBusy && !_screeningBusy && !busy,/, // the drain loop condition (telegram-queue-drain.js)
     /_pollGap\.noteRefused\(pollSkip === "management_cycle" && _managementPhase \? _managementPhase : pollSkip\);/,
   ]) assert.match(IDX, re);
   assert.ok(!/_managementFlag\.isBusy\(\)|_busyFlag\.isBusy\(\)/.test(IDX), "readers stay on the booleans");

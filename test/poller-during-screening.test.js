@@ -378,7 +378,7 @@ test("index.js / agent.js wiring: the gate only in enforce, the whole executeToo
   const cyc = IDX.slice(IDX.indexOf("export async function runScreeningCycle("), IDX.indexOf("async function maybeRelaxOnStarvation("));
   assert.equal((cyc.match(/releaseScreeningBusy\(\);/g) || []).length, 5);
   assert.ok(!/_screeningBusy = false;/.test(cyc));
-  assert.match(IDX, /function releaseScreeningBusy\(\) \{\n\s+_screeningBusy = false;\n\s+if \(_screeningCycleMode === "shadow"\) _screenPollShadow\.endCycle\(\);\n\}/);
+  assert.match(IDX, /function releaseScreeningBusy\(\) \{\n\s+_screeningBusy = false;\n\s+requestTelegramQueueDrain\(\);[^\n]*\n\s+if \(_screeningCycleMode === "shadow"\) _screenPollShadow\.endCycle\(\);\n\}/);
   // the poller's guard passes both new flags; the shadow refusal note only in shadow
   assert.match(IDX, /screeningExclusive: _screeningExclusive\.active\(\), screeningPollerEnforce: _screeningCycleMode === "enforce" \}\);/);
   assert.match(IDX, /if \(pollSkip === "screening_cycle" && _screeningCycleMode === "shadow"\) \{/);
@@ -403,7 +403,7 @@ test("other readers of _screeningBusy keep today's meaning: the flag spans the w
     [/const ataSweepTask = cron\.schedule\(`30 3 \* \* \*`, async \(\) => \{\n\s+if \(_managementBusy \|\| _screeningBusy \|\| busy\) return;/, "daily ATA sweep"],
     [/const baselineTask = cron\.schedule\(`50 \* \* \* \*`, async \(\) => \{\n\s+if \(_managementBusy \|\| _screeningBusy \|\| busy\) \{/, "baseline scan"],
     [/managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive,/, "skimmer"],
-    [/while \(_telegramQueue\.length > 0 && !_managementBusy && !_screeningBusy && !busy\)/, "Telegram queue"],
+    [/canDrain: \(\) => _telegramQueue\.length > 0 && !_managementBusy && !_screeningBusy && !busy,/, "Telegram queue"],
     [/if \(_pnlDiscoveryPending && !_managementBusy && !_screeningBusy\) \{/, "discovery after a tick"],
   ];
   for (const [re, what] of unchanged) assert.match(IDX, re, what);
