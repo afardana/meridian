@@ -6,6 +6,8 @@ import { getTrackedPosition, getTrackedPositions, markOutOfRange, markInRange, s
 import { createSyncScheduler, diffPoolSets } from "../socket-sync.js";
 import { installReconnectBackoff } from "../ws-backoff.js";
 import { guardClient } from "../ws-call-guard.js";
+import { libraryResubscribeSupport, clientSubscriptionState, socketOpen, resetForReconnect, resubscribeClientIds, inCloseGap, markServerDisposed } from "../ws-resubscribe.js";
+import { CODE1000_REPAIR, newRepairState, decideCode1000, armDelay, effectiveLevel } from "../code1000-repair.js";
 import { recordTick } from "../db/tick-store.js";
 import { requestPositionDiscovery } from "./dlmm.js";
 import { notePositionHint } from "./pnl.js";
@@ -55,6 +57,366 @@ let _poolGraceMs = POOL_UNSUBSCRIBE_GRACE_MS;
 const _poolLastOpenAt = new Map(); // pool -> ms when it was last seen with an open position (this monitor)
 const STOP_TAIL_WAIT_MS = 5_000;
 
+// ── Server close with code 1000 + silent-subscription detector (2026-12-01 follow-up) ─────────
+// web3.js leaves every subscription `subscribed` after a close with code 1000 and reconnects
+// without resubscribing (ws-resubscribe.js has the library lines): the close handler puts them
+// back to pending so the library's own open path re-sends them. Independently, a pool whose
+// active bin the POLLER saw move SILENT_DETECTOR.minMoves times over at least minMs while this
+// monitor received no notification for it has a dead subscription, whatever the cause: that pool
+// is resubscribed (escalating to everything incl. the wallet subscription when it is two pools at
+// once or the same pool again within poolCooldownMs). All of it only on an event; no polling.
+let _now = () => Date.now();          // detector clock (test seam _setClockForTests)
+export const SILENT_DETECTOR = Object.freeze({
+  minMoves: 3,                 // K: distinct active-bin changes seen by the poller
+  minMs: 5 * 60_000,           // N: with no socket notification for the pool for at least this long
+  poolCooldownMs: 10 * 60_000, // one single-pool resubscribe per pool per 10 min (again → escalate)
+  fullCooldownMs: 30 * 60_000, // one full resubscribe per 30 min
+  escalateWindowMs: 60_000,    // a second pool within this window = "two pools at once"
+});
+let _silentCfg = SILENT_DETECTOR;
+// pool -> { since, lastBin, moves, lastNotifAt, lastResubAt, pair }: created with the pool's
+// subscription, deleted with it (bounded by the subscription map).
+const _poolWatch = new Map();
+let _lastFullResubAt = -Infinity;
+let _pendingResubReport = null;   // { held } after a code-1000 close, reported after the next open
+let _resubReportTimer = null;
+let _unsupportedLogged = false;
+let _wsEventLog = { windowStart: -Infinity, count: 0, suppressed: 0 };
+const WS_EVENT_LOG_WINDOW_MS = 10 * 60_000;
+const WS_EVENT_LOG_MAX = 20;      // per window; then one summary line when the window rolls over
+const RESUB_REPORT_DELAY_MS = 3_000;
+const _socketStats = {
+  code1000_closes: 0, code1000_reset_entries: 0, code1000_reestablished: 0,
+  code1000_immediate_repairs: 0, code1000_deferred_scheduled: 0, code1000_deferred_done: 0, code1000_deferred_skipped: 0,
+  stale_state_at_start: 0, silent_pool_resubscribes: 0, silent_full_resubscribes: 0,
+  silent_suppressed: 0, silent_deferred_owner: 0, resubscribe_unsupported: 0,
+  reconnect_hints: 0, reconnect_hints_coalesced: 0, health_lines_suppressed: 0,
+};
+
+// Amplifier limits (2026-12-01): a socket that closes and reopens fast — a 1006 flap at the
+// back-off's pace or a code-1000 close — must not turn into owner scans or log lines at that pace.
+// The parent sent one discovery hint 2 s after EVERY open and logged every open / close / error.
+export const RECONNECT_HINT = Object.freeze({ delayMs: 2_000, minIntervalMs: 60_000 });
+let _hintCfg = RECONNECT_HINT;
+let _lastReconnectHintAt = -Infinity;
+let _reconnectHintTimer = null;
+const HEALTH_LOG_WINDOW_MS = 10 * 60_000;
+const HEALTH_LOG_MAX = 20;         // open / close / error lines per 10 min; then one summary line
+let _healthLogMax = HEALTH_LOG_MAX;
+let _healthLog = { windowStart: -Infinity, count: 0, suppressed: 0 };
+
+/** A [WS_HEALTH] open / close / error line: the first HEALTH_LOG_MAX per 10 min, then counted. */
+function logHealth(category, msg) {
+  try {
+    const t = _now();
+    if (t - _healthLog.windowStart >= HEALTH_LOG_WINDOW_MS) {
+      if (_healthLog.suppressed > 0) log("socket_monitor_error", `[WS_HEALTH] ${_healthLog.suppressed} more open/close/error line(s) suppressed in the previous 10 min`);
+      _healthLog = { windowStart: t, count: 0, suppressed: 0 };
+    }
+    if (_healthLog.count < _healthLogMax) { _healthLog.count++; log(category, msg); }
+    else { _healthLog.suppressed++; _socketStats.health_lines_suppressed++; }
+  } catch { /* logging only */ }
+}
+
+/**
+ * Owner-scan hint after a (re)open: the first one 2 s after the open as before; then at most one
+ * per minute — opens inside the minute are served by ONE trailing hint at the minute's end.
+ */
+function scheduleReconnectHint() {
+  try {
+    if (_reconnectHintTimer) { _socketStats.reconnect_hints_coalesced++; return; }
+    const since = _now() - _lastReconnectHintAt;
+    const delay = since >= _hintCfg.minIntervalMs ? _hintCfg.delayMs : Math.max(_hintCfg.delayMs, _hintCfg.minIntervalMs - since);
+    _reconnectHintTimer = setTimeout(() => {
+      _reconnectHintTimer = null;
+      if (_socketMonitorStopping || !_wsTransportHealthy) return;
+      _lastReconnectHintAt = _now();
+      _socketStats.reconnect_hints++;
+      requestPositionDiscovery("WebSocket reconnect");
+    }, delay);
+    _reconnectHintTimer.unref?.();
+  } catch { /* never into the socket */ }
+}
+
+// Code-1000 repair bound (code1000-repair.js): per-Connection state, one deferred timer each.
+let _repairCfg = CODE1000_REPAIR;
+const _repairStates = new WeakMap(); // Connection -> state (+ timer)
+function repairState(conn) {
+  let st = _repairStates.get(conn);
+  if (!st) { st = { ...newRepairState(), timer: null, timerGen: null, deadHashes: new Set() }; _repairStates.set(conn, st); }
+  return st;
+}
+
+/** Counters of the code-1000 resubscribe and the silent-subscription detector (health / tests). */
+export function getSocketMonitorStats() {
+  const st = _connection ? _repairStates.get(_connection) : null;
+  return {
+    ..._socketStats,
+    code1000_level: st ? effectiveLevel(st, _now(), socketOpen(_connection), _repairCfg) : 0,
+    code1000_deferred_pending: !!st?.timer,
+    watched_pools: _poolWatch.size, subscribed_pools: _subscriptions.size, wallet_subscribed: _positionSubscription != null,
+  };
+}
+
+function newPoolWatch(t) {
+  return { since: t, lastBin: null, moves: 0, lastNotifAt: 0, lastResubAt: -Infinity, pair: null };
+}
+
+function heldClientIds() {
+  const ids = [..._subscriptions.values()];
+  if (_positionSubscription != null) ids.push(_positionSubscription);
+  return ids;
+}
+
+/** One [WS_HEALTH] event line; at most WS_EVENT_LOG_MAX per 10 min, the rest counted. */
+function logWsEvent(msg) {
+  try {
+    const t = _now();
+    if (t - _wsEventLog.windowStart >= WS_EVENT_LOG_WINDOW_MS) {
+      if (_wsEventLog.suppressed > 0) log("socket_monitor_error", `[WS_HEALTH] ${_wsEventLog.suppressed} more event line(s) suppressed in the previous 10 min`);
+      _wsEventLog = { windowStart: t, count: 0, suppressed: 0 };
+    }
+    if (_wsEventLog.count < WS_EVENT_LOG_MAX) { _wsEventLog.count++; log("socket_monitor_error", msg); }
+    else _wsEventLog.suppressed++;
+  } catch { /* logging only */ }
+}
+
+function noteResubscribeUnsupported(conn) {
+  _socketStats.resubscribe_unsupported++;
+  if (_unsupportedLogged) return;
+  _unsupportedLogged = true;
+  log("socket_monitor_error", `[WS_HEALTH] cannot re-establish subscriptions: web3.js internals changed (${libraryResubscribeSupport(conn)}); a restart resubscribes`);
+}
+
+// Connections whose rpc client carries the permanent code-1000 guard (installed once, never
+// removed: a close that lands while no monitor is attached — between an un-awaited stop and the
+// next start — must be repaired too, and the next start may find the new socket already open).
+const _closeGuarded = new WeakSet();
+
+/**
+ * Install, once per Connection, the rpc-client listeners of the code-1000 repair (never removed:
+ * a close that lands while no monitor is attached — between an un-awaited stop and the next start
+ * — must be handled too).
+ *   'open'  (after web3.js's own `_wsOnOpen`, which has just sent every pending entry): records
+ *           whether subscriptions were sent on this socket (`loadedAt`) or nothing was (`null`).
+ *   'close' with code 1000 (after web3.js's own listener, which has already called connect() and
+ *           left every entry as it was; the new socket is not open yet): when entries are stale and
+ *           the monitor is attached, the rate bound (code1000-repair.js) decides between an
+ *           IMMEDIATE repair (resetForReconnect: the reopen re-sends everything) and a DEFERRED one
+ *           (nothing reset now — the parent's behaviour — and one timer, escalating 15 s … 30 min).
+ *           Not attached (stopped / restarting): the old reset (entries without a callback are then
+ *           deleted locally, nothing is sent for them; the next start's own subscribes go out once).
+ *   'close' with any other code: web3.js's implicit-close branch already set every entry pending
+ *           and the reopen re-sends them — the deferred repair, if any, is no longer needed.
+ *   web3.js's own idle close (code 1000) happens only when NO entry is left: nothing to do.
+ */
+function installNormalClosureGuard(connection) {
+  try {
+    const ws = connection?._rpcWebSocket;
+    if (!ws || typeof ws.on !== "function" || _closeGuarded.has(connection)) return;
+    _closeGuarded.add(connection);
+    const st = repairState(connection);
+    if (socketOpen(connection)) st.loadedAt = _now(); // attached to an open socket: count from now
+    ws.on("open", () => {
+      try {
+        const subs = connection._subscriptionsByHash;
+        let sending = 0;
+        if (subs && typeof subs === "object") for (const k in subs) { const x = subs[k]?.state; if (x === "subscribing" || x === "pending") sending++; }
+        st.loadedAt = sending > 0 ? _now() : null;
+      } catch { /* never into the socket */ }
+    });
+    ws.on("close", (code) => {
+      try {
+        if (code !== 1000) { st.stale = false; st.deadHashes.clear(); clearDeferredRepair(st); return; }
+        if (libraryResubscribeSupport(connection)) {
+          if (connection === _connection && heldClientIds().length) noteResubscribeUnsupported(connection);
+          return;
+        }
+        const attached = connection === _connection && !_socketMonitorStopping;
+        const held = attached ? heldClientIds().length : 0;
+        if (!held) {
+          const reset = resetForReconnect(connection);
+          if (reset) {
+            _socketStats.code1000_reset_entries += reset;
+            logWsEvent(`[WS_HEALTH] state=closed code=1000 while the monitor was stopped/restarting — ${reset} web3.js subscription entr${reset === 1 ? "y" : "ies"} reset to pending`);
+          }
+          return;
+        }
+        if (!hasStaleEntries(connection)) return; // nothing web3.js still calls live
+        _socketStats.code1000_closes++;
+        const t = _now();
+        const d = decideCode1000(st, t, _repairCfg);
+        if (d.action === "immediate") {
+          const reset = resetForReconnect(connection);
+          _socketStats.code1000_reset_entries += reset;
+          _socketStats.code1000_immediate_repairs++;
+          st.deadHashes.clear();
+          clearDeferredRepair(st);
+          _pendingResubReport = { held };
+          logWsEvent(`[WS_HEALTH] state=closed code=1000 with ${held} subscription(s) held — server-initiated close, resubscribing`);
+          return;
+        }
+        // The server dropped every subscription with the connection: a later removal of a stale entry
+        // must not unsubscribe its dead id (web3.js retries an error answer forever).
+        markServerDisposed(connection);
+        // Subscribes in flight at this close are never answered: their entries stay `subscribing`.
+        try {
+          for (const k in connection._subscriptionsByHash) if (connection._subscriptionsByHash[k]?.state === "subscribing") st.deadHashes.add(k);
+        } catch { /* best effort */ }
+        if (st.timer) return; // one deferred repair per connection is already pending
+        const delayMs = armDelay(st, { advance: true }, _repairCfg);
+        scheduleDeferredRepair(connection, st, delayMs);
+        _socketStats.code1000_deferred_scheduled++;
+        logWsEvent(`[WS_HEALTH] code-1000 close ${Math.round(d.heldMs / 1000)} s after open (${d.recent} in ${_repairCfg.budgetWindowMs / 60_000} min) — resubscribe deferred ${Math.round(delayMs / 1000)} s`);
+      } catch { /* never into the socket */ }
+    });
+  } catch { /* best effort */ }
+}
+
+function hasStaleEntries(conn) {
+  try {
+    for (const k in conn._subscriptionsByHash) { const x = conn._subscriptionsByHash[k]?.state; if (x && x !== "pending") return true; }
+  } catch { /* fall through */ }
+  return false;
+}
+
+function clearDeferredRepair(st) {
+  if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+  st.pendingDelayMs = null;
+}
+
+function scheduleDeferredRepair(conn, st, delayMs) {
+  clearDeferredRepair(st);
+  st.pendingDelayMs = delayMs;
+  st.timerGen = _lifecycleGen;
+  st.timer = setTimeout(() => runDeferredRepair(conn, st), delayMs);
+  st.timer.unref?.();
+}
+
+/**
+ * The deferred code-1000 repair: only in the same monitor generation, on an OPEN socket outside the
+ * close gap, and only while the entries are still stale; through the same path as the detector's
+ * full resubscribe (resubscribeClientIds), sharing its rate-limit clock. Socket not open: the
+ * library's reconnect owns it — re-armed at the same level.
+ */
+function runDeferredRepair(conn, st) {
+  st.timer = null;
+  try {
+    if (st.timerGen !== _lifecycleGen || _socketMonitorStopping || conn !== _connection) { st.pendingDelayMs = null; _socketStats.code1000_deferred_skipped++; return; }
+    if (!st.stale) { st.pendingDelayMs = null; _socketStats.code1000_deferred_skipped++; return; }
+    if (!socketOpen(conn) || inCloseGap(conn) || conn._rpcWebSocketConnected !== true) {
+      scheduleDeferredRepair(conn, st, st.pendingDelayMs ?? armDelay(st, { advance: false }, _repairCfg)); // same level
+      return;
+    }
+    const ids = heldClientIds();
+    if (!ids.length || libraryResubscribeSupport(conn)) { st.stale = false; st.pendingDelayMs = null; _socketStats.code1000_deferred_skipped++; return; }
+    const t = _now();
+    const r = resubscribeClientIds(conn, ids, { deadHashes: st.deadHashes });
+    st.deadHashes.clear();
+    st.stale = false;
+    st.loadedAt = t;
+    st.pendingDelayMs = null;
+    _lastFullResubAt = t; // shared with the detector's full resubscribe: they never stack
+    for (const w of _poolWatch.values()) { w.lastResubAt = t; w.since = t; w.moves = 0; }
+    _socketStats.code1000_deferred_done++;
+    logWsEvent(`[WS_HEALTH] deferred code-1000 resubscribe: ${r.reset}/${ids.length} subscription(s) re-sent`);
+  } catch { /* never throws from a timer */ }
+}
+
+function scheduleResubscribeReport() {
+  if (!_pendingResubReport) return;
+  const rep = _pendingResubReport;
+  _pendingResubReport = null;
+  if (_resubReportTimer) clearTimeout(_resubReportTimer);
+  const gen = _lifecycleGen;
+  _resubReportTimer = setTimeout(() => {
+    _resubReportTimer = null;
+    try {
+      if (gen !== _lifecycleGen || _socketMonitorStopping || !_connection) return;
+      const ids = heldClientIds();
+      const ok = ids.filter((id) => clientSubscriptionState(_connection, id) === "subscribed").length;
+      _socketStats.code1000_reestablished += ok;
+      logWsEvent(`[WS_HEALTH] re-established ${ok}/${ids.length} subscription(s) on the server after the code-1000 close (${rep.held} held at the close)`);
+    } catch { /* logging only */ }
+  }, RESUB_REPORT_DELAY_MS);
+  _resubReportTimer.unref?.();
+}
+
+function poolHasOpenPosition(pool) {
+  for (const p of getTrackedPositions(true)) if (p?.pool === pool) return true;
+  return false;
+}
+
+/** Resubscribe every held subscription (wallet included) on the open socket; ≤ 1 per fullCooldownMs. */
+function fullResubscribe(reason) {
+  const t = _now();
+  if (t - _lastFullResubAt < _silentCfg.fullCooldownMs) {
+    _socketStats.silent_suppressed++;
+    logWsEvent(`[WS_HEALTH] full resubscribe suppressed (${reason}): the last one was ${((t - _lastFullResubAt) / 60_000).toFixed(1)} min ago (limit 1 per ${_silentCfg.fullCooldownMs / 60_000} min)`);
+    return;
+  }
+  const conn = _connection;
+  if (libraryResubscribeSupport(conn)) { noteResubscribeUnsupported(conn); return; }
+  _lastFullResubAt = t;
+  const ids = heldClientIds();
+  const r = resubscribeClientIds(conn, ids);
+  const st = repairState(conn);
+  st.loadedAt = t; // subscriptions just (re)sent on this socket
+  for (const w of _poolWatch.values()) { w.lastResubAt = t; w.since = t; w.moves = 0; }
+  _socketStats.silent_full_resubscribes++;
+  logWsEvent(`[WS_HEALTH] silent subscriptions (${reason}) — transport suspect: resubscribing everything incl. the wallet subscription (${r.reset}/${ids.length} re-sent)`);
+}
+
+function onSilentPool(pool, w) {
+  const t = _now();
+  const restart = () => { w.since = t; w.moves = 0; };
+  const conn = _connection;
+  // No trigger while the socket is not open (outage / back-off): the reconnect resubscribes.
+  if (!conn || _socketMonitorStopping || !_wsTransportHealthy || conn._rpcWebSocketConnected !== true || !socketOpen(conn)) { restart(); return; }
+  // A code-1000 repair is pending (stale entries, a deferred timer): it owns the resubscribe and its
+  // escalation is the rate bound; the detector does not add subscribes on top.
+  const rst = _repairStates.get(conn);
+  if (rst && (rst.stale || rst.timer)) { _socketStats.silent_deferred_owner++; restart(); return; }
+  const clientId = _subscriptions.get(pool);
+  if (clientId === undefined) { _poolWatch.delete(pool); return; }
+  if (clientSubscriptionState(conn, clientId) !== "subscribed") { restart(); return; } // the library is on it
+  if (!poolHasOpenPosition(pool)) { restart(); return; } // grace-held pool: nothing to watch
+  if (libraryResubscribeSupport(conn)) { noteResubscribeUnsupported(conn); restart(); return; }
+  const name = w.pair || pool.slice(0, 8);
+  logWsEvent(`[WS_HEALTH] pool ${name}: poller saw ${w.moves} bin moves in ${((t - w.since) / 60_000).toFixed(1)} min with no socket notification — resubscribing (silent subscription)`);
+  const again = t - w.lastResubAt < _silentCfg.poolCooldownMs;
+  let others = 0;
+  for (const [p, o] of _poolWatch) if (p !== pool && t - o.lastResubAt < _silentCfg.escalateWindowMs) others++;
+  if (again || others > 0) {
+    fullResubscribe(again ? `again for ${name} within ${_silentCfg.poolCooldownMs / 60_000} min` : `${others + 1} pools at once`);
+    restart();
+    return;
+  }
+  const r = resubscribeClientIds(conn, [clientId]);
+  w.lastResubAt = t;
+  restart();
+  if (r.reset) _socketStats.silent_pool_resubscribes++;
+}
+
+/**
+ * The PnL poller read this pool's active bin (index.js, every position, every tick, HOLD included).
+ * Synchronous, O(1), never throws, allocates nothing unless the bin changed on a subscribed pool.
+ */
+export function notePollerActiveBin(pool, activeBin, pair) {
+  try {
+    const w = typeof pool === "string" ? _poolWatch.get(pool) : undefined;
+    if (w === undefined) return;
+    const bin = typeof activeBin === "number" ? activeBin : Number(activeBin);
+    if (!Number.isFinite(bin) || w.lastBin === bin) return;
+    const first = w.lastBin === null;
+    w.lastBin = bin;
+    if (first) return; // the first reading is a baseline, not a move
+    w.moves++;
+    if (typeof pair === "string" && pair) w.pair = pair;
+    if (w.moves >= _silentCfg.minMoves && _now() - w.since >= _silentCfg.minMs) onSilentPool(pool, w);
+  } catch { /* never into the poller */ }
+}
+
 // Optional bin-event sink (index.js registers the socket-fed crash-detector shadow
 // here). Callback injection rather than an import so socket-monitor stays free of
 // index.js circular deps. The sink must never break the socket handler.
@@ -96,8 +458,11 @@ function desiredPoolSet(positions = getTrackedPositions(false), nowMs = Date.now
     if (!p || typeof p.pool !== "string" || !p.pool) continue;
     if (!p.closed) { if (isPoolAddress(p.pool)) want.add(p.pool); continue; } // a malformed address would retry forever
     if (!_subscriptions.has(p.pool)) continue;
+    // A closed_at in the future (bad clock / imported row) is ignored rather than clamped to now
+    // (clamping at every evaluation would renew the grace forever): the pool then keeps it only
+    // through _poolLastOpenAt, which is never later than now, so the grace ends by now + grace.
     const t = Date.parse(p.closed_at ?? "");
-    if (Number.isFinite(t) && t > (closedAt.get(p.pool) ?? -Infinity)) closedAt.set(p.pool, t);
+    if (Number.isFinite(t) && t <= nowMs && t > (closedAt.get(p.pool) ?? -Infinity)) closedAt.set(p.pool, t);
   }
   for (const pool of want) _poolLastOpenAt.set(pool, nowMs);
   for (const pool of _subscriptions.keys()) {
@@ -106,6 +471,9 @@ function desiredPoolSet(positions = getTrackedPositions(false), nowMs = Date.now
     if (Number.isFinite(last) && nowMs - last < _poolGraceMs) want.add(pool);
     else _poolLastOpenAt.delete(pool);
   }
+  // Prune: a pool neither subscribed nor open needs no last-seen time (e.g. one that closed
+  // before its subscription was ever made); keeps the map bounded by subscriptions + open pools.
+  for (const pool of _poolLastOpenAt.keys()) if (!want.has(pool) && !_subscriptions.has(pool)) _poolLastOpenAt.delete(pool);
   return want;
 }
 
@@ -130,6 +498,30 @@ export function _walletSubscriptionForTests() { return _positionSubscription; }
 export function _reconnectBackoffForTests() { return _backoff; }
 /** Test seam: shorten the unsubscribe grace (ms); no argument restores the constant. */
 export function _setPoolGraceMsForTests(ms) { _poolGraceMs = Number.isFinite(ms) ? Math.max(0, ms) : POOL_UNSUBSCRIBE_GRACE_MS; }
+/** Test seam: the detector / grace clock; no argument restores Date.now. */
+export function _setClockForTests(fn) { _now = typeof fn === "function" ? fn : () => Date.now(); }
+/** Test seam: override detector settings (merged over SILENT_DETECTOR); no argument restores them; also resets the global limit. */
+export function _setSilentDetectorForTests(cfg) { _silentCfg = cfg ? { ...SILENT_DETECTOR, ...cfg } : SILENT_DETECTOR; _lastFullResubAt = -Infinity; _wsEventLog = { windowStart: -Infinity, count: 0, suppressed: 0 }; }
+/** Test seam: the detector's watch entry of a pool (a copy) or null. */
+export function _poolWatchForTests(pool) { const w = _poolWatch.get(pool); return w ? { ...w } : null; }
+/** Test seam: override the code-1000 repair bound (merged over CODE1000_REPAIR); a pending deferred repair is re-armed with the new delay of its level. No argument restores it. */
+export function _setCode1000RepairForTests(cfg) {
+  _repairCfg = cfg ? { ...CODE1000_REPAIR, ...cfg } : CODE1000_REPAIR;
+  const st = _connection ? _repairStates.get(_connection) : null;
+  if (st?.timer) { const idx = Math.max(0, Math.min(st.level - 1, _repairCfg.delaysMs.length - 1)); scheduleDeferredRepair(_connection, st, _repairCfg.delaysMs[idx]); }
+}
+/** Test seam: the monitor Connection's code-1000 repair state (a copy) incl. whether its timer is ref'd. */
+export function _code1000StateForTests() {
+  const st = _connection ? _repairStates.get(_connection) : null;
+  if (!st) return null;
+  return { loadedAt: st.loadedAt, immediate: [...st.immediate], level: st.level, stale: st.stale, pendingDelayMs: st.pendingDelayMs, timerPending: !!st.timer, timerHasRef: st.timer ? st.timer.hasRef() : null };
+}
+/** Test seam: override the reconnect-hint limiter ({ delayMs, minIntervalMs }); no argument restores it and resets its clock. */
+export function _setReconnectHintForTests(cfg) { _hintCfg = cfg ? { ...RECONNECT_HINT, ...cfg } : RECONNECT_HINT; _lastReconnectHintAt = -Infinity; if (_reconnectHintTimer) { clearTimeout(_reconnectHintTimer); _reconnectHintTimer = null; } }
+/** Test seam: reset the open/close/error line limiter (optionally with a lower per-window maximum). */
+export function _resetHealthLogForTests({ max = HEALTH_LOG_MAX } = {}) { _healthLog = { windowStart: -Infinity, count: 0, suppressed: 0 }; _healthLogMax = max; }
+/** Test seam: the last-seen-open map size (grace bookkeeping). */
+export function _poolLastOpenAtSizeForTests() { return _poolLastOpenAt.size; }
 
 function uninstallReconnectBackoff() {
   try { _backoff?.uninstall(); } catch { /* best effort */ }
@@ -178,8 +570,9 @@ function attachWebSocketHealthHandlers(connection) {
 
   detachWebSocketHealthHandlers();
   uninstallReconnectBackoff();
-  // The call guard (ws-call-guard.js): normally already installed by tools/rpc.js when the
-  // Connection was registered; this covers a Connection created elsewhere. Idempotent.
+  // The call guard (ws-call-guard.js): normally already installed by the Connection factory that
+  // created this Connection (tools/pnl.js getConnectionForUrl; tools/dlmm.js and tools/wallet.js
+  // getConnection install it on theirs); this covers a Connection created elsewhere. Idempotent.
   guardClient(websocket);
   if (_reconnectDisabledByStop) { try { websocket.reconnect = true; } catch { /* best effort */ } _reconnectDisabledByStop = false; }
   _backoff = installReconnectBackoff(websocket, {
@@ -192,18 +585,16 @@ function attachWebSocketHealthHandlers(connection) {
     open: () => {
       try { _backoff?.noteOpen(); } catch { /* never into the socket */ }
       _wsTransportHealthy = true;
+      // Detector windows start again at every open (notifications could not arrive while down).
+      try { const t = _now(); for (const w of _poolWatch.values()) { w.since = t; w.moves = 0; } } catch { /* never into the socket */ }
+      scheduleResubscribeReport();
       if (_positionSocketEverConnected) _positionSocketReconnects++;
       _positionSocketEverConnected = true;
       updatePositionDiscoveryHealth();
-      log("socket_monitor", `[WS_HEALTH] state=connected reconnects=${_positionSocketReconnects} hints=${_positionSocketHints}`);
-      // web3.js resubscribes its client subscriptions after the transport opens;
-      // this delayed hint reconciles any account changes during the outage without
-      // creating a duplicate program subscription.
-      setTimeout(() => {
-        if (!_socketMonitorStopping && _wsTransportHealthy) {
-          requestPositionDiscovery("WebSocket reconnect");
-        }
-      }, 2_000).unref?.();
+      logHealth("socket_monitor", `[WS_HEALTH] state=connected reconnects=${_positionSocketReconnects} hints=${_positionSocketHints}`);
+      // web3.js resubscribes its client subscriptions after the transport opens; this delayed
+      // hint reconciles any account changes during the outage (≤ 1 per minute, see above).
+      scheduleReconnectHint();
       // A pure set comparison (web3.js itself resubscribes what it holds); nothing to do when equal.
       requestSocketSync("socket open");
     },
@@ -211,18 +602,37 @@ function attachWebSocketHealthHandlers(connection) {
       _wsTransportHealthy = false;
       _positionSocketErrors++;
       updatePositionDiscoveryHealth();
-      log("socket_monitor_error", `[WS_HEALTH] state=error errors=${_positionSocketErrors}: ${String(err?.message || err).slice(0, 180)}`);
+      logHealth("socket_monitor_error", `[WS_HEALTH] state=error errors=${_positionSocketErrors}: ${String(err?.message || err).slice(0, 180)}`);
     },
     close: (code) => {
       _wsTransportHealthy = false;
       updatePositionDiscoveryHealth();
       const next = (() => { try { return _backoff?.last?.(); } catch { return null; } })();
       const retry = next ? ` reconnect_attempt=${next.attempt} next_in_ms=${next.delay_ms}` : "";
-      log("socket_monitor_error", `[WS_HEALTH] state=closed code=${code ?? "unknown"} uptime_ms=${_positionSocketStartedAt ? Date.now() - _positionSocketStartedAt : 0}${retry}; owner-scan fallback restored`);
+      logHealth("socket_monitor_error", `[WS_HEALTH] state=closed code=${code ?? "unknown"} uptime_ms=${_positionSocketStartedAt ? Date.now() - _positionSocketStartedAt : 0}${retry}; owner-scan fallback restored`);
+      // A code-1000 close is repaired by the connection-level guard (installNormalClosureGuard).
     },
   };
   for (const [event, handler] of Object.entries(handlers)) websocket.on(event, handler);
   _wsHealthHandlers = { websocket, handlers };
+  installNormalClosureGuard(connection);
+  // A restart on a Connection whose last code-1000 close was deferred: the stop cleared the timer
+  // (a timer never acts across generations); this generation re-arms it at the same level.
+  try {
+    const rst = _repairStates.get(connection);
+    if (rst?.stale && !rst.timer) scheduleDeferredRepair(connection, rst, rst.pendingDelayMs ?? armDelay(rst, { advance: false }, _repairCfg));
+  } catch { /* never into the start */ }
+  // Defensive: entries `subscribed` on a socket that is not open can only be left by a code-1000
+  // close the guard did not see (a client created before this code): the same repair.
+  try {
+    if (!libraryResubscribeSupport(connection) && !socketOpen(connection)) {
+      const stale = resetForReconnect(connection);
+      if (stale) {
+        _socketStats.stale_state_at_start += stale;
+        logWsEvent(`[WS_HEALTH] ${stale} subscription(s) marked live by web3.js on a closed socket at start — resubscribing on open`);
+      }
+    }
+  } catch { /* never into the start */ }
 }
 
 async function subscribeWalletPositionStream() {
@@ -300,6 +710,11 @@ function detachMonitorNow() {
     snapshot.pools = [..._subscriptions.entries()];
     _subscriptions.clear();
     _poolLastOpenAt.clear();
+    _poolWatch.clear();
+    if (snapshot.conn) { const rst = _repairStates.get(snapshot.conn); if (rst) clearDeferredRepair(rst); }
+    if (_reconnectHintTimer) { clearTimeout(_reconnectHintTimer); _reconnectHintTimer = null; }
+    _pendingResubReport = null;
+    if (_resubReportTimer) { clearTimeout(_resubReportTimer); _resubReportTimer = null; }
     signalPositionDiscoveryHealth(false);
   } catch (err) {
     try { log("socket_monitor_error", `WebSocket monitor detach failed: ${err?.message || err}`); } catch { /* logging only */ }
@@ -311,6 +726,7 @@ function detachMonitorNow() {
 async function removeSnapshot(snapshot, waitMs = STOP_TAIL_WAIT_MS) {
   const conn = snapshot?.conn;
   if (!conn) return;
+  if (snapshot.wallet == null && !snapshot.pools.length) return;
   const removals = [];
   if (snapshot.wallet != null) {
     removals.push(Promise.resolve().then(() => conn.removeProgramAccountChangeListener(snapshot.wallet)).catch((err) => {
@@ -433,6 +849,7 @@ async function applyPoolSet(desired) {
     if (subId === undefined) continue;
     _subscriptions.delete(pool);
     _poolLastOpenAt.delete(pool);
+    _poolWatch.delete(pool);
     Promise.resolve().then(() => conn.removeAccountChangeListener(subId)).then(
       () => log("socket_monitor", `Unsubscribed from closed pool: ${pool.slice(0, 8)}`),
       (err) => log("socket_monitor_error", `Unsubscribe failed for ${pool.slice(0, 8)}: ${err?.message || err}`),
@@ -462,6 +879,7 @@ async function applyPoolSet(desired) {
       );
       _subscriptions.set(poolAddr, subId);
       _poolLastOpenAt.set(poolAddr, Date.now());
+      _poolWatch.set(poolAddr, newPoolWatch(_now()));
       log("socket_monitor", `Subscribed to active pool: ${poolAddr.slice(0, 8)} (Sub ID: ${subId})`);
     } catch (err) {
       log("socket_monitor_error", `Subscription failed for ${poolAddr.slice(0, 8)}: ${err.message}`);
@@ -482,6 +900,10 @@ export async function syncSocketSubscriptions(openPositions) {
 }
 
 function handlePoolAccountChange(poolAddress, accountInfo) {
+  // Detector: every notification counts as "the socket is alive for this pool", whether or not
+  // it moved the bin (set before anything that could return or throw).
+  const w = _poolWatch.get(poolAddress);
+  if (w !== undefined) { const t = _now(); w.lastNotifAt = t; w.since = t; w.moves = 0; }
   if (!_coder) return;
   try {
     const decoded = _coder.accounts.decode("lbPair", accountInfo.data);

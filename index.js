@@ -248,7 +248,7 @@ import { createLanePaperStore } from "./db/lane-paper-store.js";
 import { isBlacklisted as isTokenBlacklisted } from "./token-blacklist.js";
 import { isDevBlocked as isDevWalletBlocked } from "./dev-blocklist.js";
 import { monitorEventLoopDelay } from "perf_hooks";
-import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setBinEventSink, setPositionDiscoverySignalSink } from "./tools/socket-monitor.js";
+import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setBinEventSink, setPositionDiscoverySignalSink, notePollerActiveBin } from "./tools/socket-monitor.js";
 import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints, readPositionValuationIsolated, peekDepositRecordForReread } from "./tools/pnl.js";
 import { formatLlmStatusLine, formatLlmStatusReport } from "./llm-status.js";
 
@@ -3558,6 +3558,9 @@ export function startCronJobs() {
       // result — never put on a row); read once here and handed to the shadow at a first breach.
       const tickReadSlots = { slot: result.snapshot_slot ?? null, slotMax: result.snapshot_slot_max ?? null, endpoint: result.slot_endpoint ?? null };
       for (const p of result.positions) {
+        // Silent-subscription detector (socket-monitor.js): the poller's active bin for this pool.
+        // O(1), never throws, no allocation unless the bin moved; HOLD positions included.
+        notePollerActiveBin(p.pool, p.active_bin, p.pair);
         const heldRow = getTrackedPosition(p.position);
         const operatorHold = heldRow?.hold_mode === true;
         if (operatorHold) {
