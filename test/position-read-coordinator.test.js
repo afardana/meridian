@@ -213,3 +213,28 @@ test("wiring: getMyPositions uses the coordinator, the no-change discovery branc
   assert.match(poller, /const snapshotAge = snapshotAgeMs\(result\);/);
   assert.match(poller, /\[STALE_SNAPSHOT\]/);
 });
+
+// Efficiency review C4: a known caller meeting a REUSED discovery result never gets its (old)
+// slot — it reads for itself and evaluates its own read's slot; a REBUILT discovery result is a
+// fresh read and keeps its own slot for the poller's slot gate.
+test("C4: a known caller is handed only a fresh read's slot, never a reused discovery result's", async () => {
+  const c = createPositionReadCoordinator();
+  const { calls, load } = manualLoader();
+  const disc = c.request({ discovery: true, load, deliver: deliverTagged("d") });
+  const known = c.request({ discovery: false, load, deliver: deliverTagged("k") });
+  calls[0].resolve({ positions: [], discovery_reused: true, snapshot_at: fourMinAgo(), snapshot_slot: 1000, snapshot_slot_max: 1000 });
+  await tick();
+  assert.equal(calls.length, 2, "the known caller read for itself");
+  calls[1].resolve({ positions: [], snapshot_at: new Date().toISOString(), snapshot_slot: 2500, snapshot_slot_max: 2501 });
+  const [rd, rk] = await Promise.all([disc, known]);
+  assert.equal(rd.result.snapshot_slot, 1000);
+  assert.equal(rk.result.snapshot_slot, 2500);
+  assert.equal(rk.result.snapshot_slot_max, 2501);
+
+  const disc2 = c.request({ discovery: true, load, deliver: deliverTagged("d2") });
+  const known2 = c.request({ discovery: false, load, deliver: deliverTagged("k2") });
+  calls[2].resolve({ positions: [], snapshot_at: new Date().toISOString(), snapshot_slot: 2600, snapshot_slot_max: 2600 });
+  const [, rk2] = await Promise.all([disc2, known2]);
+  assert.equal(calls.length, 3, "a rebuilt discovery read is shared");
+  assert.equal(rk2.result.snapshot_slot, 2600);
+});

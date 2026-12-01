@@ -181,6 +181,12 @@ export async function readWalletMintBalance(mint, { minContextSlot = null, after
     }
     throw new Error(`getTokenAccountsByOwner (${response.error.code ?? "?"}): ${response.error.message || "RPC error"}`);
   }
+  // A node that ignores minContextSlot answers from an older slot instead of refusing: the same
+  // "behind" as -32016 (efficiency review C4).
+  const answeredSlot = Number(response?.result?.context?.slot);
+  if (minSlot && Number.isFinite(answeredSlot) && answeredSlot < minSlot) {
+    return { balance: null, behind: true, slot: answeredSlot, min_slot: minSlot };
+  }
   let balance = 0;
   for (const { account } of response?.result?.value || []) {
     const amt = Number(account?.data?.parsed?.info?.tokenAmount?.uiAmountString ?? account?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0);

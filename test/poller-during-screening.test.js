@@ -567,8 +567,8 @@ test("poll gap: mode off lines and counts are exactly as before; the deploy sect
   for (let i = 0; i < 8; i++) a.g.noteRefused(pollerSkipReason({ screeningBusy: true }));
   const ra = a.g.noteRead(45_000);
   assert.equal(ra.cause, "screening_cycle");
-  assert.deepEqual(Object.keys(ra.counts), ["management_cycle", "dust_sweep", "health_check", "screening_cycle", "poll_tick", "discovery", "skim_broadcast", "read_failed", "stale_snapshot", "unknown"]);
-  assert.equal(a.lines[0], "[PNL_POLL_GAP] positions unread for 45 s (threshold 20 s) — screening 8 ticks, management cycle 0, dust sweep 0, health check 0, previous poller tick or its close 0, owner discovery 0, skim send 0, read failed 0, stale snapshot 0, never reached the poller 0");
+  assert.deepEqual(Object.keys(ra.counts), ["management_cycle", "dust_sweep", "health_check", "screening_cycle", "poll_tick", "discovery", "skim_broadcast", "read_failed", "stale_snapshot", "slot_regression", "unknown"]);
+  assert.equal(a.lines[0], "[PNL_POLL_GAP] positions unread for 45 s (threshold 20 s) — screening 8 ticks, management cycle 0, dust sweep 0, health check 0, previous poller tick or its close 0, owner discovery 0, skim send 0, read failed 0, stale snapshot 0, slot regression 0, never reached the poller 0");
   assert.equal(a.g.stats().since_start.screening_deploy, undefined);
   // enforce: only the deploy section refuses — cause "screening deploy", never "screening"
   const b = mk();
