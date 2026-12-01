@@ -801,16 +801,16 @@ test("a first send refused after a possibly-broadcast try reaches the position-a
 test("wiring: one caller, inside the activity-tracked send loop; the caller's retry test is the one this file assumes", () => {
   const dlmm = read("tools/dlmm.js");
   const inner = dlmm.slice(dlmm.indexOf("async function sendAndConfirmWithRetryInner("), dlmm.indexOf("// ─── Gas Estimation Helpers"));
-  assert.match(inner, /const resend = closeResendSettings\(config\.tx\);\n\s+const txHash = resendApplies\(tx, urgency, resend\)\n\s+\? \(await sendSignedWithResend\(conn, tx, signers, \{ label, resendIntervalMs: resend\.intervalMs, log: \(m\) => log\("tx_resend", m\) \}\)\)\.signature\n\s+: await sendAndConfirmTransaction\(conn, tx, signers\);/);
-  assert.match(dlmm, /async function sendAndConfirmWithRetry\(conn, tx, signers, label, maxRetries\) \{\n  return withActivity\("dlmm_tx", \(\) => sendAndConfirmWithRetryInner\(/);
+  assert.match(inner, /const resend = closeResendSettings\(config\.tx\);\n\s+let txHash;\n\s+let slot = null;\n\s+if \(resendApplies\(tx, urgency, resend\)\) \{\n\s+const landed = await sendSignedWithResend\(conn, tx, signers, \{ label, resendIntervalMs: resend\.intervalMs, log: \(m\) => log\("tx_resend", m\) \}\);\n\s+txHash = landed\.signature;\n\s+slot = [^\n]*\n\s+\} else \{\n\s+txHash = await sendAndConfirmTransaction\(conn, tx, signers\);\n\s+\}/);
+  assert.match(dlmm, /async function sendAndConfirmWithRetry\(conn, tx, signers, label, maxRetries, opts\) \{\n  return withActivity\("dlmm_tx", \(\) => sendAndConfirmWithRetryInner\(conn, tx, signers, label, maxRetries, opts\)\);/);
   assert.match(inner, /const retryable = e\.name !== "TransactionOutcomeUnknownError" && \(\n\s+e\.name === "TransactionExpiredBlockheightExceededError"\n\s+\|\| e\.message\?\.includes\("Blockhash not found"\)\n\s+\|\| e\.message\?\.includes\("block height exceeded"\)\);/);
   // Operator only: not an update_config key.
   assert.doesNotMatch(read("tools/executor.js"), /closeResend/);
   assert.match(inner, /if \(typeof e\?\.signature === "string" && e\.signature\) \{\n\s+lastSig = e\.signature;/);
   // Only the two transactions that close the position account go through the "account decides" wrapper.
   assert.equal((dlmm.match(/await sendCloseTx\(closeConnection, /g) || []).length, 2);
-  assert.match(dlmm, /await sendCloseTx\(closeConnection, tx, \[wallet\], "close:removeLiquidity", positionPubKey\);/);
-  assert.match(dlmm, /await sendCloseTx\(closeConnection, closeTx, \[wallet\], "close:emptyAccount", positionPubKey\);/);
+  assert.match(dlmm, /await sendCloseTx\(closeConnection, tx, \[wallet\], "close:removeLiquidity", positionPubKey, closeSendOpts\);/);
+  assert.match(dlmm, /await sendCloseTx\(closeConnection, closeTx, \[wallet\], "close:emptyAccount", positionPubKey, closeSendOpts\);/);
   assert.match(dlmm, /const landed = await closeLandedDespiteUnknownOutcome\(e, conn, positionPubKey, label\);\n\s+if \(!landed\) throw e;/);
   // No other file calls it.
   const tracked = execFileSync("git", ["ls-files", "*.js", "*.mjs", "*.cjs"], { cwd: REPO, encoding: "utf8" }).split("\n").filter((f) => f && !f.startsWith("test/"));

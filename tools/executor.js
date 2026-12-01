@@ -967,6 +967,7 @@ const toolMap = {
       // Fast close: skip the redundant pre-close claim on urgent exits — default OFF, shadow mode.
       // See closePosition Step 1 in tools/dlmm.js.
       fastCloseSkipClaim: ["management", "fastCloseSkipClaim"],
+      closeFastSettle: ["management", "closeFastSettle"],
       // Auto-swap slippage cap (fixed slippageBps on sweeper-retryable remainders) — default OFF, shadow.
       // See swapBaseToSolWithRetry above.
       swapSlippageCapEnabled: ["management", "swapSlippageCapEnabled"],

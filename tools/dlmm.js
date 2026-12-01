@@ -323,11 +323,28 @@ function urgencyForLabel(label) {
 }
 
 // D2: every DLMM transaction counts as in flight while it is being sent and confirmed.
-async function sendAndConfirmWithRetry(conn, tx, signers, label, maxRetries) {
-  return withActivity("dlmm_tx", () => sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries));
+async function sendAndConfirmWithRetry(conn, tx, signers, label, maxRetries, opts) {
+  return withActivity("dlmm_tx", () => sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries, opts));
 }
 
-async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries) {
+/**
+ * What a confirmed send returns. The fee is accounting, not an input of any decision, and the
+ * transaction is often not readable for a moment after it is confirmed (fetchTxFeeLamports
+ * retries 800 ms apart). With `deferFee` (efficiency review S2, closeFastSettle) the read is
+ * started and handed back as `feePromise` instead of being awaited: { txHash, fee: null,
+ * feePromise, slot }. `feePromise` never rejects. Without it: { txHash, fee, slot } as before
+ * (`slot` is new: the confirmation slot when the send path knows it, else null).
+ */
+async function settledSend(conn, txHash, label, { deferFee = false, slot = null } = {}) {
+  const read = fetchTxFeeLamports(conn, txHash).then((fee) => {
+    if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
+    return fee;
+  });
+  if (deferFee) return { txHash, fee: null, feePromise: read.catch(() => 5000), slot };
+  return { txHash, fee: await read, slot };
+}
+
+async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries, opts = {}) {
   const retries = maxRetries ?? config.tx?.txMaxRetries ?? 2;
   const urgency = urgencyForLabel(label);
   await prependPriorityFee(tx, urgency);
@@ -346,7 +363,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
             if (st && !st.err && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
               log("tx_retry", `${label}: prior tx ${lastSig} already landed (${st.confirmationStatus}); not resubmitting`);
               const fee = await fetchTxFeeLamports(conn, lastSig);
-              return { txHash: lastSig, fee };
+              return { txHash: lastSig, fee, slot: Number.isFinite(Number(st.slot)) && Number(st.slot) > 0 ? Number(st.slot) : null };
             }
           } catch (statusErr) {
             log("tx_retry", `${label}: could not verify prior tx status (${statusErr?.message || statusErr}); resubmitting`);
@@ -381,13 +398,17 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       // with a fresh blockhash and the SAME signed bytes are sent again until it is confirmed
       // or expired (tx-resend.js). Off (default): the web3.js call, as before.
       const resend = closeResendSettings(config.tx);
-      const txHash = resendApplies(tx, urgency, resend)
-        ? (await sendSignedWithResend(conn, tx, signers, { label, resendIntervalMs: resend.intervalMs, log: (m) => log("tx_resend", m) })).signature
-        : await sendAndConfirmTransaction(conn, tx, signers);
+      let txHash;
+      let slot = null;
+      if (resendApplies(tx, urgency, resend)) {
+        const landed = await sendSignedWithResend(conn, tx, signers, { label, resendIntervalMs: resend.intervalMs, log: (m) => log("tx_resend", m) });
+        txHash = landed.signature;
+        slot = Number.isFinite(landed.slot) && landed.slot > 0 ? landed.slot : null;
+      } else {
+        txHash = await sendAndConfirmTransaction(conn, tx, signers);
+      }
       // Look up the actual fee paid (includes priority fee), with retries.
-      const fee = await fetchTxFeeLamports(conn, txHash);
-      if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
-      return { txHash, fee };
+      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot });
     } catch (e) {
       // Capture the broadcast signature so the next attempt's guard can check
       // whether it landed before resubmitting. Expiry/timeout errors carry it on
@@ -448,14 +469,23 @@ export async function closeLandedDespiteUnknownOutcome(error, conn, positionPubK
 }
 
 /** sendAndConfirmWithRetry for the transaction that closes the position account (see above). */
-async function sendCloseTx(conn, tx, signers, label, positionPubKey) {
+async function sendCloseTx(conn, tx, signers, label, positionPubKey, opts) {
   try {
-    return await sendAndConfirmWithRetry(conn, tx, signers, label);
+    return await sendAndConfirmWithRetry(conn, tx, signers, label, undefined, opts);
   } catch (e) {
     const landed = await closeLandedDespiteUnknownOutcome(e, conn, positionPubKey, label);
     if (!landed) throw e;
-    return { txHash: landed.txHash, fee: landed.txHash ? await fetchTxFeeLamports(conn, landed.txHash) : 5000 };
+    return { txHash: landed.txHash, fee: landed.txHash ? await fetchTxFeeLamports(conn, landed.txHash) : 5000, slot: null };
   }
+}
+
+/**
+ * Pure: the gas of a close from its transactions' fees. `fees` holds numbers (lamports) and,
+ * for a deferred read that produced nothing usable, anything else — counted as the 5,000
+ * lamport base fee, the same floor fetchTxFeeLamports falls back to.
+ */
+export function sumCloseFeesLamports(fees) {
+  return (Array.isArray(fees) ? fees : []).reduce((sum, fee) => sum + (Number.isFinite(fee) && fee > 0 ? fee : 5000), 0);
 }
 
 // ─── Gas Estimation Helpers ────────────────────────────────────
@@ -2737,6 +2767,14 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     const claimTxHashes = [];
     const closeTxHashes = [];
     let closeGasLamports = 0;
+    // Efficiency review S2 (closeFastSettle, default off): the two closing transactions hand
+    // their fee read back as a promise, the confirmation slot is taken from the send when it
+    // knows it, and the two reads after the landing run together. Nothing here is an input of
+    // a decision; the gas is awaited before the first record that carries it.
+    const fastSettle = config.management?.closeFastSettle === true;
+    const closeSendOpts = fastSettle ? { deferFee: true } : undefined;
+    const closeFeePromises = [];
+    let lastCloseSendSlot = null;
 
     let alreadyClosed = false;
     // Base tokens this close returns to the wallet (liquidity + unclaimed base fees, whole
@@ -2832,9 +2870,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
 
         for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
           onProgress?.("withdrawing", "Submitting remove-liquidity transaction to Solana…");
-          const { txHash, fee } = await sendCloseTx(closeConnection, tx, [wallet], "close:removeLiquidity", positionPubKey);
+          const { txHash, fee, feePromise, slot } = await sendCloseTx(closeConnection, tx, [wallet], "close:removeLiquidity", positionPubKey, closeSendOpts);
           if (txHash) closeTxHashes.push(txHash);
-          closeGasLamports += fee;
+          if (feePromise) closeFeePromises.push(feePromise); else closeGasLamports += fee;
+          lastCloseSendSlot = slot ?? null;
           onProgress?.("confirming", `Solana confirmation received (${String(txHash || "").slice(0, 8)}…)`, { tx: txHash });
         }
       } else {
@@ -2848,9 +2887,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
           owner: wallet.publicKey,
           position: { publicKey: positionPubKey },
         });
-        const { txHash, fee } = await sendCloseTx(closeConnection, closeTx, [wallet], "close:emptyAccount", positionPubKey);
+        const { txHash, fee, feePromise, slot } = await sendCloseTx(closeConnection, closeTx, [wallet], "close:emptyAccount", positionPubKey, closeSendOpts);
         if (txHash) closeTxHashes.push(txHash);
-        closeGasLamports += fee;
+        if (feePromise) closeFeePromises.push(feePromise); else closeGasLamports += fee;
+        lastCloseSendSlot = slot ?? null;
         onProgress?.("confirming", `Solana confirmation received (${String(txHash || "").slice(0, 8)}…)`, { tx: txHash });
       }
     }
@@ -2859,41 +2899,54 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     // active-bin price right after the close, i.e. the price the withdrawn base tokens are
     // valued at in the closed record. Non-blocking; null → the feed-based estimate is used.
     let exitRefPriceSol = null;
-    try {
-      const abClose = await pool.getActiveBin();
-      exitRefPriceSol = exitRefPriceSolPerBase({
-        activeId: abClose?.binId ?? pool.lbPair.activeId,
-        binStep: pool.lbPair.binStep,
-        decX: pool.tokenX?.mint?.decimals,
-        decY: pool.tokenY?.mint?.decimals,
-        quoteMint: pool.lbPair.tokenYMint.toString(),
-      });
-    } catch { /* non-blocking */ }
+    const readExitRefPrice = async () => {
+      try {
+        const abClose = await pool.getActiveBin();
+        exitRefPriceSol = exitRefPriceSolPerBase({
+          activeId: abClose?.binId ?? pool.lbPair.activeId,
+          binStep: pool.lbPair.binStep,
+          decX: pool.tokenX?.mint?.decimals,
+          decY: pool.tokenY?.mint?.decimals,
+          quoteMint: pool.lbPair.tokenYMint.toString(),
+        });
+      } catch { /* non-blocking */ }
+    };
     // Slot of the last close transaction: the after-close balance read is evaluated at or
     // after it (minContextSlot), so a node that has not seen the close refuses instead of
     // answering with the pre-close balance. Non-blocking.
     let closeSlot = null;
     const lastCloseTx = closeTxHashes[closeTxHashes.length - 1] || null;
-    if (lastCloseTx) {
+    const readCloseSlot = async () => {
+      if (!lastCloseTx) return;
+      if (fastSettle && Number.isFinite(lastCloseSendSlot) && lastCloseSendSlot > 0) { closeSlot = lastCloseSendSlot; return; }
       try {
         const { value } = await closeConnection.getSignatureStatuses([lastCloseTx]);
         const slot = Number(value?.[0]?.slot);
         if (Number.isFinite(slot) && slot > 0) closeSlot = slot;
       } catch { /* non-blocking */ }
+    };
+    if (fastSettle) {
+      await Promise.all([readExitRefPrice(), readCloseSlot()]);
+    } else {
+      await readExitRefPrice();
+      await readCloseSlot();
     }
     const exitTokenHint = {
       expected_base_tokens: closeExpectedBase?.tokens ?? null,
       expected_base_source: closeExpectedBase?.source ?? null,
       close_slot: closeSlot,
     };
-    const close_gas_sol = closeGasLamports / 1e9;
+    // With deferred fee reads this is the part already known (the standalone claim, if any); the
+    // rest is added below, before the first record that carries the gas.
+    let close_gas_sol = closeGasLamports / 1e9;
     log("close", `Step 2 OK (close only): ${closeTxHashes.join(", ") || "none"}`);
-    log("close", `SUCCESS txs: ${txHashes.join(", ")} | gas: ${close_gas_sol.toFixed(6)} SOL`);
+    log("close", `SUCCESS txs: ${txHashes.join(", ")} | gas: ${closeFeePromises.length ? "read below" : `${close_gas_sol.toFixed(6)} SOL`}`);
     logExitTelemetry(exit_context, "tx_confirmed", {
       position: position_address,
       tx_confirmation_ms: Date.now() - closeStartedAtMs,
       tx_count: txHashes.length,
       route: "local",
+      fast_settle: fastSettle,
     });
     // For auto-swap exits, give RPC a short moment to reflect balance; skip on manual/no-swap
     if (!skip_swap && !isManual) {
@@ -2965,6 +3018,13 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     recordClose(position_address, reason || "agent decision");
     invalidatePositionDiscovery(position_address);
     requestPositionDiscovery("local close");
+
+    if (closeFeePromises.length) {
+      // The reads started when each transaction was confirmed; by now they have had seconds.
+      closeGasLamports += sumCloseFeesLamports(await Promise.all(closeFeePromises));
+      close_gas_sol = closeGasLamports / 1e9;
+      log("close", `Close gas: ${close_gas_sol.toFixed(6)} SOL (${closeFeePromises.length} fee read(s) taken after the landing)`);
+    }
 
     // Record performance for learning
     if (tracked) {
