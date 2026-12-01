@@ -777,6 +777,14 @@ export const config = {
     //    swap_token calls are untouched. While OFF logs [SLIPPAGE_CAP_SHADOW].
     swapSlippageCapEnabled:     u.swapSlippageCapEnabled     ?? false,
     swapSlippageCapBps:         u.swapSlippageCapBps         ?? 500, // 5%, matches exitSwapMaxImpactPct
+    // ── Jupiter build-path quote beside each after-close exit swap, LOG ONLY (2026-12-01,
+    //    efficiency review J1, jupiter-build-shadow.js). off (default, absent and any unknown
+    //    value: no extra request) | shadow: after the exit swap's /execute settled, ONE read-only
+    //    GET /swap/v2/build quote for the same amount; both out-amounts logged
+    //    ([JUPITER_BUILD_SHADOW]) and amended onto the exit_swap record. Operator only: read
+    //    from user-config.json at startup, deliberately NOT an update_config key (it spends the
+    //    shared Jupiter key's rate budget on the swap path).
+    jupiterBuildShadowMode:     modeFor("jupiterBuildShadowMode", u.jupiterBuildShadowMode),
     // ── Fast close: skip the separate pre-close claim (default ON; history below).
     //    closePosition Step 1 sends a standalone claimSwapFee (2 txs, measured
     //    2.4–5.3s / median ~3.5s across 13 live closes) before Step 2's

@@ -68,6 +68,7 @@ const KEYS = {
   holdDownsideMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   adoptionPnlShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   exitPriorityFeeFloorMode:        [["off", "shadow", "enforce"],        "off",       "shadow",   false],
+  jupiterBuildShadowMode:          [["off", "shadow"],                   "off",       "off",      false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
   criFilterMode:                   [["off", "log_only", "enforce"],      "log_only",  "log_only", true],
 };
@@ -123,6 +124,8 @@ const LEGACY = {
   tvlFloorExitLiquidityMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "enforce"),
   // added 2026-12-01 (exit-fee-floor.js): no earlier parse; absent → off, unknown → shadow
   exitPriorityFeeFloorMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
+  // added 2026-12-01 (jupiter-build-shadow.js): no earlier parse; anything but "shadow" → off
+  jupiterBuildShadowMode: (x) => (x === "shadow" ? "shadow" : "off"),
   pumpGateMode: (x) => effOSE(String(x ?? "shadow")),
   reentryGateMode: (x) => effOSE(String(x ?? "shadow")),
   feeEdgeGateMode: (x) => effOS(String(x ?? "shadow")),
@@ -167,7 +170,9 @@ const { freshLaneConfig } = await import("../fresh-lane.js");
 const { tvlFloorDistressConfig } = await import("../tvl-floor-distress.js");
 const { tvlFloorLiquidityConfig } = await import("../tvl-floor-liquidity.js");
 const { exitFeeFloorSettings } = await import("../exit-fee-floor.js");
+const { jupiterBuildShadowMode } = await import("../jupiter-build-shadow.js");
 for (const x of RAW) {
+  assert.equal(jupiterBuildShadowMode({ jupiterBuildShadowMode: x }), LEGACY.jupiterBuildShadowMode(x));
   assert.equal(readingGuardMode({ readingGuardMode: x }), LEGACY.readingGuardMode(x));
   assert.equal(exitFeeFloorSettings({ exitPriorityFeeFloorMode: x }).mode, LEGACY.exitPriorityFeeFloorMode(x));
   assert.equal(holdLimitBounceConfig({ holdLimitBounceMode: x }).mode, LEGACY.holdLimitBounceMode(x));
