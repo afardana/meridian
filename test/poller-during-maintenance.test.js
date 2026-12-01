@@ -77,7 +77,7 @@ function assertNewOrderingWiring() {
   // the finally releases the flag through releaseManagementCycle, as its FIRST statement, and awaits
   // the reads as its LAST
   const fin = cycleFinally();
-  assert.match(fin, /^\} finally \{\s+(\/\/[^\n]*\n\s+)*const maintenanceReads = releaseManagementCycle\(\{\s+release: \(\) => \{ _managementBusy = false; \},\s+readsDue: maintenanceDue,\s+reads: _postCloseReads,\s+\}\);/);
+  assert.match(fin, /^\} finally \{\s+(\/\/[^\n]*\n\s+)*const maintenanceReads = releaseManagementCycle\(\{\s+release: releaseManagementFlag,[^\n]*\n\s+readsDue: maintenanceDue,\s+reads: _postCloseReads,\s+\}\);/);
   assert.ok(!/\n\s+_managementBusy = false;/.test(fin), "the flag is released only through releaseManagementCycle");
   assert.match(fin, /if \(maintenanceReads\) await maintenanceReads;[^\n]*\n\s+\}\n\s+return mgmtReport;/);
   // the runner wraps the read part only
@@ -374,7 +374,7 @@ test("readers of _managementBusy still see what they need (source-level where in
   const unchanged = [
     [/const mgmtTask = cron\.schedule\([^\n]*\n\s+if \(_managementBusy\) return;/, "management cron"],
     [/export async function runManagementCycle\(\{ silent = false, quiet = false \} = \{\}\) \{\n\s+if \(_managementBusy \|\| _commandCloseInFlight \|\| busy\) return null;/, "runManagementCycle entry"],
-    [/const healthTask = cron\.schedule\(healthCron, async \(\) => \{\n\s+if \(_managementBusy\) return;\n\s+_managementBusy = true;/, "health check"],
+    [/const healthTask = cron\.schedule\(healthCron, async \(\) => \{\n\s+if \(_managementBusy\) return;\n\s+const releaseManagementFlag = _managementFlag\.take\("health_check"\);\n\s+try \{/, "health check"],
     [/if \(_screeningBusy \|\| _managementBusy \|\| _opportunityPollBusy\) return;/, "opportunity poll"],
     [/const runReconciliation = async \(attempt = 0\) => \{\n\s+if \(_managementBusy \|\| _screeningBusy\) \{/, "state reconciliation cron"],
     [/const ataSweepTask = cron\.schedule\(`30 3 \* \* \*`, async \(\) => \{\n\s+if \(_managementBusy \|\| _screeningBusy \|\| busy\) return;/, "daily ATA sweep"],
@@ -389,7 +389,7 @@ test("readers of _managementBusy still see what they need (source-level where in
   ];
   for (const [re, what] of unchanged) assert.match(IDX, re, what);
   // the poller's own closes still take the cycle flag around executeManagementActions (2 sites)
-  assert.equal((IDX.match(/_managementBusy = true;\n\s+try \{\n\s+(const actMap = [^\n]*\n\s+)?const rpt = await executeManagementActions\(\[p\]/g) || []).length, 2);
+  assert.equal((IDX.match(/const releaseManagementFlag = _managementFlag\.take\("poller_(?:hold_limit|exit)_close"\);\n\s+try \{\n\s+(const actMap = [^\n]*\n\s+)?const rpt = await executeManagementActions\(\[p\]/g) || []).length, 2);
   // the watchdog heartbeat stays the first statement of the poller tick
   assert.match(IDX, /const pnlPollInterval = setInterval\(async \(\) => \{\n\s+writeHeartbeat\("pnl_poll"\);/);
   // shutdown drains before anything else, and the runner refuses to start while draining
@@ -557,7 +557,7 @@ test("poll gap wiring in index.js: where it measures, the cause labels, the gett
   assert.match(IDX, /const _pollGap = createPollGapTracker\(\{ pollMs: 5000, log: \(line\) => log\("pnl_poll_gap", line\) \}\);\nexport function getPnlPollGapStats\(\) \{ return _pollGap\.stats\(\); \}/);
   assert.match(IDX, /_pollGap\.configure\(\{ pollMs: pnlPollMs \}\);/);
   assert.match(IDX, /_managementPhase = "dust_sweep";[^\n]*\n\s+try \{ await sweepWalletDust\(\); \}\n[^\n]*\n\s+finally \{ _managementPhase = null; \}/);
-  assert.match(IDX, /_managementBusy = true;\n\s+_managementPhase = "health_check";/);
+  assert.match(IDX, /_managementFlag\.take\("health_check"\);\n\s+try \{\n\s+_managementPhase = "health_check";/);
   // the poller: refusal → cause (phase refines the management flag), idle, failed / stale read, read start
   assert.match(IDX, /_pollGap\.noteRefused\(pollSkip === "management_cycle" && _managementPhase \? _managementPhase : pollSkip\);/);
   assert.match(IDX, /if \(getTrackedPositions\(true\)\.length === 0\) \{ _pollGap\.noteIdle\(\); return; \}/);
