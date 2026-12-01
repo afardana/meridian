@@ -604,8 +604,53 @@ export function applyRankSafetyGates(pools, { occupiedPools, occupiedMints, filt
  * audit 01 §3): broad safety-envelope fetch → safety gates → admission-score
  * ranking → enrichment on the top slice → admit the top rankAdmitCount.
  */
-export async function getTopCandidates({ limit = 10 } = {}) {
-  return getTopCandidatesRank({ limit });
+export async function getTopCandidates({ limit = 10, onOccupancy = null } = {}) {
+  return getTopCandidatesRank({ limit, onOccupancy });
+}
+
+/** The admit count a call with `limit` actually uses (getTopCandidatesRank: min(rankAdmitCount, limit)). */
+export function effectiveAdmitLimit(limit = 10) {
+  const admitCount = Math.max(1, Number(config.screening.rankAdmitCount ?? 8));
+  return Math.max(1, Number(Math.min(admitCount, limit || admitCount)));
+}
+
+/**
+ * Re-check of the time-sensitive safety gates on a candidate list that is being REUSED
+ * (candidate-share.js). Local state only — no request. Mirrors the per-pool predicates of
+ * applyRankSafetyGates that depend on the moment: SOL-quote rule, token blacklist, blocked
+ * deployer, open pool / held base token (against `occupancy` = the consuming cycle's own forced
+ * position read, L2 follow-up — the reuse key covers it too, this is the belt to its braces),
+ * pool / token cooldown, enforce-mode post-stop cooldown, and the enforce-mode re-entry gate.
+ * Returns the first problem found; the caller then fetches fresh instead of patching the list.
+ * Not re-checked (they need a request or are not admission gates): pump gate, PVP lookup,
+ * TVL drain.
+ */
+export async function recheckSharedCandidates(candidates, { occupancy = null } = {}) {
+  const openPools = new Set(occupancy?.pools || []);
+  const heldMints = new Set(occupancy?.mints || []);
+  const reentryEnforce = modeFor("reentryGateMode", config.screening.reentryGateMode) === "enforce";
+  const getReentryVerdict = reentryEnforce ? (await import("../reentry-gate.js")).getReentryVerdict : null;
+  let postStopFor = null;
+  try {
+    const { getAllPerformance, exitFamilyOf } = await import("../lessons.js");
+    const records = getAllPerformance();
+    const now = Date.now();
+    postStopFor = (pool) => postStopVerdict(records, pool, now, config.screening, { familyOf: exitFamilyOf });
+  } catch { /* same fail-open as the fetch */ }
+  for (const p of candidates || []) {
+    const name = p?.name || p?.pool || "?";
+    if (quoteTokenRejectReason(p)) return { ok: false, reason: `${name}: quote token` };
+    if (isBlacklisted(p.base?.mint)) return { ok: false, reason: `${name}: blacklisted token` };
+    if (p.dev && isDevBlocked(p.dev)) return { ok: false, reason: `${name}: blocked deployer` };
+    if (openPools.has(p.pool)) return { ok: false, reason: `${name}: open position in this pool` };
+    if (p.base?.mint && heldMints.has(p.base.mint)) return { ok: false, reason: `${name}: base token already held` };
+    if (isPoolOnCooldown(p.pool)) return { ok: false, reason: `${name}: pool cooldown` };
+    if (isBaseMintOnCooldown(p.base?.mint)) return { ok: false, reason: `${name}: token cooldown` };
+    const ps = postStopFor ? postStopFor(p.pool) : null;
+    if (ps?.wouldSkip && ps.mode === "enforce") return { ok: false, reason: `${name}: post-stop cooldown` };
+    if (getReentryVerdict && (await getReentryVerdict(p.pool, config.screening)).wouldSkip) return { ok: false, reason: `${name}: re-entry gate` };
+  }
+  return { ok: true };
 }
 
 
@@ -669,7 +714,7 @@ const _postStopShadowLogged = new Map();
  * top rankAdmitCount by admission score. Return shape: candidates /
  * total_screened / source / filtered_examples / stage_counts / all_filtered.
  */
-async function getTopCandidatesRank({ limit = 10 } = {}) {
+async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
   const s = config.screening;
   const admitCount = Math.max(1, Number(s.rankAdmitCount ?? 8));
   const momentumCfg = getOrganicMomentumConfig(s);
@@ -683,6 +728,12 @@ async function getTopCandidatesRank({ limit = 10 } = {}) {
   const { positions } = await getMyPositions();
   const occupiedPools = new Set(positions.map((p) => p.pool));
   const occupiedMints = new Set(positions.map((p) => p.base_mint).filter(Boolean));
+  // L2 follow-up: the candidate share (candidate-share.js) keys a stored list on exactly the
+  // position view that excluded occupied pools here — never on a read taken after the fetch.
+  // Only an in-process caller can pass a function (tool args are JSON).
+  if (typeof onOccupancy === "function") {
+    try { onOccupancy(positions); } catch { /* sharing is an optimisation */ }
+  }
 
   // Post-stop cooldown verdicts come from the closed-position records (lessons.js), read once
   // per call. Fail-open: no records → no verdict.

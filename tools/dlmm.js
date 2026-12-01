@@ -17,6 +17,7 @@ import BN from "bn.js";
 import bs58 from "bs58";
 import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW } from "../config.js";
 import { createPositionReadCoordinator } from "../position-read-coordinator.js";
+import { positionCacheDecision } from "../position-cache-gate.js";
 import { log } from "../logger.js";
 import {
   trackPosition,
@@ -976,7 +977,7 @@ async function recoverLandedDeploy({ positionPubkey = null, pool_address, minBin
   try {
     // Give the bundle a moment to confirm, then force a fresh on-chain read.
     await new Promise((r) => setTimeout(r, 4000));
-    _positionsCacheAt = 0;
+    markPositionsMutated();
     const refreshed = await getMyPositions({ force: true, silent: true }).catch(() => null);
     const list = refreshed?.positions || [];
     if (!list.length) return null;
@@ -1361,7 +1362,7 @@ export async function deployPosition({
     const deploy_gas_sol = totalGasLamports / 1e9;
     log("deploy", `SUCCESS — ${txHashes.length} tx(s): ${txHashes[0]} | gas: ${deploy_gas_sol.toFixed(6)} SOL`);
 
-    _positionsCacheAt = 0;
+    markPositionsMutated();
     invalidatePositionPnlCache(newPosition.publicKey.toString(), {
       poolAddress: pool_address,
       signatures: txHashes,
@@ -1539,6 +1540,23 @@ const POSITIONS_CACHE_TTL = 5 * 60_000; // 5 minutes
 
 let _positionsCache = null;
 let _positionsCacheAt = 0;
+// L2 follow-up (2026-12-01): a mutation (deploy, close, claim, rebalance, straddle stage)
+// zeroes the cache stamp AND bumps this counter. A read that STARTED before a mutation but is
+// delivered after it still populates the cache under a fresh stamp (unchanged: the default
+// callers and the close paths that read `_positionsCache` behave exactly as before), but it is
+// remembered as not current (`_positionsCacheSeq` ≠ `_positionsMutationSeq`), and only a
+// `maxAgeMs` caller (the opportunity poller's slot pre-check) refuses such a cache.
+let _positionsMutationSeq = 0;
+let _positionsCacheSeq = -1;
+// Read result → the mutation counter at the moment that read started (results are shared
+// between callers; restrictPositionResultToTracked builds a new object, so look up the raw one).
+const _readStartSeq = new WeakMap();
+
+/** Zero the position-cache stamp after an on-chain mutation (see _positionsMutationSeq). */
+function markPositionsMutated() {
+  _positionsCacheAt = 0;
+  _positionsMutationSeq++;
+}
 // Shared position-read broker. `known` reads are the fast-poll/management path;
 // `discovery` reads include the owner scan. A discovery request arriving while a
 // known read is active is queued behind it, while a known caller arriving during
@@ -1575,13 +1593,35 @@ function restrictPositionResultToTracked(result) {
   };
 }
 
-function persistLocalPositionResult(result) {
+function persistLocalPositionResult(result, startSeq = null) {
   if (result?.error) return result;
   syncOpenPositions((result?.positions || []).map((position) => position.position));
   _positionsCache = result;
   _positionsCacheAt = Date.now();
+  // A read with an unknown start, or one that started before the latest mutation, is never
+  // "current" for a maxAgeMs caller. Nothing else reads this.
+  _positionsCacheSeq = Number.isInteger(startSeq) ? startSeq : -1;
   return result;
 }
+
+function localPositionCacheDecision({ force = false, maxAgeMs = null } = {}) {
+  return positionCacheDecision({
+    force, maxAgeMs, hasCache: !!_positionsCache, cacheAt: _positionsCacheAt, now: Date.now(),
+    ttlMs: POSITIONS_CACHE_TTL, cacheHasError: !!_positionsCache?.error,
+    cacheCurrent: _positionsCacheSeq === _positionsMutationSeq,
+  });
+}
+
+/** Test/diagnostic view of the cache bookkeeping (L2 follow-up). */
+export function _positionCacheStateForTesting() {
+  return { cacheAt: _positionsCacheAt, mutationSeq: _positionsMutationSeq, cacheSeq: _positionsCacheSeq, hasCache: !!_positionsCache };
+}
+/** Test hook: the persist step a delivered read performs (no RPC). */
+export function _persistPositionResultForTesting(result, startSeq) { return persistLocalPositionResult(result, startSeq); }
+/** Test hook: the bookkeeping a deploy / close / claim performs. */
+export function _markPositionsMutatedForTesting() { markPositionsMutated(); }
+/** Test hook: the cache decision getMyPositions makes for the local wallet (no RPC). */
+export function _positionCacheDecisionForTesting(opts) { return localPositionCacheDecision(opts); }
 const LPAGENT_API = "https://api.lpagent.io/open-api/v1";
 
 async function fetchLpAgentOpenPositions(walletAddress) {
@@ -2292,7 +2332,7 @@ function deriveLpAgentPnlPct(lpData, solMode = false) {
 }
 
 // ─── Get My Positions ──────────────────────────────────────────
-export async function getMyPositions({ force = false, silent = false, wallet_address = null, discovery = false, persist = true } = {}) {
+export async function getMyPositions({ force = false, silent = false, wallet_address = null, discovery = false, persist = true, maxAgeMs = null } = {}) {
   await ensureStateInitialized();
   let walletOverride = null;
   try {
@@ -2302,7 +2342,7 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
   }
 
   const useLocalWallet = !walletOverride;
-  if (useLocalWallet && !force && _positionsCache && Date.now() - _positionsCacheAt < POSITIONS_CACHE_TTL) {
+  if (useLocalWallet && localPositionCacheDecision({ force, maxAgeMs }) === "cache") {
     return _positionsCache;
   }
 
@@ -2313,7 +2353,15 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
     return { wallet: null, total_positions: 0, positions: [], error: "Wallet not configured" };
   }
 
-  const loadPositions = async (requestedDiscovery = discovery) => { try {
+  // The mutation counter at the read's START travels with its result (_readStartSeq), so a
+  // read that straddles a mutation is not current for a maxAgeMs caller (L2 follow-up).
+  const loadPositions = async (requestedDiscovery = discovery) => {
+    const startSeq = _positionsMutationSeq;
+    const result = await loadPositionsInner(requestedDiscovery);
+    if (result && typeof result === "object") _readStartSeq.set(result, startSeq);
+    return result;
+  };
+  const loadPositionsInner = async (requestedDiscovery = discovery) => { try {
     // ── Primary path: public infra (on-chain RPC + Jupiter + Meteora deposits) ──
     // No LPAgent / agentmeridian dependency, so the poller runs aggressively on
     // fully public resources. Falls through to the Meteora-API path on any error.
@@ -2575,7 +2623,7 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
     const visible = !requestedDiscovery && underlyingKind === "discovery"
       ? restrictPositionResultToTracked(result)
       : result;
-    if (useLocalWallet && persist) persistLocalPositionResult(visible);
+    if (useLocalWallet && persist) persistLocalPositionResult(visible, _readStartSeq.get(result));
     return visible;
   };
 
@@ -2777,7 +2825,7 @@ export async function claimFees({ position_address }) {
     }
     const claim_gas_sol = totalGasLamports / 1e9;
     log("claim", `SUCCESS txs: ${txHashes.join(", ")} | gas: ${claim_gas_sol.toFixed(6)} SOL | claimed: ◎${claimed.sol.toFixed(6)}`);
-    _positionsCacheAt = 0; // invalidate cache after claim
+    markPositionsMutated(); // invalidate cache after claim
     invalidatePositionPnlCache(position_address, {
       poolAddress,
       signatures: txHashes,
@@ -3094,7 +3142,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     if (!skip_swap && !isManual) {
       await new Promise(r => setTimeout(r, 2000));
     }
-    _positionsCacheAt = 0;
+    markPositionsMutated();
     invalidatePositionPnlCache(position_address, {
       poolAddress,
       signatures: txHashes,
@@ -3665,7 +3713,7 @@ export async function rebalancePosition({
 
     // Allow on-chain balances and rent to settle
     await new Promise((r) => setTimeout(r, 4000));
-    _positionsCacheAt = 0;
+    markPositionsMutated();
     closedAtStep1 = true;
 
     // Step 1b (straddle): buy the base side with part of the proceeds so step 2 can
@@ -4106,7 +4154,7 @@ export async function straddlePositionInPlace({
     }
     noteFlow(respA, solPerBaseA, "withdraw");
     await sleep(3000);
-    _positionsCacheAt = 0;
+    markPositionsMutated();
     const mid = await wm.getWalletBalances({});
     const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol);
 
@@ -4161,7 +4209,7 @@ export async function straddlePositionInPlace({
     }
     noteFlow(respC, solPerBase, "deposit");
     await sleep(2000);
-    _positionsCacheAt = 0;
+    markPositionsMutated();
     pos = await pool.getPosition(posPk);
     pd = pos.positionData;
     const activeNow = (await pool.getActiveBin())?.binId ?? pool.lbPair.activeId;
@@ -4216,7 +4264,7 @@ export async function straddlePositionInPlace({
         const { notePositionStraddleFailure } = await import("../state.js");
         notePositionStraddleFailure(position_address, `straddle ${aborted ? "aborted" : "failed"} at stage ${stage}${stageAOutcome === "external" ? " (account changed by another transaction, not ours)" : ""}: ${error.message}`, { bin_range });
       } catch {}
-      _positionsCacheAt = 0;
+      markPositionsMutated();
       requestPositionDiscovery("straddle-failed");
     }
     // `changed`: stage A landed, so the account is a SOL-only half ladder — the caller

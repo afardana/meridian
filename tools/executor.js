@@ -246,6 +246,33 @@ export function txFloorDecision(txPerMin, effectiveMinTx, { existingPosition = f
   return { pass: true, exempt: d.entryRuleOnly };
 }
 
+/**
+ * "No duplicate base token" (one open position per token). Pure; exported for tests.
+ * Mints checked: the pool's own token X mint (authoritative, from the fresh pool detail) when
+ * known, plus the caller's `base_mint` argument when present — so a wrong or missing argument
+ * can never remove a refusal: every deploy refused before this change is still refused, and the
+ * only new refusals are deploys whose pool's real base token is already held. Neither known →
+ * no check (as before) and `unresolved: true` for the log.
+ * @returns {{ refuse: boolean, reason?: string, mints: string[], unresolved: boolean, mismatch: {arg:string,pool:string}|null }}
+ */
+export function duplicateBaseTokenDecision({ positions = [], poolBaseMint = null, argBaseMint = null } = {}) {
+  const pool = poolBaseMint ? String(poolBaseMint) : null;
+  const arg = argBaseMint ? String(argBaseMint) : null;
+  const mints = [...new Set([pool, arg].filter(Boolean))];
+  const mismatch = pool && arg && pool !== arg ? { arg, pool } : null;
+  if (mints.length === 0) return { refuse: false, mints, unresolved: true, mismatch };
+  for (const mint of mints) {
+    if ((positions || []).some((p) => p?.base_mint != null && String(p.base_mint) === mint)) {
+      return {
+        refuse: true,
+        reason: `Already holding base token ${mint} in another pool. One position per token only.`,
+        mints, unresolved: false, mismatch,
+      };
+    }
+  }
+  return { refuse: false, mints, unresolved: false, mismatch };
+}
+
 // → { refuse, reason, entryRuleOnly } (the entryRuleDecision shape; no scout alternative).
 export function binStepDecision({ binStep, minBinStep, maxBinStep, existingPosition = false } = {}) {
   return entryRuleDecision({ rule: "binStep", value: binStep, min: minBinStep, max: maxBinStep, existingPosition });
@@ -407,7 +434,12 @@ async function validateDeployPoolThresholds(args) {
     log("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
   }
 
-  const baseMint = detail?.token_x?.address || detail?.base_token_address || null;
+  // Token X mint of THIS pool — used by the deploy block's duplicate-token check. A row that
+  // names another pool (filter ignored upstream) gives no mint, so it can never cause a refusal.
+  const detailPool = detail?.pool_address ?? null;
+  const baseMint = detailPool && String(detailPool) !== String(args.pool_address)
+    ? null
+    : (detail?.token_x?.address || detail?.base_token_address || null);
   const baseTokenCreatedAt = tokenCreatedFromPoolRow(detail, { pool: args.pool_address });
   const entryMarketData = {
     entry_mcap: numberOrNull(detail?.token_x?.market_cap ?? detail?.base_token_market_cap),
@@ -497,7 +529,9 @@ async function validateDeployPoolThresholds(args) {
 
   // baseMint is returned so downstream safety gates don't have to trust the
   // OPTIONAL args.base_mint the LLM may or may not pass. Derived here from the
-  // fresh pool detail we already fetched, so it costs nothing extra.
+  // fresh pool detail we already fetched, so it costs nothing extra. Read by the
+  // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
+  // before that it was returned but never used.
   return { pass: true, entryMarketData, baseMint, scoutTier };
 }
 
@@ -2220,18 +2254,22 @@ async function runSafetyChecks(name, args) {
         };
       }
 
-      // Block same base token across different pools
-      if (args.base_mint) {
-        const alreadyHasMint = positions.positions.some(
-          (p) => p.base_mint === args.base_mint
-        );
-        if (alreadyHasMint) {
-          return {
-            pass: false,
-            reason: `Already holding base token ${args.base_mint} in another pool. One position per token only.`,
-          };
-        }
+      // Block same base token across different pools. The pool's own token X mint (from the
+      // fresh pool detail validateDeployPoolThresholds read) is checked whether or not the caller
+      // passed base_mint — the argument is optional for the model and the CLI never sends it,
+      // so this check used to be skipped for them (L2 follow-up, 2026-12-01).
+      const dupToken = duplicateBaseTokenDecision({
+        positions: positions.positions,
+        poolBaseMint: poolThresholds.baseMint,
+        argBaseMint: args.base_mint,
+      });
+      if (dupToken.mismatch) {
+        log("executor_warn", `[DUP_TOKEN] ${args.pool_name || args.pool_address}: base_mint argument ${dupToken.mismatch.arg} differs from the pool's token X ${dupToken.mismatch.pool} — both checked`);
       }
+      if (dupToken.unresolved) {
+        log("executor_warn", `[DUP_TOKEN] ${args.pool_name || args.pool_address}: base mint unknown (pool detail has no token X mint, no base_mint argument) — duplicate-token check skipped`);
+      }
+      if (dupToken.refuse) return { pass: false, reason: dupToken.reason };
 
       // ── Scout tier: hard size clamp + concurrency cap ──────────────────
       // validateDeployPoolThresholds marked this deploy as a scout (sub-TVL-floor,

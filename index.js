@@ -39,7 +39,9 @@ import { getSolBalance, getWalletBalances, getWalletAddress, getSwapQuote, burnA
 import { closeLimitOrder, inspectLimitOrder, httpStatusForCloseResult, parseCloseLimitOrderBody } from "./tools/limit-order-close.js";
 import { listOpenLimitOrders } from "./limit-orders.js";
 import { renderOrdersMenu, renderOrderCard, renderConfirmOrderCard, renderOrderCloseResult } from "./limit-order-menu.js";
-import { getTopCandidates, degenScore, quoteTokenRejectReason } from "./tools/screening.js";
+import { getTopCandidates, degenScore, quoteTokenRejectReason, effectiveAdmitLimit, recheckSharedCandidates } from "./tools/screening.js";
+import { createCandidateShare } from "./candidate-share.js";
+import { readSlotState, opportunityPositionMaxAgeMs } from "./opportunity-poll.js";
 import { formatFeeEfficiency } from "./fee-efficiency.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
@@ -1967,6 +1969,24 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
   return mgmtReport;
 }
 
+// Short-lived shared candidate fetch (efficiency review L2, candidate-share.js): the opportunity
+// poll stores what it fetched; the screening cycle it triggers (or the next cron cycle within
+// 30 s of the poll's fetch START) may use it once instead of fetching again. The key's open
+// pools / base mints are, on the producer side, the position view getTopCandidates itself used
+// (onOccupancy) and, on the consumer side, the cycle's forced read (prePositions) — no position
+// read of its own. The model's get_top_candidates tool and the Telegram commands always fetch.
+const candidateShare = createCandidateShare({
+  fetch: ({ limit, onOccupancy }) => getTopCandidates({ limit, onOccupancy }),
+  // limit + config part: read live by the consumer, captured at the fetch's START by the producer
+  snapshotOf: ({ limit }) => ({ limit: effectiveAdmitLimit(limit), cfg: JSON.stringify(config.screening) }),
+  keyOf: ({ limit, occupancy, snap }) => {
+    const s = snap ?? { limit: effectiveAdmitLimit(limit), cfg: JSON.stringify(config.screening) };
+    return JSON.stringify([s.limit, s.cfg, occupancy.pools, occupancy.mints]);
+  },
+  recheck: (candidates, { occupancy }) => recheckSharedCandidates(candidates, { occupancy }),
+  log: (m) => log("screening", m),
+});
+
 export async function runScreeningCycle({ silent = false } = {}) {
   if (_screeningBusy || _commandCloseInFlight || busy) {
     log("cron", "Screening skipped — previous cycle or close operation in flight");
@@ -2115,7 +2135,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       + (activeStrategy ? `\nSTRATEGY CONTEXT: ${activeStrategy.name} — entry: ${activeStrategy.entry?.condition || "n/a"} | exit: ${activeStrategy.exit?.notes || "n/a"} | best for: ${activeStrategy.best_for}` : "");
 
     // Fetch top candidates, then recon each sequentially with a small delay to avoid 429s
-    const topCandidates = await getTopCandidates({ limit: 10 }).catch((e) => ({ _error: e.message }));
+    const topCandidates = await candidateShare.fetchOrReuse({ limit: 10, positions: prePositions?.error ? null : prePositions?.positions }).catch((e) => ({ _error: e.message }));
     if (topCandidates?._error) {
       screenReport = `🚨 <b>Screening failed:</b> <code>${escapeHTML(topCandidates._error)}</code>`;
       return screenReport;
@@ -3726,15 +3746,25 @@ export function startCronJobs() {
         // Capacity is the cheapest guard and normally blocks deployments first.
         // Only read native SOL when a slot is actually available; a full AUM
         // snapshot here previously drove the paid Wallet API every 45 seconds.
-        const positions = await getMyPositions({ force: true, silent: true }).catch(() => null);
-        if (!positions || positionsTowardCap(positions.positions) >= config.risk.maxPositions) return;
+        // L2: the slot pre-check accepts the position cache the PnL poller refreshes every ~5 s,
+        // unless a deploy / close / claim happened since the read that filled it started
+        // (tools/dlmm.js mutation counter); otherwise it is today's forced read. The
+        // cycle this may trigger re-reads the positions with force:true, and the deploy's own
+        // check is unchanged.
+        const slot = await readSlotState({
+          getPositions: getMyPositions,
+          countTowardCap: positionsTowardCap,
+          maxPositions: config.risk.maxPositions,
+          maxAgeMs: opportunityPositionMaxAgeMs(oppMs),
+        });
+        if (!slot.hasSlot) return;
         const minRequired = config.management.deployAmountSol + config.management.gasReserve;
         const solBalance = process.env.DRY_RUN === "true"
           ? Infinity
           : await getSolBalance().catch(() => null);
         if (process.env.DRY_RUN !== "true" && (solBalance == null || solBalance < minRequired)) return;
 
-        const top = await getTopCandidates({ limit: config.opportunity.limit }).catch(() => null);
+        const top = await candidateShare.fetchAndStore({ limit: config.opportunity.limit }).catch(() => null);
         // SOL-quote rule (2026-10-11): admission already drops non-SOL-quoted pools; re-checked
         // here so such a pool can never trigger a screening cycle + LLM call that must end in
         // NO DEPLOY (CLAUDIA-USDC re-triggered from 17:05 to 19:55 on 10-11).
