@@ -795,6 +795,12 @@ export const config = {
     // (accounting; read in the background and added before the record is written), take the
     // confirmation slot from the send when it knows it, and run the two remaining reads together.
     closeFastSettle:            u.closeFastSettle            ?? false,
+    // Efficiency review S3 (exit-swap-early.js): start the after-close exit swap as soon as the
+    // close is confirmed and the position account verified closed, before the closed-PnL polling
+    // and the performance record (its outcome is still applied after the record exists); the 2 s
+    // settle sleep is skipped when the close's slot is known. Read from user-config.json at
+    // startup; deliberately NOT an update_config key (a model must not change how exits are sold).
+    exitSwapEarly:              u.exitSwapEarly              ?? false,
     // ── Toxic Inventory Conversion Guard ─────────────────────────
     toxicConversionEnabled:         u.toxicConversionEnabled         ?? false,
     toxicConversionThresholdPct:    u.toxicConversionThresholdPct    ?? 85,
