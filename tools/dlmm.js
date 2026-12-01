@@ -14,6 +14,7 @@ import {
 import BN from "bn.js";
 import bs58 from "bs58";
 import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW } from "../config.js";
+import { createPositionReadCoordinator } from "../position-read-coordinator.js";
 import { log } from "../logger.js";
 import {
   trackPosition,
@@ -1324,9 +1325,11 @@ let _positionsCacheAt = 0;
 // `discovery` reads include the owner scan. A discovery request arriving while a
 // known read is active is queued behind it, while a known caller arriving during
 // discovery receives the already-running discovery result filtered back to the
-// tracked set. This prevents duplicate account/API reads without allowing an
-// untracked wallet position to enter the fast exit path before adoption.
-let _positionsInflight = null; // { kind, promise, upgradePromise }
+// tracked set — unless that result is a reused one (a scan that found no change answers with
+// its last rebuild, up to five minutes old): then the known caller reads for itself. This
+// prevents duplicate account/API reads without allowing an untracked wallet position, or a
+// stale valuation, to enter the fast exit path. Rules and tests: position-read-coordinator.js.
+const _positionReads = createPositionReadCoordinator();
 
 let _positionDiscoveryTrigger = null;
 
@@ -2358,39 +2361,13 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
     return visible;
   };
 
-  const startLoad = (kind) => {
-    const entry = { kind, promise: null, upgradePromise: null };
-    entry.promise = loadPositions(kind === "discovery").finally(() => {
-      if (_positionsInflight === entry) _positionsInflight = null;
-    });
-    _positionsInflight = entry;
-    return entry;
-  };
-
   if (!useLocalWallet) {
     return loadPositions(discovery);
   }
 
-  const current = _positionsInflight;
-  if (current) {
-    if (discovery && current.kind !== "discovery") {
-      // Do not run owner discovery in parallel with a fast/management read.
-      // Upgrade the in-flight request once, and let all discovery callers share
-      // that queued promise.
-      if (!current.upgradePromise) {
-        current.upgradePromise = current.promise.then(
-          () => startLoad("discovery").promise,
-          () => startLoad("discovery").promise,
-        );
-      }
-      return current.upgradePromise.then((result) => deliver(result, "discovery", true));
-    }
-
-    return current.promise.then((result) => deliver(result, current.kind, discovery));
-  }
-
-  const entry = startLoad(discovery ? "discovery" : "known");
-  return entry.promise.then((result) => deliver(result, entry.kind, discovery));
+  // Sharing rules (who may join which read) live in position-read-coordinator.js. C2: a fast
+  // caller no longer receives a discovery scan's reused result.
+  return _positionReads.request({ discovery, load: loadPositions, deliver });
 }
 
 // ─── Get Positions for Any Wallet ─────────────────────────────

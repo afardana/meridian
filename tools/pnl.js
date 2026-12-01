@@ -1590,8 +1590,13 @@ export async function computePositions(walletAddress, { discovery = false } = {}
       || !_positionDiscovery.lastResult;
 
     if (!shouldRebuild && _positionDiscovery.lastResult) {
+      // Nothing changed: no position account is read. The result is the LAST REBUILD's, up to
+      // FULL_POSITION_DISCOVERY_INTERVAL_MS old — fine for the owner scan's callers (address
+      // set, adoption), never a valuation for the fast path: `discovery_reused` tells the read
+      // coordinator not to hand it to a known caller (efficiency review C2).
       return {
         ..._positionDiscovery.lastResult,
+        discovery_reused: true,
         discovery_changed: scan.changed,
         discovery_added: scan.added,
         discovery_removed: scan.removed,
