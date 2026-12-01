@@ -97,7 +97,7 @@ import { flushHistoryArchive } from "./db/history-archive.js";
 import { createCrashRegimeState, evaluateCrashRegime, formatCrashRegimeReason } from "./crash-regime.js";
 import { inRangeRugHit, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -114,6 +114,7 @@ import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handl
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
+import { runTrailReread, releaseTrailReread, trailRereadConfig } from "./trail-reread-shadow.js";
 import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
@@ -246,7 +247,7 @@ import { isBlacklisted as isTokenBlacklisted } from "./token-blacklist.js";
 import { isDevBlocked as isDevWalletBlocked } from "./dev-blocklist.js";
 import { monitorEventLoopDelay } from "perf_hooks";
 import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setBinEventSink, setPositionDiscoverySignalSink } from "./tools/socket-monitor.js";
-import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints } from "./tools/pnl.js";
+import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints, readPositionValuationIsolated, peekDepositRecordForReread } from "./tools/pnl.js";
 import { formatLlmStatusLine, formatLlmStatusReport } from "./llm-status.js";
 
 import { REPO_ROOT, repoPath, dataPath } from "./repo-root.js";
@@ -464,6 +465,68 @@ function readingGuardAfter(p, before, valuation, { exit = null, registration = n
 }
 
 /**
+ * Trailing re-read confirmation, LOG ONLY (trail-reread-shadow.js, 2026-12-01, efficiency E4;
+ * docs/experiments/trailing-reread-confirm.md). Called once the live path has acted on a reading
+ * (poller: right after registerExitSignal; management cycle: after the evaluator; both: on a
+ * not-ready reading, which clears the live streak). Opens an episode at a trailing TP's first
+ * breach and closes it from what the live rule then did. At the start it fires ONE isolated
+ * re-read (tools/pnl.js readPositionValuationIsolated), detached: never awaited here, its result
+ * reaches only the episode. It is a plain pooled read (no minContextSlot, no endpoint steering).
+ * Changes no exit, peak, signal, timing or message. Never throws.
+ */
+let _trailRereadEnforceWarned = false;
+function trailRereadAfter(p, { exit = null, registration = null, valuation = null, source, notReady = false, readSlots = null }) {
+  try {
+    const cfg = trailRereadConfig(config.management);
+    if (cfg.enforceRequested && !_trailRereadEnforceWarned) {
+      _trailRereadEnforceWarned = true;
+      log("trail_reread_shadow", "[TRAIL_REREAD_SHADOW] trailRereadShadowMode=enforce is not built — running as shadow (log only)");
+    }
+    const tracked = peekTrackedPosition(p.position);
+    const obs = notReady ? { kind: "not_ready", source, pair: p.pair } : {
+      kind: "reading", source, pair: p.pair,
+      fresh: valuation?.fresh === true,
+      suspect: valuation?.suspect === true || p.pnl_pct_suspicious === true,
+      ready: p.pnl_management_ready !== false,
+      // The first reading's slot: the poller read's C4 facts (non-enumerable on the result), passed
+      // down by the caller — never read from or written to the row.
+      pnl: p.pnl_pct, activeBin: p.active_bin, readSlot: readSlots?.slot ?? null, readSlotMax: readSlots?.slotMax ?? null, readEndpoint: readSlots?.endpoint ?? null,
+      capitalSol: tracked?.amount_sol ?? null, capitalRebasePending: !!tracked?.capital_rebase_pending, peakPct: tracked?.peak_pnl_pct ?? null,
+      exit: exit ? { action: exit.action ?? null, threshold_pnl_pct: exit.threshold_pnl_pct ?? null, peak_pnl_pct: exit.peak_pnl_pct ?? null } : null,
+      registration: registration ? { fire: registration.fire === true, count: registration.count ?? 0, action: registration.action ?? null, stale: registration.stale === true } : null,
+      gate: { draining: isDraining(), closeInFlight: _commandCloseInFlight === true || tracked?.closed === true },
+    };
+    const r = noteTrailRereadReading(p.position, obs, config.management);
+    if (r?.launch) launchTrailReread(p.position, p.pool, r.launch);
+  } catch (e) {
+    log("cron_warn", `[TRAIL_REREAD_SHADOW] ${p.pair}: ${e.message}`);
+  }
+}
+
+/** Start the one isolated re-read of an episode (its in-flight slot is already reserved). Detached. */
+function launchTrailReread(positionAddress, pool, launch) {
+  let started = false;
+  try {
+    // The tracked row and the deposit record as the first reading was valued on, taken NOW,
+    // synchronously, in the same tick (both are read only; the deposit peek writes nothing).
+    const live = peekTrackedPosition(positionAddress);
+    let trackedCopy = live;
+    try { trackedCopy = structuredClone(live); } catch { trackedCopy = live; }
+    const deposit = peekDepositRecordForReread(pool, positionAddress);
+    started = true;
+    void runTrailReread({
+      read: () => readPositionValuationIsolated(positionAddress, { tracked: trackedCopy, pool, deposit }),
+      onResult: (result) => { noteTrailRereadResult(positionAddress, launch.first_at, result); },
+    });
+  } catch {
+    if (!started) {
+      releaseTrailReread();
+      try { noteTrailRereadResult(positionAddress, launch.first_at, { status: "failed", reason: "re-read not started" }); } catch { /* log only */ }
+    }
+  }
+}
+
+/**
  * Drop a position's last-valuation reference. Called on every tick while a position is on
  * HOLD: no rule reads its valuations then, so the reference would go stale, and the first
  * reading after the release was compared with the last one from BEFORE the hold — a real
@@ -511,6 +574,7 @@ function clearPriceHistory(positionAddress) {
   _crashRegime.delete(positionAddress);
   _lastSmartMoneyExodusCheck.delete(positionAddress);
   try { noteReadingGuardClosed(positionAddress); } catch { /* log only: an open reading-guard episode ends `closed` */ }
+  try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` */ }
 }
 
 // Positions where the crash/rug fast-path fired this process (cleared on close).
@@ -1731,6 +1795,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       if (valuationUnsafe && !operatorHold) {
         registerExitSignal(p.position, null, 1);
+        trailRereadAfter(p, { source: "management", notReady: true }); // log only: the live streak was just cleared
         log("pnl_safety", `Automatic exits suppressed for ${p.pair}: valuation is not management-ready (${p.pnl_quality || "unknown"}${p.pnl_quality_reason ? `; ${p.pnl_quality_reason}` : ""})`);
       }
       if (!operatorHold && !valuationUnsafe) {
@@ -1753,6 +1818,9 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
             fetchCandles: fetchPoolCandles, noteCheck: noteGraceReleaseCheck, noteShadow: noteGraceReleaseShadow, log,
           });
         }
+        // Trailing re-read, log only (trail-reread-shadow.js): a management-cycle trailing exit
+        // confirms an open episode, another rule's exit supersedes it; no episode starts here.
+        trailRereadAfter(p, { exit, valuation, source: "management" });
       }
     }
 
@@ -3470,6 +3538,9 @@ export function startCronJobs() {
         }
       } catch (e) { log("cron_warn", `poller fast report publish failed (ignored): ${e.message}`); }
 
+      // Trailing re-read shadow, log only: the slot facts of THIS read (C4, non-enumerable on the
+      // result — never put on a row); read once here and handed to the shadow at a first breach.
+      const tickReadSlots = { slot: result.snapshot_slot ?? null, slotMax: result.snapshot_slot_max ?? null, endpoint: result.slot_endpoint ?? null };
       for (const p of result.positions) {
         const heldRow = getTrackedPosition(p.position);
         const operatorHold = heldRow?.hold_mode === true;
@@ -3496,6 +3567,7 @@ export function startCronJobs() {
         }
         if (p.pnl_management_ready === false) {
           registerExitSignal(p.position, null, confirmTicks);
+          trailRereadAfter(p, { source: "poller", notReady: true }); // log only: the live streak was just cleared
           recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
           continue;
         }
@@ -3691,6 +3763,7 @@ export function startCronJobs() {
         const registration = registerExitSignal(p.position, exit?.action ?? null, effectiveConfirm, signalContext, { fresh: valuation.fresh });
         readingGuardAfter(p, rgBefore, valuation, { exit, registration, source: "poller" });
         if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: exit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!exit?.action && Number(registration?.count) >= 1, fired: !!(exit?.action && registration?.fire) });
+        trailRereadAfter(p, { exit, registration, valuation, source: "poller", readSlots: tickReadSlots }); // log only (trail-reread-shadow.js)
         const firstContext = registration.first_context || signalContext;
         if (exit?.action === "TRAILING_TP" && registration.count === 1) {
           log(

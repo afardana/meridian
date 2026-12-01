@@ -1027,6 +1027,140 @@ function gradeFlowGuard(def, records, { now }) {
   };
 }
 
+// ── Trailing re-read confirmation (episodes pooled across records; registered 2026-12-01) ───────
+//
+// docs/experiments/trailing-reread-confirm.md. One record can carry several episodes
+// (trail_reread_shadow.recent). Usable = reread_status "ok". Δ◎ per usable episode: disagrees → 0;
+// agrees + confirmed → (reread − live signal) / 100 × capital; agrees + cancelled →
+// (reread − H − record pnl_pct) / 100 × capital, H = max(0, median over usable confirmed episodes of
+// (live signal − record pnl_pct)), 0.06 pp with fewer than 5; superseded / unresolved → not summed.
+
+export const TRR_DEFAULT_HAIRCUT_PP = 0.06;
+const trrCapital = (r, ep) => num(ep?.capital_sol) ?? num(r?.amount_sol);
+const medianOf = (xs) => {
+  if (!xs.length) return null;
+  const s = [...xs].sort((a, b) => a - b), m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+/** Every episode of the population's records ({ r, ep }), one per (position, first_at), by first_at. */
+export function trailRereadEpisodes(def, records, since = -Infinity) {
+  const seen = new Set();
+  const out = [];
+  for (const r of records) {
+    if (!inPopulation(def, r)) continue;
+    const g = r?.trail_reread_shadow;
+    if (!g || typeof g !== "object" || !Array.isArray(g.recent)) continue;
+    for (const ep of g.recent) {
+      if (!ep || typeof ep !== "object" || !(Date.parse(ep.first_at) >= since)) continue;
+      const k = `${r.position}|${ep.first_at}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ r, ep });
+    }
+  }
+  return out.sort((a, b) => Date.parse(a.ep.first_at) - Date.parse(b.ep.first_at));
+}
+
+/** H (pp): the sample's own signal → realised gap of the confirmed episodes, floored at 0. */
+export function trailRereadHaircut(usable, def = {}) {
+  const gaps = usable
+    .filter(({ r, ep }) => ep.live_outcome === "confirmed" && num(ep.live_signal_pnl_pct) != null && num(r.pnl_pct) != null)
+    .map(({ r, ep }) => Number(ep.live_signal_pnl_pct) - Number(r.pnl_pct));
+  const minN = def.haircutMinConfirmed ?? 5;
+  return { H: gaps.length >= minN ? Math.max(0, medianOf(gaps)) : (def.defaultHaircutPp ?? TRR_DEFAULT_HAIRCUT_PP), n: gaps.length, source: gaps.length >= minN ? "sample" : "default" };
+}
+
+/** Δ◎ of one usable episode, or null when it is not summed (superseded / unresolved / missing figures). */
+export function trailRereadDelta({ r, ep }, H) {
+  if (ep.reread_status !== "ok") return null;
+  const outcome = ep.live_outcome;
+  if (outcome !== "confirmed" && outcome !== "cancelled") return null;
+  if (ep.agrees !== true) return 0;
+  const reread = num(ep.reread_pnl_pct), cap = trrCapital(r, ep);
+  if (reread == null || cap == null) return null;
+  if (outcome === "confirmed") {
+    const sig = num(ep.live_signal_pnl_pct);
+    return sig == null ? null : ((reread - sig) / 100) * cap;
+  }
+  const fin2 = num(r.pnl_pct);
+  return fin2 == null ? null : ((reread - H - fin2) / 100) * cap;
+}
+
+/** The registered checks 1–4 over the usable episodes. */
+export function trailRereadChecks(usable, def, H) {
+  const rows = usable.map((x) => ({ ...x, d: trailRereadDelta(x, H) })).filter((x) => x.d != null);
+  const d = rows.map((x) => x.d);
+  const total = d.reduce((a, x) => a + x, 0);
+  const largest = d.length ? Math.max(...d) : null;
+  const woLargest = d.length ? total - largest : null;
+  const sumOf = (o) => rows.filter((x) => x.ep.live_outcome === o).reduce((a, x) => a + x.d, 0);
+  const conf = sumOf("confirmed"), canc = sumOf("cancelled");
+  const agree = usable.filter((x) => x.ep.agrees === true).length;
+  const disagree = usable.length - agree;
+  const share = usable.length ? disagree / usable.length : null;
+  const maxShare = def.maxDisagreeShare ?? 0.25;
+  const costShare = def.maxCancelledCostShare ?? 0.5;
+  return {
+    stats: { n_usable: usable.length, n_summed: rows.length, sum_delta_sol: r6(total), largest_delta_sol: r6(largest), sum_wo_largest_sol: r6(woLargest), sum_confirmed_sol: r6(conf), sum_cancelled_sol: r6(canc), agrees: agree, disagrees: disagree, disagree_share: r4(share), haircut_pp: r4(H) },
+    checks: [
+      { name: "1. Σ Δ◎ > 0", value: r6(total), need: "> 0", pass: rows.length > 0 && total > 0 },
+      { name: "2. Σ Δ◎ > 0 without the single largest Δ", value: r6(woLargest), need: "> 0", pass: rows.length > 0 && woLargest > 0, detail: `largest Δ ${fmtSol(largest)}` },
+      { name: `3. Σ Δ◎(cancelled) ≥ −${costShare} × max(0, Σ Δ◎(confirmed))`, value: `${r6(canc)} vs ${r6(conf)}`, need: `≥ ${r6(-costShare * Math.max(0, conf))}`, pass: rows.length > 0 && canc >= -costShare * Math.max(0, conf) },
+      { name: `4. the re-read disagreed in ≤ ${100 * maxShare} % of usable episodes`, value: r4(share), need: `≤ ${maxShare}`, pass: usable.length > 0 && share <= maxShare, detail: `${disagree}/${usable.length}` },
+    ],
+  };
+}
+
+function gradeTrailReread(def, records, { now }) {
+  const since = Date.parse(def.shadowSince);
+  const all = trailRereadEpisodes(def, records, since);
+  const usable = all.filter(({ ep }) => ep.reread_status === "ok");
+  const { H, n: hN, source: hSource } = trailRereadHaircut(usable, def);
+  const { stats, checks } = trailRereadChecks(usable, def, H);
+  const th = thresholdState(def, usable.length, now);
+  const days = Number.isFinite(since) ? (now - since) / DAY_MS : null;
+  let removed = null, removedD = null;
+  for (const x of usable) { const dd = trailRereadDelta(x, H); if (dd != null && (removed == null || dd > removedD)) { removed = x; removedD = dd; } }
+  const rob = trailRereadChecks(usable.filter((x) => x !== removed), def, H).checks;
+  const ref = ({ r, ep }) => ({ ...recordRef(r), owner: ownerOf(r), first_at: ep.first_at, first_pnl_pct: num(ep.first_pnl_pct), threshold_pct: num(ep.threshold_pct), reread_pnl_pct: num(ep.reread_pnl_pct), gap_pp: num(ep.gap_pp), agrees: ep.agrees ?? null, live_outcome: ep.live_outcome ?? null, live_signal_pnl_pct: num(ep.live_signal_pnl_pct), realised_pnl_pct: num(r.pnl_pct), delay_ms: num(ep.delay_ms), capital_sol: trrCapital(r, ep), delta_sol: r6(trailRereadDelta({ r, ep }, H)) });
+  const count = (rows, key, fallback = "?") => rows.reduce((o, x) => { const k = x.ep[key] ?? fallback; o[k] = (o[k] || 0) + 1; return o; }, {});
+  const records_ = new Set(all.map((x) => x.r));
+  const realisedBeside = usable.filter((x) => x.ep.live_outcome === "confirmed" && x.ep.agrees === true && num(x.r.pnl_pct) != null && num(x.ep.reread_pnl_pct) != null && trrCapital(x.r, x.ep) != null)
+    .reduce((a, x) => a + ((Number(x.ep.reread_pnl_pct) - Number(x.r.pnl_pct)) / 100) * trrCapital(x.r, x.ep), 0);
+  const sample = sampleInfo(def, [...records_], usable.map((x) => x.r), [], now);
+  return {
+    sample: { ...sample, n_tagged: usable.length, n_episodes: all.length },
+    metrics: {
+      episodes: stats,
+      by_outcome: count(all, "live_outcome", "open"),
+      by_reread_status: count(all, "reread_status"),
+      // Reported, not a check: re-reads more than X pp from the first reading (spurious first readings?).
+      contradicted: usable.filter((x) => num(x.ep.gap_pp) != null && Number(x.ep.gap_pp) > (def.agreePp ?? 0.5)).length,
+      endpoint_differs: count(usable, "endpoint_differs", "unknown"),
+      slot_check: count(usable, "slot_check", "unknown"),
+      haircut: { H_pp: r4(H), from_confirmed: hN, source: hSource },
+      // Confirmed + agreeing: the alternative's signal-time figure vs the live REALISED close (beside check 1).
+      confirmed_vs_realised_sol: r6(realisedBeside),
+      superseded_or_unresolved: usable.filter((x) => !["confirmed", "cancelled"].includes(x.ep.live_outcome)).length,
+      episode_records: usable.map(ref),
+      ci90_sum_delta_sol: bootstrapSumCI(usable.map((x) => trailRereadDelta(x, H)).filter((v) => v != null)),
+      largest_delta: removed ? ref(removed) : null,
+      decision_point: null,
+    },
+    checks,
+    robust: { removed: removed ? ref(removed) : null, removed_by: "largest Δ◎", checks: rob.map(({ name, value, pass }) => ({ name, value, pass })), all_pass: rob.every((c) => c.pass === true) },
+    threshold: th,
+    allPass: checks.every((c) => c.pass === true),
+    // The rule's drop clause: at the sample threshold with Σ Δ◎ ≤ 0.
+    forceDrop: th.reached && !(Number(stats.sum_delta_sol) > 0),
+    // 90 days under the sample → closed insufficient, never met.
+    forceInsufficient: !th.reached && days != null && def.closeAfterDays != null && days >= def.closeAfterDays
+      ? `closed insufficient: ${def.closeAfterDays} days since ${def.shadowSince} with ${usable.length}/${def.minTagged} usable episodes`
+      : null,
+  };
+}
+
 // ── Report-only graders ──────────────────────────────────────────────────────────────────────
 
 function reportGraceShadow(def, records) {
@@ -1143,6 +1277,7 @@ const PROMOTABLE = {
   reading_guard: gradeReadingGuard,
   tvl_relative: gradeTvlRelative,
   flow_guard: gradeFlowGuard,
+  trail_reread: gradeTrailReread,
 };
 
 // ── Grade one / all ──────────────────────────────────────────────────────────────────────────

@@ -10,6 +10,7 @@ import { modeFor } from "./rule-mode.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
+import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { log } from "./logger.js";
@@ -458,6 +459,10 @@ export const config = {
     // hold limit's proof, simulate closing on the first 5 % bounce (30 min limit, −15 pp floor)
     // instead; one record on the perf record. off | shadow; "enforce" reads as shadow (logged once).
     holdLimitBounceMode:        HOLD_LIMIT_BOUNCE_STORED_MODES.includes(u.holdLimitBounceMode) ? u.holdLimitBounceMode : "shadow",
+    // Trailing re-read confirmation, LOG ONLY (trail-reread-shadow.js, 2026-12-01, efficiency E4): at
+    // a trailing TP's first breach, one isolated re-read of the position; records whether it agrees
+    // and how the live confirmation ended. off | shadow; "enforce" reads as shadow (logged once).
+    trailRereadShadowMode:      TRAIL_REREAD_STORED_MODES.includes(u.trailRereadShadowMode) ? u.trailRereadShadowMode : "shadow",
     // /burn Telegram menu (2026-09-26): a wallet token may be burned only when it is worth
     // at most this many USD (and is not SOL/USDC or an open position's base token).
     burnMaxUsd:            u.burnMaxUsd            ?? 1,
@@ -1237,6 +1242,8 @@ export function reloadScreeningThresholds(overrides = null) {
     if (TVL_RELATIVE_STORED_MODES.includes(fresh.tvlRelativeExitMode)) config.management.tvlRelativeExitMode = fresh.tvlRelativeExitMode;
     // Same parse as the startup load: a stored value outside off | shadow | enforce (garbage included) → shadow.
     if (overrides == null || fresh.holdLimitBounceMode !== undefined) config.management.holdLimitBounceMode = HOLD_LIMIT_BOUNCE_STORED_MODES.includes(fresh.holdLimitBounceMode) ? fresh.holdLimitBounceMode : "shadow";
+    // Same parse as the startup load: a stored value outside off | shadow | enforce → shadow.
+    if (overrides == null || fresh.trailRereadShadowMode !== undefined) config.management.trailRereadShadowMode = TRAIL_REREAD_STORED_MODES.includes(fresh.trailRereadShadowMode) ? fresh.trailRereadShadowMode : "shadow";
     if (fresh.tvlRelativeExitPct != null) config.management.tvlRelativeExitPct = tvlRelativeExitConfig(fresh).pct;
     if (fresh.tvlRelativeExitMinReadings != null) config.management.tvlRelativeExitMinReadings = tvlRelativeExitConfig(fresh).minReadings;
     if (fresh.tvlRelativeExitMinMinutes != null) config.management.tvlRelativeExitMinMinutes = tvlRelativeExitConfig(fresh).minMinutes;

@@ -41,6 +41,7 @@ const KEYS = {
   graceLockShadowMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   readingGuardMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   holdLimitBounceMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
+  trailRereadShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   freshLaneMode:                   [["off", "shadow"],                   "shadow",    "shadow",   false],
   tvlRelativeExitMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   closeAuditGroupMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -106,6 +107,8 @@ const LEGACY = {
   readingGuardMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-29 (hold-limit-bounce-shadow.js): no earlier parse; the spec IS the definition
   holdLimitBounceMode: (x) => (x === "off" ? "off" : "shadow"),
+  // added 2026-12-01 (trail-reread-shadow.js): no earlier parse; the spec IS the definition
+  trailRereadShadowMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-27 (fresh-lane.js): no earlier parse; the spec IS the definition
   freshLaneMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-27 (flow-guard.js): no earlier parse; the spec IS the definition
@@ -169,6 +172,7 @@ const { evaluateTrendCeiling } = await import("../harvest-straddle.js");
 const { graceLockShadowConfig } = await import("../grace-lock-shadow.js");
 const { readingGuardMode } = await import("../reading-guard-shadow.js");
 const { holdLimitBounceConfig } = await import("../hold-limit-bounce-shadow.js");
+const { trailRereadConfig } = await import("../trail-reread-shadow.js");
 const { freshLaneConfig } = await import("../fresh-lane.js");
 const { tvlFloorDistressConfig } = await import("../tvl-floor-distress.js");
 const { tvlFloorLiquidityConfig } = await import("../tvl-floor-liquidity.js");
@@ -181,6 +185,7 @@ for (const x of RAW) {
   assert.equal(readingGuardMode({ readingGuardMode: x }), LEGACY.readingGuardMode(x));
   assert.equal(exitFeeFloorSettings({ exitPriorityFeeFloorMode: x }).mode, LEGACY.exitPriorityFeeFloorMode(x));
   assert.equal(holdLimitBounceConfig({ holdLimitBounceMode: x }).mode, LEGACY.holdLimitBounceMode(x));
+  assert.equal(trailRereadConfig({ trailRereadShadowMode: x }).mode, LEGACY.trailRereadShadowMode(x));
   assert.equal(freshLaneConfig({ freshLaneMode: x }).mode, LEGACY.freshLaneMode(x));
   assert.equal(profitGraceStopLossMode({ profitGraceStopLossMode: x }), LEGACY.profitGraceStopLossMode(x));
   assert.equal(graceEarlyReleaseMode({ graceEarlyReleaseMode: x }), LEGACY.graceEarlyReleaseMode(x));
