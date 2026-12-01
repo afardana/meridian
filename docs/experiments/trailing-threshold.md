@@ -158,3 +158,11 @@ Proposal to the operator: `trailingDropPct` 1.5 → 1.0, trigger unchanged. Not 
   are the first direct evidence. Any other exit-rule change made in the same window (stop, harvest,
   grace, above-range caps, max hold, low yield) will confound the re-grade; such changes are to be
   listed in this log when they happen.
+
+### 2026-12-01 — data-reading note for the revert re-grade
+`price_ticks` poller rows are deduped from the deploy of efficiency change P5 (2026-12-01) — a run of
+identical readings is stored as its first reading, heartbeats ≤ 60 s apart and its last two readings
+(`scripts/replay/README.md`). The revert rule itself reads perf records (Σ `pnl_sol_net` per bot
+trailing close), not ticks. If the re-grade re-runs the tick replay (path = the position's own
+`price_ticks`), read the value at a time as the latest row at or before it, and rebuild per-poll readings
+with `fillSteadyGaps` (db/tick-dedupe.js) wherever the replay counts readings or confirmations.

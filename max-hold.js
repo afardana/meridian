@@ -216,6 +216,13 @@ const median = (a) => {
  *             base_fraction × amount_sol × (1 + pnl_at/100) × slippage ratio (the record's own,
  *             else 0.3 %) + ◎0.00002. Positive = the cap would have done better.
  *   affected  open at T, a reading at T, and not above its range (where the rule never fires)
+ *   ticks     the number of rows read. Since 2026-12-01 (efficiency review P5) the poller writes a
+ *             run of identical readings as its first reading, heartbeats and its last two readings
+ *             (db/tick-dedupe.js), so for later positions this counts rows written, not polls.
+ * The deduped rows need no special reading here: every run ends in two written readings, so a
+ * skipped reading is always followed by two written rows of its own run, and "the median of the
+ * first 3 rows at/after T", that first row's bin and "first row within 15 min" come out the same as
+ * on the full series (test/tick-store-dedupe.test.js, seeded property test).
  * Note: the range is the record's final bin_range (a straddle / re-range before T is not
  * reconstructed — the study walked position_events back for that).
  */

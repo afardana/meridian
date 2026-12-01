@@ -153,3 +153,11 @@ hold-thin-limit.js @1684920) → `variant.py` → `grade.py`; ticks = `price_tic
   accordingly: the pass depends on one jittery pre-10-04 reading; the variant is in effect "sell on the first 5 % uptick,
   ≈ 3 minutes later", the replay fills at the triggering reading (no latency, no slippage difference), four cases rest on
   GeckoTerminal candles for the timing, and the gain is small (median ≈ +◎0.02 per case; ≈ 2–7 pp on the recent ones).
+
+### 2026-12-01 — data-reading note (not a change to the rule)
+Poller rows of `price_ticks` are stored as runs from 2026-12-01 (efficiency change P5; `scripts/replay/README.md`).
+The shadow's "first reading ≥ 10 s after the trigger" reads the same value (the bot's own reading stream is
+unchanged), but a grader working from `price_ticks` must first fill steady gaps (`fillSteadyGaps`,
+`db/tick-dedupe.js`, with the poller's real cadence — 5 s in production) or use the run's value before
+judging `fill_late` or the fill reading; "first row at or after trigger + 10 s" on the stored rows can be the
+next change or heartbeat (≤ 60 s + gap later).

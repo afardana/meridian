@@ -28,6 +28,13 @@ export const ADOPTION_GRACE_MIN = 60; // adoptedProfitGraceMinutes (prod default
 export const STRADDLE_GRACE_MIN = 60; // harvestStraddleGraceMinutes
 export const MISSING_PRICE_PNL = -99.9; // a reading ≤ this is a missing-price row
 export const JUMP_PP = 15; // pnlJumpSuspectPp — a reading this far from the previous kept one is dropped
+// price_ticks poller rows are deduped since 2026-12-01 (db/tick-dedupe.js): a run of identical readings
+// is stored as its first reading, heartbeats ≤ 60 s apart and its last two readings, so this 3-min gap
+// rule still finds exactly the real recording gaps, and filterReadings' distinct readings are unchanged
+// (test/tick-store-dedupe.test.js). NOT the same on deduped rows: the 30 s reconfirm sensitivity
+// (withReconfirm) and the latency check ("first kept reading ≥ 30 s after the fire") count repeated
+// readings — rebuild them with fillSteadyGaps (db/tick-dedupe.js) per position before replaying rows
+// written after that date.
 export const MAX_GAP_MS = 3 * 60_000;
 export const LATENCY_MS = 30_000;
 export const TIE_SOL = 0.0005;

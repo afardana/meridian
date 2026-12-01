@@ -147,3 +147,12 @@ date; check 3 lists one recovered position (Fortnite2 9jwRof7U). The ten cases c
 tokens on two days: five on 2026-11-28 (WLFI ×4, Snowball; four closed by the old rule, before or
 on the day the distress gate shipped) and five on 2026-11-29 (all Fortnite2; one closed by the old
 rule). Report the periods separately as noted above.
+
+### 2026-12-01 — data-reading note (not a change to the rule)
+`price_ticks` poller rows are deduped from the deploy of efficiency change P5 (2026-12-01): the table
+is a step function (a value holds from a row until the next row of that position; heartbeats ≤ 60 s
+apart; each run's last two readings are stored). Check 1's "PnL 60 min after the old-ready time" is read
+as the **latest row at or before** old-ready + 60 min of that position (not the first row at or after
+it, which on a deduped series is the next change or heartbeat). A gap over 3 min between that row and
+the time means no reading was taken then, as on the full series — such a case is handled as before
+(close PnL when it closed within 60 min, else not gradeable from ticks).

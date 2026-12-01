@@ -26,7 +26,18 @@
 //     A repeated bin carries no information a transition + its timestamp doesn't
 //     (dwell time is recoverable from the next change), so dropping them is
 //     lossless for analysis and is what makes a long retention window affordable.
-//   • Retention: a RETENTION_HOURS DELETE runs at most once per hour, piggybacked
+//   • Poller rows are DEDUPED too (efficiency review P5, 2026-12-01): 95.9 % of consecutive
+//     poller rows of a position repeated the previous one in every value column (measured on
+//     the 6.7 M-row table). Of each run of identical readings only the first reading, a heartbeat
+//     every TICK_HEARTBEAT_MS (60 s) and the run's LAST TWO readings are written, each with its
+//     own record-time timestamp; the last two are written when the run ends — on a change, after
+//     an observation gap (poller pause, restart), when the position goes stale (closed / poller
+//     stopped, found by the periodic drain), at shutdown (flushTicks) and after a lost batch.
+//     A hard kill (or a shutdown flush that times out) loses up to ≈ 60 s of "value held until" per
+//     open run (the old writer ≈ 30 s, one unflushed buffer).
+//     db/tick-dedupe.js states the rule and how to read the result. Nothing stored is deleted and
+//     there is no retention change.
+//   • Retention (DISABLED since 2026-09-26 — the sentence that follows describes the old ring): a RETENTION_HOURS DELETE runs at most once per hour, piggybacked
 //     on a flush. Widened 72h → 30d together with the dedupe above: bin-level
 //     history is the ground truth for exit-rule counterfactuals, and a 72h ring
 //     capped those studies at ~25 closes / 3 disasters. Post-dedupe this costs
@@ -34,6 +45,7 @@
 //   • flushTicks() drains everything for the graceful-shutdown path.
 
 import { usePg, query } from "./pool.js";
+import { createRunDeduper, tickGapMs, TICK_DEFAULT_CADENCE_MS } from "./tick-dedupe.js";
 
 const FLUSH_MS = 30_000;                    // time-based flush cadence
 const BUFFER_LIMIT = 200;                   // size-based flush trigger
@@ -53,9 +65,31 @@ let _lastRetentionAt = 0;
 // Last active_bin recorded per pool, for socket dedupe. Bounded by the number of
 // pools we hold positions in (a handful), and cleared with the module's lifetime.
 const _lastSocketBin = new Map();
+// Poller run memory per position (db/tick-dedupe.js): the last written row and the run's last two
+// readings. A key is dropped when its run ends (change keeps it), so closed positions leave no residue.
+const _pollerDedupe = createRunDeduper({ gapMs: tickGapMs(TICK_DEFAULT_CADENCE_MS) });
+
+/** index.js passes the poller interval: an observation gap is TICK_GAP_FACTOR intervals without a reading. */
+export function setTickPollerCadenceMs(ms) {
+  const n = Number(ms);
+  if (Number.isFinite(n) && n > 0) _pollerDedupe.setGapMs(tickGapMs(n));
+}
+
+// Test seam (test/tick-store-dedupe.test.js): replaces the enabled() check, the clock and the insert.
+let _hooks = null;
+export function __setTickStoreTestHooks(h) { _hooks = h || null; _buffer = []; _pollerDedupe.clear(); _pollerDedupe.setGapMs(tickGapMs(TICK_DEFAULT_CADENCE_MS)); _lastSocketBin.clear(); }
+/** Test seam: one periodic drain (stale sweep + drain) on the hook clock; resolves when the write chain settles. */
+export function __tickStorePeriodicDrainForTest() { periodicDrain(); return _writeChain; }
+/** Test seam: the current write chain (resolves once every queued batch has been handled). */
+export function __tickStoreSettledForTest() { return _writeChain; }
+
+function nowMs() { return _hooks?.now ? _hooks.now() : Date.now(); }
+const pollerKey = (row) => `${row.position_address ?? ""}|${row.pool_address}`;
+function pushRows(rows) { for (const r of rows) _buffer.push(r); }
 
 /** Capture is on under pg unless explicitly killed via env. */
 function enabled() {
+  if (_hooks?.enabled != null) return _hooks.enabled;
   return usePg() && process.env.TICK_STORE_DISABLED !== "1";
 }
 
@@ -82,23 +116,34 @@ export function recordTick(t) {
     if (!t || !t.pool_address || !t.source) return;
     // Socket dedupe: drop a pool-level tick that repeats the last bin we recorded
     // for that pool. Only ever applied to bin-only socket rows — poller rows carry
-    // pnl_pct (which changes while the bin holds steady) and are never deduped.
+    // pnl_pct (which changes while the bin holds steady) and have their own rule below
+    // (runs of readings identical in EVERY value column: first reading, heartbeats, last two).
     if (t.source === "socket" && t.pnl_pct == null) {
       const bin = toNum(t.active_bin);
       if (bin == null) return; // a socket row with no bin carries nothing
       if (_lastSocketBin.get(t.pool_address) === bin) return;
       _lastSocketBin.set(t.pool_address, bin);
     }
-    _buffer.push({
+    const now = nowMs();
+    const row = {
       pool_address: t.pool_address,
       position_address: t.position_address ?? null,
-      ts: new Date(), // record-time, not flush-time — accurate for replay ordering
+      ts: new Date(now), // record-time, not flush-time — accurate for replay ordering
       active_bin: toNum(t.active_bin),
       pnl_pct: toNum(t.pnl_pct),
       price: toNum(t.price),
       source: t.source,
-    });
-    if (_buffer.length > MAX_BUFFER) _buffer.splice(0, _buffer.length - MAX_BUFFER);
+    };
+    // Poller dedupe (db/tick-dedupe.js): a run of identical readings is written as its first reading,
+    // heartbeats and its last two readings. Socket rows have their own rule above.
+    if (t.source === "poller") pushRows(_pollerDedupe.offer(pollerKey(row), [row.active_bin, row.pnl_pct, row.price], now, row));
+    else _buffer.push(row);
+    if (_buffer.length > MAX_BUFFER) {
+      const dropped = _buffer.splice(0, _buffer.length - MAX_BUFFER);
+      // A dropped row may have been one a run relies on: end those runs (their pending readings are
+      // written) so each position's next reading starts a new run.
+      pushRows(_pollerDedupe.endRuns(new Set(dropped.filter((r) => r.source === "poller").map(pollerKey))));
+    }
     ensureTimer();
     if (_buffer.length >= BUFFER_LIMIT) drain();
   } catch {
@@ -108,9 +153,19 @@ export function recordTick(t) {
 
 /** Lazily start the periodic flush timer on first tick. Unref'd so it can't hold the process open. */
 function ensureTimer() {
-  if (_flushTimer || !usePg()) return;
-  _flushTimer = setInterval(drain, FLUSH_MS);
+  if (_flushTimer || _hooks || !usePg()) return; // tests drive the drains themselves
+  _flushTimer = setInterval(periodicDrain, FLUSH_MS);
   if (typeof _flushTimer.unref === "function") _flushTimer.unref();
+}
+
+/**
+ * The timer's drain: first end the runs of positions not read for longer than an observation gap
+ * (closed, or the poller stopped) — their last two readings are written once, here — then drain.
+ * Never writes a pending reading of a run that is still going.
+ */
+function periodicDrain() {
+  try { pushRows(_pollerDedupe.sweepStale(nowMs())); } catch { /* never throw from the timer */ }
+  return drain();
 }
 
 /** Move the buffered rows onto the ordered write chain. Returns the chain promise. */
@@ -123,7 +178,16 @@ function drain() {
     .then(() => maybePrune())
     // A failed flush drops that batch (discardable telemetry) rather than
     // re-queueing — re-queueing on a persistent outage would grow unbounded.
-    .catch((err) => console.error("[db] price_ticks flush failed (dropped batch):", err.message));
+    .catch((err) => {
+      // Readings skipped while this batch was in flight were skipped against rows it held. End the
+      // run of every position with a row in it: its pending readings (the run's last two, recorded
+      // since) are queued now, and its next reading is written as the start of a new run.
+      try {
+        pushRows(_pollerDedupe.endRuns(new Set(batch.filter((r) => r.source === "poller").map(pollerKey))));
+        if (_buffer.length) ensureTimer();
+      } catch { /* never throw */ }
+      console.error("[db] price_ticks flush failed (dropped batch):", err.message);
+    });
   return _writeChain;
 }
 
@@ -137,6 +201,7 @@ async function flushBatch(batch) {
     tuples.push(`($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7})`);
     params.push(t.pool_address, t.position_address, t.ts, t.active_bin, t.pnl_pct, t.price, t.source);
   }
+  if (_hooks?.insert) return _hooks.insert(batch);
   await query(
     "INSERT INTO price_ticks (pool_address, position_address, ts, active_bin, pnl_pct, price, source) VALUES " +
       tuples.join(", "),
@@ -153,11 +218,18 @@ async function maybePrune() {
   await query("DELETE FROM price_ticks WHERE ts < now() - make_interval(hours => $1::int)", [RETENTION_HOURS]);
 }
 
-/** Drain all buffered + pending writes and stop the timer. Wired into the shutdown drain. */
+/**
+ * Shutdown drain: end every open run (its last two readings are written — the only place a run that is
+ * still going is closed off), drain all buffered + pending writes and stop the timer. Wired into the
+ * graceful-shutdown path only; the periodic drain never ends a run that is still going.
+ */
 export async function flushTicks() {
   try {
+    pushRows(_pollerDedupe.endAll());
     drain();
     await _writeChain;
+    // A batch that failed just now re-queued its runs' pending readings: one more attempt.
+    if (_buffer.length) { drain(); await _writeChain; }
   } catch {
     /* never throw from shutdown */
   } finally {
