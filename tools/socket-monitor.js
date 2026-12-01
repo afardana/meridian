@@ -5,6 +5,7 @@ import { repoPath } from "../repo-root.js";
 import { getTrackedPosition, getTrackedPositions, markOutOfRange, markInRange, setOpenPoolsListener } from "../state.js";
 import { createSyncScheduler, diffPoolSets } from "../socket-sync.js";
 import { installReconnectBackoff } from "../ws-backoff.js";
+import { guardClient } from "../ws-call-guard.js";
 import { recordTick } from "../db/tick-store.js";
 import { requestPositionDiscovery } from "./dlmm.js";
 import { notePositionHint } from "./pnl.js";
@@ -177,6 +178,9 @@ function attachWebSocketHealthHandlers(connection) {
 
   detachWebSocketHealthHandlers();
   uninstallReconnectBackoff();
+  // The call guard (ws-call-guard.js): normally already installed by tools/rpc.js when the
+  // Connection was registered; this covers a Connection created elsewhere. Idempotent.
+  guardClient(websocket);
   if (_reconnectDisabledByStop) { try { websocket.reconnect = true; } catch { /* best effort */ } _reconnectDisabledByStop = false; }
   _backoff = installReconnectBackoff(websocket, {
     log: (m) => log("socket_monitor", m),

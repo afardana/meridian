@@ -28,6 +28,10 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
         let m;
         try { m = JSON.parse(String(raw)); } catch { return; }
         if (m.id == null) return; // notification (web3.js ping)
+        if (m.method === "test_error") { // a call the server rejects (JSON-RPC error object)
+          realSetTimeout(() => { try { ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Method not found" } })); } catch { /* closed */ } }, rttMs);
+          return;
+        }
         let result = true;
         if (/Subscribe$/.test(m.method)) {
           result = ++nextId;
@@ -54,6 +58,10 @@ export async function startRpcWsServer({ rttMs = 5 } = {}) {
     programSubs: () => [...live.values()].filter((v) => v.method === "programSubscribe").length,
     openSockets: () => sockets.size,
     setRefuse(v) { refuse = v === true; },
+    /** Live accountSubscribe count per pool (a value > 1 is a duplicate). */
+    accountCounts: () => { const c = new Map(); for (const v of live.values()) if (v.method === "accountSubscribe") c.set(v.arg, (c.get(v.arg) || 0) + 1); return c; },
+    /** Server-initiated close with `code` (e.g. 1000 normal, 1001 going away) of every open socket. */
+    closeAll(code) { for (const s of sockets) { try { s.close(code); } catch { /* gone */ } } },
     /** Abnormal close (1006 on the client) of every open socket. */
     dropAll() { for (const s of sockets) { try { s.terminate(); } catch { /* gone */ } } },
     async close() {

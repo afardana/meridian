@@ -2,6 +2,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { unpackMint } from "@solana/spl-token";
 import { config } from "../config.js";
 import { log } from "../logger.js";
+import { guardClient } from "../ws-call-guard.js";
 import { holdThinLimitCardFields, avgCostBasisCardFields, youngTokenCardFields } from "../hold-thin-limit.js";
 import { handsOffCardFields } from "../hands-off.js";
 import { flowGuardCardFields } from "../flow-guard.js";
@@ -72,6 +73,7 @@ function getPnlRpcUrls() {
 function getConnectionForUrl(url) {
   if (!_pnlConnections.has(url)) {
     const connection = new Connection(url, RPC_CONNECTION_OPTIONS);
+    guardClient(connection._rpcWebSocket); // WebSocket call guard (ws-call-guard.js): the socket monitor subscribes here
     registerRpcConnection(connection, { pool: "standard", url, source: "pnl" });
     _pnlConnections.set(url, connection);
   }

@@ -20,6 +20,7 @@ import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW }
 import { createPositionReadCoordinator } from "../position-read-coordinator.js";
 import { positionCacheDecision } from "../position-cache-gate.js";
 import { log } from "../logger.js";
+import { guardClient } from "../ws-call-guard.js";
 import {
   trackPosition,
   markOutOfRange,
@@ -143,6 +144,7 @@ let _wallet = null;
 function getConnection() {
   if (!_connection) {
     _connection = new Connection(process.env.RPC_URL, RPC_CONNECTION_OPTIONS);
+    guardClient(_connection._rpcWebSocket); // WebSocket call guard (ws-call-guard.js): sendAndConfirmTransaction subscribes to the signature
     registerRpcConnection(_connection, {
       pool: "standard",
       url: process.env.RPC_URL,

@@ -17,6 +17,7 @@ import {
 } from "@solana/spl-token";
 import bs58 from "bs58";
 import { log } from "../logger.js";
+import { guardClient } from "../ws-call-guard.js";
 import { config } from "../config.js";
 import { getSolPriceUsd, setSolPriceUsd } from "../sol-price.js";
 import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot, clampPriceTimeoutMs, configuredPriceFallbackMs } from "./pnl.js";
@@ -33,6 +34,7 @@ let _wallet = null;
 export function getConnection() {
   if (!_connection) {
     _connection = new Connection(process.env.RPC_URL, RPC_CONNECTION_OPTIONS);
+    guardClient(_connection._rpcWebSocket); // WebSocket call guard (ws-call-guard.js): confirmTransaction subscribes to the signature
     registerRpcConnection(_connection, {
       pool: "standard",
       url: process.env.RPC_URL,
