@@ -5,8 +5,9 @@ import { repoPath } from "../repo-root.js";
 import { getTrackedPosition, getTrackedPositions, markOutOfRange, markInRange, setOpenPoolsListener } from "../state.js";
 import { createSyncScheduler, diffPoolSets } from "../socket-sync.js";
 import { installReconnectBackoff } from "../ws-backoff.js";
-import { guardClient } from "../ws-call-guard.js";
-import { libraryResubscribeSupport, clientSubscriptionState, socketOpen, resetForReconnect, resubscribeClientIds, inCloseGap, markServerDisposed } from "../ws-resubscribe.js";
+import { guardClient, callGuardStats } from "../ws-call-guard.js";
+import { libraryResubscribeSupport, clientSubscriptionState, socketOpen, resetForReconnect, resubscribeClientIds, inCloseGap, markServerDisposed, releaseServerDisposedMarks, disposedMarkSupport } from "../ws-resubscribe.js";
+import { createLineLimiter } from "../ws-line-limiter.js";
 import { CODE1000_REPAIR, newRepairState, decideCode1000, armDelay, effectiveLevel } from "../code1000-repair.js";
 import { recordTick } from "../db/tick-store.js";
 import { requestPositionDiscovery } from "./dlmm.js";
@@ -81,16 +82,17 @@ let _lastFullResubAt = -Infinity;
 let _pendingResubReport = null;   // { held } after a code-1000 close, reported after the next open
 let _resubReportTimer = null;
 let _unsupportedLogged = false;
-let _wsEventLog = { windowStart: -Infinity, count: 0, suppressed: 0 };
+let _markUnsupportedLogged = false;
 const WS_EVENT_LOG_WINDOW_MS = 10 * 60_000;
-const WS_EVENT_LOG_MAX = 20;      // per window; then one summary line when the window rolls over
+const WS_EVENT_LOG_MAX = 20;      // per window; then one summary line when the window ends (ws-line-limiter.js)
 const RESUB_REPORT_DELAY_MS = 3_000;
 const _socketStats = {
   code1000_closes: 0, code1000_reset_entries: 0, code1000_reestablished: 0,
   code1000_immediate_repairs: 0, code1000_deferred_scheduled: 0, code1000_deferred_done: 0, code1000_deferred_skipped: 0,
   stale_state_at_start: 0, silent_pool_resubscribes: 0, silent_full_resubscribes: 0,
   silent_suppressed: 0, silent_deferred_owner: 0, resubscribe_unsupported: 0,
-  reconnect_hints: 0, reconnect_hints_coalesced: 0, health_lines_suppressed: 0,
+  reconnect_hints: 0, reconnect_hints_coalesced: 0, health_lines_suppressed: 0, event_lines_suppressed: 0,
+  dead_id_marks_added: 0, dead_id_marks_released: 0, dead_id_marks_unsupported: 0,
 };
 
 // Amplifier limits (2026-12-01): a socket that closes and reopens fast — a 1006 flap at the
@@ -102,21 +104,37 @@ let _lastReconnectHintAt = -Infinity;
 let _reconnectHintTimer = null;
 const HEALTH_LOG_WINDOW_MS = 10 * 60_000;
 const HEALTH_LOG_MAX = 20;         // open / close / error lines per 10 min; then one summary line
-let _healthLogMax = HEALTH_LOG_MAX;
-let _healthLog = { windowStart: -Infinity, count: 0, suppressed: 0 };
+const LOG_QUIET_MS = 60_000;       // the first line after ≥ 60 s with none is always logged
+// Both limiters (ws-line-limiter.js): the first 20 lines per 10-min window, the first line after a
+// minute of quiet always, and the count of the rest in one summary line when the window ends (an
+// unref'd timer, armed only while something is counted; cleared — summary emitted — on stop).
+const _healthLimiter = createLineLimiter({
+  windowMs: HEALTH_LOG_WINDOW_MS, max: HEALTH_LOG_MAX, quietMs: LOG_QUIET_MS, now: () => _now(),
+  emit: (line) => { if (typeof line === "string") log("socket_monitor_error", line); else log(line.category, line.msg); },
+  summary: (n, spanMs) => `[WS_HEALTH] ${n} more open/close/error line(s) suppressed in the last ${Math.max(1, Math.ceil(spanMs / 60_000))} min`,
+  onSuppressed: () => { _socketStats.health_lines_suppressed++; },
+});
+const _eventLimiter = createLineLimiter({
+  windowMs: WS_EVENT_LOG_WINDOW_MS, max: WS_EVENT_LOG_MAX, quietMs: LOG_QUIET_MS, now: () => _now(),
+  emit: (line) => log("socket_monitor_error", line),
+  summary: (n, spanMs) => `[WS_HEALTH] ${n} more event line(s) suppressed in the last ${Math.max(1, Math.ceil(spanMs / 60_000))} min`,
+  onSuppressed: () => { _socketStats.event_lines_suppressed++; },
+});
 
-/** A [WS_HEALTH] open / close / error line: the first HEALTH_LOG_MAX per 10 min, then counted. */
+/** A [WS_HEALTH] open / close / error line through the limiter. Never throws. */
 function logHealth(category, msg) {
-  try {
-    const t = _now();
-    if (t - _healthLog.windowStart >= HEALTH_LOG_WINDOW_MS) {
-      if (_healthLog.suppressed > 0) log("socket_monitor_error", `[WS_HEALTH] ${_healthLog.suppressed} more open/close/error line(s) suppressed in the previous 10 min`);
-      _healthLog = { windowStart: t, count: 0, suppressed: 0 };
-    }
-    if (_healthLog.count < _healthLogMax) { _healthLog.count++; log(category, msg); }
-    else { _healthLog.suppressed++; _socketStats.health_lines_suppressed++; }
-  } catch { /* logging only */ }
+  try { _healthLimiter.log({ category, msg }); } catch { /* logging only */ }
 }
+
+// One hourly summary of getSocketMonitorStats() (2026-12-01 follow-up): the counters otherwise had
+// no production reader. Logged only when a counter changed since the last line (and is not all
+// zero); totals since the process started. The hour is kept across a stop → start (cron interval
+// change, /pause, /resume): the timer is armed at start for what is left of it, cleared on stop.
+export const STATS_LINE_INTERVAL_MS = 60 * 60_000;
+let _statsIntervalMs = STATS_LINE_INTERVAL_MS;
+let _statsTimer = null;
+let _statsAnchorAt = null;   // start of the current hour (first start, or the last tick)
+let _lastStatsKey = null;
 
 /**
  * Owner-scan hint after a (re)open: the first one 2 s after the open as before; then at most one
@@ -143,7 +161,7 @@ let _repairCfg = CODE1000_REPAIR;
 const _repairStates = new WeakMap(); // Connection -> state (+ timer)
 function repairState(conn) {
   let st = _repairStates.get(conn);
-  if (!st) { st = { ...newRepairState(), timer: null, timerGen: null, deadHashes: new Set() }; _repairStates.set(conn, st); }
+  if (!st) { st = { ...newRepairState(), timer: null, timerGen: null, deadHashes: new Set(), marks: new Set() }; _repairStates.set(conn, st); }
   return st;
 }
 
@@ -168,17 +186,78 @@ function heldClientIds() {
   return ids;
 }
 
-/** One [WS_HEALTH] event line; at most WS_EVENT_LOG_MAX per 10 min, the rest counted. */
+/** One [WS_HEALTH] event line through the event limiter (20 per 10 min, see above). */
 function logWsEvent(msg) {
+  try { _eventLimiter.log(msg); } catch { /* logging only */ }
+}
+
+/** The stats line, or null when no counter changed since the last one (or all are zero). */
+function statsLine() {
+  const s = getSocketMonitorStats();
+  let g = { deferred: 0 };
+  try { g = callGuardStats() || g; } catch { /* counter only */ }
+  const counters = [
+    s.code1000_closes, s.code1000_immediate_repairs, s.code1000_deferred_done, s.code1000_deferred_skipped,
+    s.silent_pool_resubscribes, s.silent_full_resubscribes, s.silent_suppressed, g.deferred ?? 0,
+    s.health_lines_suppressed, s.event_lines_suppressed,
+  ];
+  const key = counters.join(",");
+  if (counters.every((x) => !x) || key === _lastStatsKey) return null;
+  _lastStatsKey = key;
+  return `[WS_HEALTH] stats: code1000 closes ${s.code1000_closes} (immediate ${s.code1000_immediate_repairs}, deferred ${s.code1000_deferred_done} done / ${s.code1000_deferred_skipped} skipped), `
+    + `silent resubscribes ${s.silent_pool_resubscribes} pool / ${s.silent_full_resubscribes} full (${s.silent_suppressed} suppressed), `
+    + `call-guard deferrals ${g.deferred ?? 0}, health lines suppressed ${s.health_lines_suppressed} (event lines ${s.event_lines_suppressed}), `
+    + `watched ${s.watched_pools} subscribed ${s.subscribed_pools}`;
+}
+
+function clearStatsTimer() {
+  if (_statsTimer) { clearTimeout(_statsTimer); _statsTimer = null; }
+}
+
+/** Arm the hourly stats line for what is left of the current hour (unref'd, one per generation). */
+function armStatsLine() {
   try {
+    clearStatsTimer();
     const t = _now();
-    if (t - _wsEventLog.windowStart >= WS_EVENT_LOG_WINDOW_MS) {
-      if (_wsEventLog.suppressed > 0) log("socket_monitor_error", `[WS_HEALTH] ${_wsEventLog.suppressed} more event line(s) suppressed in the previous 10 min`);
-      _wsEventLog = { windowStart: t, count: 0, suppressed: 0 };
+    if (_statsAnchorAt == null || _statsAnchorAt > t) _statsAnchorAt = t;
+    const delay = Math.max(0, Math.min(_statsIntervalMs, _statsAnchorAt + _statsIntervalMs - t));
+    const gen = _lifecycleGen;
+    _statsTimer = setTimeout(() => {
+      _statsTimer = null;
+      if (gen !== _lifecycleGen || _socketMonitorStopping) return;
+      try {
+        _statsAnchorAt = _now();
+        const line = statsLine();
+        if (line) log("socket_monitor", line);
+      } catch { /* logging only */ }
+      armStatsLine();
+    }, delay);
+    _statsTimer.unref?.();
+  } catch { /* never into the start */ }
+}
+
+/** Track (per Connection) the dead-id marks this module adds, and release those no longer carried. */
+function markDeadIds(conn, st) {
+  const why = disposedMarkSupport(conn);
+  if (why) {
+    _socketStats.dead_id_marks_unsupported++;
+    if (!_markUnsupportedLogged) {
+      _markUnsupportedLogged = true;
+      log("socket_monitor_error", `[WS_HEALTH] cannot mark the dead subscription ids of a code-1000 close: web3.js internals changed (${why}); a removal during the deferral may unsubscribe a dead id`);
     }
-    if (_wsEventLog.count < WS_EVENT_LOG_MAX) { _wsEventLog.count++; log("socket_monitor_error", msg); }
-    else _wsEventLog.suppressed++;
-  } catch { /* logging only */ }
+    return 0;
+  }
+  const n = markServerDisposed(conn, st.marks);
+  _socketStats.dead_id_marks_added += n;
+  return n;
+}
+function releaseDeadIdMarks(conn, st) {
+  try {
+    if (!st?.marks?.size) return 0;
+    const n = releaseServerDisposedMarks(conn, st.marks);
+    _socketStats.dead_id_marks_released += n;
+    return n;
+  } catch { return 0; }
 }
 
 function noteResubscribeUnsupported(conn) {
@@ -227,7 +306,9 @@ function installNormalClosureGuard(connection) {
     });
     ws.on("close", (code) => {
       try {
-        if (code !== 1000) { st.stale = false; st.deadHashes.clear(); clearDeferredRepair(st); return; }
+        // Any other code: web3.js's implicit-close branch has just put every entry back to pending
+        // (it re-sends them on reopen), so no entry is stale any more and the dead-id marks go too.
+        if (code !== 1000) { st.stale = false; st.deadHashes.clear(); clearDeferredRepair(st); releaseDeadIdMarks(connection, st); return; }
         if (libraryResubscribeSupport(connection)) {
           if (connection === _connection && heldClientIds().length) noteResubscribeUnsupported(connection);
           return;
@@ -236,6 +317,7 @@ function installNormalClosureGuard(connection) {
         const held = attached ? heldClientIds().length : 0;
         if (!held) {
           const reset = resetForReconnect(connection);
+          if (reset) releaseDeadIdMarks(connection, st);
           if (reset) {
             _socketStats.code1000_reset_entries += reset;
             logWsEvent(`[WS_HEALTH] state=closed code=1000 while the monitor was stopped/restarting — ${reset} web3.js subscription entr${reset === 1 ? "y" : "ies"} reset to pending`);
@@ -248,6 +330,7 @@ function installNormalClosureGuard(connection) {
         const d = decideCode1000(st, t, _repairCfg);
         if (d.action === "immediate") {
           const reset = resetForReconnect(connection);
+          releaseDeadIdMarks(connection, st);
           _socketStats.code1000_reset_entries += reset;
           _socketStats.code1000_immediate_repairs++;
           st.deadHashes.clear();
@@ -257,8 +340,9 @@ function installNormalClosureGuard(connection) {
           return;
         }
         // The server dropped every subscription with the connection: a later removal of a stale entry
-        // must not unsubscribe its dead id (web3.js retries an error answer forever).
-        markServerDisposed(connection);
+        // must not unsubscribe its dead id (web3.js retries an error answer forever). The dead id is
+        // replaced by a mark no server id can equal (ws-resubscribe.js markServerDisposed).
+        markDeadIds(connection, st);
         // Subscribes in flight at this close are never answered: their entries stay `subscribing`.
         try {
           for (const k in connection._subscriptionsByHash) if (connection._subscriptionsByHash[k]?.state === "subscribing") st.deadHashes.add(k);
@@ -309,9 +393,10 @@ function runDeferredRepair(conn, st) {
       return;
     }
     const ids = heldClientIds();
-    if (!ids.length || libraryResubscribeSupport(conn)) { st.stale = false; st.pendingDelayMs = null; _socketStats.code1000_deferred_skipped++; return; }
+    if (!ids.length || libraryResubscribeSupport(conn)) { st.stale = false; st.pendingDelayMs = null; releaseDeadIdMarks(conn, st); _socketStats.code1000_deferred_skipped++; return; }
     const t = _now();
     const r = resubscribeClientIds(conn, ids, { deadHashes: st.deadHashes });
+    releaseDeadIdMarks(conn, st); // an entry this monitor does not hold keeps its mark while still stale
     st.deadHashes.clear();
     st.stale = false;
     st.loadedAt = t;
@@ -501,7 +586,7 @@ export function _setPoolGraceMsForTests(ms) { _poolGraceMs = Number.isFinite(ms)
 /** Test seam: the detector / grace clock; no argument restores Date.now. */
 export function _setClockForTests(fn) { _now = typeof fn === "function" ? fn : () => Date.now(); }
 /** Test seam: override detector settings (merged over SILENT_DETECTOR); no argument restores them; also resets the global limit. */
-export function _setSilentDetectorForTests(cfg) { _silentCfg = cfg ? { ...SILENT_DETECTOR, ...cfg } : SILENT_DETECTOR; _lastFullResubAt = -Infinity; _wsEventLog = { windowStart: -Infinity, count: 0, suppressed: 0 }; }
+export function _setSilentDetectorForTests(cfg) { _silentCfg = cfg ? { ...SILENT_DETECTOR, ...cfg } : SILENT_DETECTOR; _lastFullResubAt = -Infinity; _eventLimiter.reset(); }
 /** Test seam: the detector's watch entry of a pool (a copy) or null. */
 export function _poolWatchForTests(pool) { const w = _poolWatch.get(pool); return w ? { ...w } : null; }
 /** Test seam: override the code-1000 repair bound (merged over CODE1000_REPAIR); a pending deferred repair is re-armed with the new delay of its level. No argument restores it. */
@@ -519,7 +604,15 @@ export function _code1000StateForTests() {
 /** Test seam: override the reconnect-hint limiter ({ delayMs, minIntervalMs }); no argument restores it and resets its clock. */
 export function _setReconnectHintForTests(cfg) { _hintCfg = cfg ? { ...RECONNECT_HINT, ...cfg } : RECONNECT_HINT; _lastReconnectHintAt = -Infinity; if (_reconnectHintTimer) { clearTimeout(_reconnectHintTimer); _reconnectHintTimer = null; } }
 /** Test seam: reset the open/close/error line limiter (optionally with a lower per-window maximum). */
-export function _resetHealthLogForTests({ max = HEALTH_LOG_MAX } = {}) { _healthLog = { windowStart: -Infinity, count: 0, suppressed: 0 }; _healthLogMax = max; }
+export function _resetHealthLogForTests({ max = HEALTH_LOG_MAX, windowMs = HEALTH_LOG_WINDOW_MS } = {}) { _healthLimiter.reset({ max, windowMs }); }
+/** Test seam: the open/close/error limiter's counters and timer state. */
+export function _healthLimiterStateForTests() { return _healthLimiter.state(); }
+/** Test seam: the dead-id marks this module holds on the monitor Connection (a copy). */
+export function _deadIdMarksForTests(conn = _connection) { const st = conn ? _repairStates.get(conn) : null; return st ? new Set(st.marks) : new Set(); }
+/** Test seam: the stats line interval (ms; no argument restores the hour) — re-arms a running timer and restarts the hour. */
+export function _setStatsLineForTests({ intervalMs } = {}) { _statsIntervalMs = Number.isFinite(intervalMs) ? Math.max(1, intervalMs) : STATS_LINE_INTERVAL_MS; _statsAnchorAt = null; _lastStatsKey = null; if (_statsTimer) armStatsLine(); }
+/** Test seam: whether the stats timer is pending and whether it holds the process. */
+export function _statsTimerForTests() { return { pending: !!_statsTimer, hasRef: _statsTimer ? _statsTimer.hasRef() : null }; }
 /** Test seam: the last-seen-open map size (grace bookkeeping). */
 export function _poolLastOpenAtSizeForTests() { return _poolLastOpenAt.size; }
 
@@ -627,6 +720,7 @@ function attachWebSocketHealthHandlers(connection) {
   try {
     if (!libraryResubscribeSupport(connection) && !socketOpen(connection)) {
       const stale = resetForReconnect(connection);
+      if (stale) releaseDeadIdMarks(connection, repairState(connection));
       if (stale) {
         _socketStats.stale_state_at_start += stale;
         logWsEvent(`[WS_HEALTH] ${stale} subscription(s) marked live by web3.js on a closed socket at start — resubscribing on open`);
@@ -711,7 +805,14 @@ function detachMonitorNow() {
     _subscriptions.clear();
     _poolLastOpenAt.clear();
     _poolWatch.clear();
-    if (snapshot.conn) { const rst = _repairStates.get(snapshot.conn); if (rst) clearDeferredRepair(rst); }
+    if (snapshot.conn) {
+      const rst = _repairStates.get(snapshot.conn);
+      // Marks still carried by a stale entry stay (the snapshot removal below must stay local).
+      if (rst) { clearDeferredRepair(rst); releaseDeadIdMarks(snapshot.conn, rst); }
+    }
+    clearStatsTimer();
+    _healthLimiter.stop();
+    _eventLimiter.stop();
     if (_reconnectHintTimer) { clearTimeout(_reconnectHintTimer); _reconnectHintTimer = null; }
     _pendingResubReport = null;
     if (_resubReportTimer) { clearTimeout(_resubReportTimer); _resubReportTimer = null; }
@@ -773,6 +874,7 @@ export async function startSocketMonitor(connection, { walletAddress = null } = 
   });
   _syncScheduler.startBackstop();
   setOpenPoolsListener(({ gained = false } = {}) => requestSocketSync("open pools changed", { urgent: gained }));
+  armStatsLine();
   // Every open pool is subscribed from scratch: no caller has to remember to ask.
   requestSocketSync("startup", { urgent: true });
   log("socket_monitor", "WebSocket monitor initialized");
