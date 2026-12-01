@@ -253,8 +253,46 @@ let _effortUnsupported = false;
 // PM2-PATH-gap workaround (resolveClaudeBinary) picked the right binary.
 let _loggedClaudeBinaryUse = false;
 
+// ── Usage telemetry (efficiency review L4) ───────────────────────────────────
+// Read defensively from the CLI's JSON envelope: every field is optional; anything
+// missing, null, non-numeric, non-finite or negative becomes null. Never throws.
+// In the Anthropic usage object `input_tokens` EXCLUDES cached tokens (cache reads
+// and cache writes are reported separately), so the values here are:
+//   input_tokens          uncached input
+//   cache_read_tokens     input served from the prompt cache
+//   cache_creation_tokens input written to the cache
+function num(v) {
+  if (typeof v === "string" && v.trim() === "") return null;
+  const n = typeof v === "number" ? v : (typeof v === "string" ? Number(v) : NaN);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+export function extractCliUsage(envelope) {
+  const e = envelope && typeof envelope === "object" ? envelope : {};
+  const u = e.usage && typeof e.usage === "object" ? e.usage : {};
+  return {
+    input_tokens: num(u.input_tokens),
+    cache_read_tokens: num(u.cache_read_input_tokens),
+    cache_creation_tokens: num(u.cache_creation_input_tokens),
+    output_tokens: num(u.output_tokens),
+    cost_usd: num(e.total_cost_usd),
+    duration_ms: num(e.duration_ms),
+    duration_api_ms: num(e.duration_api_ms),
+    num_turns: num(e.num_turns),
+  };
+}
+
 /**
  * Run one `claude -p` completion. Returns the raw result text (string).
+ * (Thin wrapper over runClaudeCliDetailed, which also returns the usage figures.)
+ */
+export function runClaudeCli(model, prompt, opts = {}) {
+  return runClaudeCliDetailed(model, prompt, opts).then((r) => r.text);
+}
+
+/**
+ * Run one `claude -p` completion. Resolves { text, usage } — `text` is the raw
+ * result string, `usage` the normalised extractCliUsage() of the envelope.
  *
  * @param {string} model  claude-cli/… or bare suffix (prefix stripped internally).
  * @param {string} prompt the dynamic part of the request (goes to stdin AFTER systemPrompt).
@@ -267,7 +305,7 @@ let _loggedClaudeBinaryUse = false;
  * Rejects immediately (no spawn) while rate-limited so the caller's fallback path
  * engages without burning a subprocess.
  */
-export function runClaudeCli(model, prompt, { systemPrompt = null, timeoutMs = DEFAULT_TIMEOUT_MS, effort = null } = {}) {
+export function runClaudeCliDetailed(model, prompt, { systemPrompt = null, timeoutMs = DEFAULT_TIMEOUT_MS, effort = null } = {}) {
   if (isClaudeCliRateLimited()) {
     const mins = Math.ceil((_rateLimitedUntil - Date.now()) / 60000);
     return Promise.reject(new Error(`Claude CLI unavailable (rate limit or login) — retry in ~${mins}m. Falling back.`));
@@ -344,7 +382,7 @@ export function runClaudeCli(model, prompt, { systemPrompt = null, timeoutMs = D
       if (code !== 0 && useEffort && /unknown option|unrecognized option|--effort/i.test(stderr)) {
         _effortUnsupported = true;
         log("claude", "`--effort` rejected by this claude build — retrying without it (cached)");
-        runClaudeCli(model, prompt, { systemPrompt, timeoutMs, effort: null }).then(resolve, reject);
+        runClaudeCliDetailed(model, prompt, { systemPrompt, timeoutMs, effort: null }).then(resolve, reject);
         return;
       }
 
@@ -371,7 +409,9 @@ export function runClaudeCli(model, prompt, { systemPrompt = null, timeoutMs = D
           return;
         }
         if (parsed.type === "result") {
-          resolve(typeof parsed.result === "string" ? parsed.result.trim() : "");
+          let usage;
+          try { usage = extractCliUsage(parsed); } catch { usage = null; }
+          resolve({ text: typeof parsed.result === "string" ? parsed.result.trim() : "", usage });
           return;
         }
         reject(new Error(`Unexpected Claude CLI response: ${JSON.stringify(parsed).slice(0, 300)}`));

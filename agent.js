@@ -95,7 +95,7 @@ import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
 import {
   isClaudeCliModel,
-  runClaudeCli,
+  runClaudeCliDetailed,
   buildClaudeSystemPrompt,
   buildTranscript,
   parseClaudeAction,
@@ -108,6 +108,8 @@ import {
   recordClaudeFailure,
   recordProviderSuccess,
   recordProviderFailure,
+  recordLlmUsage,
+  normalizeOpenAiUsage,
 } from "./llm-status.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
@@ -175,6 +177,20 @@ function isThinkingModeToolChoiceError(error) {
   return /thinking mode does not support/i.test(message) && /tool_choice/i.test(message);
 }
 
+// Character length of what is sent as messages (content strings + tool-call argument
+// strings, system message included; excludes the tool schemas. Cheap: no serialisation
+// of large objects. prompt_chars is comparable within one provider, not across
+// providers (the claude-cli figure is system prompt + transcript text as sent).
+function messagesChars(messages) {
+  let n = 0;
+  for (const m of messages || []) {
+    if (typeof m?.content === "string") n += m.content.length;
+    else if (Array.isArray(m?.content)) for (const p of m.content) n += typeof p === "string" ? p.length : (typeof p?.text === "string" ? p.text.length : 0);
+    if (Array.isArray(m?.tool_calls)) for (const tc of m.tool_calls) n += tc?.function?.arguments?.length || 0;
+  }
+  return n;
+}
+
 /**
  * Claude Code CLI completion — the drop-in for `client.chat.completions.create`
  * when a role's model is prefixed `claude-cli/`. Builds a role-filtered JSON-action
@@ -194,13 +210,16 @@ async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
   const transcript = buildTranscript(messages);
   const effort = CLAUDE_EFFORT_BY_ROLE[agentType] || "medium";
   const timeoutMs = config.llm?.claudeCliTimeoutMs ?? 240000;
-  const raw = await runClaudeCli(
-    model,
-    `CONVERSATION TRANSCRIPT:\n${transcript}\n\nRespond now with a single raw JSON action object.`,
-    { systemPrompt, effort, timeoutMs },
-  );
+  const userPrompt = `CONVERSATION TRANSCRIPT:\n${transcript}\n\nRespond now with a single raw JSON action object.`;
+  const { text: raw, usage } = await runClaudeCliDetailed(model, userPrompt, { systemPrompt, effort, timeoutMs });
   if (!raw) throw new Error("Empty response from Claude CLI");
-  return actionToMessage(parseClaudeAction(raw), cliId);
+  return {
+    message: actionToMessage(parseClaudeAction(raw), cliId),
+    usage,
+    // claude-cli prompt_chars: system prompt + user/transcript text, exactly as sent.
+    // Comparable within one provider, not across providers (see messagesChars).
+    promptChars: systemPrompt.length + userPrompt.length,
+  };
 }
 
 /**
@@ -285,9 +304,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           // claude-cli/ model is configured (isClaudeCliModel === false).
           if (isClaudeCliModel(usedModel)) {
             try {
-              const cliMsg = await createClaudeCliMessage(messages, usedModel, agentType, goal, ++cliCallCounter);
-              response = { choices: [{ message: cliMsg }] };
+              const t0 = Date.now();
+              const cli = await createClaudeCliMessage(messages, usedModel, agentType, goal, ++cliCallCounter);
+              response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel });
+              recordLlmUsage({ role: agentType, step, provider: "claude-cli", model: usedModel, usage: cli.usage, wallMs: Date.now() - t0, promptChars: () => cli.promptChars });
             } catch (cliErr) {
               // The fallback MUST be a non-CLI model, else we'd loop the CLI path
               // and never obtain a response. Ignore a misconfigured claude-cli/ fallback.
@@ -308,9 +329,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             max_tokens: maxOutputTokens ?? config.llm.maxTokens,
           };
           if (!omitToolChoice) reqParams.tool_choice = toolChoice;
+          const t0 = Date.now();
           response = await client.chat.completions.create(reqParams);
           if (response?.choices?.length) {
             recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: usedModel !== activeModel });
+            recordLlmUsage({ role: agentType, step, provider: "openai-compatible", model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
           }
           }
         } catch (error) {

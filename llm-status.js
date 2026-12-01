@@ -257,5 +257,146 @@ export function formatLlmStatusReport(llmConfig = {}) {
   lines.push(s.lastCall
     ? `• Last answer: ${escapeHTML(s.lastCall.role || "?")} · <code>${escapeHTML(shortModelName(s.lastCall.model))}</code> · ${ago(s.lastCall.at)}`
     : "• No LLM call since the last restart");
+  try {
+    const usage = formatLlmUsageLines();
+    if (usage.length) lines.push("", ...usage.map((l) => `• ${l}`));
+  } catch { /* telemetry never breaks /llm */ }
   return lines.join("\n");
+}
+
+// ── Token usage telemetry (efficiency review L4, 2026-12-01) ─────────────────
+// One record per LLM step that produced an answer. In memory only (lost on restart).
+// Convention for every record: `input_tokens` is UNCACHED input. The Anthropic /
+// Claude CLI usage object already reports it that way (cache reads and writes are
+// separate fields); the OpenAI-compatible `prompt_tokens` INCLUDES cached tokens, so
+// the fallback normaliser subtracts `cached_tokens`. Null = not reported.
+const USAGE_RING_MAX = 2000;
+const USAGE_WINDOW_MS = 24 * 3600_000;
+const _usageRing = [];
+const _usageTotals = new Map(); // role -> running totals since process start (not ring-bounded)
+
+function nn(v) {
+  const n = typeof v === "string" && v.trim() === "" ? NaN : Number(v);
+  return v != null && typeof v !== "boolean" && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** OpenAI-compatible `response.usage` → the shared usage shape (cost null). Never throws. */
+export function normalizeOpenAiUsage(usage) {
+  const u = usage && typeof usage === "object" ? usage : {};
+  const prompt = nn(u.prompt_tokens);
+  const cached = nn(u.prompt_tokens_details?.cached_tokens);
+  return {
+    input_tokens: prompt == null ? null : Math.max(0, prompt - (cached ?? 0)),
+    cache_read_tokens: cached,
+    cache_creation_tokens: null,
+    output_tokens: nn(u.completion_tokens),
+    cost_usd: null,
+    duration_ms: null,
+    duration_api_ms: null,
+    num_turns: null,
+  };
+}
+
+const dash = (v) => (v == null ? "-" : String(v));
+
+/** The one log line (no prompt, tool-argument or response text). Pure. */
+export function formatLlmUsageLine({ role, step, provider, model, usage, wallMs, promptChars }) {
+  const u = usage || {};
+  const cost = nn(u.cost_usd);
+  return `[LLM_USAGE] role=${dash(role)} step=${dash(step)} provider=${dash(provider)} model=${dash(model)}` +
+    ` input=${dash(nn(u.input_tokens))} cache_read=${dash(nn(u.cache_read_tokens))} cache_write=${dash(nn(u.cache_creation_tokens))}` +
+    ` output=${dash(nn(u.output_tokens))} cost_usd=${cost == null ? "-" : cost.toFixed(4)}` +
+    ` api_ms=${dash(nn(u.duration_api_ms))} wall_ms=${dash(nn(wallMs))} prompt_chars=${dash(nn(promptChars))}`;
+}
+
+const emptyTotals = () => ({ steps: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, cost: 0, cost_steps: 0 });
+function addInto(t, r) {
+  t.steps += 1;
+  t.input += r.input_tokens ?? 0;
+  t.cache_read += r.cache_read_tokens ?? 0;
+  t.cache_write += r.cache_creation_tokens ?? 0;
+  t.output += r.output_tokens ?? 0;
+  t.cost += r.cost_usd ?? 0;
+  if (r.cost_usd != null) t.cost_steps += 1;
+}
+function finish(t) {
+  const denom = t.input + t.cache_read + t.cache_write;
+  return { ...t, cache_share: denom > 0 ? t.cache_read / denom : null };
+}
+
+let _usageLog = log;
+/** Test seam: replace the logger recordLlmUsage uses (null restores the real one). */
+export function __setLlmUsageLoggerForTests(fn) {
+  _usageLog = typeof fn === "function" ? fn : log;
+}
+
+/**
+ * Log one answered step and add it to the aggregate. NOTHING can leave this function:
+ * `usage` and `promptChars` may be passed as thunks, evaluated inside the guard, so a
+ * throw while computing them cannot reach the agent step; the error path's own log is
+ * guarded too.
+ */
+export function recordLlmUsage({ role, step = null, provider, model, usage = null, wallMs = null, promptChars = null, now = Date.now() }) {
+  try {
+    const rawUsage = typeof usage === "function" ? usage() : usage;
+    const chars = typeof promptChars === "function" ? promptChars() : promptChars;
+    const u = { ...normalizeOpenAiUsage(null), ...(rawUsage || {}) };
+    const key = role || "?";
+    const rec = {
+      at: now, role: key,
+      input_tokens: nn(u.input_tokens), cache_read_tokens: nn(u.cache_read_tokens),
+      cache_creation_tokens: nn(u.cache_creation_tokens), output_tokens: nn(u.output_tokens), cost_usd: nn(u.cost_usd),
+    };
+    _usageRing.push(rec);
+    if (_usageRing.length > USAGE_RING_MAX) _usageRing.splice(0, _usageRing.length - USAGE_RING_MAX);
+    if (!_usageTotals.has(key)) _usageTotals.set(key, emptyTotals());
+    addInto(_usageTotals.get(key), rec);
+    _usageLog("llm_usage", formatLlmUsageLine({ role: key, step, provider, model, usage: u, wallMs, promptChars: chars }));
+  } catch (e) {
+    try { _usageLog("llm_usage", `recordLlmUsage failed (ignored): ${e?.message}`); } catch { /* nothing may escape */ }
+  }
+}
+
+/** { since_start: {role: totals}, last_24h: {role: totals} }; cache_share = cache_read / (input + cache_read + cache_write), null when that is 0. */
+export function getLlmUsageSummary({ now = Date.now(), windowMs = USAGE_WINDOW_MS } = {}) {
+  const since_start = {};
+  for (const [role, t] of _usageTotals) since_start[role] = finish(t);
+  const win = new Map();
+  for (const r of _usageRing) {
+    if (now - r.at > windowMs) continue;
+    if (!win.has(r.role)) win.set(r.role, emptyTotals());
+    addInto(win.get(r.role), r);
+  }
+  const last_24h = {};
+  for (const [role, t] of win) last_24h[role] = finish(t);
+  return { since_start, last_24h };
+}
+
+export function resetLlmUsage() {
+  _usageRing.length = 0;
+  _usageTotals.clear();
+}
+
+function compact(n) {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e5) return `${Math.round(n / 1e3)}k`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function usageLine(label, role, t) {
+  const total = t.input + t.cache_read + t.cache_write;
+  const cache = t.cache_share == null ? "" : ` (cache ${Math.round(t.cache_share * 100)} %)`;
+  const cost = t.cost_steps > 0 ? ` · $${t.cost.toFixed(2)}` : "";
+  return `${label}: ${role} ${t.steps} steps · in ${compact(total)}${cache} · out ${compact(t.output)}${cost}`;
+}
+
+/** Lines appended to /llm; empty array when nothing was recorded. */
+export function formatLlmUsageLines({ now = Date.now() } = {}) {
+  const sum = getLlmUsageSummary({ now });
+  const lines = [];
+  for (const [role, t] of Object.entries(sum.last_24h)) lines.push(usageLine("Usage 24h", escapeHTML(role), t));
+  if (!lines.length) return lines;
+  for (const [role, t] of Object.entries(sum.since_start)) lines.push(usageLine("Since restart", escapeHTML(role), t));
+  return lines;
 }
