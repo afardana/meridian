@@ -70,7 +70,12 @@ async function aumAt(at, windowMin = 15) {
   return Number(rows[Math.floor(rows.length / 2)].sol);
 }
 
-/** Σ pnl_pct(latest tick ≤ at, within 30 min) × amount_sol over positions open at `at`. */
+/**
+ * Σ pnl_pct(latest tick ≤ at, within 30 min) × amount_sol over positions open at `at`.
+ * Poller rows are deduped since 2026-12-01 (db/tick-dedupe.js); the 30 min window still gives the
+ * same value as on the full series: inside a run rows are at most a 60 s heartbeat + an observation gap apart,
+ * and every run's last readings are written when it ends (test/tick-store-dedupe.test.js).
+ */
 async function unrealizedAt(at) {
   const { rows } = await query(
     `select p.position_address, (p.data->>'amount_sol')::numeric as amount_sol,

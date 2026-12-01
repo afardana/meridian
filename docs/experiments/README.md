@@ -96,6 +96,18 @@ none, the date its count is put in front of the operator (`report_by`).
 | fresh-top-lane | replay (`scripts/experiments/fresh_lane_sim.js`), daily; n = ENDED paper entries counted from `lane_paper_trades` | 40 ended paper entries over ≥ 14 days, or 60 days from the first capture day (2027-01-26 if capture starts 2026-11-27) → drop without 40; met → proposal to the operator |
 | tvl-relative-exit | grader, daily | 21 days AND 10 positions where the relative and the fixed TVL exit disagree, or 2027-02-25 (90 days); `met` → proposal to the operator |
 
+## Reading `price_ticks` since 2026-12-01
+
+Poller rows of `price_ticks` (and `position_liquidity_ticks`) are deduped from the deploy of efficiency
+change P5 (2026-12-01): the table is a **step function** — a value holds from a row until the next row of
+that position; a run of identical readings is stored as its first reading, heartbeats ≤ 60 s apart
+and its last two readings. Graders reading ticks by hand: "PnL at time t" = the **latest row at or before
+t**; a gap over 3 min between rows is still a real recording gap; anything that counts readings or needs
+repeats (e.g. "an unchanged valuation counts again after 30 s") must rebuild them with `fillSteadyGaps`
+(`db/tick-dedupe.js`). Full note: `scripts/replay/README.md`, "Reading price_ticks … since 2026-12-01".
+Open experiments that read ticks carry a dated data-reading note (hold-stop-25, tvl-relative-exit,
+trailing-threshold).
+
 ## Verdicts and actions
 
 | verdict | meaning |

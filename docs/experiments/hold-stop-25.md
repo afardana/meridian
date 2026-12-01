@@ -98,3 +98,11 @@ probes) is reported for a revert decision.
 
 ### 2026-11-25 — **registered** (registration)
 (none yet — forward-only; first count due with the 14-day re-check)
+
+### 2026-12-01 — data-reading note (not a change to the rule)
+`price_ticks` poller rows are deduped from the deploy of efficiency change P5 (2026-12-01): a run of
+identical readings is stored as its first reading, heartbeats ≤ 60 s apart and its last two readings
+(`scripts/replay/README.md`, "Reading price_ticks … since 2026-12-01"). For this replay: "a pause over
+3 min starts over" — unchanged, a gap over 3 min between rows of a position is still a real pause; "an
+unchanged valuation counts again after 30 s" — the repeats are not stored, so rebuild the readings with
+`fillSteadyGaps` (db/tick-dedupe.js) before simulating the proof on holds after that date.
