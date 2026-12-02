@@ -7,6 +7,7 @@ import { holdThinLimitCardFields, avgCostBasisCardFields, youngTokenCardFields }
 import { handsOffCardFields } from "../hands-off.js";
 import { flowGuardCardFields } from "../flow-guard.js";
 import { netCostCardFields } from "../net-cost.js";
+import { marketPnlFields, marketPnlDisplayEnabled, nullMarketPnlFields } from "../market-pnl.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline } from "../http-deadline.js";
 import {
@@ -238,6 +239,9 @@ const LAST_GOOD_PRICE_MAX = 2048;
 const _lastGoodPrice = new Map(); // mint -> { price, at }
 const _priceFeed = { lastSuccessAt: 0, lastFailureAt: 0, consecutiveFailures: 0, fallbackServed: 0, requests: 0, lastFailureLogAt: 0, suppressedFailureLogs: 0 };
 const _priceMapFallback = new WeakMap(); // returned price map -> { mints: string[], oldestAgeMs }
+// Returned price map -> { [mint]: ms of the asset record's `updatedAt` } for the prices the REQUEST
+// answered (never for a remembered one). Read by the display-only market-price PnL (market-pnl.js).
+const _priceMapUpdatedAt = new WeakMap();
 let _priceNow = () => Date.now();
 
 /** Counters of the Jupiter price feed (used by the tests). */
@@ -261,6 +265,13 @@ export function setPriceClockForTests(fn) {
  */
 export function priceFallbackInfo(prices) {
   return (prices && typeof prices === "object" && _priceMapFallback.get(prices)) || null;
+}
+
+/** ms of Jupiter's `updatedAt` for `mint` in a map returned by getJupiterPrices, or null when unknown. */
+export function priceUpdatedAtMs(prices, mint) {
+  const m = prices && typeof prices === "object" ? _priceMapUpdatedAt.get(prices) : null;
+  const v = m && mint != null ? m[String(mint)] : null;
+  return Number.isFinite(v) ? v : null;
 }
 
 export function clampPriceTimeoutMs(value, fallback = PRICE_DEFAULT_TIMEOUT_MS) {
@@ -319,14 +330,18 @@ async function requestJupiterPrices(list, timeoutMs) {
     const assets = await res.json();
     if (!Array.isArray(assets)) throw new Error("unexpected response shape");
     const prices = {};
+    const updatedAt = {};
     for (const a of assets) {
       if (!a || a.id == null) continue;
       prices[a.id] = maybeNum(a.usdPrice);
+      const upd = typeof a.updatedAt === "string" ? Date.parse(a.updatedAt) : NaN;
+      if (Number.isFinite(upd)) updatedAt[a.id] = upd;
       if (a.symbol) _symbolByMint.set(a.id, a.symbol);
       rememberPrice(String(a.id), Number(prices[a.id]), startedAt);
     }
     _priceFeed.lastSuccessAt = _priceNow();
     _priceFeed.consecutiveFailures = 0; // also when the answer arrives after the caller's deadline
+    _priceMapUpdatedAt.set(prices, updatedAt);
     return prices;
   })();
   request.catch(() => {}).finally(() => clearTimeout(abortTimer)); // also covers an answer after the deadline
@@ -361,6 +376,8 @@ export async function getJupiterPrices(mints, { timeoutMs = PRICE_DEFAULT_TIMEOU
   if (!list.length) return {};
   const result = await requestJupiterPrices(list, timeoutMs);
   const out = { ...result.prices };
+  const upd = _priceMapUpdatedAt.get(result.prices);
+  if (upd) _priceMapUpdatedAt.set(out, upd);
   const maxAge = clampFallbackAgeMs(fallbackMaxAgeMs);
   const served = [];
   let oldestAgeMs = 0;
@@ -1339,7 +1356,13 @@ export function poolPriceUsdOfBase(f, { decX, decY, priceY } = {}) {
   return Number.isFinite(perBase) && perBase > 0 ? perBase * Number(priceY) : null;
 }
 
-export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null, solMode = false, tracked = null) {
+/**
+ * Mints, decimals and the two candidate USD prices of the base token for one valuation: the
+ * market feed's (`marketPriceX`, 0 when unknown) and the pool's active-bin price (`poolPriceX`,
+ * null when unknown). Pure; the head of calculateAssetAwareValue, shared with the display-only
+ * market-price valuation (marketPriceValuation).
+ */
+export function resolveBasePrices(f, prices = {}, solUsd, tracked = null) {
   const profile = tracked?.asset_profile || {};
   const tokenXMint = f.tokenXMint || f.baseMint || profile.token_x_mint || null;
   const tokenYMint = f.tokenYMint || profile.token_y_mint || null;
@@ -1350,6 +1373,17 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
 
   const decX = Number.isFinite(Number(f.decX)) ? Number(f.decX) : (profile.token_x_decimals ?? 9);
   const decY = Number.isFinite(Number(f.decY)) ? Number(f.decY) : (profile.token_y_decimals ?? 9);
+  const poolPriceX = poolPriceUsdOfBase(f, { decX, decY, priceY, tokenYMint });
+  return { tokenXMint, tokenYMint, marketPriceX, priceY, decX, decY, poolPriceX };
+}
+
+/**
+ * `opts.basePriceUsd` (display only, market-pnl.js): value the base token at this USD price
+ * instead of the pool / market choice below. Everything else — amounts, deposits, withdrawals,
+ * claimed-fee floor, pending-flow and flow-basis offset, capital basis — is the same math.
+ */
+export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null, solMode = false, tracked = null, opts = {}) {
+  const { tokenXMint, tokenYMint, marketPriceX, priceY, decX, decY, poolPriceX } = resolveBasePrices(f, prices, solUsd, tracked);
   // The base token is valued at the POOL's active-bin price, read in the same RPC scan as the
   // position's token amounts — not at Jupiter's market-wide USD price. That feed lags and
   // jitters against the pool (measured 2026-10-04: swordcat −4.7 % → +1.9 % in 12 s, JEANPHIL
@@ -1357,9 +1391,11 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
   // price dumped (new token amounts × the old price: knightcat +5 % then −5.8 %, SPLICE) and
   // (b) ±1.5 pp noise at an unchanged bin — CLAUDIA-SOL trailing fired at "0.49 %" and
   // settled at 1.91 %. Meteora's own figures use the pool price, so live and settled now agree.
-  const poolPriceX = poolPriceUsdOfBase(f, { decX, decY, priceY, tokenYMint });
   const usePool = String(config.management?.valuationPriceSource ?? "pool") !== "market" && poolPriceX != null;
-  const priceX = usePool ? poolPriceX : marketPriceX;
+  const override = Number(opts?.basePriceUsd);
+  const priceX = opts?.basePriceUsd != null && Number.isFinite(override) && override > 0
+    ? override
+    : (usePool ? poolPriceX : marketPriceX);
   const xHuman = safeNum(f.xRaw) / 10 ** decX;
   const yHuman = safeNum(f.yRaw) / 10 ** decY;
   const balancesUsd = xHuman * priceX + yHuman * priceY;
@@ -1543,6 +1579,47 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
   };
 }
 
+/**
+ * DISPLAY ONLY (market-pnl.js): the same position valued with the base token at Jupiter's market
+ * USD price taken from THIS read's price map (getValuationPrices already asks for every position's
+ * token X and token Y on every read — no extra request). Pure: calculateAssetAwareValue with
+ * `basePriceUsd`, nothing else swapped. `marketValue` is null without a market price.
+ */
+export function marketPriceValuation(f, prices = {}, solUsd, meteora = null, solMode = false, tracked = null) {
+  const base = resolveBasePrices(f, prices, solUsd, tracked);
+  const poolPriceInUse = String(config.management?.valuationPriceSource ?? "pool") !== "market" && base.poolPriceX != null;
+  const mkt = Number(base.marketPriceX);
+  const marketValue = Number.isFinite(mkt) && mkt > 0
+    ? calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked, { basePriceUsd: mkt })
+    : null;
+  return { ...base, poolPriceInUse, marketValue };
+}
+
+/**
+ * The scan row's market-price display fields (market-pnl.js marketPnlFields). Never throws: any
+ * problem gives the all-null set, so the display can never break a valuation read.
+ */
+export function marketPnlRowFields(m, { prices, quality, ready, nowMs = Date.now() } = {}) {
+  try {
+    if (!m) return nullMarketPnlFields();
+    const updMs = priceUpdatedAtMs(prices, m.tokenXMint);
+    return marketPnlFields({
+      enabled: marketPnlDisplayEnabled(config.management),
+      solQuoted: !!m.tokenYMint && m.tokenYMint === config.tokens.SOL,
+      poolPriceInUse: m.poolPriceInUse,
+      poolPriceUsd: m.poolPriceX,
+      marketPriceUsd: m.marketPriceX,
+      priceBridged: priceFallbackInfo(prices) != null,
+      quality,
+      ready,
+      priceAgeSec: updMs != null ? Math.max(0, (nowMs - updMs) / 1000) : null,
+      marketValue: m.marketValue,
+    });
+  } catch {
+    return nullMarketPnlFields();
+  }
+}
+
 function normalizedPositionBins(f, priceOfBin) {
   if (!Array.isArray(f.binData) || f.binData.length === 0) return [];
   const withValue = f.binData.map(({ b, x, y }) => ({
@@ -1563,6 +1640,12 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
   }
   const tracked = getTrackedPosition(f.position);
   const value = calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked);
+  // Display only (market-pnl.js): the same amounts at Jupiter's market price, computed here —
+  // before settlePendingFlow below can touch the tracked row — so both valuations share one basis.
+  let marketInputs = null;
+  if (marketPnlDisplayEnabled(config.management)) {
+    try { marketInputs = marketPriceValuation(f, prices, solUsd, meteora, solMode, tracked); } catch { marketInputs = null; }
+  }
   const {
     tokenXMint, tokenYMint, decX, decY, priceX, priceY,
     xHuman, yHuman, feeXHuman, feeYHuman,
@@ -1767,6 +1850,10 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
       liq_x_amount: xHuman, fee_x_amount: feeXHuman,
       price_active: priceOfBin(f.active), token_y_mint: tokenYMint,
     }, config.management),
+    // Market-price PnL (market-pnl.js): pnl_market_pct / _pct_usd / _sol / _true_usd,
+    // value_market_sol, market_price_sol, market_vs_pool_pct, market_price_age_sec.
+    // DISPLAY ONLY — every rule keeps reading the pool-priced pnl_pct above.
+    ...marketPnlRowFields(marketInputs, { prices, quality, ready: !!pnlManagementReady }),
     trailing_active: !rangeHarvest && !!resolvedTracked?.trailing_active,
     stop_pct: config.management?.stopLossPct ?? null,
     trailing_floor_pct: (!rangeHarvest && resolvedTracked?.trailing_active && resolvedTracked?.peak_pnl_pct != null

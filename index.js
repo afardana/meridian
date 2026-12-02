@@ -28,6 +28,7 @@ import { tvlFloorLiquidityConfig, ownAmountsFromRows, refRetakeKind, refIdentity
 import { noteTvlLiquidityRef, noteTvlLiquidityRefReplace, noteTvlFloorLiquidityReading, noteTvlFloorLiquidityHeldBack, noteTvlFloorLiquidityFired } from "./state.js";
 import { runGraceReleaseShadow } from "./grace-release-shadow.js";
 import { fetchPoolCandles } from "./tools/rebalance-trend.js";
+import { tickMarketPnlFields } from "./market-pnl.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
@@ -3938,6 +3939,9 @@ export function startCronJobs() {
             ...tickNetCostFields(p),
             // display only: is this PnL reading verified (the card marks an unverified one)
             ...tickPnlReadinessFields(p),
+            // display only: the same reading valued at Jupiter's market price (market-pnl.js) — the
+            // card shows it as its headline; every rule keeps the pool-priced pnl_pct above.
+            ...tickMarketPnlFields(p),
             bins: Array.isArray(p.bins) && p.bins.length > 0 ? p.bins : null,
           }));
           // Dashboard movement telemetry uses the same already-computed PnL

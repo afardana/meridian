@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishDashboardReport } from "../report.js";
 import { dataPath, repoPath } from "../repo-root.js";
+import { MARKET_PNL_FIELDS } from "../market-pnl.js";
 
 const FIXTURE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "report-doc-before-p4.json");
 const FIXED_POSITIONS = [{
@@ -42,5 +43,7 @@ test("published document equals the pre-change one except crash_shadow_count_48h
   assert.equal("crash_shadow_count_48h" in after, false);
   delete before.ts; delete after.ts;
   delete before.crash_shadow_count_48h;
+  // 2026-12-02: the display-only market-price fields (market-pnl.js) were added to every row later.
+  for (const row of after.positions) for (const k of MARKET_PNL_FIELDS) { assert.equal(row[k], null, k); delete row[k]; }
   assert.deepEqual(after, before);
 });
