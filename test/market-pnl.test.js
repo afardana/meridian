@@ -55,7 +55,6 @@ describe("market-pnl.js: when the fields are shown", () => {
     assert.equal(f.market_vs_pool_pct, 5);
     assert.equal(f.market_price_sol, Number((0.00105 / SOL_USD).toPrecision(8)));
     assert.equal(f.market_price_age_sec, 4);
-    assert.equal(M.marketPnlFields({ ...base, priceAgeSec: null }).market_price_age_sec, null, "age unknown → null, figures still shown");
   });
 
   const cases = [
@@ -76,6 +75,9 @@ describe("market-pnl.js: when the fields are shown", () => {
     ["not management-ready", { ready: false }, /not verified/],
     ["ready unknown", { ready: undefined }, /not verified/],
     ["market record not refreshed for > 10 min", { priceAgeSec: M.MARKET_PRICE_MAX_AGE_SEC + 1 }, /not refreshed/],
+    ["Jupiter updatedAt missing (age unknown)", { priceAgeSec: null }, /time unknown/],
+    ["Jupiter updatedAt unparsable (age NaN)", { priceAgeSec: NaN }, /time unknown/],
+    ["age undefined", { priceAgeSec: undefined }, /time unknown/],
     ["market more than 30 % above the pool", { marketPriceUsd: 0.001 * 1.31 }, /from the pool price/],
     ["market more than 30 % below the pool", { marketPriceUsd: 0.001 * 0.69 }, /from the pool price/],
     ["no market valuation", { marketValue: null }, /not valid/],
@@ -101,12 +103,27 @@ describe("market-pnl.js: when the fields are shown", () => {
     assert.equal(M.marketPnlDisplayEnabled({ marketPnlDisplayEnabled: "false" }), false);
   });
   test("report / tick pass-through: absent or non-numeric → null; the tick carries five keys", () => {
-    const row = { ...M.marketPnlFields(base), pnl_pct: 1 };
+    const row = { ...M.marketPnlFields(base), pnl_pct: 1, pnl_management_ready: true };
     assert.deepEqual(M.reportMarketPnlFields(row), M.marketPnlFields(base));
     assert.deepEqual(M.reportMarketPnlFields({}), M.nullMarketPnlFields());
     assert.deepEqual(Object.keys(M.tickMarketPnlFields(row)), M.TICK_MARKET_PNL_FIELDS);
     assert.deepEqual(M.tickMarketPnlFields({ pnl_market_pct: "x", pnl_market_sol: true }), Object.fromEntries(M.TICK_MARKET_PNL_FIELDS.map((k) => [k, null])));
     assert.ok(JSON.stringify(M.tickMarketPnlFields(row)).length < 170, "the tick stays small");
+  });
+  test("a reading the live path distrusts carries no market figure on the tick or the report row", () => {
+    const shown = { ...M.marketPnlFields(base), pnl_management_ready: true };
+    assert.notEqual(M.tickMarketPnlFields(shown).pnl_market_pct, null);
+    const nullTick = Object.fromEntries(M.TICK_MARKET_PNL_FIELDS.map((k) => [k, null]));
+    for (const bad of [
+      { pnl_pct_suspicious: true },          // assessValuation marked the reading suspect after the scan
+      { pnl_management_ready: false },
+      { pnl_management_ready: undefined },
+      { pnl_management_ready: "true" },
+    ]) {
+      assert.deepEqual(M.tickMarketPnlFields({ ...shown, ...bad }), nullTick, JSON.stringify(bad));
+      assert.deepEqual(M.reportMarketPnlFields({ ...shown, ...bad }), M.nullMarketPnlFields(), JSON.stringify(bad));
+    }
+    assert.notEqual(M.tickMarketPnlFields({ ...shown, pnl_pct_suspicious: false }).pnl_market_pct, null);
   });
 });
 
@@ -401,9 +418,13 @@ describe("(a)(c) every existing row field and every request is the parent's", ()
 });
 
 // ── (b) no rule or record reads the fields ───────────────────────────────────
+// The grep below covers code that NAMES the fields. Generic serialisation of whole rows (a prompt's
+// positions JSON, a tool result, the audit summary) names nothing — that is covered by the
+// "(f) the model never sees the fields" tests below, which drive the real prompt builder, the real
+// get_my_positions executor path (test/valuation-slot-gate.test.js) and the audit summary.
 test("(b) only display code names the market fields", () => {
   const FIELD = /pnl_market|value_market_sol|market_price_sol|market_vs_pool|market_price_age|MarketPnl|marketPnl|marketPriceValuation|MARKET_PNL/;
-  const ALLOWED = new Set(["market-pnl.js", "tools/pnl.js", "index.js", "report.js", "config.js", "tools/executor.js"]);
+  const ALLOWED = new Set(["market-pnl.js", "tools/pnl.js", "index.js", "report.js", "config.js", "tools/executor.js", "agent.js", "prompt.js"]);
   const root = fileURLToPath(new URL("..", import.meta.url));
   const files = [];
   const walk = (d) => {
@@ -424,7 +445,12 @@ test("(b) only display code names the market fields", () => {
   assert.deepEqual(repLines.map((l) => l.trim()), ['import { reportMarketPnlFields } from "./market-pnl.js";', "...reportMarketPnlFields(p),"]);
   // config / executor: the key only
   for (const f of ["config.js", "tools/executor.js"]) {
-    for (const l of src(f).split("\n").filter((x) => FIELD.test(x) && !/^\s*(\/\/|\*)/.test(x))) assert.match(l, /marketPnlDisplayEnabled/, `${f}: ${l.trim()}`);
+    for (const l of src(f).split("\n").filter((x) => FIELD.test(x) && !/^\s*(\/\/|\*)/.test(x))) assert.match(l, /marketPnlDisplayEnabled|marketPnlJsonReplacer/, `${f}: ${l.trim()}`);
+  }
+  // agent.js / prompt.js: only the jsonForModel import (they name no field)
+  for (const f of ["agent.js", "prompt.js"]) {
+    const lines = src(f).split("\n").filter((x) => FIELD.test(x) && !/^\s*(\/\/|\*)/.test(x));
+    assert.deepEqual(lines, [], `${f} names no market field`);
   }
   // tools/pnl.js: inside the valuation, the fields are only produced (spread into the row) — no
   // comparison, no rule. The single exit evaluator and the poller's rule section never see them.
@@ -453,4 +479,82 @@ test("(d) the tick: the fields ride the full and the bins-stripped tier, not the
   // size: a full set of market fields adds ≤ 170 bytes per position
   const shown = M.tickMarketPnlFields({ pnl_market_pct: -12.34, pnl_market_pct_usd: -12.29, pnl_market_sol: -0.123456, pnl_market_true_usd: -18.52, market_vs_pool_pct: -29.99 });
   assert.ok(Buffer.byteLength(JSON.stringify(shown).slice(1, -1)) + 1 <= 170);
+});
+
+// ── (f) the model never sees the fields ──────────────────────────────────────
+describe("(f) the model never sees the market fields", () => {
+  const shownRow = (o = {}) => ({
+    position: "PosF", pair: "W-SOL", pnl_pct: -4.65, pnl_pct_usd: -4.4, pnl_true_usd: -4.4, instruction: "close at 5% profit",
+    bins: [{ b: 1, v: 1, s: "y" }], nested: { pnl_market_pct: 9, keep: { market: 1, pnl_market_pct_x: 2 } },
+    pnl_market_pct: -2.84, pnl_market_pct_usd: -2.59, pnl_market_sol: -0.0394, pnl_market_true_usd: -2.59,
+    value_market_sol: 1.3, market_price_sol: 1e-6, market_vs_pool_pct: 5.12, market_price_age_sec: 4, ...o,
+  });
+  const strip = (v) => {
+    if (Array.isArray(v)) return v.map(strip);
+    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).filter(([k]) => !M.MARKET_PNL_FIELDS.includes(k)).map(([k, x]) => [k, strip(x)]));
+    return v;
+  };
+  const values = [
+    { wallet: "W", total_positions: 2, positions: [shownRow(), shownRow({ pnl_market_pct: null })], source: "rpc" },
+    [shownRow()],
+    shownRow(),
+    { success: true, positions: { positions: [shownRow()] } },
+    { success: true, tx: "abc", amount_out: 1.2 },                         // a non-position result
+    { error: "x", market: "kept", pnl_market: "kept (not a field name)" },  // look-alike keys are kept
+    null, 0, "string", [1, 2, { a: [null, true] }],
+  ];
+  test("jsonForModel = JSON.stringify of the same data without the fields, byte for byte, at any depth", () => {
+    for (const v of values) {
+      for (const space of [undefined, 2]) {
+        assert.equal(M.jsonForModel(v, space), JSON.stringify(strip(v), null, space), JSON.stringify(v));
+        // data that never had the fields: identical to plain JSON.stringify (the parent's text)
+        assert.equal(M.jsonForModel(strip(v), space), JSON.stringify(strip(v), null, space));
+      }
+    }
+    const out = M.jsonForModel(values[0]);
+    for (const k of M.MARKET_PNL_FIELDS) assert.ok(!out.includes(`"${k}"`), k);
+    assert.ok(out.includes('"pnl_market_pct_x":2') && out.includes('"market":1'), "only the exact names are dropped");
+  });
+  test("the action-log summary equals the parent's text for the same row without the fields", async () => {
+    const { summarizeResultForTests } = await import("../tools/executor.js");
+    // tools/executor.js summarizeResult at 18383d0, verbatim
+    const parentSummarize = (result) => { const str = JSON.stringify(result); if (str.length > 1000) return str.slice(0, 1000) + "...(truncated)"; return result; };
+    const big = { wallet: "W", positions: Array.from({ length: 6 }, () => shownRow()) };
+    for (const v of [big, shownRow(), { success: true, tx: "abc" }, { positions: [] }]) {
+      assert.equal(JSON.stringify(summarizeResultForTests(v)), JSON.stringify(parentSummarize(strip(v))));
+    }
+    const plain = { success: true, tx: "abc" };
+    assert.equal(summarizeResultForTests(plain), plain, "no fields → the same object, as before");
+  });
+  test("agent.js sends every tool result through jsonForModel; prompt.js writes the positions JSON through it", () => {
+    const agent = src("agent.js");
+    assert.match(agent, /content: jsonForModel\(result\),/);
+    assert.doesNotMatch(agent, /content: JSON\.stringify\(result\)/);
+    assert.match(src("prompt.js"), /Open Positions: \$\{jsonForModel\(positions, 2\)\}/);
+    assert.doesNotMatch(src("prompt.js"), /JSON\.stringify\(positions/);
+  });
+  test("the real prompt builder: every role's prompt equals the parent's for the same rows without the fields", async (t) => {
+    if (!hasGit()) { t.skip("no git"); return; }
+    const wt = fileURLToPath(new URL("..", import.meta.url));
+    const parentSrc = gitAt(wt, ["show", `${PARENT_COMMIT}:prompt.js`]).toString();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mktprompt-"));
+    for (const e of fs.readdirSync(wt)) if (e !== "prompt.js" && e !== ".git") fs.symlinkSync(path.join(wt, e), path.join(dir, e));
+    fs.writeFileSync(path.join(dir, "prompt.js"), parentSrc);
+    after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const parent = await import(path.join(dir, "prompt.js"));
+    const cur = await import("../prompt.js");
+    mock.timers.enable({ apis: ["Date"], now: NOW });
+    try {
+      const portfolio = { wallet: "W", sol: 1.2, tokens: [] };
+      const positions = values[0];
+      for (const role of ["GENERAL", "MANAGER", "SCREENER", undefined]) {
+        const a = cur.buildSystemPrompt(role, portfolio, positions, { open: 2 }, "lesson", null);
+        const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null);
+        assert.equal(a, b, String(role));
+        for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
+      }
+    } finally {
+      mock.timers.reset();
+    }
+  });
 });

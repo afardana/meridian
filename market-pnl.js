@@ -29,8 +29,27 @@ export const MARKET_PNL_FIELDS = [
   "value_market_sol",     // liquidity value at the market price (SOL), cf. total_value_sol
   "market_price_sol",     // SOL per base token (Jupiter USD price ÷ SOL USD price)
   "market_vs_pool_pct",   // (market price / pool active-bin price − 1) × 100
-  "market_price_age_sec", // seconds since Jupiter last refreshed the asset (its updatedAt), null if unknown
+  "market_price_age_sec", // seconds since Jupiter last refreshed the asset (its updatedAt)
 ];
+
+// ── Never shown to a model ────────────────────────────────────────────────────
+// A model must never see the market figures: an operator instruction such as "close at 5 % profit"
+// read against the jumpy market number would act on a figure no rule uses. Everything a model reads
+// that can carry a scan row goes through jsonForModel: the GENERAL prompt's "Open Positions" JSON
+// (prompt.js) and every tool result (agent.js — get_my_positions, get_position_pnl, get_wallet_positions
+// and any future tool). The action audit log's result summary (tools/executor.js summarizeResult)
+// uses the same replacer, so the logged text is what it was before these fields existed.
+const MARKET_PNL_KEY_SET = new Set(MARKET_PNL_FIELDS);
+
+/** JSON.stringify replacer: drops exactly the MARKET_PNL_FIELDS keys, at any depth; nothing else. */
+export function marketPnlJsonReplacer(key, value) {
+  return MARKET_PNL_KEY_SET.has(key) && key !== "" ? undefined : value;
+}
+
+/** JSON.stringify(value, <drop the market fields>, space) — the text a model may read. */
+export function jsonForModel(value, space) {
+  return JSON.stringify(value, marketPnlJsonReplacer, space);
+}
 
 /** The tick carries what the card's two PnL lines need (kept small: the NOTIFY payload is capped). */
 export const TICK_MARKET_PNL_FIELDS = [
@@ -87,7 +106,8 @@ export function marketPnlNullReason(i = {}) {
   if (i.priceBridged) return "price request failed — a remembered price was bridged";
   if (i.quality !== "valid" || i.ready !== true) return "valuation not verified";
   const age = fin(i.priceAgeSec);
-  if (age != null && age > MARKET_PRICE_MAX_AGE_SEC) return `market price not refreshed for ${Math.round(age)} s`;
+  if (age == null) return "market price time unknown (no usable updatedAt)";
+  if (age > MARKET_PRICE_MAX_AGE_SEC) return `market price not refreshed for ${Math.round(age)} s`;
   const gap = (mkt / pool - 1) * 100;
   if (!Number.isFinite(gap) || Math.abs(gap) > MARKET_VS_POOL_MAX_PCT) return `market price ${gap.toFixed(1)} % from the pool price (limit ±${MARKET_VS_POOL_MAX_PCT} %)`;
   const v = i.marketValue;
@@ -114,14 +134,24 @@ export function marketPnlFields(i = {}) {
     value_market_sol: round(v.balancesSol, 6),
     market_price_sol: priceY > 0 ? Number((mkt / priceY).toPrecision(8)) : null,
     market_vs_pool_pct: round((mkt / pool - 1) * 100, 2),
-    market_price_age_sec: age != null ? Math.max(0, Math.round(age)) : null,
+    market_price_age_sec: Math.max(0, Math.round(age)),
   };
 }
 
-/** Pass-through into the dashboard-report doc row (absent → null). */
+/**
+ * Whether the live path still trusts this row's reading at the time it is published: the valuation
+ * marked it management-ready, and index.js did not mark it suspect afterwards (assessValuation sets
+ * pnl_pct_suspicious on the row for a jump / rise-on-fall). A distrusted reading shows no market figure.
+ */
+function readingTrusted(p) {
+  return p?.pnl_management_ready === true && p?.pnl_pct_suspicious !== true;
+}
+
+/** Pass-through into the dashboard-report doc row (absent, or a distrusted reading → null). */
 export function reportMarketPnlFields(p) {
   const out = {};
-  for (const k of MARKET_PNL_FIELDS) out[k] = fin(p?.[k]);
+  const ok = readingTrusted(p);
+  for (const k of MARKET_PNL_FIELDS) out[k] = ok ? fin(p?.[k]) : null;
   return out;
 }
 
@@ -130,6 +160,7 @@ export function reportMarketPnlFields(p) {
  *  tick's minimal strip tier. */
 export function tickMarketPnlFields(p) {
   const out = {};
-  for (const k of TICK_MARKET_PNL_FIELDS) out[k] = fin(p?.[k]);
+  const ok = readingTrusted(p);
+  for (const k of TICK_MARKET_PNL_FIELDS) out[k] = ok ? fin(p?.[k]) : null;
   return out;
 }
