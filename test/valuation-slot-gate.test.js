@@ -649,9 +649,20 @@ test("the poller receives the slot through the real getMyPositions path (fresh r
     const viaTool = await executeTool("get_my_positions", { force: true });
     assert.ok(!/snapshot_slot|slot_mixed|slot_endpoint|read_endpoint/.test(JSON.stringify(viaTool)), "get_my_positions tool result");
     assert.ok(Number.isSafeInteger(viaTool.snapshot_slot) || viaTool.positions?.length === 0);
+    // 2026-12-02 (market-pnl.js): the real get_my_positions result rows carry the display-only market
+    // fields; the text the model receives (agent.js → jsonForModel) and the audit summary carry none.
+    const { MARKET_PNL_FIELDS, jsonForModel } = await import("../market-pnl.js");
+    const { summarizeResultForTests } = await import("../tools/executor.js");
+    assert.ok(viaTool.positions.length >= 1 && MARKET_PNL_FIELDS.every((k) => k in viaTool.positions[0]), "the rows carry the fields");
+    viaTool.positions[0].pnl_market_pct = -2.84; viaTool.positions[0].pnl_market_sol = -0.0394; // as when shown
+    for (const wire of [jsonForModel(viaTool), JSON.stringify(summarizeResultForTests(viaTool))]) {
+      for (const k of MARKET_PNL_FIELDS) assert.ok(!wire.includes(`"${k}"`), `${k} reached the model / the audit log`);
+    }
+    const stripped = { ...viaTool, positions: viaTool.positions.map((r) => { const o = { ...r }; for (const k of MARKET_PNL_FIELDS) delete o[k]; return o; }) };
+    assert.equal(jsonForModel(viaTool), JSON.stringify(stripped), "otherwise byte-identical");
   });
   const agent = fs.readFileSync(new URL("../agent.js", import.meta.url), "utf8");
-  assert.match(agent, /content: JSON\.stringify\(result\),/, "tool results go to the model through JSON.stringify");
+  assert.match(agent, /content: jsonForModel\(result\),/, "tool results go to the model through jsonForModel (JSON.stringify without the market fields)");
 });
 
 test("E4 trailing re-read (readPositionValuationIsolated): no effect on the result / row shape, the cache, the gate or the read counters", async () => {

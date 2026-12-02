@@ -56,6 +56,7 @@ const TIMEFRAME_MINUTES = {
   "24h": 1440,
 };
 import { log, logAction } from "../logger.js";
+import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { rugPersistConfig, RUG_PERSIST_MODES } from "../rug-latch.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
@@ -2571,10 +2572,13 @@ async function runSafetyChecks(name, args) {
 /**
  * Summarize a result for logging (truncate large responses).
  */
+// The display-only market-price fields (market-pnl.js) are left out of the audit summary, so the
+// logged text is what it was before they existed (the text a model may later read in the logs too).
 function summarizeResult(result) {
-  const str = JSON.stringify(result);
+  const str = JSON.stringify(result, marketPnlJsonReplacer);
   if (str.length > 1000) {
     return str.slice(0, 1000) + "...(truncated)";
   }
-  return result;
+  return str === JSON.stringify(result) ? result : JSON.parse(str);
 }
+export const summarizeResultForTests = (result) => summarizeResult(result);

@@ -11,6 +11,7 @@
  */
 import { config } from "./config.js";
 import { minDeployAmountSol } from "./deploy-sizing.js";
+import { jsonForModel } from "./market-pnl.js";
 
 export function buildSystemPrompt(agentType, portfolio, positions, stateSummary = null, lessons = null, perfSummary = null, weightsSummary = null, decisionSummary = null) {
   const s = config.screening;
@@ -47,7 +48,7 @@ Role: ${agentType || "GENERAL"}
 ═══════════════════════════════════════════
 
 Portfolio: ${JSON.stringify(portfolio, null, 2)}
-Open Positions: ${JSON.stringify(positions, null, 2)}
+Open Positions: ${jsonForModel(positions, 2)}
 Memory: ${JSON.stringify(stateSummary, null, 2)}
 Performance: ${perfSummary ? JSON.stringify(perfSummary, null, 2) : "No closed positions yet"}
 

@@ -93,6 +93,7 @@ import { config, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL, FALLBACK_LLM_MODEL, no
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
+import { jsonForModel } from "./market-pnl.js";
 import {
   isClaudeCliModel,
   runClaudeCliDetailed,
@@ -554,7 +555,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         return {
           role: "tool",
           tool_call_id: toolCall.id,
-          content: JSON.stringify(result),
+          // jsonForModel: the display-only market-price fields (market-pnl.js) never reach a model.
+          content: jsonForModel(result),
         };
       }));
 
