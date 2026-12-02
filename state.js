@@ -36,7 +36,7 @@ import { modeFor } from "./rule-mode.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { profitGraceRugMode, graceRugPauseApplies, advanceGraceRugPaused, graceRugPausedLine } from "./grace-rug-pause.js";
-import { advanceRugBinStepHeld, rugBinStepHeldLine, RUG_BINSTEP_LOG_EVERY_MS } from "./bin-step-scale.js";
+import { advanceRugBinStepHeld, rugBinStepHeldLine, RUG_BINSTEP_LOG_EVERY_MS, resolveBinStep } from "./bin-step-scale.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
 const STATE_FILE = dataPath("state.json");
@@ -3386,6 +3386,15 @@ export function noteGraceRugPaused(position_address, { rule = "rug_latch", pnl =
  * (first, deeper drop, lower pnl). Returns { first, logged } or null when untracked / closed / held.
  */
 const _rugBinStepLoggedAt = new Map(); // position_address -> ms of the last [RUG_BINSTEP] line
+
+/** Fill a missing tracked bin_step from a scan row's (write-once). Returns true when it wrote. Pure on `pos`. */
+export function backfillTrackedBinStep(pos, rowBinStep) {
+  if (!pos || resolveBinStep(pos.bin_step) != null) return false;
+  const bs = resolveBinStep(rowBinStep);
+  if (bs == null) return false;
+  pos.bin_step = bs;
+  return true;
+}
 export function noteRugBinStepHeld(position_address, { rule = "rug_latch", bins = null, binStep = null, scale = null, pnl = null } = {}, nowMs = Date.now()) {
   const state = load();
   const pos = posAt(state, position_address);
@@ -5084,6 +5093,10 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   }
 
   let changed = false;
+  // Bin step backfill, write-once (2026-12-02): a position adopted from a Meteora-fallback scan
+  // row is tracked with bin_step null, and the in-range rug rules' bin-step scaling falls back to
+  // that on rows without one (bin-step-scale.js). The first row that carries it fills it in.
+  if (backfillTrackedBinStep(pos, positionData.bin_step)) changed = true;
   // ── External capital change (operator top-up / partial withdrawal) — evaluated FIRST ──
   // Order (2026-10-17): before the grace-end / hold-resume re-bases and the external-rebalance
   // peak reset, because all three re-base the peak to THIS tick's reading, and on the tick the

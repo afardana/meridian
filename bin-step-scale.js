@@ -25,15 +25,24 @@ export function binStepScale(binStep, { reference = BIN_STEP_REFERENCE } = {}) {
   return Math.min(1, binStep / ref);
 }
 
-/** First candidate that is a finite number > 0 (scan row's bin_step, then the tracked one), else null. */
+/**
+ * First candidate that is a finite number > 0 (scan row's bin_step, then the tracked one), else
+ * null. A clean numeric string ("20", "12.5") reads as its number; any other string is unknown.
+ */
 export function resolveBinStep(...candidates) {
   for (const c of candidates) {
-    if (typeof c === "number" && Number.isFinite(c) && c > 0) return c;
+    const n = typeof c === "number" ? c : typeof c === "string" && /^[0-9]+(\.[0-9]+)?$/.test(c) ? Number(c) : NaN;
+    if (Number.isFinite(n) && n > 0) return n;
   }
   return null;
 }
 
-/** rugBinStepScaling (management): default true; false / "false" = today's unscaled rules. */
+/**
+ * rugBinStepScaling (management): default true; false / "false" = the unscaled rules. Same reader
+ * as the neighbouring default-on boolean holdThinPoolAvgCostBasis (hold-thin-limit.js
+ * avgCostBasisEnabled): only false / "false" switch it off, anything else (0, "False", null) reads
+ * as on. update_config accepts true / false / "true" / "false" only.
+ */
 export function binStepScalingEnabled(mgmt = {}) {
   const v = mgmt?.rugBinStepScaling;
   return !(v === false || v === "false");
