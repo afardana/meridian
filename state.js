@@ -36,6 +36,7 @@ import { modeFor } from "./rule-mode.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { profitGraceRugMode, graceRugPauseApplies, advanceGraceRugPaused, graceRugPausedLine } from "./grace-rug-pause.js";
+import { advanceRugBinStepHeld, rugBinStepHeldLine, RUG_BINSTEP_LOG_EVERY_MS } from "./bin-step-scale.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
 const STATE_FILE = dataPath("state.json");
@@ -3373,6 +3374,33 @@ export function noteGraceRugPaused(position_address, { rule = "rug_latch", pnl =
   save(state);
   if (res.first) log("state", graceRugPausedLine(pos.pool_name || position_address, res.rec, mode));
   return { first: res.first };
+}
+
+/**
+ * An in-range rug hit the bin-step scaling held back (bin-step-scale.js, 2026-12-02): the
+ * unscaled gates hit, the scaled ones did not, so it is not a hit (no arm, no close). Keeps
+ * `rug_binstep_held` = { count, first_at, last_at, rule, bins, bin_step, pnl_pct_at_first,
+ * worst_pnl_pct } for the perf record — no rule reads it — and logs `[RUG_BINSTEP]` at most once
+ * per position per 10 min. The object is updated in place on every held-back reading (the row is
+ * marked by posAt, so the next save writes it); save() is called only on a material change
+ * (first, deeper drop, lower pnl). Returns { first, logged } or null when untracked / closed / held.
+ */
+const _rugBinStepLoggedAt = new Map(); // position_address -> ms of the last [RUG_BINSTEP] line
+export function noteRugBinStepHeld(position_address, { rule = "rug_latch", bins = null, binStep = null, scale = null, pnl = null } = {}, nowMs = Date.now()) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed || pos.hold_mode === true) return null;
+  const res = advanceRugBinStepHeld(pos.rug_binstep_held ?? null, { rule, bins, binStep, pnl }, nowMs);
+  pos.rug_binstep_held = res.rec;
+  if (res.material) save(state);
+  const last = _rugBinStepLoggedAt.get(position_address);
+  const logged = last == null || nowMs - last >= RUG_BINSTEP_LOG_EVERY_MS;
+  if (logged) {
+    _rugBinStepLoggedAt.set(position_address, nowMs);
+    if (_rugBinStepLoggedAt.size > 512) _rugBinStepLoggedAt.delete(_rugBinStepLoggedAt.keys().next().value);
+    log("rug_binstep", rugBinStepHeldLine(pos.pool_name || position_address, { bins, binStep, scale, rule }));
+  }
+  return { first: res.first, logged };
 }
 
 /**

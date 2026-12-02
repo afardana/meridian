@@ -288,7 +288,8 @@ test("state: noteRugLatchReading arms / cancels on the position, hold and close 
 // ── wiring (index.js / tools/dlmm.js / config): the shapes the live close depends on ──────
 test("wiring: latched fire closes through RUG_FASTPATH with confirm_ticks 1; off keeps crashConfirmTicks; three record sites", () => {
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.match(idx, /return inRangeRugHit\(trail, \{ activeBin, lowerBin, pnlPct \}, cfg\);/);
+  assert.match(idx, /return inRangeRugCheck\(trail, \{ activeBin, lowerBin, pnlPct, binStep \}, cfg\);/); // + bin step since 2026-12-02
+  assert.match(idx, /const rug = rugCheck\.hit;/);
   assert.match(idx, /if \(rug\) exit = finalizeExit\(\{ action: "RUG_FASTPATH", rule: "crash", reason: rug\.reason, urgent: true, confirm_ticks: Math\.max\(1, Number\(config\.management\.crashConfirmTicks \?\? 3\)\) \}\);/);
   assert.match(idx, /exit = finalizeExit\(\{ action: "RUG_FASTPATH", rule: "crash", reason, urgent: true, confirm_ticks: 1 \}\);/);
   assert.match(idx, /fresh: valuation\.fresh, suspect: valuation\.suspect, hit: rug/);
