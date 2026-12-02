@@ -161,3 +161,4 @@ unchanged), but a grader working from `price_ticks` must first fill steady gaps 
 `db/tick-dedupe.js`, with the poller's real cadence — 5 s in production) or use the run's value before
 judging `fill_late` or the fill reading; "first row at or after trigger + 10 s" on the stored rows can be the
 next change or heartbeat (≤ 60 s + gap later).
+- 2026-12-02: 4 / 12 proofs (Σ Δ ◎+0.295, 3 better / 1 worse; all five checks pass so far — not a verdict). The operator switched the thin-pool hold limit OFF in prod at 08:50 WIB (`holdThinPoolLimitMode: off`): the simulation starts at the limit's proof, so no further proof can be captured while it stays off. Status stays open; if the limit is still off at the report-by date it closes as insufficient.

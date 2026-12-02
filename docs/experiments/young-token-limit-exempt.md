@@ -44,3 +44,4 @@ worse, and the worst single Δ.
 
 ## Grading log
 (none yet)
+- 2026-12-02: the operator switched the thin-pool hold limit OFF in prod at 08:50 WIB (`holdThinPoolLimitMode: off`). The exemption is in effect only while the limit enforces, so no further record can be captured while it stays off.
