@@ -64,5 +64,11 @@
     "at": "2026-11-30",
     "summary": "Not met: a wider trailing for operator positions in young tokens loses (primary 2.1 / 3: Σ Δ −◎0.250, 90 % CI −0.46…−0.04, 3 better / 15 worse; 122 positions, decided by 18 replayed trailing closes). 2.1 / 1.0 stays.",
     "note": "Replay scripts/replay/operator_trailing_replay.js, registration db31873 before the run. Every wider drop (2, 3, 5 pp) and the +8 % arm variant is negative; today's 2.1 / 1.0 reproduces at +◎0.033. Post-close probes: token mcap a median −17 % three hours after operator trailing closes in young tokens (8 of 28 up). Held-then-released positions (Fortnite2 9jwRof7U, +29 %) end the replay at the first HOLD by the registered rule; studying them needs a new registration."
+  },
+  "hold-roundtrip-harvest": {
+    "decision": "closed_not_met",
+    "at": "2026-12-02",
+    "summary": "Not met: running the round-trip harvest on HOLD / inside a profit grace gains in total (Σ Δ ◎+2.20 over 31) but loses in most cases (8 better / 18 worse) and the first half by time is negative (−◎0.146); without two disasters the total is −◎0.031.",
+    "note": "Registered before the data cut (docs/experiments/hold-roundtrip-harvest.md), prompted by Warren-SOL HeNB35Ja 2026-12-02 (excluded). 31 positions since 2026-09-26 (7 on HOLD, 24 in a grace). Checks 4 (better ≥ 1.5 × worse) and 6 (both halves > 0) fail. The total is FACTORY-SOL (◎+1.120) and Snowball-SOL (◎+1.111). In 15 of 31 the price re-entered the range after the first qualifying moment (median 4.6 min): the rule's state proves all-SOL, not that the price has left. After 93 real harvests the price was back in the old range in 61 / 80 / 84 % after 1 / 3 / 6 h. Report: docs/research/2026-12-02-roundtrip-on-hold-study.md. A new look needs a new registration."
   }
 }

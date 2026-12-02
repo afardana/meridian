@@ -180,6 +180,7 @@ operator closes on 11-22/23), so every bot population has been frozen for 10 day
 
 ## Rejected — do not re-test without new evidence
 
+- **Round-trip harvest on HOLD / in the profit grace** (`hold-roundtrip-harvest`, 2026-12-02): not met on 31 positions (Σ ◎+2.20 from two disasters, 8 better / 18 worse, first half negative). The harvest state proves the position is all SOL, not that the price has left: in half the cases it came back within minutes and earned more fees.
 | idea | date | evidence |
 |---|---|---|
 | Peak-crash exit | 2026-09-25 | fires 4× in 30 d (0× on bot deploys ahead of trailing); best variant +0.21 SOL / 30 d with more truncations than saves |
