@@ -22,6 +22,15 @@
 //     pairs lost (dips recover; P(DOOM) #2's final plunge was 20 bins in 20 s).
 // This module is pure: the caller owns one state object per position and passes one
 // observation per poller tick (suspect valuations are not passed).
+//
+// 2026-12-02 (operator, after STONK-SOL, bin step 20, closed at −3.46 % on "15 bins at 9.0 b/min"
+// — a 3 % dip): the in-range half also needs drop × scale ≥ IN_RANGE_MIN_DROP and velocity ×
+// scale ≥ crashRegimeVMin, scale = min(1, binStep / 100) (bin-step-scale.js, rugBinStepScaling;
+// unknown bin step = 1). An extra condition on top of the old ones: V, D, noise, the violent
+// persistence and the streak are unchanged, and a hit it removes resets the streak like any
+// non-hit. The below-range half is not scaled.
+
+import { rugBinStepScaleFor, binStepEquivalentNote } from "./bin-step-scale.js";
 
 const W_BELOW_S = 90;       // velocity window below the range (s)
 const W_IN_S = 300;         // velocity window inside the range (s)
@@ -60,8 +69,8 @@ function p95(values) {
  * Returns { regime: "calm"|"noisy", noise, V, D, hit, violent, vel, drop, fire, where }.
  */
 export function evaluateCrashRegime(state, obs, profile, cfg = {}) {
-  const { t, bin, pnl, lower, fresh } = obs;
-  const out = { regime: "noisy", noise: null, V: null, D: null, hit: false, violent: false, vel: 0, drop: 0, fire: false, where: null };
+  const { t, bin, pnl, lower, fresh, binStep = null } = obs;
+  const out = { regime: "noisy", noise: null, V: null, D: null, hit: false, violent: false, vel: 0, drop: 0, fire: false, where: null, heldBack: null };
   if (!Number.isFinite(t) || !Number.isFinite(bin) || !Number.isFinite(lower)) return out;
 
   state.trail.push({ t, bin });
@@ -101,7 +110,16 @@ export function evaluateCrashRegime(state, obs, profile, cfg = {}) {
 
   let hit;
   if (!inRange) { hit = lower - bin >= D && drop > 0 && vel >= V; out.where = "below"; }
-  else { hit = pnl != null && pnl <= IN_RANGE_MAX_PNL && drop >= IN_RANGE_MIN_DROP && vel >= V; out.where = "in-range"; }
+  else {
+    hit = pnl != null && pnl <= IN_RANGE_MAX_PNL && drop >= IN_RANGE_MIN_DROP && vel >= V; out.where = "in-range";
+    const scale = rugBinStepScaleFor(binStep, cfg);
+    if (scale < 1) { out.binStep = binStep; out.binStepScale = scale; }
+    const vMin = Number(cfg.crashRegimeVMin ?? 6);
+    if (hit && scale < 1 && (drop * scale < IN_RANGE_MIN_DROP || vel * scale < vMin)) {
+      out.heldBack = { drop, vel, binStep, scale };
+      hit = false;
+    }
+  }
   out.hit = hit;
   out.violent = hit && vel >= 2 * V;
 
@@ -130,5 +148,6 @@ export function formatCrashRegimeReason(r, lower, bin) {
     ? `crash-below (calm regime) ${r.drop} bins at ${r.vel.toFixed(1)} b/min ≥ ${r.V.toFixed(1)}, dist ${lower - bin} ≥ ${r.D}`
     : `in-range rug (calm regime) ${r.drop} bins at ${r.vel.toFixed(1)} b/min ≥ ${r.V.toFixed(1)}`;
   const violent = r.violent ? `, violent (≥2× threshold${r.persistingFor != null ? `, held ${Math.round(r.persistingFor)} s` : ""})` : "";
-  return `${where}; pair noise p95 ${r.noise} bins/60s${violent}`;
+  const eq = r.where === "below" ? "" : binStepEquivalentNote(r.drop, r.binStep, r.binStepScale);
+  return `${where}; pair noise p95 ${r.noise} bins/60s${violent}${eq}`;
 }

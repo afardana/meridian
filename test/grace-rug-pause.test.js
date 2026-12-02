@@ -149,7 +149,7 @@ test("perf record carries grace_rug_paused (null when nothing was held back)", (
 test("poller wiring: both in-range rug paths ask the grace; crash-below and the TVL exit do not", () => {
   const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
   // the latch branch: paused comes first, a hit is noted instead of armed
-  const rugBlock = src.slice(src.indexOf("const rug = detectInRangeRug(p.position, p, config.management);"), src.indexOf("// Pair-adaptive calm regime"));
+  const rugBlock = src.slice(src.indexOf("const rugCheck = detectInRangeRug(p.position, p, config.management"), src.indexOf("// Pair-adaptive calm regime"));
   assert.match(rugBlock, /const rugPaused = config\.management\.inRangeRugEnabled && isRugPausedByGrace\(p\.position, config\.management\);/);
   assert.ok(rugBlock.indexOf("if (rugPaused) {") < rugBlock.indexOf("noteRugLatchReading("), "the pause is decided before the latch is fed");
   assert.match(rugBlock, /noteGraceRugPaused\(p\.position, \{ rule: "rug_latch"/);
@@ -159,7 +159,7 @@ test("poller wiring: both in-range rug paths ask the grace; crash-below and the 
   assert.match(calm, /actMode === "enforce" && r\.where !== "below" && isRugPausedByGrace\(p\.position, config\.management\)/);
   assert.match(calm, /noteGraceRugPaused\(p\.position, \{ rule: "calm_regime"/);
   // crash-below is decided before either and never asks
-  const crash = src.slice(src.indexOf("const crash = detectPriceCrash(p.position, p, config.management);"), src.indexOf("const rug = detectInRangeRug("));
+  const crash = src.slice(src.indexOf("const crash = detectPriceCrash(p.position, p, config.management);"), src.indexOf("const rugCheck = detectInRangeRug("));
   assert.doesNotMatch(crash, /isRugPausedByGrace/);
   const tvl = fs.readFileSync(new URL("../tvl-floor-exit.js", import.meta.url), "utf8");
   assert.doesNotMatch(tvl, /RugPaused|profitGraceRugMode/);

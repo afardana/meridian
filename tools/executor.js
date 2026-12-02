@@ -978,6 +978,8 @@ const toolMap = {
       rugPersistMode: ["management", "rugPersistMode"],
       rugPersistSec: ["management", "rugPersistSec"],
       rugPersistRecoveryBins: ["management", "rugPersistRecoveryBins"],
+      // In-range rug rules scaled to bin step 100 (bin-step-scale.js, 2026-12-02); true / false.
+      rugBinStepScaling: ["management", "rugBinStepScaling"],
       postCloseProbeEnabled: ["management", "postCloseProbeEnabled"],
       dustSweepEnabled: ["management", "dustSweepEnabled"],
       dustSweepMinUsd: ["management", "dustSweepMinUsd"],
@@ -1299,6 +1301,10 @@ const toolMap = {
         normalizedVal = Number(val);
       }
       if (match[0] === "holdThinPoolAvgCostBasis") {
+        if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
+        normalizedVal = val === true || val === "true";
+      }
+      if (match[0] === "rugBinStepScaling") {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
       }

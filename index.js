@@ -97,9 +97,10 @@ import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./repo
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { createCrashRegimeState, evaluateCrashRegime, formatCrashRegimeReason } from "./crash-regime.js";
-import { inRangeRugHit, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
+import { inRangeRugCheck, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
+import { resolveBinStep } from "./bin-step-scale.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteRugBinStepHeld, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -611,11 +612,13 @@ const _binTrail = new Map(); // position_address -> [{ t: ms, bin: number }]
 // In-process only; pure + total like detectPriceCrash.
 const _rugTrail = new Map(); // position_address -> [{ t: ms, bin: number }]
 
-function detectInRangeRug(position, tick, cfg, now = Date.now()) {
+// Returns inRangeRugCheck's { hit, heldBack } (2026-12-02: `binStep` = the scan row's bin_step,
+// else the tracked one; a hit must also clear the thresholds in bin-step-100 bins — bin-step-scale.js).
+function detectInRangeRug(position, tick, cfg, now = Date.now(), binStep = null) {
   const activeBin = tick.active_bin != null ? Number(tick.active_bin) : null;
   const lowerBin  = tick.lower_bin  != null ? Number(tick.lower_bin)  : null;
   const pnlPct    = tick.pnl_pct    != null ? Number(tick.pnl_pct)    : null;
-  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return null;
+  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return { hit: null, heldBack: null };
 
   const trail = _rugTrail.get(position) ?? [];
   trail.push({ t: now, bin: activeBin });
@@ -625,7 +628,7 @@ function detectInRangeRug(position, tick, cfg, now = Date.now()) {
 
   // Gate math (in range, pnl ≤ rugMaxPnlPct, span / depth / velocity from the window high)
   // lives in rug-latch.js so the latch test can replay it on recorded ticks.
-  return inRangeRugHit(trail, { activeBin, lowerBin, pnlPct }, cfg);
+  return inRangeRugCheck(trail, { activeBin, lowerBin, pnlPct, binStep }, cfg);
 }
 // Positions whose "hit, not re-armed: needs a new low" line was logged (in-process, per low).
 const _rugLatchBlockedLogged = new Map(); // position_address -> last_low
@@ -3647,7 +3650,8 @@ export function startCronJobs() {
         // confirmation: confirm_ticks 1. rugPersistMode=off = the immediate close below.
         try {
           if (exit?.rule !== "crash") {
-            const rug = detectInRangeRug(p.position, p, config.management);
+            const rugCheck = detectInRangeRug(p.position, p, config.management, Date.now(), resolveBinStep(p.bin_step, heldRow?.bin_step));
+            const rug = rugCheck.hit;
             const latchCfg = rugPersistConfig(config.management);
             // Paused inside a profit grace (grace-rug-pause.js, 2026-11-24, operator): the
             // detector still runs (its trail stays fed) but a hit neither arms the latch nor
@@ -3655,6 +3659,12 @@ export function startCronJobs() {
             // and the TVL exit are untouched.
             const rugPaused = config.management.inRangeRugEnabled && isRugPausedByGrace(p.position, config.management);
             if (rug && !rugPaused) _crashFired.add(p.position);
+            // Held back by the bin-step scaling (2026-12-02): not a hit, so the latch below gets
+            // hit:null exactly like a tick on which the detector does not hit. Record only.
+            if (rugCheck.heldBack && !rugPaused && config.management.inRangeRugEnabled) {
+              const hb = rugCheck.heldBack;
+              noteRugBinStepHeld(p.position, { rule: "rug_latch", bins: hb.binsDropped, binStep: hb.binStep, scale: hb.scale, pnl: p.pnl_pct });
+            }
             if (rugPaused) {
               if (rug) noteGraceRugPaused(p.position, { rule: "rug_latch", pnl: p.pnl_pct, bin: p.active_bin, reason: rug.reason }, config.management);
               else clearRugLatch(p.position);
@@ -3700,6 +3710,7 @@ export function startCronJobs() {
             const lower = p.lower_bin != null ? Number(p.lower_bin) : Number(tracked?.bin_range?.min);
             const r = evaluateCrashRegime(st, {
               t: Date.now(), bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : null, lower, fresh: valuation.fresh,
+              binStep: resolveBinStep(p.bin_step, tracked?.bin_step), // in-range half scaled to bin step 100 (2026-12-02)
             }, {
               volatility: tracked?.volatility, entry_tvl: tracked?.entry_tvl, token_age_hours: tracked?.token_age_hours_at_deploy,
             }, config.management);
@@ -3712,6 +3723,10 @@ export function startCronJobs() {
             const actMode = r.where === "below" && belowMode !== "enforce"
               ? (belowMode === "off" ? "off" : "shadow")
               : regimeMode;
+            // An in-range hit the bin-step scaling held back (record only; it reset the streak).
+            if (r.heldBack && actMode === "enforce" && !isRugPausedByGrace(p.position, config.management)) {
+              noteRugBinStepHeld(p.position, { rule: "calm_regime", bins: r.heldBack.drop, binStep: r.heldBack.binStep, scale: r.heldBack.scale, pnl: p.pnl_pct });
+            }
             if (r.fire && actMode !== "off" && (!exit || exit.urgent !== true)) {
               const reason = formatCrashRegimeReason(r, lower, Number(p.active_bin));
               // The in-range half is a rug rule (family `rug`): paused inside a profit grace

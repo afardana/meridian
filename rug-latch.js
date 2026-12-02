@@ -25,10 +25,11 @@
 // rugPersistMode "off" = the pre-2026-10-17 behaviour: a hit fires at once (the caller keeps
 // the crashConfirmTicks confirmation). There is no shadow mode.
 //
-// Leaf module (imports only rule-mode.js, itself a leaf): pure decisions, shared by state.js (latch on the position),
+// Leaf module (imports only rule-mode.js and bin-step-scale.js, both leaves): pure decisions, shared by state.js (latch on the position),
 // index.js (PnL poller) and tools/dlmm.js (perf-record summary).
 
 import { modeFor } from "./rule-mode.js";
+import { rugBinStepScaleFor, binStepEquivalentNote } from "./bin-step-scale.js";
 
 export const RUG_PERSIST_MODES = ["off", "enforce"];
 export const RUG_PERSIST_DEFAULT_SEC = 30;
@@ -71,32 +72,55 @@ export function rugPersistConfig(mgmt = {}) {
  * rugMinSpanSec has passed since its top.
  * Returns { rug: true, reason, binsDropped, spanSec, binsPerMin, highBin } or null.
  */
-export function inRangeRugHit(trail, { activeBin, lowerBin, pnlPct }, cfg = {}) {
-  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return null;
-  if (activeBin < lowerBin) return null;                              // GATE 1: in-range only (below = crash detector's turf)
-  if (!Number.isFinite(pnlPct) || pnlPct > Number(cfg.rugMaxPnlPct ?? -3)) return null; // GATE 2: already losing
-  if (!Array.isArray(trail) || trail.length < 2) return null;
+export function inRangeRugHit(trail, tick, cfg = {}) {
+  return inRangeRugCheck(trail, tick, cfg).hit;
+}
+
+/**
+ * inRangeRugHit plus the bin-step scaling verdict (2026-12-02, bin-step-scale.js): a hit must
+ * ALSO clear rugMinBinsDropped and rugBinsPerMin after bins and bins/min are multiplied by
+ * min(1, binStep / 100) (rugBinStepScaling, default on; unknown bin step = 1). The unscaled gates
+ * run first and unchanged, so with scale 1 the result is byte-identical and with scale < 1 the
+ * hits are a subset of today's. Returns { hit, heldBack }: heldBack = { binsDropped, binsPerMin,
+ * binStep, scale } when the unscaled gates hit and the scaled ones did not, else null.
+ */
+export function inRangeRugCheck(trail, { activeBin, lowerBin, pnlPct, binStep = null }, cfg = {}) {
+  const none = { hit: null, heldBack: null };
+  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return none;
+  if (activeBin < lowerBin) return none;                              // GATE 1: in-range only (below = crash detector's turf)
+  if (!Number.isFinite(pnlPct) || pnlPct > Number(cfg.rugMaxPnlPct ?? -3)) return none; // GATE 2: already losing
+  if (!Array.isArray(trail) || trail.length < 2) return none;
   const last = trail[trail.length - 1];
   let high = null;                                                    // the window high, most recent occurrence
   for (let i = trail.length - 1; i >= 0; i--) {
     const b = Number(trail[i]?.bin);
     if (Number.isFinite(b) && (high == null || b > high.bin)) high = { t: trail[i].t, bin: b };
   }
-  if (!high) return null;
+  if (!high) return none;
   const spanSec = (last.t - high.t) / 1000;
-  if (spanSec < Number(cfg.rugMinSpanSec ?? 60)) return null;         // GATE 3a: min time base, from the high
+  if (spanSec < Number(cfg.rugMinSpanSec ?? 60)) return none;         // GATE 3a: min time base, from the high
   const binsDropped = high.bin - last.bin;
-  if (binsDropped < Number(cfg.rugMinBinsDropped ?? 10)) return null; // GATE 3b: min depth below the high
+  if (binsDropped < Number(cfg.rugMinBinsDropped ?? 10)) return none; // GATE 3b: min depth below the high
   const binsPerMin = binsDropped / (spanSec / 60);
-  if (binsPerMin < Number(cfg.rugBinsPerMin ?? 12)) return null;      // GATE 3c: velocity high-to-current
+  if (binsPerMin < Number(cfg.rugBinsPerMin ?? 12)) return none;      // GATE 3c: velocity high-to-current
+  // GATE 4 (2026-12-02): the same depth and velocity bars in bin-step-100 bins. STONK-SOL
+  // (bin step 20) was closed on a 3 % dip that counted as 15 bins.
+  const scale = rugBinStepScaleFor(binStep, cfg);
+  if (scale < 1 && (binsDropped * scale < Number(cfg.rugMinBinsDropped ?? 10) || binsPerMin * scale < Number(cfg.rugBinsPerMin ?? 12))) {
+    return { hit: null, heldBack: { binsDropped, binsPerMin, spanSec, binStep, scale } };
+  }
   return {
-    rug: true,
-    binsDropped,
-    spanSec,
-    binsPerMin,
-    highBin: high.bin,
-    reason: `in-range rug ${binsDropped} bins/${spanSec.toFixed(0)}s from the window high ${high.bin} ` +
-            `(${binsPerMin.toFixed(1)} b/min ≥ ${cfg.rugBinsPerMin ?? 12}, pnl ${pnlPct.toFixed(2)}% ≤ ${cfg.rugMaxPnlPct ?? -3}%)`,
+    heldBack: null,
+    hit: {
+      rug: true,
+      binsDropped,
+      spanSec,
+      binsPerMin,
+      highBin: high.bin,
+      reason: `in-range rug ${binsDropped} bins/${spanSec.toFixed(0)}s from the window high ${high.bin} ` +
+              `(${binsPerMin.toFixed(1)} b/min ≥ ${cfg.rugBinsPerMin ?? 12}, pnl ${pnlPct.toFixed(2)}% ≤ ${cfg.rugMaxPnlPct ?? -3}%)` +
+              binStepEquivalentNote(binsDropped, binStep, scale),
+    },
   };
 }
 

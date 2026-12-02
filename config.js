@@ -4,6 +4,7 @@ import { RUG_FLOOR_TVL_USD, TVL_FLOOR_EXIT_MODES, TVL_FLOOR_DEFAULT_MIN_READINGS
 import { holdThinLimitConfig, HOLD_THIN_LIMIT_MODES, avgCostBasisEnabled, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { normalizeReauditSince } from "./close-audit.js";
 import { rugPersistConfig, RUG_PERSIST_MODES } from "./rug-latch.js";
+import { binStepScalingEnabled } from "./bin-step-scale.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "./first-entry-probation.js";
 import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js";
 import { modeFor } from "./rule-mode.js";
@@ -697,6 +698,10 @@ export const config = {
     rugPersistMode:         rugPersistConfig(u).mode,
     rugPersistSec:          rugPersistConfig(u).persistSec,     // min 5
     rugPersistRecoveryBins: rugPersistConfig(u).recoveryBins,   // min 1
+    // In-range rug rules count bins at bin step 100 (bin-step-scale.js, 2026-12-02, operator after
+    // STONK-SOL, bin step 20, closed on a 3 % dip read as 15 bins): a hit must also clear the bin
+    // thresholds after × min(1, binStep / 100). false = the unscaled rules.
+    rugBinStepScaling:      binStepScalingEnabled(u),
     // ── Per-pool range-harvest canary. Positions in an allowlisted pool keep
     //    earning through ordinary in-range PnL oscillation: absolute TP,
     //    trailing TP is suppressed. Downside
@@ -1220,6 +1225,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (RUG_PERSIST_MODES.includes(fresh.rugPersistMode)) config.management.rugPersistMode = fresh.rugPersistMode;
     if (fresh.rugPersistSec != null) config.management.rugPersistSec = rugPersistConfig(fresh).persistSec;
     if (fresh.rugPersistRecoveryBins != null) config.management.rugPersistRecoveryBins = rugPersistConfig(fresh).recoveryBins;
+    if (fresh.rugBinStepScaling !== undefined) config.management.rugBinStepScaling = binStepScalingEnabled(fresh);
     if (Number(fresh.tvlFloorExitUsd) > 0) config.management.tvlFloorExitUsd = Number(fresh.tvlFloorExitUsd);
     if (fresh.tvlFloorExitMinReadings != null) config.management.tvlFloorExitMinReadings = Number(fresh.tvlFloorExitMinReadings);
     if (fresh.tvlFloorExitMinMinutes != null) config.management.tvlFloorExitMinMinutes = Number(fresh.tvlFloorExitMinMinutes);
