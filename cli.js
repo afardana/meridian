@@ -217,7 +217,10 @@ switch (subcommand) {
   // ── positions ────────────────────────────────────────────────────
   case "positions": {
     const { getMyPositions } = await import("./tools/dlmm.js");
-    out(await getMyPositions({ force: true }));
+    // 2026-12-02: the CLI is read by agents (Antigravity, other sessions) — the display-only
+    // market-price PnL fields are stripped here like everywhere a model reads rows (market-pnl.js).
+    const { jsonForModel } = await import("./market-pnl.js");
+    out(JSON.parse(jsonForModel(await getMyPositions({ force: true }))));
     break;
   }
 
