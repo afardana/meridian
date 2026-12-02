@@ -571,6 +571,7 @@ function clearPriceHistory(positionAddress) {
   _binTrail.delete(positionAddress);
   _rugTrail.delete(positionAddress);
   _rugLatchBlockedLogged.delete(positionAddress);
+  _rugLatchScaleHeldLogged.delete(positionAddress);
   _crashFired.delete(positionAddress);
   _socketBinTrail.delete(positionAddress);
   _socketCrashEpisode.delete(positionAddress);
@@ -632,6 +633,8 @@ function detectInRangeRug(position, tick, cfg, now = Date.now(), binStep = null)
 }
 // Positions whose "hit, not re-armed: needs a new low" line was logged (in-process, per low).
 const _rugLatchBlockedLogged = new Map(); // position_address -> last_low
+// Positions whose "would fire, not rug size in bin-step-100 terms" line was logged (per latch armed_at).
+const _rugLatchScaleHeldLogged = new Map(); // position_address -> armed_at
 
 // Shared crash-gate math (pure): same three gates for the poller-fed detector and
 // the socket-fed shadow twin below. Callers own their trails — this never mutates.
@@ -3651,7 +3654,13 @@ export function startCronJobs() {
         try {
           if (exit?.rule !== "crash") {
             const rugCheck = detectInRangeRug(p.position, p, config.management, Date.now(), resolveBinStep(p.bin_step, heldRow?.bin_step));
+            // Bin-step scaling (2026-12-02, bin-step-scale.js): `rug` is the SCALED hit (closes:
+            // the immediate path, the shadow line, the grace record); the latch runs on the
+            // UNSCALED hit `rugRaw` exactly as before and may only fire once the scaled check has
+            // passed since it armed (scaleGate → rug-latch.js applyRugScaleGate).
             const rug = rugCheck.hit;
+            const rugRaw = rugCheck.rawHit;
+            const scaleGate = rugCheck.scale < 1 ? { applies: true, pass: !!rug } : null;
             const latchCfg = rugPersistConfig(config.management);
             // Paused inside a profit grace (grace-rug-pause.js, 2026-11-24, operator): the
             // detector still runs (its trail stays fed) but a hit neither arms the latch nor
@@ -3659,12 +3668,6 @@ export function startCronJobs() {
             // and the TVL exit are untouched.
             const rugPaused = config.management.inRangeRugEnabled && isRugPausedByGrace(p.position, config.management);
             if (rug && !rugPaused) _crashFired.add(p.position);
-            // Held back by the bin-step scaling (2026-12-02): not a hit, so the latch below gets
-            // hit:null exactly like a tick on which the detector does not hit. Record only.
-            if (rugCheck.heldBack && !rugPaused && config.management.inRangeRugEnabled) {
-              const hb = rugCheck.heldBack;
-              noteRugBinStepHeld(p.position, { rule: "rug_latch", bins: hb.binsDropped, binStep: hb.binStep, scale: hb.scale, pnl: p.pnl_pct });
-            }
             if (rugPaused) {
               if (rug) noteGraceRugPaused(p.position, { rule: "rug_latch", pnl: p.pnl_pct, bin: p.active_bin, reason: rug.reason }, config.management);
               else clearRugLatch(p.position);
@@ -3675,11 +3678,15 @@ export function startCronJobs() {
               clearRugLatch(p.position);
               if (rug) exit = finalizeExit({ action: "RUG_FASTPATH", rule: "crash", reason: rug.reason, urgent: true, confirm_ticks: Math.max(1, Number(config.management.crashConfirmTicks ?? 3)) });
             } else {
-              const reading = { bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : NaN, fresh: valuation.fresh, suspect: valuation.suspect, hit: rug };
+              const reading = { bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : NaN, fresh: valuation.fresh, suspect: valuation.suspect, hit: rugRaw, scaleGate };
               const r = noteRugLatchReading(p.position, reading, config.management);
               const l = r?.state?.latch;
               if (r?.action === "arm") {
-                log("rug_persist", `[RUG_PERSIST] armed ${p.pair}: ${rug.reason} — at bin ${l.low_bin}; closes after ${latchCfg.persistSec}s unless the bin recovers ${latchCfg.recoveryBins} bins (rugPersistMode=enforce)`);
+                const sizeNote = scaleGate && l?.scaled_seen !== true ? ` — bin step ${rugCheck.heldBack?.binStep ?? "?"}: fires only if the move reaches rug size in bin-step-100 terms` : "";
+                log("rug_persist", `[RUG_PERSIST] armed ${p.pair}: ${rugRaw.reason} — at bin ${l.low_bin}; closes after ${latchCfg.persistSec}s unless the bin recovers ${latchCfg.recoveryBins} bins (rugPersistMode=enforce)${sizeNote}`);
+              } else if (r?.action === "hold" && r.heldByScale && _rugLatchScaleHeldLogged.get(p.position) !== l?.armed_at) {
+                _rugLatchScaleHeldLogged.set(p.position, l?.armed_at);
+                log("rug_persist", `[RUG_PERSIST] ${p.pair}: latch would fire at pnl ${fmtPct(reading.pnl)} but the move has not reached rug size in bin-step-100 terms — still armed, fires only once it does (rugBinStepScaling=true)`);
               } else if (r?.action === "cancel") {
                 log("rug_persist", `[RUG_PERSIST] cancelled ${p.pair}: bin recovered ${r.recovered} bins (low ${r.state.last_low} → ${reading.bin}), pnl ${fmtPct(reading.pnl)} — re-arms only below bin ${r.state.last_low}`);
               } else if (r?.action === "expire") {
@@ -3691,6 +3698,16 @@ export function startCronJobs() {
                 const reason = rugLatchReason(l, { elapsedSec: r.elapsedSec, pnl: reading.pnl, bin: reading.bin, recoveryBins: latchCfg.recoveryBins });
                 log("rug_persist", `[RUG_PERSIST] fired ${p.pair}: ${reason}`);
                 exit = finalizeExit({ action: "RUG_FASTPATH", rule: "crash", reason, urgent: true, confirm_ticks: 1 });
+              }
+            }
+            // Held back by the bin-step scaling: an unscaled hit the scaled check removed. Record
+            // only, after the latch step and in its own try, so record-keeping can never skip it.
+            if (rugCheck.heldBack && !rugPaused && config.management.inRangeRugEnabled) {
+              try {
+                const hb = rugCheck.heldBack;
+                noteRugBinStepHeld(p.position, { rule: "rug_latch", bins: hb.binsDropped, binStep: hb.binStep, scale: hb.scale, pnl: p.pnl_pct });
+              } catch (e) {
+                log("cron_warn", `rug bin-step record error (ignored): ${e.message}`);
               }
             }
           }
@@ -3723,9 +3740,16 @@ export function startCronJobs() {
             const actMode = r.where === "below" && belowMode !== "enforce"
               ? (belowMode === "off" ? "off" : "shadow")
               : regimeMode;
-            // An in-range hit the bin-step scaling held back (record only; it reset the streak).
-            if (r.heldBack && actMode === "enforce" && !isRugPausedByGrace(p.position, config.management)) {
-              noteRugBinStepHeld(p.position, { rule: "calm_regime", bins: r.heldBack.drop, binStep: r.heldBack.binStep, scale: r.heldBack.scale, pnl: p.pnl_pct });
+            // An in-range hit the bin-step scaling held back (record only; it reset the streak,
+            // and a held-back tick cannot fire). Own try: record-keeping never skips the rule.
+            if (r.heldBack && actMode === "enforce") {
+              try {
+                if (!isRugPausedByGrace(p.position, config.management)) {
+                  noteRugBinStepHeld(p.position, { rule: "calm_regime", bins: r.heldBack.drop, binStep: r.heldBack.binStep, scale: r.heldBack.scale, pnl: p.pnl_pct });
+                }
+              } catch (e) {
+                log("cron_warn", `crash regime bin-step record error (ignored): ${e.message}`);
+              }
             }
             if (r.fire && actMode !== "off" && (!exit || exit.urgent !== true)) {
               const reason = formatCrashRegimeReason(r, lower, Number(p.active_bin));

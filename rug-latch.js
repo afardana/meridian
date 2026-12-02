@@ -77,15 +77,19 @@ export function inRangeRugHit(trail, tick, cfg = {}) {
 }
 
 /**
- * inRangeRugHit plus the bin-step scaling verdict (2026-12-02, bin-step-scale.js): a hit must
- * ALSO clear rugMinBinsDropped and rugBinsPerMin after bins and bins/min are multiplied by
- * min(1, binStep / 100) (rugBinStepScaling, default on; unknown bin step = 1). The unscaled gates
- * run first and unchanged, so with scale 1 the result is byte-identical and with scale < 1 the
- * hits are a subset of today's. Returns { hit, heldBack }: heldBack = { binsDropped, binsPerMin,
- * binStep, scale } when the unscaled gates hit and the scaled ones did not, else null.
+ * inRangeRugHit plus the bin-step scaling verdict (2026-12-02, bin-step-scale.js): a SCALED hit
+ * must also clear rugMinBinsDropped and rugBinsPerMin after bins and bins/min are multiplied by
+ * scale = min(1, binStep / 100) (rugBinStepScaling, default on; unknown bin step = 1). The
+ * unscaled gates run first and unchanged. Returns { hit, rawHit, heldBack, scale }:
+ *   rawHit   — the unscaled verdict (what the detector returned before this date; the latch
+ *              runs on it so its arm / cancel / expire / re-arm low stay exactly as before),
+ *   hit      — the scaled verdict (rawHit when the scale is 1),
+ *   heldBack — { binsDropped, binsPerMin, spanSec, binStep, scale } when rawHit and not hit.
+ * With a scale < 1 the reason gains " (bin step 20: = 12.0 bins at bin step 100)".
  */
 export function inRangeRugCheck(trail, { activeBin, lowerBin, pnlPct, binStep = null }, cfg = {}) {
-  const none = { hit: null, heldBack: null };
+  const scale = rugBinStepScaleFor(binStep, cfg);
+  const none = { hit: null, rawHit: null, heldBack: null, scale };
   if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return none;
   if (activeBin < lowerBin) return none;                              // GATE 1: in-range only (below = crash detector's turf)
   if (!Number.isFinite(pnlPct) || pnlPct > Number(cfg.rugMaxPnlPct ?? -3)) return none; // GATE 2: already losing
@@ -103,25 +107,24 @@ export function inRangeRugCheck(trail, { activeBin, lowerBin, pnlPct, binStep = 
   if (binsDropped < Number(cfg.rugMinBinsDropped ?? 10)) return none; // GATE 3b: min depth below the high
   const binsPerMin = binsDropped / (spanSec / 60);
   if (binsPerMin < Number(cfg.rugBinsPerMin ?? 12)) return none;      // GATE 3c: velocity high-to-current
-  // GATE 4 (2026-12-02): the same depth and velocity bars in bin-step-100 bins. STONK-SOL
-  // (bin step 20) was closed on a 3 % dip that counted as 15 bins.
-  const scale = rugBinStepScaleFor(binStep, cfg);
-  if (scale < 1 && (binsDropped * scale < Number(cfg.rugMinBinsDropped ?? 10) || binsPerMin * scale < Number(cfg.rugBinsPerMin ?? 12))) {
-    return { hit: null, heldBack: { binsDropped, binsPerMin, spanSec, binStep, scale } };
-  }
-  return {
-    heldBack: null,
-    hit: {
-      rug: true,
-      binsDropped,
-      spanSec,
-      binsPerMin,
-      highBin: high.bin,
-      reason: `in-range rug ${binsDropped} bins/${spanSec.toFixed(0)}s from the window high ${high.bin} ` +
-              `(${binsPerMin.toFixed(1)} b/min ≥ ${cfg.rugBinsPerMin ?? 12}, pnl ${pnlPct.toFixed(2)}% ≤ ${cfg.rugMaxPnlPct ?? -3}%)` +
-              binStepEquivalentNote(binsDropped, binStep, scale),
-    },
+  const rawHit = {
+    rug: true,
+    binsDropped,
+    spanSec,
+    binsPerMin,
+    highBin: high.bin,
+    reason: `in-range rug ${binsDropped} bins/${spanSec.toFixed(0)}s from the window high ${high.bin} ` +
+            `(${binsPerMin.toFixed(1)} b/min ≥ ${cfg.rugBinsPerMin ?? 12}, pnl ${pnlPct.toFixed(2)}% ≤ ${cfg.rugMaxPnlPct ?? -3}%)` +
+            binStepEquivalentNote(binsDropped, binStep, scale),
   };
+  // GATE 4 (2026-12-02): the same depth and velocity bars in bin-step-100 bins. STONK-SOL
+  // (bin step 20) was closed on a 3 % dip that counted as 15 bins. The depth bar is implied by
+  // the velocity bar while rugMinSpanSec ≥ 60 and rugMinBinsDropped ≤ rugBinsPerMin (the
+  // defaults: a span of ≥ 60 s means binsDropped ≥ binsPerMin); kept for other settings.
+  if (scale < 1 && (binsDropped * scale < Number(cfg.rugMinBinsDropped ?? 10) || binsPerMin * scale < Number(cfg.rugBinsPerMin ?? 12))) {
+    return { hit: null, rawHit, heldBack: { binsDropped, binsPerMin, spanSec, binStep, scale }, scale };
+  }
+  return { hit: rawHit, rawHit, heldBack: null, scale };
 }
 
 /**
@@ -136,6 +139,43 @@ export function inRangeRugCheck(trail, { activeBin, lowerBin, pnlPct, binStep = 
  * valuation; the close clears it.
  */
 export function evaluateRugLatch(state, reading, cfg, nowMs = Date.now()) {
+  return applyRugScaleGate(evaluateRugLatchUnscaled(state, reading, cfg, nowMs), reading);
+}
+
+/**
+ * Bin-step scaling on the latch (2026-12-02, bin-step-scale.js). The latch itself runs on the
+ * UNSCALED detector hit (evaluateRugLatchUnscaled is the pre-2026-12-02 function, unchanged), so
+ * arming, cancelling, expiring, the re-arm low and every state write are exactly what they were;
+ * a fire is only ALLOWED once the scaled check has passed on some reading since the latch armed.
+ *   reading.scaleGate = { applies: true, pass: <scaled check passed on this reading> } when the
+ *   key is on and the scale is < 1; absent / applies false → the result is returned unchanged.
+ * The latch carries `scaled_seen: true` from the first counted (non-suspect, with a bin) reading
+ * on which the scaled check passed; the field is absent until then. A latch that reaches its fire
+ * moment without it returns 'hold' with `heldByScale: true` and the very state the unscaled fire
+ * returns (a fire and a hold leave the same state): it stays armed under its normal cancel /
+ * expire rules and fires on a later reading only when the flag is set AND the unscaled latch
+ * fires on that reading too — every scaled fire is a reading on which the unscaled latch fires,
+ * never an earlier one. rugPersistMode=off (immediate fire): only a scaled hit fires.
+ */
+export function applyRugScaleGate(res, reading) {
+  const gate = reading?.scaleGate;
+  if (!gate || gate.applies !== true) return res;
+  const pass = gate.pass === true;
+  if (res.immediate) return pass ? res : { ...res, action: "none", immediate: false, heldByScale: true };
+  const latch = res.state?.latch;
+  if (!latch) return res;
+  const counted = reading?.suspect !== true && Number.isFinite(num(reading?.bin));
+  const seen = latch.scaled_seen === true || (counted && pass);
+  let out = res;
+  if (seen && latch.scaled_seen !== true) {
+    out = { ...res, state: { ...res.state, latch: { ...latch, scaled_seen: true } }, changed: true };
+  }
+  if (out.action === "fire" && !seen) return { ...out, action: "hold", heldByScale: true };
+  return out;
+}
+
+/** The latch as it was before 2026-12-02 (unscaled hits only). Pure; see evaluateRugLatch. */
+export function evaluateRugLatchUnscaled(state, reading, cfg, nowMs = Date.now()) {
   const c = cfg?.persistSec != null ? cfg : rugPersistConfig(cfg);
   const prev = { latch: state?.latch ?? null, last_low: Number.isFinite(num(state?.last_low)) ? num(state.last_low) : null };
   const bin = num(reading?.bin);
