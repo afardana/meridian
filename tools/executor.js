@@ -853,6 +853,8 @@ const toolMap = {
       // Net-of-cost estimate on open positions (net-cost.js) — display only.
       netCostEstimateEnabled: ["management", "netCostEstimateEnabled"],
       netCostQuoteMinIntervalSec: ["management", "netCostQuoteMinIntervalSec"],
+      // Market-price PnL on open positions (market-pnl.js) — display only.
+      marketPnlDisplayEnabled: ["management", "marketPnlDisplayEnabled"],
       closeAuditReauditSince: ["management", "closeAuditReauditSince"], // ISO timestamp | null (one-off wider re-audit window)
       closeAuditGroupMode: ["management", "closeAuditGroupMode"], // off | shadow | enforce (group audit of overlapping positions)
       closeAuditGroupSince: ["management", "closeAuditGroupSince"], // ISO timestamp | null (groups whose last close is at/after it)
@@ -1301,6 +1303,10 @@ const toolMap = {
         normalizedVal = Number(val);
       }
       if (match[0] === "holdThinPoolAvgCostBasis") {
+        if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
+        normalizedVal = val === true || val === "true";
+      }
+      if (match[0] === "marketPnlDisplayEnabled") {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
       }

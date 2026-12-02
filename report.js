@@ -10,6 +10,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { getLatestLedgerTruth } from "./ledger-truth.js";
 import { holdThinLimitConfig, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { reportNetCostFields } from "./net-cost.js";
+import { reportMarketPnlFields } from "./market-pnl.js";
 
 /**
  * Dashboard report publisher — the single source of truth for the web
@@ -197,6 +198,9 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,
         // net_cost_est_pct, net_cost_partial, pnl_net_est_pct (% of capital, SOL basis).
         ...reportNetCostFields(p),
+        // Display-only market-price PnL (market-pnl.js): pnl_market_pct / _pct_usd / _sol / _true_usd,
+        // value_market_sol, market_price_sol, market_vs_pool_pct, market_price_age_sec (null when not shown).
+        ...reportMarketPnlFields(p),
         trailing_active: p.trailing_active ?? null,
         stop_pct: p.stop_pct ?? null,
         trailing_floor_pct: p.trailing_floor_pct ?? null,

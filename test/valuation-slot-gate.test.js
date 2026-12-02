@@ -577,6 +577,10 @@ async function withOfflineFetch(fn) {
 // snapshot_at (new Date()) and a row's age_minutes (the tracked deployed_at is stamped by
 // trackPosition with the real clock) depend on the real clock, not the simulated one.
 const comparable = (result) => JSON.parse(JSON.stringify(result, (k, v) => (k === "snapshot_at" || k === "age_minutes" ? "<real clock>" : v)));
+// The display-only market-price fields (market-pnl.js, 2026-12-02) are a later deliberate addition to
+// every row; test/market-pnl.test.js proves every other row field is unchanged by them.
+const { MARKET_PNL_FIELDS } = await import("../market-pnl.js");
+const withoutMarket = (result) => ({ ...result, positions: (result.positions || []).map((row) => { const o = { ...row }; for (const k of MARKET_PNL_FIELDS) delete o[k]; return o; }) });
 
 test("result shape: JSON.stringify and Object.keys of the result and of every row are identical to the parent's for the same input; the slot is only non-enumerable", async (t) => {
   if (!hasGit()) { t.skip("no git"); return; }
@@ -603,14 +607,14 @@ test("result shape: JSON.stringify and Object.keys of the result and of every ro
       }
       for (let k = 0; k < outs.parent.length; k++) {
         const a = outs.parent[k];
-        const b = outs.new[k];
+        const b = outs.new[k].ok ? { ...outs.new[k], r: withoutMarket(outs.new[k].r) } : outs.new[k];
         assert.equal(b.ok, a.ok);
         if (!a.ok) { assert.equal(b.e, a.e); continue; }
         assert.deepStrictEqual(Object.keys(b.r), Object.keys(a.r), `result keys, ${fault}/${mode}`);
         assert.deepStrictEqual(b.r.positions.map((row) => Object.keys(row)), a.r.positions.map((row) => Object.keys(row)), `row keys, ${fault}/${mode}`);
         assert.equal(JSON.stringify(comparable(b.r)), JSON.stringify(comparable(a.r)), `serialised result, ${fault}/${mode}`);
         assert.ok(!/snapshot_slot|slot_mixed|slot_endpoint|read_endpoint/.test(JSON.stringify(b.r)));
-        if (b.r.positions.length) assert.ok(Number.isSafeInteger(b.r.snapshot_slot), "the slot is there for the gate");
+        if (b.r.positions.length) assert.ok(Number.isSafeInteger(outs.new[k].r.snapshot_slot), "the slot is there for the gate");
       }
     }
   } finally {

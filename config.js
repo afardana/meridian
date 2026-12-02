@@ -359,6 +359,10 @@ export const config = {
     // position per cycle (the quote shares Jupiter's rate limit with real exit swaps).
     netCostEstimateEnabled:    u.netCostEstimateEnabled ?? true,
     netCostQuoteMinIntervalSec: u.netCostQuoteMinIntervalSec ?? 900,
+    // Market-price PnL on open positions (market-pnl.js, 2026-12-02) — DISPLAY ONLY, no rule reads
+    // it: the same token amounts valued at Jupiter's market price (what Meteora's own page shows)
+    // beside the pool-priced figure every rule uses. false = the fields are always null.
+    marketPnlDisplayEnabled:   u.marketPnlDisplayEnabled !== false && u.marketPnlDisplayEnabled !== "false",
     // One-off wider re-audit window (2026-10-11): while set (ISO timestamp), the close audit
     // also re-audits records closed at or after it whose stored verdict is from an older
     // CLOSE_AUDIT_VERSION — oldest first, behind fresh closes, one Telegram summary at the end.
@@ -1195,6 +1199,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.valuationPriceSource !== undefined) config.management.valuationPriceSource = fresh.valuationPriceSource === "market" ? "market" : "pool";
     if (fresh.closeAuditEnabled !== undefined) config.management.closeAuditEnabled = fresh.closeAuditEnabled !== false;
     if (fresh.netCostEstimateEnabled !== undefined) config.management.netCostEstimateEnabled = fresh.netCostEstimateEnabled !== false;
+    if (fresh.marketPnlDisplayEnabled !== undefined) config.management.marketPnlDisplayEnabled = fresh.marketPnlDisplayEnabled !== false && fresh.marketPnlDisplayEnabled !== "false";
     if (fresh.netCostQuoteMinIntervalSec != null && Number.isFinite(Number(fresh.netCostQuoteMinIntervalSec))) config.management.netCostQuoteMinIntervalSec = Number(fresh.netCostQuoteMinIntervalSec);
     if (fresh.closeAuditReauditSince !== undefined) config.management.closeAuditReauditSince = normalizeReauditSince(fresh.closeAuditReauditSince);
     if (["off", "shadow", "enforce"].includes(fresh.closeAuditGroupMode)) config.management.closeAuditGroupMode = fresh.closeAuditGroupMode;
