@@ -197,3 +197,16 @@ Shape S primary Σ −◎0.251 (1 disaster). Operator lane (8, not counted) Σ �
 sample can be met: 2026-12-11 (14-day span); at the current pace (~7 / day) the 40 entries arrive
 about 2026-12-04.
 
+
+### 2026-12-05 — count reached, span not (status only, not a grade)
+`fresh_lane_sim.js` on the 2026-12-05 export (83 lane trades, 36,486 ticks). Paper, shape P,
+primary: **40 ended entries over 7.1 days** (first entry 2026-11-27 16:35 UTC, last 2026-12-05
+01:34 UTC; need ≥ 40 over ≥ 14 days) → check 1 fails on the span only → **insufficient**, action
+wait. The registered rule is applied at the first run whose newest paper entry is at or after
+2026-12-11 16:35 UTC (the 2026-12-12 daily run), on every entry ended by then.
+For information only (not a grade): Σ net −◎1.086 on ◎1 units (−◎1.221 without the two best),
+12 / 40 at ≤ −10 % (30 %), halves −0.598 / −0.488, fees halved Σ −◎1.237; exits 17 trailing,
+12 TVL, 12 stop, 1 time box (over the 42 simulated rows, 2 still open and not graded); 0 entries
+without a buy quote, 0 fee gaps. Shape S primary Σ −◎0.330 (3 at ≤ −10 %). Operator lane (41, not
+counted) Σ −◎1.175. Every check 2–5 fails as of today; if that holds on 2026-12-12 the verdict is
+`drop`.
