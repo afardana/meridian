@@ -71,6 +71,14 @@
       "on_met": "operator decision (existing key holdThinPoolTvlUsd)",
       "on_met_kind": "operator_decision", "operator_question": null
     },
+    "calm-inrange-operator": {
+      "by": "replay", "recheck_days": 7,
+      "how": "extension replay per docs/experiments/calm-inrange-operator.md (operator_trailing_replay.js extension model) on closes whose reason contains 'in-range rug (calm regime)' since 2026-09-30; operator group decides, bot group reported",
+      "need": { "metric": "operator fires of the calm-pair in-range rule (usable path and fit)", "target": 10 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "proposal to the operator: per-owner mode for the in-range half (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
     "young-token-limit-exempt": {
       "by": "records", "recheck_days": 7,
       "how": "export records closed >= 2026-11-28T12:00Z with hold_thin_limit_young.first_would_fire_at; delta = (pnl_pct - pnl_pct_at_would_fire) / 100 x amount_sol",
