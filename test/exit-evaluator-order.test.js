@@ -31,7 +31,7 @@ test("every exit carries family, urgent and confirm_ticks", () => {
     assert.equal(e.confirm_ticks, null);
   }
   assert.equal(finalizeExit({ action: "TRAILING_TP", bypass_confirmation: true }).confirm_ticks, 1);
-  assert.equal(finalizeExit({ action: "CRASH_FASTPATH", confirm_ticks: 3 }).confirm_ticks, 3);
+  assert.equal(finalizeExit({ action: "STOP_LOSS", confirm_ticks: 3 }).confirm_ticks, 3);
 });
 
 test("stop loss outranks trailing when both fire on one tick", () => withPos((P) => {

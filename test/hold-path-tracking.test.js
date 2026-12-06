@@ -117,7 +117,7 @@ const snap = (a) => JSON.stringify(EXIT_FACING.map((k) => pos(a)[k] ?? null));
 
   // No exit rule reads the record-only fields: every reference in the bot's runtime code is
   // the shared helper, the external-capital rescale of mfe, or a perf-record site.
-  const runtime = ["index.js", "hold-observer.js", "state.js", "tools/executor.js", "tools/pnl.js", "hold-thin-limit.js", "tvl-floor-exit.js", "crash-regime.js", "harvest-straddle.js", "valuation-jump.js", "capital-rebase.js"];
+  const runtime = ["index.js", "hold-observer.js", "state.js", "tools/executor.js", "tools/pnl.js", "hold-thin-limit.js", "tvl-floor-exit.js", "harvest-straddle.js", "valuation-jump.js", "capital-rebase.js"];
   // 4 in advancePathExtremes (state.js); 2 in the capital-change rescale (capital-rebase.js, 2026-10-17)
   const expected = { "state.js": 4, "capital-rebase.js": 2 };
   for (const f of runtime) {

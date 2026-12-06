@@ -1,7 +1,7 @@
 /**
  * Perf-record assembly for the three close sites in tools/dlmm.js (2026-11-05).
  *
- * Leaf module: imports only state.js / rug-latch.js / first-entry-probation.js /
+ * Leaf module: imports only state.js / first-entry-probation.js /
  * grace-lock-shadow.js / reading-guard-shadow.js / trail-reread-shadow.js / tvl-relative-exit.js / hold-limit-bounce-shadow.js
  * (no RPC, no SDK), so the record shape can be tested without a chain.
  *
@@ -30,7 +30,6 @@
  *       numeric inputs).
  */
 import { adoptionPrePnlSol, holdRecordFields, profitShadowRecordFields, redepositRecordFields } from "./state.js";
-import { rugLatchRecordFields } from "./rug-latch.js";
 import { firstEntryRecordFields } from "./first-entry-probation.js";
 import { graceLockShadowRecordField } from "./grace-lock-shadow.js";
 import { readingGuardRecordField } from "./reading-guard-shadow.js";
@@ -191,7 +190,6 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     max_bins_above: tracked.max_bins_above ?? null,
     peak_pnl_pct: tracked.peak_pnl_pct ?? null,
     ...holdRecordFields(tracked), // was_held, hold_peak_pnl_pct (held high when closed while held)
-    ...rugLatchRecordFields(tracked), // rug_latch: in-range rug latch summary (armed / cancelled), null if never armed
     ...firstEntryRecordFields(tracked), // first_entry(_strict), organic_score_exact_75, first_entry_probation (would-fire)
     grace_release_shadow: tracked.grace_release_shadow ?? null,
     ...profitShadowRecordFields(tracked), // grace_shadow (no-grace counterfactual), trail_straddle_shadow (3 % trigger verdict) — log only
@@ -202,8 +200,6 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     flow_guard: flowGuardRecordField(tracked), // flow-guard.js: operator-armed flow stop (params, references, fire details) or null
     flow_guard_shadow: tracked.flow_guard_shadow ?? null, // flow-guard.js shadow: first would-fire of the default thresholds — log only
     grace_stop_paused: tracked.grace_stop_paused ?? null, // a stop that a profit grace held back (profitGraceStopLossMode=paused)
-    grace_rug_paused: tracked.grace_rug_paused ?? null, // in-range rug hits a profit grace held back (grace-rug-pause.js)
-    rug_binstep_held: tracked.rug_binstep_held ?? null, // in-range rug hits the bin-step scaling held back (bin-step-scale.js)
     adoption_pnl_shadow: tracked.adoption_pnl_shadow ?? null,
     max_hold_shadow: tracked.max_hold_shadow ?? null, // max-hold.js: first would-fire at the cap (shadow), or the enforced close's
     low_yield_unverified: tracked.low_yield_unverified ?? null, // low-yield-guard.js: a persisted low reading that verification did not confirm

@@ -288,8 +288,8 @@ test("no rule reads the cost fields", () => {
   for (const l of stateHits) {
     assert.ok(/mergeEntryCost|recordNetCostTracking|NET_COST_FIELDS|^\s*"(entry_cost|exit_cost_est)[a-z_]*",$/.test(l), `unexpected state.js reference: ${l.trim()}`);
   }
-  // the rule modules: the hold limit, the TVL exit, the crash paths, the valuation guard, the straddle decision
-  for (const f of ["hold-thin-limit.js", "tvl-floor-exit.js", "crash-regime.js", "valuation-jump.js", "harvest-straddle.js", "position-cap.js"]) {
+  // the rule modules: the hold limit, the TVL exit, the valuation guard, the straddle decision
+  for (const f of ["hold-thin-limit.js", "tvl-floor-exit.js", "valuation-jump.js", "harvest-straddle.js", "position-cap.js"]) {
     const s = src(f);
     assert.ok(!FIELD.test(s) && !/two_sided/.test(s), `${f} must not reference the cost fields`);
   }

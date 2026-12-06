@@ -48,6 +48,10 @@ const json = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))
 const r2 = (v) => Math.round(v * 100) / 100;
 const NEW_FIELDS = ["meteora_flow_seen", "redeposit_count", "redeposit_events", "redeposit_first_at", "pct_basis_last", "pct_basis_switch", "hold_resume_rebase_reason", "hold_peak_reseed"];
 const stripNew = (t) => { if (t == null) return t; const o = json(t); for (const k of NEW_FIELDS) delete o[k]; return o; };
+// The base tree's setPositionHold / close paths still null the in-range rug latch fields; this tree
+// no longer has them (crash / rug exit rules removed 2026-12-06). Stripped from the BASE side only.
+const RUG_LATCH_FIELDS = ["rug_latch", "rug_latch_last_low"];
+const stripRug = (t) => { if (t == null) return t; const o = json(t); for (const k of RUG_LATCH_FIELDS) delete o[k]; return o; };
 
 // ── (1) pure parts ────────────────────────────────────────────────────────────────────────────
 describe("classifyMeteoraFlowStep", () => {
@@ -228,11 +232,12 @@ describe("(2) whole base tree vs this tree", () => {
         const label = `seed ${base[s].seed} step ${i}`;
         assert.deepStrictEqual(O.row, B.row, `off row ${label}`);
         assert.deepStrictEqual(O.exit, B.exit, `off exit ${label}`);
-        for (const k of ["pre", "postVal", "post"]) assert.deepStrictEqual(O[k], B[k], `off ${k} ${label}`);
+        for (const k of ["pre", "postVal", "post"]) assert.deepStrictEqual(O[k], stripRug(B[k]), `off ${k} ${label}`);
+        for (const f of RUG_LATCH_FIELDS) assert.equal(O.post?.[f], undefined, `no ${f} ${label}`);
         for (const f of NEW_FIELDS) assert.equal(O.post[f], undefined, `off writes no ${f} ${label}`);
         assert.deepStrictEqual(S.row, B.row, `shadow row ${label}`);
         assert.deepStrictEqual(S.exit, B.exit, `shadow exit ${label}`);
-        for (const k of ["pre", "postVal", "post"]) assert.deepStrictEqual(stripNew(S[k]), stripNew(B[k]), `shadow ${k} ${label}`);
+        for (const k of ["pre", "postVal", "post"]) assert.deepStrictEqual(stripNew(S[k]), stripNew(stripRug(B[k])), `shadow ${k} ${label}`);
         assert.equal(S.post.pct_basis_switch, undefined, `shadow never re-bases ${label}`);
         if (B.fail) fails++;
         n++;

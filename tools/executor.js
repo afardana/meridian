@@ -25,7 +25,6 @@ import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
 import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES } from "../state.js";
-import { PROFIT_GRACE_RUG_MODES } from "../grace-rug-pause.js";
 import { simulatePnlCurve } from "../pnl-curve.js";
 import { simulatePool } from "../pool-simulator.js";
 import { predictRangeSurvival, binsToRangePct } from "../range-survival.js";
@@ -58,7 +57,6 @@ const TIMEFRAME_MINUTES = {
 import { log, logAction } from "../logger.js";
 import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
-import { rugPersistConfig, RUG_PERSIST_MODES } from "../rug-latch.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
@@ -903,8 +901,6 @@ const toolMap = {
       // Trailing re-read confirmation (trail-reread-shadow.js) — LOG ONLY. off | shadow (no enforce).
       trailRereadShadowMode: ["management", "trailRereadShadowMode"],
       burnMaxUsd: ["management", "burnMaxUsd"],
-      crashRegimeMode: ["management", "crashRegimeMode"],
-      crashRegimeBelowMode: ["management", "crashRegimeBelowMode"],
       pumpGateMode: ["screening", "pumpGateMode"],
       feeEdgeGateMode: ["screening", "feeEdgeGateMode"],
       feeEdgeGateMin: ["screening", "feeEdgeGateMin"],
@@ -918,17 +914,6 @@ const toolMap = {
       freshLaneMode: ["screening", "freshLaneMode"], // off | shadow — fresh top-performer lane paper capture (no transactions)
       freshLanePollSec: ["screening", "freshLanePollSec"],
       freshLaneTrackHours: ["screening", "freshLaneTrackHours"],
-      crashRegimeNoiseGate: ["management", "crashRegimeNoiseGate"],
-      crashRegimeNoisePrior: ["management", "crashRegimeNoisePrior"],
-      crashRegimeK: ["management", "crashRegimeK"],
-      crashRegimeVMin: ["management", "crashRegimeVMin"],
-      crashRegimeVMax: ["management", "crashRegimeVMax"],
-      crashRegimeDMin: ["management", "crashRegimeDMin"],
-      crashRegimeConfirm: ["management", "crashRegimeConfirm"],
-      crashRegimeViolentPersistSec: ["management", "crashRegimeViolentPersistSec"],
-      crashRegimeMaxVolatility: ["management", "crashRegimeMaxVolatility"],
-      crashRegimeMinTvl: ["management", "crashRegimeMinTvl"],
-      crashRegimeMinTokenAgeHours: ["management", "crashRegimeMinTokenAgeHours"],
       outOfRangeBinsToClose: ["management", "outOfRangeBinsToClose"],
       pnlJumpSuspectPp: ["management", "pnlJumpSuspectPp"],
       valuationReconfirmSec: ["management", "valuationReconfirmSec"],
@@ -937,8 +922,6 @@ const toolMap = {
       adoptedProfitGraceMinutes: ["management", "adoptedProfitGraceMinutes"],
       // A profit grace pauses the stop loss / young stop / first-entry probation too. paused | active.
       profitGraceStopLossMode: ["management", "profitGraceStopLossMode"],
-      // In-range rug detection inside a profit grace: active | operator | all (grace-rug-pause.js).
-      profitGraceRugMode: ["management", "profitGraceRugMode"],
       // First-entry probation (first-entry-probation.js) — off | shadow | enforce; pct < 0; minutes (min 10).
       firstEntryProbationMode: ["management", "firstEntryProbationMode"],
       firstEntryProbationPct: ["management", "firstEntryProbationPct"],
@@ -966,24 +949,6 @@ const toolMap = {
       outOfRangeWaitMinutes: ["management", "outOfRangeWaitMinutes"],
       outOfRangeWaitMinutesAbove: ["management", "outOfRangeWaitMinutesAbove"],
       outOfRangeWaitMinutesBelow: ["management", "outOfRangeWaitMinutesBelow"],
-      crashFastPathEnabled: ["management", "crashFastPathEnabled"],
-      crashBinsPerMin: ["management", "crashBinsPerMin"],
-      crashMinBinDistance: ["management", "crashMinBinDistance"],
-      crashConfirmTicks: ["management", "crashConfirmTicks"],
-      crashWindowSec: ["management", "crashWindowSec"],
-      crashMinSpanSec: ["management", "crashMinSpanSec"],
-      inRangeRugEnabled: ["management", "inRangeRugEnabled"],
-      rugBinsPerMin: ["management", "rugBinsPerMin"],
-      rugMinBinsDropped: ["management", "rugMinBinsDropped"],
-      rugMaxPnlPct: ["management", "rugMaxPnlPct"],
-      rugWindowSec: ["management", "rugWindowSec"],
-      rugMinSpanSec: ["management", "rugMinSpanSec"],
-      // In-range rug latch (rug-latch.js) — off | enforce; hold seconds (min 5); recovery bins that cancel it (min 1).
-      rugPersistMode: ["management", "rugPersistMode"],
-      rugPersistSec: ["management", "rugPersistSec"],
-      rugPersistRecoveryBins: ["management", "rugPersistRecoveryBins"],
-      // In-range rug rules scaled to bin step 100 (bin-step-scale.js, 2026-12-02); true / false.
-      rugBinStepScaling: ["management", "rugBinStepScaling"],
       postCloseProbeEnabled: ["management", "postCloseProbeEnabled"],
       // Post-close pool tracker (post-close-track.js) — capture only, like the probe above. Its poll
       // interval is operator-only (user-config.json), so no model can raise the request rate.
@@ -1229,9 +1194,7 @@ const toolMap = {
         if (!isValidExitFeeFloor(val)) { unknown.push(key); continue; }
         normalizedVal = Math.round(Number(val));
       }
-      if (match[0] === "rugPersistMode" && !RUG_PERSIST_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "profitGraceStopLossMode" && !PROFIT_GRACE_STOP_LOSS_MODES.includes(val)) { unknown.push(key); continue; }
-      if (match[0] === "profitGraceRugMode" && !PROFIT_GRACE_RUG_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
@@ -1324,19 +1287,9 @@ const toolMap = {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
       }
-      if (match[0] === "rugBinStepScaling") {
-        if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
-        normalizedVal = val === true || val === "true";
-      }
       if (match[0] === "maxHoldAppliesToAdopted") {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
-      }
-      if (match[0] === "rugPersistSec" || match[0] === "rugPersistRecoveryBins") {
-        // Floors (5 s / 1 bin) and rounding come from the same helper the config load uses.
-        if (!Number.isFinite(Number(val))) { unknown.push(key); continue; }
-        const rc = rugPersistConfig({ [match[0]]: Number(val) });
-        normalizedVal = match[0] === "rugPersistSec" ? rc.persistSec : rc.recoveryBins;
       }
       if (match[0] === "closeAuditGroupSince") {
         normalizedVal = normalizeReauditSince(val);

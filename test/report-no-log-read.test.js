@@ -37,12 +37,15 @@ test("publishing reads nothing under logs/", () => {
   assert.ok(doc.ts);
 });
 
-test("published document equals the pre-change one except crash_shadow_count_48h", () => {
+test("published document equals the pre-change one except crash_shadow_count_48h and crash_fast_path_enabled", () => {
   const before = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
   const after = publishAndRead();
   assert.equal("crash_shadow_count_48h" in after, false);
   delete before.ts; delete after.ts;
   delete before.crash_shadow_count_48h;
+  // 2026-12-06: the crash / rug exit rules were removed, and with them the crash_fast_path_enabled flag.
+  assert.equal("crash_fast_path_enabled" in after, false);
+  delete before.crash_fast_path_enabled;
   // 2026-12-02: the display-only market-price fields (market-pnl.js) were added to every row later.
   for (const row of after.positions) for (const k of MARKET_PNL_FIELDS) { assert.equal(row[k], null, k); delete row[k]; }
   assert.deepEqual(after, before);
