@@ -580,7 +580,8 @@ const comparable = (result) => JSON.parse(JSON.stringify(result, (k, v) => (k ==
 // The display-only market-price fields (market-pnl.js, 2026-12-02) are a later deliberate addition to
 // every row; test/market-pnl.test.js proves every other row field is unchanged by them.
 const { MARKET_PNL_FIELDS } = await import("../market-pnl.js");
-const withoutMarket = (result) => ({ ...result, positions: (result.positions || []).map((row) => { const o = { ...row }; for (const k of MARKET_PNL_FIELDS) delete o[k]; return o; }) });
+// hold_take_profit_pct (hold-take-profit.js, 2026-12-06): a display field added to every row after the parent, like the market fields.
+const withoutMarket = (result) => ({ ...result, positions: (result.positions || []).map((row) => { const o = { ...row }; for (const k of MARKET_PNL_FIELDS) delete o[k]; delete o.hold_take_profit_pct; return o; }) });
 
 test("result shape: JSON.stringify and Object.keys of the result and of every row are identical to the parent's for the same input; the slot is only non-enumerable", async (t) => {
   if (!hasGit()) { t.skip("no git"); return; }

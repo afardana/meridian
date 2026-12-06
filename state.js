@@ -36,6 +36,7 @@ import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, reRange
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { resolveBinStep } from "./bin-step-scale.js";
+import { holdTakeProfitConfig, classifyHoldTakeProfitReading, advanceHoldTakeProfit } from "./hold-take-profit.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
 const STATE_FILE = dataPath("state.json");
@@ -100,6 +101,7 @@ export const EXIT_FAMILY_BY_ACTION = Object.freeze({
   FIRST_ENTRY_PROBATION: "probation_stop", // first-entry-probation.js: −8 % within 240 min of a pool's first entry
   TVL_FLOOR: "tvl_floor", // built in the management cycle (tvl-floor-exit.js), not by the evaluator: it also runs on HOLD
   HOLD_THIN_LIMIT: "hold_limit", // built in the hold branches (hold-thin-limit.js): held thin-pool positions only
+  HOLD_TAKE_PROFIT: "take_profit", // built in the hold branches (hold-take-profit.js): the fixed take-profit on a held position; NOT urgent
   FLOW_GUARD: "flow_guard", // flow-guard.js: operator-armed per-position flow stop, built in the management cycle (also on HOLD / hands-off)
   MAX_HOLD: "max_hold", // max-hold.js: a bot position held maxHoldMinutes (shadow by default; not urgent)
 });
@@ -446,6 +448,7 @@ function rebaseReferencesForBasisSwitch(pos, { usable = false, pctNow = null, no
   pos.twap_guard_deferrals = 0;
   pos.pnl_tick_history = [];
   pos.hold_thin_limit = null;
+  resetHoldTakeProfit(pos); // take profit on HOLD: the streak was on the old basis
   // Peak re-based on the next trusted valuation by the evaluator (the hold-release move).
   pos.hold_resume_rebase = true;
   pos.hold_resume_rebase_reason = "redeposit_basis";
@@ -1837,6 +1840,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.tvl_floor_exit = null; existing.tvl_floor_distress = null; // TVL streak + distress gate / record start over (tvl-floor-distress.js)
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
+    if (existing.hold_take_profit != null) existing.hold_take_profit = null; // take profit on HOLD: streak, stamp and record start over
     // Same-range re-deposit (redeposit-basis.js): the counted re-deposits are a fact about this
     // account (kept, like rebalance_count); only an open split half is dropped, and the basis-switch
     // flag so the first reading after the reopen re-judges it.
@@ -2511,6 +2515,7 @@ export function recordClose(position_address, reason) {
   pos.tvl_floor_exit = null; // streak / HOLD-override stamp end with the position
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
+  resetHoldTakeProfit(pos); // streak + HOLD-override stamp end with the position (summary kept for the record)
   pos.notes.push(`Closed at ${pos.closed_at}: ${reason}`);
   pushEvent(state, { action: "close", position: position_address, pool_name: pos.pool_name || pos.pool, reason });
   save(state);
@@ -3512,6 +3517,49 @@ export function noteHoldThinLimitMark(position_address, patch = {}, { confirm = 
   return true;
 }
 
+/**
+ * Take profit on HOLD (hold-take-profit.js, 2026-12-06): feed one reading of a HELD position.
+ * `ctx` = { guard (hold-observer.js heldReadingVerdict), chain (index.js, in memory), sameBasis,
+ * nowMs }. The state lives on the position (`hold_take_profit` = { streak, summary }); with the mode
+ * off nothing is read or written. Returns { cfg, obs, ...advance result } or null.
+ */
+export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, ctx = {}) {
+  const cfg = holdTakeProfitConfig(mgmtConfig);
+  if (cfg.mode === "off") return null;
+  const nowMs = ctx.nowMs ?? Date.now();
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed || pos.hold_mode !== true) return null;
+  const handsOff = pos.hands_off_until != null && handsOffActive(pos, nowMs);
+  const graceActive = profitGraceRemainingMin(pos, mgmtConfig) > 0;
+  const rangeHarvest = isRangeHarvestProfitExitSuppressed(pos.management_profile, "TAKE_PROFIT");
+  const obs = classifyHoldTakeProfitReading(p, pos, cfg, { guard: ctx.guard ?? null, chain: ctx.chain ?? null, graceActive, handsOff, rangeHarvest, sameBasis: ctx.sameBasis === true, nowMs });
+  const res = advanceHoldTakeProfit(pos.hold_take_profit ?? null, obs, cfg, nowMs);
+  if (res.changed) {
+    pos.hold_take_profit = res.state;
+    save(state);
+  }
+  return { ...res, cfg, obs, streak: pos.hold_take_profit?.streak ?? null, summary: pos.hold_take_profit?.summary ?? null };
+}
+
+/**
+ * Take profit on HOLD: latches on the streak / summary, and (confirm) the HOLD-override stamp
+ * `hold_take_profit.streak.confirmed_at` — the only thing that lets this rule's close through the
+ * HOLD guards (hold-override.js), for HOLD_OVERRIDE_TTL_MS. `summaryPatch` goes on the summary.
+ */
+export function noteHoldTakeProfitMark(position_address, { streakPatch = {}, summaryPatch = {}, confirm = false } = {}) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  const h = pos?.hold_take_profit;
+  if (!pos || pos.closed || pos.hold_mode !== true || !h) return false;
+  if (confirm && !h.streak) return false;
+  const streak = h.streak ? { ...h.streak, ...streakPatch, ...(confirm ? { confirmed_at: new Date().toISOString() } : {}) } : null;
+  const summary = h.summary ? { ...h.summary, ...summaryPatch } : null;
+  pos.hold_take_profit = { streak, summary };
+  save(state);
+  return true;
+}
+
 /** Fill a missing tracked bin_step from a scan row's (write-once). Returns true when it wrote. Pure on `pos`. */
 export function backfillTrackedBinStep(pos, rowBinStep) {
   if (!pos || resolveBinStep(pos.bin_step) != null) return false;
@@ -3658,12 +3706,27 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
   pos.hands_off_set_at = new Date(nowMs).toISOString();
   pos.hands_off_thin_logged_at = null;
   pos.hold_thin_limit = null; // no streak, no HOLD-override stamp of the thin-pool limit
+  resetHoldTakeProfit(pos); // no take-profit streak / stamp under hands-off
   if (pos.tvl_floor_exit && typeof pos.tvl_floor_exit === "object") {
     pos.tvl_floor_exit = { ...pos.tvl_floor_exit, confirmed_at: null, hands_off_logged_at: null }; // streak kept, stamp dropped
   }
   save(state);
   log("hands_off", `[HANDS_OFF] ${pair}: set until ${handsOffUntilLabel(iso)} by the operator`);
   return { ok: true, hands_off_until: iso, pair };
+}
+
+/**
+ * Take profit on HOLD (hold-take-profit.js): drop the streak and its HOLD-override stamp, keep the
+ * record summary. Writes nothing when the position never had the field (mode off stays byte-identical).
+ * Returns true when it changed the position.
+ */
+function resetHoldTakeProfit(pos) {
+  const h = pos?.hold_take_profit;
+  if (h == null) return false;
+  const next = h.summary ? { streak: null, summary: h.summary } : null;
+  if (JSON.stringify(next) === JSON.stringify(h)) return false;
+  pos.hold_take_profit = next;
+  return true;
 }
 
 function clearHandsOff(pos) {
@@ -3726,6 +3789,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
   // repeated hold on an already-held position (new reason) keeps them.
   if (!(hold && wasHeld)) {
     pos.hold_thin_limit = null;
+    resetHoldTakeProfit(pos); // take profit on HOLD: the streak belongs to one hold
     // The operator's exemption from the limit belongs to one hold too: a release clears it
     // and a later hold starts un-exempt.
     if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
@@ -4990,6 +5054,7 @@ export function noteHoldCapitalReading(position_address, positionData, mgmtConfi
   let settled = false;
   if (sync.capitalChanged) {
     if (pos.hold_thin_limit != null) pos.hold_thin_limit = null;
+    resetHoldTakeProfit(pos); // the streak was on the old capital
     endOpenBounceShadow(pos, position_address, "unresolved", "capital change on HOLD", nowMs); // log only
     const step = Number(mgmtConfig.holdGiveBackAlertPp ?? 10);
     const latch = Number(pos.hold_giveback_alert_pp ?? 0);
@@ -5091,6 +5156,7 @@ function syncExternalRange(state, pos, position_address, { lower_bin, upper_bin,
     changed = true;
     if (held) {
       log("state", `External rebalance detected for ${position_address}: ${previousMin}..${previousMax} → ${lower_bin}..${upper_bin} — position on HOLD (re-range count ${pos.rebalance_count})`);
+      resetHoldTakeProfit(pos); // take profit on HOLD: a re-range restarts the proof
       if (countBefore === 0 && !basisWasCapital) {
         // pnlPctBasisSol (tools/pnl.js) now measures this position on the tracked capital, not on
         // Meteora's deposits: the thin-limit reference reading and streak were on the old basis.
@@ -6015,6 +6081,7 @@ export function markPositionClosedAfterFailedRebalance(position_address, reason 
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
+  resetHoldTakeProfit(pos); // streak + HOLD-override stamp end with the position (summary kept for the record)
   pos.close_reason = reason;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(reason);
@@ -6045,6 +6112,7 @@ export function markPositionClosedByReconciliation(position_address, {
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
+  resetHoldTakeProfit(pos); // streak + HOLD-override stamp end with the position (summary kept for the record)
   pos.close_reason = note;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(note);

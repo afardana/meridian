@@ -5,6 +5,7 @@ import { log } from "../logger.js";
 import { guardClient } from "../ws-call-guard.js";
 import { holdThinLimitCardFields, avgCostBasisCardFields, youngTokenCardFields } from "../hold-thin-limit.js";
 import { handsOffCardFields } from "../hands-off.js";
+import { holdTakeProfitCardFields } from "../hold-take-profit.js";
 import { flowGuardCardFields } from "../flow-guard.js";
 import { netCostCardFields } from "../net-cost.js";
 import { marketPnlFields, marketPnlDisplayEnabled, nullMarketPnlFields } from "../market-pnl.js";
@@ -1872,6 +1873,8 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     ...handsOffCardFields(tracked),
     // flow_guard summary (armed, params, streak count, last reading; flow-guard.js) or null. Display only.
     ...flowGuardCardFields(tracked),
+    // hold_take_profit_pct: the take-profit level in force for a HELD position while holdTakeProfitMode=enforce, else null (hold-take-profit.js). Display only.
+    ...holdTakeProfitCardFields(tracked, config.management),
     // hold_thin_limit_pnl_pct (the figure the limit reads now) + avg_cost_basis_sol. Display only.
     ...avgCostBasisCardFields(resolvedTracked, { pnl_pct: round(ourPct, 2), pnl_sol_rule: round(pnlSol, 6) }, config.management),
     // Net-of-cost estimate (net-cost.js): two_sided, entry_cost_sol / _pct / _source,
