@@ -67,7 +67,9 @@ function mk({ tag = "A", binStep = 100, amount = 1, adopted = false, adoptedAt =
 const pos = (a) => S.getTrackedPosition(a);
 const rowOf = (a, pnl, bin, over = {}) => ({
   position: a, pool: pos(a).pool, pair: pos(a).pool_name, bin_step: pos(a).bin_step, pnl_pct: pnl, effective_pnl_pct: pnl,
-  pnl_basis: "sol", active_bin: bin, pnl_management_ready: true, pnl_quality: "valid", total_value_usd: 100 + pnl, ...over,
+  pnl_basis: "sol", active_bin: bin, pnl_management_ready: true, pnl_quality: "valid", total_value_usd: 100 + pnl,
+  pnl_pct_reported: pnl, // Meteora's own figure agrees unless a test says otherwise
+  ...over,
 });
 
 /** Run [dtSec, pnl, bin, over?] ticks through observeHeldPosition (real deps), clock mocked. */
@@ -93,13 +95,45 @@ function runHeld(t, addr, ticks, { source = "poller", startMs = Date.now() } = {
 // ── (1) the real fixture ────────────────────────────────────────────────────────────────────────
 const FIX = JSON.parse(fs.readFileSync(new URL("./fixtures/hold-take-profit-cases.json", import.meta.url), "utf8"));
 
+/**
+ * Meteora's own figure for a replayed tick. "own": it equals our reading (Meteora agrees with
+ * everything — the guard, the settle rule and the anchor alone decide). "modelled": the TRUE level
+ * as of Meteora's last refresh (cache 300 s, refresh phase `phase` s); the true level is our reading
+ * with every reading the guard cannot explain replaced by the last explained one (an unindexed
+ * top-up is not in Meteora's figure — JIMMY-SOL CYCbgJBm: ours 313 %, theirs 20 %).
+ */
+function trueSeries(ticks, bs) {
+  let ref = null;
+  return ticks.map(([, bin, pnl]) => {
+    if (ref) {
+      const mv = pnl - ref.p;
+      let ok = Math.abs(mv) <= 5;
+      if (!ok && mv > 0) ok = mv <= (100 + ref.p) * (Math.pow(1 + bs / 1e4, Math.max(0, bin - ref.b)) - 1) + 5;
+      if (!ok && mv < 0 && ref.b - bin > 0) ok = -mv <= (100 + ref.p) * (1 - Math.pow(1 + bs / 1e4, -(ref.b - bin))) + 5;
+      if (!ok) return ref.p;
+    }
+    ref = { p: pnl, b: bin };
+    return pnl;
+  });
+}
+function repModelled(c, phase) {
+  const tv = trueSeries(c.ticks, c.bin_step);
+  return (i) => {
+    const ts = c.ticks[i][0];
+    const refresh = phase + 300 * Math.floor((ts - phase) / 300);
+    let j = i;
+    while (j > 0 && c.ticks[j][0] > refresh) j--;
+    return tv[j];
+  };
+}
+
 /** One case through the real path: pre-hold rows through assessValuation, held rows through observeHeldPosition. */
-function replayCase(t, c, mode = "enforce") {
+function replayCase(t, c, mode = "enforce", rep = null) {
   HO._resetHeldReadingRefs();
   I._resetHoldTakeProfitChains();
   const first = c.ticks[0][0] * SEC;
   t.mock.timers.setTime(first);
-  const addr = mk({ tag: c.pair.replace(/-SOL$/, ""), binStep: c.bin_step, hold: false });
+  const addr = mk({ tag: c.pair.replace(/-SOL$/, "").replace(/=/g, ""), binStep: c.bin_step, hold: false });
   const holdMs = Date.parse(c.hold_set_at);
   const deps = { ...I._holdObserverDepsForTest(), sendHTML: () => Promise.resolve() };
   let held = false;
@@ -111,7 +145,7 @@ function replayCase(t, c, mode = "enforce") {
       const [ts, bin, pnl] = c.ticks[i];
       t.mock.timers.setTime(ts * SEC);
       if (!held && ts * SEC >= holdMs) { S.setPositionHold(addr, true, "fixture"); held = true; }
-      const row = rowOf(addr, pnl, bin);
+      const row = rowOf(addr, pnl, bin, { pnl_pct_reported: rep ? rep(i) : pnl });
       if (!held) { I._assessValuationForTest(row, ts * SEC); continue; } // the live trusted reference before the hold
       const exit = HO.observeHeldPosition(row, pos(addr), { source: "poller", confirmTicks: 2, cfg: mgmt, deps });
       if (exit) return { fired: true, index: i, ts, pnl, bin, exit, summary: pos(addr).hold_take_profit?.summary, lines, addr };
@@ -120,8 +154,11 @@ function replayCase(t, c, mode = "enforce") {
   return { fired: false, summary: pos(addr).hold_take_profit?.summary ?? null, lines, addr };
 }
 
+// Before the review fixes (7fff75f), on the same ticks with no Meteora check: where each real crossing fired.
+const FIRED_BEFORE = { "45aCNFig": "2026-11-28T08:24:39Z", "4d8rbvBQ": "2026-12-04T21:29:49Z", "69F2FsPS": "2026-10-09T09:31:43Z", "7NwR5EC3": "2026-12-05T13:28:02Z" };
+
 describe("(1) fixture: the real crossings fire, the fake top-up levels do not", () => {
-  test("enforce, no grace (the guard alone), level 45", (t) => {
+  test("enforce, no grace, Meteora agreeing with every reading (guard + settle + anchor alone), level 45", (t) => {
     t.mock.timers.enable({ apis: ["Date"] });
     withCfg(ENFORCE, () => {
       const table = [];
@@ -132,7 +169,8 @@ describe("(1) fixture: the real crossings fire, the fake top-up levels do not", 
           assert.equal(r.fired, true, `${c.name}: a real crossing must fire`);
           assert.equal(r.exit.action, "HOLD_TAKE_PROFIT");
           assert.ok(r.pnl >= 45 && r.pnl < 50, `${c.name}: fires on a real level (${r.pnl})`);
-          table.push(`${c.name} REAL fires at reading ${r.index + 1}/${c.ticks.length} ${iso(r.ts * SEC).slice(5, 19)}Z pnl ${r.pnl} bin ${r.bin}`);
+          const before = Date.parse(FIRED_BEFORE[c.position.slice(0, 8)]);
+          table.push(`${c.name} REAL fires at reading ${r.index + 1}/${c.ticks.length} ${iso(r.ts * SEC).slice(5, 19)}Z pnl ${r.pnl} bin ${r.bin} (${Math.round((r.ts * SEC - before) / SEC)} s after 7fff75f)`);
         } else {
           assert.equal(r.fired, false, `${c.name}: a fake top-up level must NOT fire`);
           const causes = r.summary?.rejected_causes ?? {};
@@ -143,8 +181,31 @@ describe("(1) fixture: the real crossings fire, the fake top-up levels do not", 
         }
       }
       t.diagnostic("\n" + table.join("\n"));
-      assert.equal(FIX.cases.filter((c) => c.kind === "real").length, 3);
+      assert.equal(FIX.cases.filter((c) => c.kind === "real").length, 4);
       assert.equal(FIX.cases.filter((c) => c.kind === "fake").length, 15);
+    });
+  });
+
+  test("Meteora's figure modelled (true level, 300 s cache, every refresh phase): fakes rejected, real crossings delayed at most by the cache", (t) => {
+    t.mock.timers.enable({ apis: ["Date"] });
+    withCfg(ENFORCE, () => {
+      const table = [];
+      for (const c of FIX.cases) {
+        const delays = [];
+        for (let phase = 0; phase < 300; phase += 30) {
+          const r = replayCase(t, c, "enforce", repModelled(c, phase));
+          if (c.kind === "fake") {
+            assert.equal(r.fired, false, `${c.name} phase ${phase}: a fake must not fire`);
+            continue;
+          }
+          assert.equal(r.fired, true, `${c.name} phase ${phase}: a real crossing must fire`);
+          delays.push(Math.round((r.ts * SEC - Date.parse(FIRED_BEFORE[c.position.slice(0, 8)])) / SEC));
+          assert.ok(r.pnl >= 45 && r.pnl < 50);
+        }
+        if (c.kind === "real") table.push(`${c.name} REAL fires ${Math.min(...delays)} … ${Math.max(...delays)} s after 7fff75f over 10 refresh phases`);
+        if (c.kind === "real") assert.ok(Math.max(...delays) <= 330, `${c.name}: at most one cache period (+ 30 s) later`);
+      }
+      t.diagnostic("\n" + table.join("\n"));
     });
   });
 
@@ -192,10 +253,10 @@ describe("(2) pure pieces", () => {
   test("chain: settles after 15 min; unanchored chains also need 15 min undisputed; persistence starts over", () => {
     const T0 = 1e12;
     let c = TP.advanceTpChain(null, { checked: false, plausible: true, chain_at: T0 }, 30, 45, T0);
-    assert.deepEqual(c, { id: T0, start: T0, since: T0, anchored: false }, "an unchecked first reading proves nothing, even under the level");
+    assert.deepEqual(c, { id: T0, start: T0, since: T0, anchored: false, anchor: null }, "an unchecked first reading proves nothing, even under the level");
     assert.equal(TP.chainSettled(c, T0 + 14 * MIN).ok, false);
     const d1 = TP.advanceTpChain(c, { checked: true, plausible: false, chain_at: T0 }, 46, 45, T0 + 14 * MIN);
-    assert.deepEqual(d1, { id: T0, start: T0, since: T0 + 14 * MIN, anchored: false }, "an unexplained reading restarts an unanchored chain's undisputed clock");
+    assert.deepEqual(d1, { id: T0, start: T0, since: T0 + 14 * MIN, anchored: false, anchor: null }, "an unexplained reading restarts an unanchored chain's undisputed clock");
     assert.equal(TP.chainSettled(d1, T0 + 16 * MIN).ok, false, "old enough, but disputed 2 min ago");
     assert.equal(TP.chainSettled(d1, T0 + 29 * MIN).ok, true);
     c = TP.advanceTpChain(c, { checked: true, plausible: true, chain_at: T0 }, 40, 45, T0 + 5000);
@@ -205,9 +266,11 @@ describe("(2) pure pieces", () => {
     assert.equal(TP.chainSettled(c, T0 + 14 * MIN).ok, false, "anchored, but younger than 15 min");
     assert.equal(TP.chainSettled(c, T0 + 15 * MIN).ok, true);
     const p = TP.advanceTpChain(c, { checked: true, plausible: true, chain_at: T0, accepted_by_persistence: true }, 58, 45, T0 + 16 * MIN);
-    assert.deepEqual(p, { id: T0, start: T0 + 16 * MIN, since: T0 + 16 * MIN, anchored: false }, "a level accepted only by persistence is a new origin");
+    assert.deepEqual(p, { id: T0, start: T0 + 16 * MIN, since: T0 + 16 * MIN, anchored: false, anchor: null }, "a level accepted only by persistence is a new origin (the anchor, if any, is kept)");
+    const withAnchor = TP.advanceTpChain({ ...c, anchor: { pnl: 40, bin: -10, at: T0 } }, { checked: true, plausible: true, chain_at: T0, accepted_by_persistence: true }, 58, 45, T0 + 16 * MIN);
+    assert.deepEqual(withAnchor.anchor, { pnl: 40, bin: -10, at: T0 }, "persistence keeps the anchor");
     const other = TP.advanceTpChain(c, { checked: true, plausible: true, chain_at: T0 + 1 }, 50, 45, T0 + 7000);
-    assert.deepEqual(other, { id: T0 + 1, start: T0 + 7000, since: T0 + 7000, anchored: false }, "an unknown chain id (e.g. a seeded reference) starts here");
+    assert.deepEqual(other, { id: T0 + 1, start: T0 + 7000, since: T0 + 7000, anchored: false, anchor: null }, "an unknown chain id (e.g. a seeded reference) starts here");
     assert.equal(TP.chainSettled(null, T0).ok, false);
   });
 
@@ -398,7 +461,7 @@ describe("(3) the real hold branch", () => {
     });
   });
 
-  test("Meteora's own figure: checked only on the deposits basis; a contradicting figure is not counted", (t) => {
+  test("Meteora's own figure: checked on every basis; a contradicting or missing figure is not counted", (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-06T10:00:00Z") });
     withCfg(ENFORCE, () => {
       I._resetHoldTakeProfitChains(); HO._resetHeldReadingRefs();
@@ -411,10 +474,18 @@ describe("(3) the real hold branch", () => {
       I._resetHoldTakeProfitChains(); HO._resetHeldReadingRefs();
       const b = mk({ tag: "METEORAOK" });
       assert.ok(runHeld(t, b, CLIMB.map(([d, p, bb]) => [d, p, bb, { pnl_pct_reported: 41 }])).exit);
-      // re-ranged (percent on the capital, not Meteora's deposits): the check is skipped
+      // re-ranged (percent on the capital): the figure is already re-expressed on our basis, so it is checked too
       I._resetHoldTakeProfitChains(); HO._resetHeldReadingRefs();
       const c = mk({ tag: "RERANGED", extra: { rebalance_count: 1 } });
-      assert.ok(runHeld(t, c, CLIMB.map(([d, p, bb]) => [d, p, bb, low])).exit, "bases differ: skipped, the bin guard remains");
+      assert.equal(runHeld(t, c, CLIMB.map(([d, p, bb]) => [d, p, bb, low])).exit, null, "checked on a re-ranged position too");
+      assert.ok(pos(c).hold_take_profit.summary.rejected_causes.meteora_disagrees > 0);
+      // fail closed: no Meteora figure at a reading over the level → not counted, logged once
+      I._resetHoldTakeProfitChains(); HO._resetHeldReadingRefs();
+      const m = mk({ tag: "NOMETEORA", extra: { rebalance_count: 1 } });
+      const rm = runHeld(t, m, CLIMB.map(([d, p, bb]) => [d, p, bb, { pnl_pct_reported: p >= 45 ? (p > 46 ? NaN : null) : p }]));
+      assert.equal(rm.exit, null);
+      assert.ok(pos(m).hold_take_profit.summary.rejected_causes.meteora_unavailable >= 3);
+      assert.equal(rm.lines.filter((l) => l.includes("Meteora's own figure is unavailable — not counted")).length, 1);
     });
   });
 
@@ -594,14 +665,15 @@ describe("(5) text, family, record, card, config", () => {
     });
   });
 
-  test("card field: the level for a held position in enforce, else null", () => {
+  test("card field: the level for a held position in enforce; absent otherwise (row shape unchanged)", () => {
     assert.deepEqual(TP.holdTakeProfitCardFields({ hold_mode: true }, { holdTakeProfitMode: "enforce", takeProfitPct: 45 }), { hold_take_profit_pct: 45 });
-    assert.deepEqual(TP.holdTakeProfitCardFields({ hold_mode: false }, { holdTakeProfitMode: "enforce", takeProfitPct: 45 }), { hold_take_profit_pct: null });
-    assert.deepEqual(TP.holdTakeProfitCardFields({ hold_mode: true }, { holdTakeProfitMode: "shadow", takeProfitPct: 45 }), { hold_take_profit_pct: null });
+    assert.deepEqual(TP.holdTakeProfitCardFields({ hold_mode: false }, { holdTakeProfitMode: "enforce", takeProfitPct: 45 }), {});
+    assert.deepEqual(TP.holdTakeProfitCardFields({ hold_mode: true }, { holdTakeProfitMode: "shadow", takeProfitPct: 45 }), {});
+    assert.deepEqual(TP.holdTakeProfitCardFields({ hold_mode: true }, {}), {});
     const pnl = fs.readFileSync(new URL("../tools/pnl.js", import.meta.url), "utf8");
     const rep = fs.readFileSync(new URL("../report.js", import.meta.url), "utf8");
     assert.match(pnl, /\.\.\.holdTakeProfitCardFields\(tracked, config\.management\),/);
-    assert.match(rep, /hold_take_profit_pct: p\.hold_take_profit_pct \?\? null,/);
+    assert.match(rep, /\.\.\.\(p\.hold_take_profit_pct != null \? \{ hold_take_profit_pct: p\.hold_take_profit_pct \} : \{\}\),/);
   });
 
   test("operator only: loaded at startup, not an update_config key, not hot-reloaded, assigned by no module", () => {
@@ -709,6 +781,9 @@ describe("(6) base tree vs this tree", () => {
       }
     }
     t.diagnostic(JSON.stringify({ would, fires, fakeHi }));
-    assert.ok(would >= 10 && fires >= 10 && fakeHi >= 300, JSON.stringify({ would, fires, fakeHi }));
+    // The driver's synthetic climbs add 1–4 pp per tick for 1–3 bins, often more than the bin move
+    // explains at bin steps 20 / 80 — the anchor rule (+2 pp) rejects those, so fires are rarer than
+    // the climbs; what matters here is that none lands on a fake reading.
+    assert.ok(would >= 5 && fires >= 5 && fakeHi >= 300, JSON.stringify({ would, fires, fakeHi }));
   });
 });

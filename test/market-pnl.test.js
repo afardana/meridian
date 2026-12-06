@@ -302,8 +302,7 @@ async function runImpl(P, snapshots) {
   const r = await P.buildPositionsFromMapForTests(WALLET, decodedMap());
   return { rows: r.positions, requests: [...requests].sort() };
 }
-// hold_take_profit_pct (hold-take-profit.js, 2026-12-06) was added to every row after the parent; null on these rows.
-const minus = (row) => { const o = { ...row }; for (const k of M.MARKET_PNL_FIELDS) delete o[k]; delete o.hold_take_profit_pct; return o; };
+const minus = (row) => { const o = { ...row }; for (const k of M.MARKET_PNL_FIELDS) delete o[k]; return o; };
 const json = (v) => JSON.parse(JSON.stringify(v));
 
 describe("(a)(c) every existing row field and every request is the parent's", () => {

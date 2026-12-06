@@ -3519,10 +3519,12 @@ export function noteHoldThinLimitMark(position_address, patch = {}, { confirm = 
 
 /**
  * Take profit on HOLD (hold-take-profit.js, 2026-12-06): feed one reading of a HELD position.
- * `ctx` = { guard (hold-observer.js heldReadingVerdict), chain (index.js, in memory), sameBasis,
- * nowMs }. The state lives on the position (`hold_take_profit` = { streak, summary }); with the mode
+ * `ctx` = { guard (hold-observer.js heldReadingVerdict), chain (index.js, in memory, with the
+ * anchor), binStep, nowMs }. The state lives on the position (`hold_take_profit` = { streak, summary }); with the mode
  * off nothing is read or written. Returns { cfg, obs, ...advance result } or null.
  */
+const HOLD_TP_COUNTER_SAVE_MS = 60_000;
+const _holdTpSavedAt = new Map(); // position → last write of hold_take_profit (memory; bounded)
 export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, ctx = {}) {
   const cfg = holdTakeProfitConfig(mgmtConfig);
   if (cfg.mode === "off") return null;
@@ -3533,11 +3535,18 @@ export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, 
   const handsOff = pos.hands_off_until != null && handsOffActive(pos, nowMs);
   const graceActive = profitGraceRemainingMin(pos, mgmtConfig) > 0;
   const rangeHarvest = isRangeHarvestProfitExitSuppressed(pos.management_profile, "TAKE_PROFIT");
-  const obs = classifyHoldTakeProfitReading(p, pos, cfg, { guard: ctx.guard ?? null, chain: ctx.chain ?? null, graceActive, handsOff, rangeHarvest, sameBasis: ctx.sameBasis === true, nowMs });
+  const obs = classifyHoldTakeProfitReading(p, pos, cfg, { guard: ctx.guard ?? null, chain: ctx.chain ?? null, binStep: ctx.binStep ?? pos.bin_step ?? null, graceActive, handsOff, rangeHarvest, nowMs });
   const res = advanceHoldTakeProfit(pos.hold_take_profit ?? null, obs, cfg, nowMs);
   if (res.changed) {
     pos.hold_take_profit = res.state;
-    save(state);
+    // A counters-only change (another rejected reading of a known cause) is kept in memory and
+    // written at most once a minute; anything else is written at once.
+    const last = _holdTpSavedAt.get(position_address) ?? 0;
+    if (res.material || !(nowMs - last < HOLD_TP_COUNTER_SAVE_MS)) {
+      _holdTpSavedAt.set(position_address, nowMs);
+      if (_holdTpSavedAt.size > 512) _holdTpSavedAt.delete(_holdTpSavedAt.keys().next().value);
+      save(state);
+    }
   }
   return { ...res, cfg, obs, streak: pos.hold_take_profit?.streak ?? null, summary: pos.hold_take_profit?.summary ?? null };
 }
