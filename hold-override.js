@@ -23,6 +23,10 @@
  * tvlFloorExitDistressMode=enforce, 2026-11-28) — the rule also drops its stamp when it holds back.
  * Likewise for a streak its liquidity gate held back (tvl-floor-liquidity.js,
  * tvlFloorExitLiquidityMode=enforce, 2026-11-29).
+ * Take profit on HOLD (hold-take-profit.js, 2026-12-06): `hold_override: "take_profit"`, stamp
+ * `hold_take_profit.streak.confirmed_at`, enforcing only with holdTakeProfitMode=enforce and a
+ * level in force; refused under hands-off (like the TVL exit and the thin-pool limit) and while a
+ * profit grace is active (the rule never stamps there; belt and braces).
  */
 import { tvlFloorExitConfig, TVL_FLOOR_CONFIRM_TTL_MS, TVL_FLOOR_HOLD_OVERRIDE } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
@@ -30,6 +34,7 @@ import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { holdThinLimitConfig, HOLD_LIMIT_HOLD_OVERRIDE, youngTokenStatus } from "./hold-thin-limit.js";
 import { handsOffActive } from "./hands-off.js";
 import { FLOW_GUARD_HOLD_OVERRIDE, flowGuardMode } from "./flow-guard.js";
+import { HOLD_TAKE_PROFIT_HOLD_OVERRIDE, holdTakeProfitEnforcing, profitGraceActive } from "./hold-take-profit.js";
 
 /** How long a confirmation lets a close through the HOLD guards (one value for every rule). */
 export const HOLD_OVERRIDE_TTL_MS = TVL_FLOOR_CONFIRM_TTL_MS;
@@ -61,6 +66,14 @@ export const HOLD_OVERRIDE_RULES = Object.freeze({
     // Arming the position is the enforcement; the global kill switch flowGuardMode=off refuses it.
     enforcing: (mgmt) => flowGuardMode(mgmt) === "armed",
     overridesHandsOff: true,
+  }),
+  [HOLD_TAKE_PROFIT_HOLD_OVERRIDE]: Object.freeze({
+    label: "take profit on HOLD",
+    stampOf: (tracked) => tracked?.hold_take_profit?.streak?.confirmed_at ?? null,
+    enforcing: (mgmt) => holdTakeProfitEnforcing(mgmt),
+    // A profit grace pauses the take-profit (as for a non-held position): the rule writes no stamp
+    // there; a stamp that somehow exists does not open the guards either.
+    blocked: (tracked, mgmt) => profitGraceActive(tracked, mgmt),
   }),
 });
 

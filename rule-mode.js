@@ -110,6 +110,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   tvlFloorExitLiquidityMode: spec({ allowed: OSE, fallback: "enforce", normalize: "strict", missing: "nullish" }),
   // hold-thin-limit.js holdThinLimitConfig(). Same rule as the TVL exit.
   holdThinPoolLimitMode: spec({ allowed: OSE, fallback: "enforce", unknown: "shadow", normalize: "strict", missing: "nullish" }),
+  // hold-take-profit.js holdTakeProfitConfig() + config.js load (2026-12-06; no earlier parse). The
+  // fixed take-profit on HOLD: absent (null / undefined) → off (ships off); any other value outside
+  // the set ("" included) → shadow (log only — a typo never closes a held position). Operator only.
+  holdTakeProfitMode: spec({ allowed: OSE, fallback: "off", unknown: "shadow", normalize: "strict", missing: "nullish" }),
   // tools/screening.js + tools/executor.js. Was: String(x ?? "shadow"), then !== "off" / === "enforce".
   pumpGateMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
   reentryGateMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),

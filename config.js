@@ -6,6 +6,7 @@ import { normalizeReauditSince } from "./close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "./first-entry-probation.js";
 import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js";
 import { modeFor } from "./rule-mode.js";
+import { holdTakeProfitConfig } from "./hold-take-profit.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
@@ -433,6 +434,16 @@ export const config = {
     // unknown creation time is NOT young (the limit applies as before). Absent → 72; a present but
     // invalid value → 0 (off), never the default.
     holdThinPoolYoungTokenHours: holdThinYoungTokenHours(u),
+    // Take profit on HOLD (hold-take-profit.js, 2026-12-06, operator: "enable the take-profit on held
+    // positions"): the FIXED take-profit also closes a held position once its PnL is confirmed at or
+    // over the level on readings the price move explains (2 valuations, holdTakeProfitConfirmSec).
+    // off | shadow | enforce; absent → off. holdTakeProfitPct: null / absent = follow takeProfitPct;
+    // any other value must be a number > 0 or the rule is inert (never falls back). OPERATOR ONLY:
+    // user-config.json by hand, read at startup (restart to change) — not update_config keys, not
+    // hot-reloaded (the redepositBasisMode / jupiterBuildShadowMode precedent).
+    holdTakeProfitMode:          modeFor("holdTakeProfitMode", u.holdTakeProfitMode),
+    holdTakeProfitPct:           u.holdTakeProfitPct ?? null,
+    holdTakeProfitConfirmSec:    holdTakeProfitConfig(u).confirmSec,
     // One Telegram warning when an adopted operator position sits in a pool under that bar.
     adoptThinPoolWarnEnabled:    u.adoptThinPoolWarnEnabled ?? true,
     // TVL-floor exit (tvl-floor-exit.js, 2026-10-11, operator): pool TVL confirmed below the

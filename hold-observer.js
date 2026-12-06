@@ -26,8 +26,14 @@
 // also take (giveBackReadingUsable + that guard), and the guard is seeded at the hold start from
 // the last trusted non-held valuation (seedHeldReadingRefFromValuation).
 //
+// Since 2026-12-06 the take profit on HOLD (hold-take-profit.js, index.js checkHoldTakeProfit) runs
+// right after the thin-pool limit and its bounce shadow, on the same reading, and an exit returns the
+// same way. It receives the held-reading guard's own verdict for this reading (heldReadingVerdict:
+// plausible / checked / chain identity) and counts only readings the guard actually CHECKED and
+// accepted; on the capital / range / basis tick it is not reached (the early return above it).
+//
 // Dependencies are injected (index.js holdObserverDeps()): the state functions, log, the
-// Telegram sender and formatters, and index.js's own checkHoldThinLimit.
+// Telegram sender and formatters, and index.js's own checkHoldThinLimit / checkHoldTakeProfit.
 
 import { maxExplainedDropPp } from "./hold-thin-limit.js";
 import { rememberBounded } from "./redeposit-basis.js";
@@ -52,7 +58,8 @@ export function observeHeldPosition(p, tracked, { source, deps, cfg = {}, confir
 
   const capitalChanged = syncHeldCapital(p, deps, tracked); // true: this reading may be on the old capital
   if (capitalChanged) _heldReadingRefs.delete(p.position);
-  const feed = !capitalChanged && heldReadingPlausible(p, tracked, deps);
+  const guard = capitalChanged ? null : heldReadingVerdict(p, tracked, deps);
+  const feed = !capitalChanged && guard.plausible;
 
   // Held high for the give-back alert only (no exit rule reads it).
   if (feed && p.pnl_management_ready !== false && p.pnl_pct_suspicious !== true) {
@@ -75,6 +82,11 @@ export function observeHeldPosition(p, tracked, { source, deps, cfg = {}, confir
   if (holdLimitExit) return holdLimitExit;
   // Hold-limit bounce shadow, log only: an open simulation takes this reading (index.js).
   try { deps.noteHoldLimitBounceReading?.(p); } catch { /* log only */ }
+  // Take profit on HOLD (hold-take-profit.js, 2026-12-06): the fixed take-profit on readings the
+  // held-reading guard CHECKED and accepted (its own verdict, `guard`). Off by default; with the mode
+  // off it returns null and writes nothing. An exit returns here (closed like the thin-pool limit's).
+  const holdTpExit = deps.checkHoldTakeProfit ? deps.checkHoldTakeProfit(p, guard, { send: deps.sendHTML }) : null;
+  if (holdTpExit) return holdTpExit;
 
   if (management) {
     // Give-back alert only on a reading the held-high tracker would also take (2026-11-26):
@@ -223,28 +235,40 @@ export function advanceHeldReadingRef(ref, reading, binStep, nowMs) {
 }
 
 /**
- * Guard for the record-only trackers. true = feed them. Unusable readings pass without touching
- * the ref (the trackers' own gates skip them); without a bin step the move cannot be judged, so
- * the guard stays out of the way; any throw lets the reading through.
+ * Guard for the record-only trackers. `plausible` true = feed them. Unusable readings pass without
+ * touching the ref (the trackers' own gates skip them); without a bin step the move cannot be
+ * judged, so the guard stays out of the way; any throw lets the reading through.
+ * Since 2026-12-06 the full verdict is returned for the take profit on HOLD, which (unlike the
+ * record-only trackers) counts a reading only when the guard actually CHECKED it:
+ *   { plausible, checked (compared with a live reference), no_bin_step, unusable, reason,
+ *     accepted_by_persistence, chain_at (identity of the chain of accepted readings — set when a
+ *     reference is (re)started, carried while each reading is checked against the previous) }
+ * The decision itself (advanceHeldReadingRef) is unchanged.
  */
-function heldReadingPlausible(p, tracked, deps) {
+export function heldReadingVerdict(p, tracked, deps) {
+  const pass = (extra) => ({ plausible: true, checked: false, no_bin_step: false, unusable: false, reason: null, accepted_by_persistence: false, chain_at: null, ...extra });
   try {
-    if (p.pnl_management_ready === false || p.pnl_pct_suspicious === true) return true;
+    if (p.pnl_management_ready === false || p.pnl_pct_suspicious === true) return pass({ unusable: true });
     const pnl = finNum(p.pnl_pct);
-    if (pnl == null) return true;
+    if (pnl == null) return pass({ unusable: true });
     const binStep = finNum(p.bin_step) ?? finNum(tracked?.bin_step);
-    if (!(binStep > 0)) return true;
+    if (!(binStep > 0)) return pass({ no_bin_step: true, reason: "bin step unknown" });
     const prev = _heldReadingRefs.get(p.position) ?? null;
-    const r = advanceHeldReadingRef(prev, { pnl_pct: pnl, bin: p.active_bin }, binStep, Date.now());
-    _heldReadingRefs.set(p.position, r.ref);
+    const now = Date.now();
+    const r = advanceHeldReadingRef(prev, { pnl_pct: pnl, bin: p.active_bin }, binStep, now);
+    // Checked = a live reference existed (advanceHeldReadingRef starts a new one when there is none
+    // or it is older than HELD_REF_STALE_MS; such a reading is accepted unchecked).
+    const checked = !!prev && !(now - prev.seen_at > HELD_REF_STALE_MS);
+    const chainAt = checked ? (prev.chain_at ?? prev.at ?? now) : now;
+    _heldReadingRefs.set(p.position, { ...r.ref, chain_at: chainAt });
     if (!r.plausible && r.ref.unexplained_since != null && prev?.unexplained_since == null) {
       deps.log("state_warn", `[HOLD_READING] ${p.pair}: ${r.reason} — not used for the held high or the path extremes (a deposit or withdrawal Meteora has not indexed yet?)`);
     } else if (r.accepted_by_persistence) {
       deps.log("state_warn", `[HOLD_READING] ${p.pair}: ${r.reason} — still standing after 15 min, accepted`);
     }
-    return r.plausible;
+    return { plausible: r.plausible, checked, no_bin_step: false, unusable: false, reason: r.reason, accepted_by_persistence: r.accepted_by_persistence === true, chain_at: chainAt };
   } catch {
-    return true;
+    return pass({ reason: "guard failed" });
   }
 }
 

@@ -55,6 +55,7 @@ const KEYS = {
   holdThinPoolLimitMode:           [["off", "shadow", "enforce"],        "enforce",   "shadow",   false],
   tvlFloorExitDistressMode:        [["off", "shadow", "enforce"],        "enforce",   "enforce",  false],
   tvlFloorExitLiquidityMode:       [["off", "shadow", "enforce"],        "enforce",   "enforce",  false],
+  holdTakeProfitMode:              [["off", "shadow", "enforce"],        "off",       "shadow",   false],
   pumpGateMode:                    [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   reentryGateMode:                 [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   postStopCooldownMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -127,6 +128,8 @@ const LEGACY = {
   jupiterBuildShadowMode: (x) => (x === "shadow" ? "shadow" : "off"),
   // added 2026-12-01 (screening-poller.js, efficiency review Q1): no earlier parse; anything outside the set → off
   screeningPollerMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "off"),
+  // added 2026-12-06 (hold-take-profit.js): no earlier parse; absent → off, any other unknown → shadow
+  holdTakeProfitMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
   pumpGateMode: (x) => effOSE(String(x ?? "shadow")),
   reentryGateMode: (x) => effOSE(String(x ?? "shadow")),
   feeEdgeGateMode: (x) => effOS(String(x ?? "shadow")),

@@ -38,6 +38,21 @@ import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
+import { config } from "./config.js";
+import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
+
+/**
+ * `hold_take_profit` (hold-take-profit.js, 2026-12-06): the take profit on HOLD summary — { level_pct,
+ * first_streak_at, fired_at, fire_pnl_pct, readings, held_sec, rejected_count, rejected_causes, mode }
+ * — or null when nothing happened. Absent altogether while holdTakeProfitMode=off and nothing was
+ * recorded, so off records are byte-identical to before (the redeposit_basis precedent).
+ */
+export function holdTakeProfitRecordFields(tracked) {
+  let field = null;
+  try { field = holdTakeProfitRecordField(tracked); } catch { field = null; }
+  if (field == null && holdTakeProfitConfig(config.management).mode === "off") return {};
+  return { hold_take_profit: field };
+}
 
 /**
  * How a close was scored (2026-10-07) — spread into every perf record.
@@ -203,6 +218,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     adoption_pnl_shadow: tracked.adoption_pnl_shadow ?? null,
     max_hold_shadow: tracked.max_hold_shadow ?? null, // max-hold.js: first would-fire at the cap (shadow), or the enforced close's
     low_yield_unverified: tracked.low_yield_unverified ?? null, // low-yield-guard.js: a persisted low reading that verification did not confirm
+    ...holdTakeProfitRecordFields(tracked), // take profit on HOLD summary (hold-take-profit.js); absent in mode off with none
     hold_thin_limit_young: tracked.hold_thin_limit_young ?? null, // young-token exemption: the thin-pool hold limit ran log-only (hold-thin-limit.js)
     base_token_created_at: tracked.base_token_created_at ?? null, // base token creation time (ISO) the exemption read — record only
     ...tvlRelativeRecordFields(tracked, close.close_reason), // tvl_relative_exit + tvl_floor_shadow_compare (tvl-relative-exit.js) — log only

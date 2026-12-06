@@ -6,7 +6,7 @@ import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order:
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
-import { rescaleValuationRef, rememberBounded } from "./redeposit-basis.js"; // same-range re-deposit: valuation reference across a percent-basis switch
+import { rescaleValuationRef, rememberBounded, reRangedForPctBasis, redepositBasisMode } from "./redeposit-basis.js"; // same-range re-deposit: valuation reference across a percent-basis switch
 import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
 import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
@@ -34,6 +34,7 @@ import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, 
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
 import { handsOffActive, handsOffUntilLabel, handsOffRowSuffix, parseHandsOffBody, handsOffRefusal, heldPositionAction } from "./hands-off.js";
+import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, buildHoldTakeProfitExit, heldBackLine } from "./hold-take-profit.js";
 // ── Flow guard (flow-guard.js, 2026-11-27): operator-armed per-position flow stop ──
 import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 import { applyFlowGuardMode } from "./flow-guard-config.js";
@@ -99,7 +100,7 @@ import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./repo
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -600,6 +601,7 @@ function flowGuardDeps() {
 function holdObserverDeps() {
   return {
     registerExitSignal, forgetValuationReference, peekTrustedValuation, noteHoldPeakReading, noteHoldPathReading, recordTick, checkHoldThinLimit,
+    checkHoldTakeProfit, // take profit on HOLD (hold-take-profit.js); null with holdTakeProfitMode=off
     noteHoldRangeReading: (address, row) => noteHoldRangeReading(address, row, config.management),
     noteHoldCapitalReading: (address, row) => noteHoldCapitalReading(address, row, config.management), // the poller passes no cfg
     evaluateHoldGiveBack, noteHoldGiveBackAlert, evaluateHoldDownside, noteHoldDownsideShadow,
@@ -608,6 +610,7 @@ function holdObserverDeps() {
   };
 }
 export { holdObserverDeps as _holdObserverDepsForTest };
+export { assessValuation as _assessValuationForTest }; // test/hold-take-profit.test.js: the real trusted reference that seeds the held guard
 
 /** Clear price history for a closed position. */
 function clearPriceHistory(positionAddress) {
@@ -1290,7 +1293,7 @@ const EXIT_LABEL = {
   oor_below: "OOR below", oor_above: "OOR above", low_yield: "Low yield", surge_decay: "Surge decay",
   toxic_conversion: "Toxic conversion", crash: "Crash fast-path", tvl_floor: "TVL floor",
   hold_limit: "Thin-pool hold limit", probation_stop: "First-entry probation", max_hold: "Max hold",
-  flow_guard: "Flow guard",
+  flow_guard: "Flow guard", hold_take_profit: "Take profit on HOLD",
 };
 // A rate-limited RPC close should not be retried on every 5-second PnL tick.
 // Keep this in-process because it is only a safety valve for a transient
@@ -4119,7 +4122,7 @@ async function buildExitAction(p, exit, extra = {}) {
     reason: exit.reason,
     urgent: exit.urgent === true,
     oor_direction: exit.oor_direction ?? null,
-    hold_override: exit.hold_override ?? null, // only the TVL-floor exit sets it
+    hold_override: exit.hold_override ?? null, // set by the HOLD-overriding rules (hold-override.js)
     ...extra,
   };
 }
@@ -4775,6 +4778,87 @@ export function holdThinLimitAlertText({ pair, pnlPct, heldSec, valuations, entr
     `Pool TVL at entry ${usdInt(entryTvlUsd)}, under the ${usdInt(cfg.tvlUsd)} thin-pool bar.\n` +
     "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL." +
     "\n<i>Switch: holdThinPoolLimitMode (enforce | shadow | off).</i>";
+}
+
+// ── Take profit on HOLD (hold-take-profit.js, 2026-12-06) ────────────────────────────────────
+// position → chain of the held-reading guard (in memory; a restart starts every chain afresh, as
+// the guard's own reference does). Bounded like the other in-memory maps.
+const _holdTpChains = new Map();
+let _holdTpInertLogged = null;
+/** Test hook: forget the in-memory chains. */
+export function _resetHoldTakeProfitChains() { _holdTpChains.clear(); _holdTpInertLogged = null; }
+
+/**
+ * Take profit on HOLD for one HELD position (hold-take-profit.js; operator 2026-12-06): the fixed
+ * take-profit on readings the held-reading guard checked and accepted (`guard`, hold-observer.js
+ * heldReadingVerdict), anchored below the level (or standing 15 min), and — where Meteora's figure
+ * is on our basis — confirmed by it; 2 distinct valuations and confirmSec at or over the level.
+ * Called from observeHeldPosition (poller + management cycle; one streak on the position).
+ * Synchronous, no network call. Mode off → null, nothing read or written. shadow: one
+ * `[HOLD_TAKE_PROFIT_SHADOW] would-close` per position. enforce: stamps the HOLD-override and
+ * returns the exit (one Telegram alert per streak). Any fault returns null.
+ */
+export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
+  try {
+    const cfg = holdTakeProfitConfig(config.management);
+    if (cfg.mode === "off") return null;
+    const tracked = getTrackedPosition(p.position);
+    if (!tracked || tracked.closed || tracked.hold_mode !== true) return null;
+    if (cfg.levelPct == null && _holdTpInertLogged !== cfg.levelReason) {
+      _holdTpInertLogged = cfg.levelReason;
+      log("hold_take_profit", `[HOLD_TAKE_PROFIT] no level in force (${cfg.levelReason}) — the take profit on HOLD is inert (holdTakeProfitMode=${cfg.mode})`);
+    }
+    const nowMs = Date.now();
+    // The chain of the guard's accepted readings, anchored below the level (in memory).
+    let chain = _holdTpChains.get(p.position) ?? null;
+    const guardPnl = Number(p.pnl_pct);
+    if (guard && !guard.unusable && !guard.no_bin_step && Number.isFinite(guardPnl) && cfg.levelPct != null) {
+      chain = advanceTpChain(chain, guard, guardPnl, cfg.levelPct, nowMs);
+      if (chain) rememberBounded(_holdTpChains, p.position, chain); else _holdTpChains.delete(p.position);
+    }
+    const sameBasis = !reRangedForPctBasis(tracked, redepositBasisMode(config.management));
+    const res = noteHoldTakeProfitReading(p.position, p, config.management, { guard, chain, sameBasis, nowMs });
+    if (!res) return null;
+    const pair = p.pair || p.position.slice(0, 8);
+    const level = cfg.levelPct;
+    if (res.first_cause) {
+      log("hold_take_profit", heldBackLine({ pair, pnl: res.obs.pnl, levelPct: level, reason: res.obs.reason, cause: res.first_cause }) + ` (holdTakeProfitMode=${cfg.mode})`);
+    }
+    if (res.event === "started" || res.event === "restarted") {
+      log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: PnL ${fmtPct(res.obs.pnl)} at or over the ${level}% take-profit level on a held position (price-explained) — valuation 1, needs ${2} and ${cfg.confirmSec}s`);
+    } else if (res.event === "reset") {
+      log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: PnL ${fmtPct(res.obs.pnl)} back under ${level}% — streak cleared`);
+    }
+    const s = res.streak;
+    if (!res.ready || !s || (res.event !== "counted" && res.event !== "repeat")) return null;
+    const exit = buildHoldTakeProfitExit({ pnlPct: res.obs.pnl, heldSec: res.held_sec, valuations: s.count, levelPct: level });
+    const firstFire = !res.summary?.fired_at;
+    const summaryPatch = firstFire ? { fired_at: new Date(nowMs).toISOString(), fire_pnl_pct: res.obs.pnl, readings: s.count, held_sec: Math.round(res.held_sec), mode: cfg.mode } : {};
+    if (cfg.mode !== "enforce") {
+      if (!res.summary?.shadow_logged_at) {
+        noteHoldTakeProfitMark(p.position, { summaryPatch: { ...summaryPatch, shadow_logged_at: new Date(nowMs).toISOString() } });
+        log("hold_take_profit", `[HOLD_TAKE_PROFIT_SHADOW] would-close ${pair}: ${exit.reason} — nothing closed (holdTakeProfitMode=${cfg.mode})`);
+      }
+      return null;
+    }
+    const firstAlert = !s.alerted_at;
+    if (!noteHoldTakeProfitMark(p.position, { streakPatch: firstAlert ? { alerted_at: new Date(nowMs).toISOString() } : {}, summaryPatch, confirm: true })) return null;
+    log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: ${exit.reason}; closing a HELD position`);
+    if (firstAlert) {
+      Promise.resolve(send(holdTakeProfitAlertText({ pair, pnlPct: res.obs.pnl, heldSec: res.held_sec, valuations: s.count, levelPct: level, owner: ownerOf(p) }))).catch(() => {});
+    }
+    return exit;
+  } catch (e) {
+    log("hold_take_profit_warn", `[HOLD_TAKE_PROFIT] ${p.pair}: check failed, nothing closed (${e.message})`);
+    return null;
+  }
+}
+
+/** Telegram text when the take profit on HOLD closes a held position (one per streak). */
+export function holdTakeProfitAlertText({ pair, pnlPct, heldSec, valuations, levelPct, owner = null }) {
+  return `🎯 <b>Take profit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)} has been at or over the ${levelPct}% take-profit level for ${Math.round(heldSec)}s (${valuations} valuations), every reading explained by the price move. ` +
+    "This position was On Hold; closing now and selling the remainder to SOL." +
+    "\n<i>Switch: holdTakeProfitMode (enforce | shadow | off) in user-config.json, restart to change.</i>";
 }
 
 /**
