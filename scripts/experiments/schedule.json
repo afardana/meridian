@@ -54,6 +54,22 @@
       "on_met": "proposal to the operator: default arming of the holder-exodus condition on operator positions (never automatic)",
       "on_met_kind": "proposal", "operator_question": null
     },
+    "hold-dead-trade": {
+      "by": "replay", "recheck_days": 7,
+      "how": "forward replay per docs/experiments/hold-dead-trade.md (code docs/research/2026-12-06-exit-rule-review/v/) on holds started >= 2026-12-07T00:00Z, from a fresh export",
+      "need": { "metric": "forward fires (2 snapshots with 1h volume / TVL <= 0.25 and PnL <= -10 % on HOLD), from >= 6 pools", "target": 12 },
+      "time_arm": null, "report_by": "2027-03-31",
+      "on_met": "proposal to the operator: alert or log-only shadow on held positions first (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "hold-sell-pressure-1h": {
+      "by": "replay", "recheck_days": 7,
+      "how": "forward replay per docs/experiments/hold-sell-pressure-1h.md (code docs/research/2026-12-06-exit-rule-review/v/) on holds started >= 2026-12-07T00:00Z, from a fresh export incl. flow_readings",
+      "need": { "metric": "forward fires (2 flow readings with 1h sell / buy >= 1.3 and PnL <= 0 on HOLD), from >= 6 pools", "target": 15 },
+      "time_arm": null, "report_by": "2027-03-31",
+      "on_met": "proposal to the operator: alert or log-only shadow on held positions first (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
     "grace-backstop-stop": {
       "by": "records", "recheck_days": 7,
       "how": "export records closed >= 2026-10-17 with grace_stop_paused; fires = worst_pnl_pct <= -20",
