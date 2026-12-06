@@ -76,5 +76,11 @@
     "at": "2026-12-06",
     "summary": "Not met at 15 would-fires: 10 / 15 closed lower (pass, at the bar) and Σ −◎2.37 (pass), but without the largest contributor (EET-SOL −◎1.73) only 9 / 14 closed lower (need ≥ 2/3).",
     "note": "Threshold reached 2026-12-06 (15 would-fires, all operator positions). (a) 10/15 = 66.7 % pass; (b) Σ −◎2.372 pass (90 % CI −6.89 … +2.40); (c) fail: without EET-SOL FM34tCS1 (Δ −◎1.729) 9/14 = 64.3 % (< 2/3), Σ −◎0.643. Default arming is not proposed; the guard stays an operator tool, shadow capture continues. Post-hoc by condition: holder exodus 7/7 lower, Σ −◎3.464; liquidity pull 3/6, Σ +◎0.880; sell pressure 0/2, Σ +◎0.212. Holder-exodus-only registered forward-only as flow-guard-holder-exodus."
+  },
+  "calm-inrange-operator": {
+    "decision": "closed",
+    "at": "2026-12-06",
+    "summary": "Closed without a replay: the operator had the rug and crash rules removed on 2026-12-06, so the rule under test no longer exists (9 operator fires at closing).",
+    "note": "Registered 2026-12-05 (replay at 10 operator fires). On 2026-12-06 the operator ordered the rug and crash closing rules removed for every position; the calm-pair in-range rule is gone. No verdict was computed. Context from the exit-rule review of the same day (not this experiment's method): 11 in-range rug closes on operator positions, 2 right / 9 wrong at +180 min."
   }
 }

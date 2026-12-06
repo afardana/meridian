@@ -1,7 +1,7 @@
 ---
 id: calm-inrange-operator
 config_key: null (crashRegimeMode is global today; a per-owner setting for the in-range half does not exist)
-status: registered — not replayed yet (9 of 10 operator fires)
+status: closed 2026-12-06 — moot (the rule was removed on the operator's instruction)
 mode: none (replay only)
 registered_at: 2026-12-05
 enforce_built: false
@@ -112,3 +112,6 @@ None (nothing is built).
 ### 2026-12-05 — **registered** (registration)
 Registered from the QI-SOL tN9Ln3Cw post-mortem (rule acted as specified). 9 operator fires in
 the export (need 10); no replay run.
+
+### 2026-12-06 — **closed** (moot; no replay run)
+The operator ordered the rug and crash closing rules removed for every position ("please remove rug and crash rules for good"): switched off in prod at 11:27 WIB, code removed the same day. The rule under test no longer exists, so the replay is not run and no verdict is issued (9 operator fires at closing). Recorded in `decisions.json`.
