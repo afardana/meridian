@@ -361,12 +361,22 @@ const DEPLOY = config.management.deployAmountSol;
 const PNL_JUMP_HOLD_UP_MS = 60_000;
 const PNL_JUMP_HOLD_DOWN_MS = 30 * 60_000;
 const _lastValuation = new Map(); // position -> { key, pnl, bin, suspect, dir, since }
+const _basisSwitchRefSeen = new Map(); // position -> pct_basis_switched_at already acted on
 function assessValuation(p, now = Date.now()) {
   // A capital change awaits its re-base (capital-rebase.js, 2026-10-17): the last valuation is on
   // the old capital, so the first one on the new capital starts a new reference instead of being
   // judged a one-valuation jump against it (a top-up that halves the percent while the bin does
   // not fall would otherwise read as a suspect "down" jump and pause the rules for up to 30 min).
-  if (getTrackedPosition(p.position)?.capital_rebase_pending) _lastValuation.delete(p.position);
+  const trackedForRef = getTrackedPosition(p.position);
+  if (trackedForRef?.capital_rebase_pending) _lastValuation.delete(p.position);
+  // Same for a percent-basis switch from a counted same-range re-deposit (redeposit-basis.js;
+  // state.js noteRedepositReading stamps pct_basis_switched_at): the first reading on the new basis
+  // starts a new reference (once per stamp).
+  const basisSwitchAt = trackedForRef?.pct_basis_switched_at;
+  if (basisSwitchAt && _basisSwitchRefSeen.get(p.position) !== basisSwitchAt) {
+    _basisSwitchRefSeen.set(p.position, basisSwitchAt);
+    _lastValuation.delete(p.position);
+  }
   const key = `${p.pnl_pct}|${p.active_bin}|${p.total_value_usd ?? ""}`;
   const last = _lastValuation.get(p.position);
   if (last && last.key === key) {

@@ -22,7 +22,10 @@ import {
   recordPositionValuationState,
   reconcileAdoptedPositionStrategy,
   syncClaimedFeesFloor,
+  noteMeteoraFlowTotals,
+  noteRedepositReading,
 } from "../state.js";
+import { pctBasisSol, redepositBasisMode, meteoraFlowTotals } from "../redeposit-basis.js";
 import {
   callRpc,
   callRpcMethod,
@@ -1326,19 +1329,19 @@ function mapEntries(map) {
  * the capital (amount_sol — kept on net deposits by the capital-change reconciler, which
  * a rebalance does not move); everything else keeps Meteora's deposits.
  */
-export function pnlPctBasisSol(tracked, depositsSol) {
-  const capital = Number(tracked?.amount_sol);
-  const dep = Number(depositsSol);
-  const reRanged = Number(tracked?.straddle_count) > 0 || Number(tracked?.rebalance_count) > 0 || Number(tracked?.in_place_rerange_count) > 0;
-  if (reRanged && capital > 0 && dep > capital) return capital;
-  return dep;
+//
+// 2026-12-06 (redeposit-basis.js): a Meteora-UI Rebalance that keeps the SAME bin range doubles the
+// deposits too but moves no re-range counter; it is counted as `redeposit_count`, which joins the
+// re-ranged test only while redepositBasisMode=enforce (`mode`, default the live config).
+export function pnlPctBasisSol(tracked, depositsSol, mode = redepositBasisMode(config.management)) {
+  return pctBasisSol(tracked, depositsSol, mode);
 }
 
 /** Re-express a percent measured on Meteora's deposits as a percent of the capital. */
-export function rescalePctToCapital(pct, tracked, depositsSol) {
+export function rescalePctToCapital(pct, tracked, depositsSol, mode = redepositBasisMode(config.management)) {
   if (pct == null || !Number.isFinite(Number(pct))) return pct;
   const dep = Number(depositsSol);
-  const base = pnlPctBasisSol(tracked, dep);
+  const base = pnlPctBasisSol(tracked, dep, mode);
   return base > 0 && dep > 0 && base !== dep ? (Number(pct) * dep) / base : Number(pct);
 }
 
@@ -1639,7 +1642,35 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     syncClaimedFeesFloor(f.position, { sol: meteoraSol, usd: meteoraUsd });
   }
   const tracked = getTrackedPosition(f.position);
+  // Same-range re-deposit (redeposit-basis.js): judged on Meteora's totals BEFORE the basis of
+  // this valuation is chosen, so a re-deposit counted on this refresh (enforce) is measured on the
+  // capital from this very reading — the percent never steps. Off: nothing runs.
+  const rdMode = redepositBasisMode(config.management);
+  let rdNote = null;
+  if (tracked && !tracked.closed) {
+    try {
+      const totals = rdMode !== "off" ? meteoraFlowTotals(meteora) : null;
+      const rangeChanged = f.lower != null && f.upper != null && tracked.bin_range
+        && tracked.bin_range.min != null && tracked.bin_range.max != null
+        && (Number(tracked.bin_range.min) !== Number(f.lower) || Number(tracked.bin_range.max) !== Number(f.upper));
+      if (totals) rdNote = noteMeteoraFlowTotals(f.position, totals, { mode: rdMode, rangeChanged: !!rangeChanged });
+    } catch (e) {
+      log("pnl_warn", `[REDEPOSIT_BASIS] ${f.position.slice(0, 8)}: ${e.message}`);
+    }
+  }
   const value = calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked);
+  if (tracked && !tracked.closed) {
+    try {
+      noteRedepositReading(f.position, {
+        mode: rdMode, counted: rdNote?.counted ?? null,
+        pnlSol: value.pnlSol, depositsSol: value.depositsSol,
+        usable: value.quality === "valid" && !value.pnlPctSuspicious,
+        pctNow: round(value.ourPct, 2), // the row's pnl_pct (the held high takes row values)
+      });
+    } catch (e) {
+      log("pnl_warn", `[REDEPOSIT_BASIS] ${f.position.slice(0, 8)}: ${e.message}`);
+    }
+  }
   // Display only (market-pnl.js): the same amounts at Jupiter's market price, computed here —
   // before settlePendingFlow below can touch the tracked row — so both valuations share one basis.
   let marketInputs = null;
