@@ -256,7 +256,7 @@ export function classifyHoldTakeProfitReading(p, tracked, cfg, ctx = {}) {
   const level = cfg.levelPct;
   const r = holdTakeProfitReading(p, tracked);
   const above = r.pnl != null && level != null && r.pnl >= level;
-  const out = (status, extra = {}) => ({ status, pnl: r.pnl, raw_pnl: r.raw_pnl ?? r.pnl, bin: r.bin, key: r.key, above, cost_basis: r.cost_basis ?? null, ...extra });
+  const out = (status, extra = {}) => ({ status, pnl: r.pnl, raw_pnl: r.raw_pnl ?? r.pnl, bin: r.bin, key: r.key, above, usable: r.ok === true, chain_id: ctx.chain?.id ?? null, cost_basis: r.cost_basis ?? null, ...extra });
   if (level == null) return out("inert", { cause: "no_level", reason: cfg.levelReason || "no level" });
   if (ctx.handsOff) return out("hands_off", { cause: "hands_off", reason: "hands-off is in force (operator)" });
   if (ctx.rangeHarvest) return out("range_harvest", { cause: "range_harvest", reason: "the range-harvest profile suppresses profit exits" });
@@ -283,7 +283,7 @@ export function classifyHoldTakeProfitReading(p, tracked, cfg, ctx = {}) {
     }
     const rc = reportedFigureCheck(p, level);
     if (rc.missing) return out("not_counted", { cause: "meteora_unavailable", reason: "Meteora's own figure is unavailable" });
-    if (!rc.ok) return out("not_counted", { cause: "meteora_disagrees", reason: `Meteora's own figure is ${rc.reported.toFixed(2)}% (under ${level} − ${HOLD_TP_REPORTED_SLACK_PP} pp)` });
+    if (!rc.ok) return out("not_counted", { cause: "meteora_disagrees", reported: rc.reported, reason: `Meteora's own figure is ${rc.reported.toFixed(2)}% (under ${level} − ${HOLD_TP_REPORTED_SLACK_PP} pp)` });
   }
   return out("counted");
 }
@@ -292,7 +292,7 @@ const iso = (ms) => new Date(ms).toISOString();
 
 /** Fresh record summary (perf record field). */
 function newSummary(cfg) {
-  return { level_pct: cfg.levelPct, mode: cfg.mode, first_streak_at: null, fired_at: null, fire_pnl_pct: null, readings: 0, held_sec: 0, rejected_count: 0, rejected_causes: {} };
+  return { level_pct: cfg.levelPct, mode: cfg.mode, first_streak_at: null, fired_at: null, fire_pnl_pct: null, readings: 0, held_sec: 0, rejected_count: 0, rejected_causes: {}, refused_alerts: 0 };
 }
 
 /**
@@ -317,8 +317,10 @@ export function advanceHoldTakeProfit(prev, obs, cfg, nowMs = Date.now()) {
   // summary field, the first rejection of a cause). The caller saves on a material change, and a
   // counters-only change at most once a minute (state.js).
   const noCounters = (sm) => (sm ? { ...sm, rejected_count: 0, rejected_causes: Object.keys(sm.rejected_causes || {}).sort() } : null);
+  // The refused-run fields (advanceRefusedRun) ride along unchanged.
+  const keep = st ? Object.fromEntries(REFUSED_KEYS.filter((k) => st[k] != null).map((k) => [k, st[k]])) : {};
   const pack = (event, extra = {}) => {
-    const state = summary || streak ? { streak, summary } : null;
+    const state = summary || streak || Object.keys(keep).length ? { streak, summary, ...keep } : null;
     const changed = JSON.stringify(state) !== JSON.stringify(st);
     const material = changed && (JSON.stringify(streak) !== JSON.stringify(st?.streak && Number(st.streak.count) > 0 ? st.streak : null)
       || JSON.stringify(noCounters(summary)) !== JSON.stringify(noCounters(st?.summary ?? null)) || (state == null) !== (st == null));
@@ -379,6 +381,67 @@ export function advanceHoldTakeProfit(prev, obs, cfg, nowMs = Date.now()) {
   if (!summary.fired_at) { summary.readings = streak.count; summary.held_sec = Math.round(held); }
   const res = pack(distinct ? "counted" : "repeat");
   return { ...res, ready, held_sec: held };
+}
+
+// ── Starved take-profit: alert only (2026-12-06, second review) ─────────────────────────────────
+// Readings at/over the level can be refused for as long as the position stays there (the anchor
+// rule, a Meteora outage, a flow-basis offset keeping Meteora's figure > 5 pp under ours). The
+// operator is told once per such run. Nothing here changes when the rule counts or fires.
+export const HOLD_TP_REFUSED_ALERT_MS = 15 * 60_000;
+export const HOLD_TP_REFUSED_ALERT_MIN_GAP_MS = 6 * 3_600_000;
+/** Causes that make a run: usable readings at/over the level the bot cannot confirm. The settle wait,
+ * the guard's own refusals (an unindexed top-up's signature) and unusable readings are not among them. */
+export const HOLD_TP_REFUSED_CAUSES = Object.freeze(["unexplained_since_anchor", "anchor_unchecked", "meteora_unavailable", "meteora_disagrees"]);
+const REFUSED_KEYS = ["refused_since", "refused_chain", "refused_alerted_at"];
+
+/**
+ * Advance the refused run on the stored state with one classified reading (pure).
+ *   refused_since      — first eligible refused reading at/over the level of the current run
+ *   refused_chain      — the chain the run belongs to (another chain = a new run)
+ *   refused_alerted_at — the last alert (kept across runs: the 6-h bound)
+ * Cleared (since / chain): a counted reading, a usable reading under the level, a grace / hands-off /
+ * inert / range-harvest reading, a reading of another chain; the caller's resets drop it too.
+ * Other refused readings (settle wait, guard refusals, unusable rows) neither start nor clear a run.
+ * Returns { state, changed, alert_due, run_ms, cause }.
+ */
+export function advanceRefusedRun(state, obs, nowMs = Date.now()) {
+  const st = state && typeof state === "object" ? state : null;
+  const since = st?.refused_since ? Date.parse(st.refused_since) : NaN;
+  const live = Number.isFinite(since);
+  const clear = () => {
+    if (!live) return { state: st, changed: false, alert_due: false, run_ms: 0, cause: null };
+    const next = { ...st, refused_since: null, refused_chain: null };
+    return { state: next, changed: true, alert_due: false, run_ms: 0, cause: null };
+  };
+  if (!obs) return { state: st, changed: false, alert_due: false, run_ms: 0, cause: null };
+  if (["counted", "grace", "hands_off", "inert", "range_harvest"].includes(obs.status)) return clear();
+  if (obs.usable && !obs.above) return clear();
+  if (live && st.refused_chain != null && obs.chain_id != null && st.refused_chain !== obs.chain_id) return clear();
+  const eligible = obs.status === "not_counted" && obs.above && obs.usable && HOLD_TP_REFUSED_CAUSES.includes(obs.cause);
+  if (!eligible) return { state: st, changed: false, alert_due: false, run_ms: live ? nowMs - since : 0, cause: null };
+  let next = st, changed = false, start = since;
+  if (!live) {
+    start = nowMs;
+    next = { ...(st || { streak: null, summary: null }), refused_since: new Date(nowMs).toISOString(), refused_chain: obs.chain_id ?? null };
+    changed = true;
+  }
+  const runMs = nowMs - start;
+  const last = next?.refused_alerted_at ? Date.parse(next.refused_alerted_at) : NaN;
+  const alertedThisRun = Number.isFinite(last) && last >= start;
+  const tooSoon = Number.isFinite(last) && nowMs - last < HOLD_TP_REFUSED_ALERT_MIN_GAP_MS;
+  return { state: next, changed, alert_due: runMs >= HOLD_TP_REFUSED_ALERT_MS && !alertedThisRun && !tooSoon, run_ms: runMs, cause: obs.cause };
+}
+
+/** The cause in plain words for the waiting alert. */
+export function refusedCauseWords(obs) {
+  if (obs?.cause === "meteora_unavailable") return "Meteora's own figure is unavailable";
+  if (obs?.cause === "meteora_disagrees") return `Meteora's own figure reads ${Number(obs.reported).toFixed(1)}%`;
+  return "the rise is larger than the price move explains";
+}
+
+/** Telegram text (HTML; the caller passes the pair already tagged and escaped). */
+export function holdTakeProfitWaitingText({ taggedPair, pnlPct, levelPct, runMs, obs }) {
+  return `🎯 <b>Take profit waiting</b> — ${taggedPair}: PnL ${Number(pnlPct).toFixed(1)}% has been at or over ${levelPct}% for ${Math.floor(runMs / 60_000)} min but the bot cannot confirm it (${refusedCauseWords(obs)}). Nothing was closed; close it yourself if the level is real.`;
 }
 
 const pct1 = (v) => `${Number(v).toFixed(1)}%`;

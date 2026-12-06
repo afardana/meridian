@@ -34,7 +34,7 @@ import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, 
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
 import { handsOffActive, handsOffUntilLabel, handsOffRowSuffix, parseHandsOffBody, handsOffRefusal, heldPositionAction } from "./hands-off.js";
-import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpAnchor, chainForHold, buildHoldTakeProfitExit, heldBackLine } from "./hold-take-profit.js";
+import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpAnchor, chainForHold, buildHoldTakeProfitExit, heldBackLine, holdTakeProfitWaitingText, refusedCauseWords } from "./hold-take-profit.js";
 // ── Flow guard (flow-guard.js, 2026-11-27): operator-armed per-position flow stop ──
 import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 import { applyFlowGuardMode } from "./flow-guard-config.js";
@@ -4828,6 +4828,19 @@ export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
     const level = cfg.levelPct;
     if (res.first_cause) {
       log("hold_take_profit", heldBackLine({ pair, pnl: res.obs.pnl, levelPct: level, reason: res.obs.reason, cause: res.first_cause }) + ` (holdTakeProfitMode=${cfg.mode})`);
+    }
+    // Starved take-profit, ALERT ONLY (2026-12-06): usable readings at/over the level refused for
+    // ≥ 15 min (not the settle wait, not the guard's refusals) — one line per run, ≤ 1 per 6 h.
+    if (res.refused_alert_due) {
+      try {
+        const mins = Math.floor(res.refused_run_ms / 60_000);
+        log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: waiting — PnL ${fmtPct(res.obs.pnl)} has been at or over ${level}% for ${mins} min but the bot cannot confirm it (${refusedCauseWords(res.obs)}); nothing closed (holdTakeProfitMode=${cfg.mode})`);
+        noteHoldTakeProfitMark(p.position, { topPatch: { refused_alerted_at: new Date(nowMs).toISOString() }, summaryPatch: { refused_alerts: (Number(res.summary?.refused_alerts) || 0) + 1 } });
+        if (cfg.mode === "enforce") {
+          const text = holdTakeProfitWaitingText({ taggedPair: tagPair(escapeHTML(pair), ownerOf(p)), pnlPct: res.obs.pnl, levelPct: level, runMs: res.refused_run_ms, obs: res.obs });
+          try { Promise.resolve(send(text)).catch(() => {}); } catch { /* a sender that throws synchronously */ }
+        }
+      } catch { /* alert only: never affects the hold branch */ }
     }
     if (res.event === "started" || res.event === "restarted") {
       log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: PnL ${fmtPct(res.obs.pnl)} at or over the ${level}% take-profit level on a held position (price-explained) — valuation 1, needs ${2} and ${cfg.confirmSec}s`);

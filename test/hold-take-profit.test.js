@@ -173,6 +173,7 @@ describe("(1) fixture: the real crossings fire, the fake top-up levels do not", 
           table.push(`${c.name} REAL fires at reading ${r.index + 1}/${c.ticks.length} ${iso(r.ts * SEC).slice(5, 19)}Z pnl ${r.pnl} bin ${r.bin} (${Math.round((r.ts * SEC - before) / SEC)} s after 7fff75f)`);
         } else {
           assert.equal(r.fired, false, `${c.name}: a fake top-up level must NOT fire`);
+          assert.equal(r.lines.filter((l) => l.includes(": waiting —")).length, 0, `${c.name}: a fake must not page the operator (waiting alert)`);
           const causes = r.summary?.rejected_causes ?? {};
           assert.ok(hi > 0, `${c.name}: the fixture has ≥ 45 % readings`);
           assert.ok(Object.keys(causes).length > 0, `${c.name}: its ≥ 45 % readings were rejected with a cause`);
@@ -196,6 +197,7 @@ describe("(1) fixture: the real crossings fire, the fake top-up levels do not", 
           const r = replayCase(t, c, "enforce", repModelled(c, phase));
           if (c.kind === "fake") {
             assert.equal(r.fired, false, `${c.name} phase ${phase}: a fake must not fire`);
+            assert.equal(r.lines.filter((l) => l.includes(": waiting —")).length, 0, `${c.name} phase ${phase}: no waiting alert on a fake`);
             continue;
           }
           assert.equal(r.fired, true, `${c.name} phase ${phase}: a real crossing must fire`);
@@ -570,7 +572,7 @@ describe("(3) the real hold branch", () => {
       const rec = PR.buildPerfRecord({ source: "closed_api", tracked: pos(b), close: { position: b, pool: pos(b).pool, close_reason: "manual close", minutes_held: 10 } });
       assert.equal(rec.hold_take_profit.level_pct, 45);
       assert.ok(rec.hold_take_profit.first_streak_at);
-      assert.deepEqual(Object.keys(rec.hold_take_profit).sort(), ["fire_pnl_pct", "fired_at", "first_streak_at", "held_sec", "level_pct", "mode", "readings", "rejected_causes", "rejected_count"].sort());
+      assert.deepEqual(Object.keys(rec.hold_take_profit).sort(), ["fire_pnl_pct", "fired_at", "first_streak_at", "held_sec", "level_pct", "mode", "readings", "rejected_causes", "rejected_count", "refused_alerts"].sort());
       const src = fs.readFileSync(new URL("../state.js", import.meta.url), "utf8");
       assert.match(src, /if \(existing\.hold_take_profit != null\) existing\.hold_take_profit = null;/, "a resurrected row starts over");
       assert.equal(src.match(/resetHoldTakeProfit\(pos\); \/\/ streak \+ HOLD-override stamp end with the position/g).length, 3, "the three close paths");

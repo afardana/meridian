@@ -36,7 +36,7 @@ import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, reRange
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { resolveBinStep } from "./bin-step-scale.js";
-import { holdTakeProfitConfig, classifyHoldTakeProfitReading, advanceHoldTakeProfit } from "./hold-take-profit.js";
+import { holdTakeProfitConfig, classifyHoldTakeProfitReading, advanceHoldTakeProfit, advanceRefusedRun } from "./hold-take-profit.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
 const STATE_FILE = dataPath("state.json");
@@ -3537,6 +3537,12 @@ export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, 
   const rangeHarvest = isRangeHarvestProfitExitSuppressed(pos.management_profile, "TAKE_PROFIT");
   const obs = classifyHoldTakeProfitReading(p, pos, cfg, { guard: ctx.guard ?? null, chain: ctx.chain ?? null, binStep: ctx.binStep ?? pos.bin_step ?? null, graceActive, handsOff, rangeHarvest, nowMs });
   const res = advanceHoldTakeProfit(pos.hold_take_profit ?? null, obs, cfg, nowMs);
+  // Starved take-profit (alert only): the run of refused readings at/over the level.
+  let run = { alert_due: false, run_ms: 0 };
+  try {
+    run = advanceRefusedRun(res.changed ? res.state : (pos.hold_take_profit ?? null), obs, nowMs);
+    if (run.changed) { res.state = run.state; res.changed = true; res.material = true; }
+  } catch { /* alert bookkeeping only */ }
   if (res.changed) {
     pos.hold_take_profit = res.state;
     // A counters-only change (another rejected reading of a known cause) is kept in memory and
@@ -3548,7 +3554,7 @@ export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, 
       save(state);
     }
   }
-  return { ...res, cfg, obs, streak: pos.hold_take_profit?.streak ?? null, summary: pos.hold_take_profit?.summary ?? null };
+  return { ...res, cfg, obs, refused_alert_due: run.alert_due === true, refused_run_ms: run.run_ms ?? 0, streak: pos.hold_take_profit?.streak ?? null, summary: pos.hold_take_profit?.summary ?? null };
 }
 
 /**
@@ -3556,7 +3562,7 @@ export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, 
  * `hold_take_profit.streak.confirmed_at` — the only thing that lets this rule's close through the
  * HOLD guards (hold-override.js), for HOLD_OVERRIDE_TTL_MS. `summaryPatch` goes on the summary.
  */
-export function noteHoldTakeProfitMark(position_address, { streakPatch = {}, summaryPatch = {}, confirm = false } = {}) {
+export function noteHoldTakeProfitMark(position_address, { streakPatch = {}, summaryPatch = {}, topPatch = {}, confirm = false } = {}) {
   const state = load();
   const pos = posAt(state, position_address);
   const h = pos?.hold_take_profit;
@@ -3564,7 +3570,7 @@ export function noteHoldTakeProfitMark(position_address, { streakPatch = {}, sum
   if (confirm && !h.streak) return false;
   const streak = h.streak ? { ...h.streak, ...streakPatch, ...(confirm ? { confirmed_at: new Date().toISOString() } : {}) } : null;
   const summary = h.summary ? { ...h.summary, ...summaryPatch } : null;
-  pos.hold_take_profit = { streak, summary };
+  pos.hold_take_profit = { ...h, streak, summary, ...topPatch };
   save(state);
   return true;
 }
@@ -3732,7 +3738,8 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
 function resetHoldTakeProfit(pos) {
   const h = pos?.hold_take_profit;
   if (h == null) return false;
-  const next = h.summary ? { streak: null, summary: h.summary } : null;
+  // The summary and the last waiting alert (its 6-h bound) survive; the refused run does not.
+  const next = h.summary || h.refused_alerted_at ? { streak: null, summary: h.summary ?? null, ...(h.refused_alerted_at ? { refused_alerted_at: h.refused_alerted_at } : {}) } : null;
   if (JSON.stringify(next) === JSON.stringify(h)) return false;
   pos.hold_take_profit = next;
   return true;
