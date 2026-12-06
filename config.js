@@ -398,6 +398,11 @@ export const config = {
     // reading that moved > 5 pp beyond what the active-bin move explains is recorded as an
     // episode on the position (perf record); nothing is changed. off | shadow (no enforce).
     readingGuardMode: modeFor("readingGuardMode", u.readingGuardMode),
+    // Same-range withdraw + re-deposit (redeposit-basis.js, 2026-12-06): a Meteora-UI "Rebalance"
+    // that keeps the bin range doubles Meteora's gross deposits without moving any re-range
+    // counter, so the PnL % halves. off | shadow (detect + record + log) | enforce (counted
+    // re-deposits join the re-ranged test of the PnL % basis: measured on the capital).
+    redepositBasisMode: modeFor("redepositBasisMode", u.redepositBasisMode),
     // Flow guard shadow, LOG ONLY (flow-guard.js, 2026-11-27): the default flow thresholds on
     // every open position the operator has NOT armed. off | shadow (arming is the live path).
     flowGuardShadowMode: modeFor("flowGuardShadowMode", u.flowGuardShadowMode),
@@ -1213,6 +1218,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (Number(fresh.graceLockShadowArmPct) > 0) config.management.graceLockShadowArmPct = Number(fresh.graceLockShadowArmPct);
     if (Number(fresh.graceLockShadowDropPct) > 0) config.management.graceLockShadowDropPct = Number(fresh.graceLockShadowDropPct);
     if (["off", "shadow"].includes(fresh.readingGuardMode)) config.management.readingGuardMode = fresh.readingGuardMode;
+    if (fresh.redepositBasisMode !== undefined) config.management.redepositBasisMode = modeFor("redepositBasisMode", fresh.redepositBasisMode);
     if (["off", "shadow"].includes(fresh.flowGuardShadowMode)) config.management.flowGuardShadowMode = fresh.flowGuardShadowMode;
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);

@@ -135,6 +135,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   // (enforce not built); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   holdDownsideMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
   adoptionPnlShadowMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
+  // redeposit-basis.js redepositBasisMode() + config.js load (2026-12-06; no earlier parse). A
+  // same-range withdraw + re-deposit counted as a re-range for the PnL % basis: absent and any
+  // unknown value → shadow (log only — a typo never moves the basis).
+  redepositBasisMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // exit-fee-floor.js exitFeeFloorSettings() (2026-12-01, efficiency review S4; no earlier parse).
   // The exit priority-fee floor + pool cache key: absent → off (today's behaviour, the default);
   // any other value outside the set ("" included) → shadow (log only — a typo never enforces).

@@ -33,6 +33,7 @@ import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasO
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
+import { classifyMeteoraFlowStep, pctBasisSol, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositMovesBasis, redepositThresholds, redepositLine, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { profitGraceRugMode, graceRugPauseApplies, advanceGraceRugPaused, graceRugPausedLine } from "./grace-rug-pause.js";
@@ -311,6 +312,149 @@ export function settlePendingFlow(position_address, { keep = false, residualSol 
   }
   save(state);
   return true;
+}
+
+/**
+ * Same-range re-deposit detection (redeposit-basis.js, 2026-12-06). Called by the valuation
+ * (tools/pnl.js buildPosition) with Meteora's totals of this refresh BEFORE the reading's percent
+ * basis is chosen — on HOLD too (both hold branches read the same valuation). Writes only when
+ * the totals moved: `meteora_flow_seen` (last totals + an open split half), and on a counted
+ * round trip `redeposit_count` + `redeposit_events` (last REDEPOSIT_EVENTS_KEPT). A round trip on
+ * a position the older counters already re-range (straddle / UI re-range / in-place), or on a
+ * reading whose range differs from the tracked one (a re-range the range sync counts), is not
+ * counted. Mode off: nothing runs. Returns { action, counted } or null.
+ */
+export function noteMeteoraFlowTotals(position_address, totals, { mode, rangeChanged = false, nowMs = Date.now() } = {}) {
+  if (mode !== "shadow" && mode !== "enforce") return null;
+  const state = load();
+  const peek = rawPos(state, position_address);
+  if (!peek || peek.closed) return null;
+  const r = classifyMeteoraFlowStep(peek.meteora_flow_seen, totals, {
+    capitalSol: peek.amount_sol,
+    flowPending: !!pendingFlowFor(peek, nowMs),
+    nowMs,
+  });
+  if (!r.seen) return { action: r.action, counted: null };
+  const pos = posAt(state, position_address);
+  pos.meteora_flow_seen = r.seen;
+  let counted = null;
+  let action = r.action;
+  if (r.action === "count") {
+    if (rangeChanged || reRangedByOtherCounters(pos)) {
+      action = "covered";
+    } else {
+      const at = new Date(nowMs).toISOString();
+      counted = {
+        at,
+        d_deposits: r.counted.d_deposits,
+        d_withdrawals: r.counted.d_withdrawals,
+        deposits_before: r.counted.deposits_before,
+        deposits_after: r.counted.deposits_after,
+        capital_sol: Math.round(Number(pos.amount_sol) * 1e6) / 1e6,
+        split: !!r.counted.split,
+        live_pct_before: null, // filled by noteRedepositReading: this reading on Meteora's deposits
+        pct_on_capital: null,
+        mode,
+      };
+      pos.redeposit_count = (Number(pos.redeposit_count) || 0) + 1;
+      if (!pos.redeposit_first_at) pos.redeposit_first_at = at;
+      pos.redeposit_events = [...(Array.isArray(pos.redeposit_events) ? pos.redeposit_events : []), counted].slice(-REDEPOSIT_EVENTS_KEPT);
+    }
+  }
+  save(state);
+  return { action, counted };
+}
+
+/**
+ * After the valuation (same call site): completes a counted event with this reading's percents
+ * and logs it, and handles a percent-basis switch caused by the re-deposit term alone — the
+ * first reading in enforce on a position counted earlier (shadow, restart, late flip), or the
+ * first reading after enforce was switched off. On such a step every %-reference is re-based
+ * like a hold release (no multiplication: references set before the re-deposit were on the
+ * capital): trailing disarmed, pending-peak / exit-signal streaks, stop timers and the tick ring
+ * cleared, `hold_resume_rebase` set (peak = the next trusted reading), the held high reset to this
+ * reading (or reseeded from the next one) with its give-back latch zeroed, `hold_thin_limit`
+ * dropped. No re-base when the basis value does not actually move (the normal case: the count
+ * lands on the refresh that first carries the doubled deposits, and the reading before it was on
+ * deposits equal to the capital) or while a capital re-base is pending (it owns the references).
+ * Writes nothing in the common case.
+ */
+export function noteRedepositReading(position_address, { mode, counted = null, pnlSol = null, depositsSol = null, usable = false, pctNow = null, nowMs = Date.now() } = {}) {
+  const state = load();
+  const peek = rawPos(state, position_address);
+  if (!peek || peek.closed) return null;
+  const flagNow = redepositMovesBasis(peek, depositsSol, mode);
+  const flagPrev = peek.pct_basis_redeposit === true;
+  if (!counted && flagNow === flagPrev) return null;
+  const pos = posAt(state, position_address);
+  const pair = pos.pool_name || position_address.slice(0, 8);
+  const nowIso = new Date(nowMs).toISOString();
+  const dep = Number(depositsSol);
+  const L = Number(pnlSol);
+  const r2 = (v) => Math.round(v * 100) / 100;
+  if (counted) {
+    const ev = (Array.isArray(pos.redeposit_events) ? pos.redeposit_events : []).find((e) => e && e.at === counted.at) || null;
+    const cap = Number(counted.capital_sol);
+    const pctCap = cap > 0 && Number.isFinite(L) ? r2((L / cap) * 100) : null;
+    const pctDep = dep > 0 && Number.isFinite(L) ? r2((L / dep) * 100) : null;
+    if (ev) { ev.live_pct_before = pctDep; ev.pct_on_capital = pctCap; }
+    log("state", redepositLine({
+      pair, position: position_address, event: counted, mode, capitalSol: cap, pctOnCapital: pctCap, pctOnDeposits: pctDep,
+    }));
+  }
+  let switched = null;
+  if (flagNow !== flagPrev) {
+    pos.pct_basis_redeposit = flagNow;
+    const cap = Number(pos.amount_sol);
+    // The basis the previous reading was on: Meteora's deposits before this refresh (a count on
+    // this very refresh, one-refresh round trip) or now; the capital when the flag was on.
+    const prevBasis = flagNow ? (counted && !counted.split ? Number(counted.deposits_before) : dep) : cap;
+    // The basis this reading is actually on (a straddle that now re-ranges it keeps the capital).
+    const newBasis = pctBasisSol(pos, dep, mode);
+    const { tol } = redepositThresholds(cap > 0 ? cap : 0);
+    const step = Number.isFinite(prevBasis) && Number.isFinite(newBasis) && Math.abs(prevBasis - newBasis) > tol;
+    if (step && !pos.capital_rebase_pending) {
+      rebaseReferencesForBasisSwitch(pos, { usable, pctNow, nowIso });
+      switched = { from: prevBasis, to: newBasis, to_capital: flagNow };
+      log("state", `[REDEPOSIT_BASIS] ${pair}: basis switched to ${flagNow ? `the capital ◎${cap.toFixed(4)}` : `Meteora's deposits ◎${dep.toFixed(4)}`} on an open position (was ◎${prevBasis.toFixed(4)}, redepositBasisMode=${mode}) — references re-based${pos.hold_mode === true ? " (position on HOLD: held high reset)" : ""}`);
+    }
+  }
+  save(state);
+  return { counted, switched };
+}
+
+function rebaseReferencesForBasisSwitch(pos, { usable = false, pctNow = null, nowIso = new Date().toISOString() } = {}) {
+  pos.trailing_active = false;
+  pos.pending_peak_pnl_pct = null;
+  pos.pending_peak_confirm_count = 0;
+  pos.pending_peak_started_at = null;
+  pos.pending_exit_action = null;
+  pos.pending_exit_count = 0;
+  pos.pending_exit_started_at = null;
+  pos.pending_exit_context = null;
+  pos.stop_loss_violated_since = null;
+  pos.young_stop_violated_since = null;
+  pos.twap_guard_deferrals = 0;
+  pos.pnl_tick_history = [];
+  pos.hold_thin_limit = null;
+  // Peak re-based on the next trusted valuation by the evaluator (the hold-release move).
+  pos.hold_resume_rebase = true;
+  pos.hold_resume_rebase_reason = "redeposit_basis";
+  if (pos.hold_mode === true) {
+    const cur = Number(pctNow);
+    if (usable && pctNow != null && Number.isFinite(cur)) {
+      pos.hold_peak_pnl_pct = cur;
+      pos.hold_peak_at = nowIso;
+      delete pos.hold_peak_reseed;
+    } else {
+      pos.hold_peak_pnl_pct = null;
+      pos.hold_peak_reseed = true; // advanceHoldPeak seeds from the next reading, not the frozen peak
+    }
+    pos.hold_peak_pending = null;
+    pos.hold_giveback_alert_pp = 0;
+    pos.hold_giveback_alert_at = null;
+  }
+  pos.pct_basis_switched_at = nowIso; // index.js / hold-observer.js drop their valuation references once
 }
 
 export function clearPendingFlow(position_address, why = "indexer caught up") {
@@ -1584,7 +1728,9 @@ export function applyAdoptionBasis(tracked, lifetime) {
   // whole position, which is not new capital: count post-adoption deposits as top-ups only
   // for accounts that were never re-ranged (2026-10-03: 74 rebalanced positions carried
   // 2–5× deposits, so their pnl % was a fraction of the real one).
-  const reRanged = n(tracked.rebalance_count) > 0 || n(tracked.straddle_count) > 0 || n(tracked.in_place_rerange_count) > 0;
+  // One re-ranged test with the percent basis (redeposit-basis.js): a counted same-range re-deposit
+  // joins it while redepositBasisMode=enforce.
+  const reRanged = reRangedForPctBasis(tracked, redepositBasisMode(config.management));
   const postDeposits = reRanged ? 0 : Math.max(0, n(lifetime.deposit_sol_true) - n(b.deposits_sol));
   const capitalAtAdoption = capitalAtAdoptionSol(tracked);
   // Identity (2026-10-11). C0 = inventory taken over, (D0, W0, F0) = basis, (D, W, F) = lifetime
@@ -1681,6 +1827,13 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.tvl_floor_exit = null; existing.tvl_floor_distress = null; // TVL streak + distress gate / record start over (tvl-floor-distress.js)
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
+    // Same-range re-deposit (redeposit-basis.js): the counted re-deposits are a fact about this
+    // account (kept, like rebalance_count); only an open split half is dropped, and the basis-switch
+    // flag so the first reading after the reopen re-judges it.
+    if (existing.meteora_flow_seen && typeof existing.meteora_flow_seen === "object" && existing.meteora_flow_seen.open_half) {
+      const { open_half: _drop, ...seenRest } = existing.meteora_flow_seen;
+      existing.meteora_flow_seen = seenRest;
+    }
     existing.adopted = true;
     existing.adopted_at = new Date().toISOString(); // anchor the post-adoption exit grace
     existing.valuation_valid_ticks = 0;
@@ -2413,7 +2566,11 @@ export function advanceHoldPeak(pos, currentPnlPct, nowMs = Date.now()) {
   }
   let changed = false, seeded = false;
   if (pos.hold_peak_pnl_pct == null || !Number.isFinite(Number(pos.hold_peak_pnl_pct))) {
-    const confirmed = pos.peak_pnl_pct != null ? Number(pos.peak_pnl_pct) : NaN;
+    // After a percent-basis switch (redeposit-basis.js) the frozen confirmed peak is on the old
+    // basis: seed from this reading instead.
+    const reseed = pos.hold_peak_reseed === true;
+    if (pos.hold_peak_reseed != null) delete pos.hold_peak_reseed;
+    const confirmed = !reseed && pos.peak_pnl_pct != null ? Number(pos.peak_pnl_pct) : NaN;
     pos.hold_peak_pnl_pct = Number.isFinite(confirmed) ? confirmed : cur;
     pos.hold_peak_at = new Date(nowMs).toISOString();
     pos.hold_peak_pending = null;
@@ -3674,6 +3831,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     pos.hold_peak_pending = null;
     pos.hold_giveback_alert_pp = 0; // the step latch is relative to that reference
     pos.hold_giveback_alert_at = null;
+    if (pos.hold_peak_reseed != null) delete pos.hold_peak_reseed; // redeposit-basis reseed belongs to the hold it was set in
   }
   pos.hold_reason = hold ? sanitizeStoredText(reason) : null;
 
@@ -3699,6 +3857,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     pos.pending_peak_pnl_pct = null;
     pos.pending_peak_confirm_count = 0;
     pos.hold_resume_rebase = true;
+    if (pos.hold_resume_rebase_reason != null) delete pos.hold_resume_rebase_reason; // a release re-base is the hold's own
     pos.pending_exit_action = null;
     pos.pending_exit_count = 0;
     pos.pending_exit_started_at = null;
@@ -4754,7 +4913,7 @@ const LAST_CLEAN_PNL_PERSIST_MS = 60_000;
  */
 function noteCleanBasisReading(pos, position_address, row, { suspect = false, nowMs = Date.now() } = {}) {
   if (!pos || pos.avg_cost_basis_pending || pos.capital_rebase_pending) return false;
-  if (!avgCostBasisReadingClean(pos, row, { suspect, flowPending: !!pendingFlowFor(pos) }).clean) return false;
+  if (!avgCostBasisReadingClean(pos, row, { suspect, flowPending: !!pendingFlowFor(pos), redepositMode: redepositBasisMode(config.management) }).clean) return false;
   const v = { pnl_sol: Number(row.pnl_sol_rule), at: new Date(nowMs).toISOString() };
   _lastCleanBasisReading.set(position_address, v);
   const prev = pos.last_clean_pnl;
@@ -4822,7 +4981,7 @@ function resolveAvgCostBasisPending(pos, position_address, positionData, mgmtCon
     if (!pos?.avg_cost_basis_pending) return out;
     const pair = pos.pool_name || position_address;
     const pend = pos.avg_cost_basis_pending;
-    const v = avgCostBasisPendingVerdict(pos, positionData, { nowMs, suspect, flowPending: !!pendingFlowFor(pos) });
+    const v = avgCostBasisPendingVerdict(pos, positionData, { nowMs, suspect, flowPending: !!pendingFlowFor(pos), redepositMode: redepositBasisMode(config.management) });
     out.verdict = v.verdict;
     if (v.verdict === "wait" && positionData) {
       const st = _basisPendingStats.get(position_address) || { min_diff: null, min_diff_sol: null, no_diff: 0, readings: 0 };
@@ -5197,7 +5356,12 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     pos.trailing_active = false;
     pos.hold_resume_rebase = false;
     changed = true;
-    log("state", `[HOLD_RESUME] ${pos.pool_name || position_address}: operator hold released — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak from before or during the hold is not actionable)`);
+    if (pos.hold_resume_rebase_reason === "redeposit_basis") {
+      delete pos.hold_resume_rebase_reason;
+      log("state", `[REDEPOSIT_BASIS] ${pos.pool_name || position_address}: trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% on the new PnL % basis`);
+    } else {
+      log("state", `[HOLD_RESUME] ${pos.pool_name || position_address}: operator hold released — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak from before or during the hold is not actionable)`);
+    }
   }
 
   // Update bin range if changed on-chain (aligns with actual deployed positions)

@@ -69,6 +69,7 @@ const KEYS = {
   holdDownsideMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   adoptionPnlShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   exitPriorityFeeFloorMode:        [["off", "shadow", "enforce"],        "off",       "shadow",   false],
+  redepositBasisMode:              [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   jupiterBuildShadowMode:          [["off", "shadow"],                   "off",       "off",      false],
   screeningPollerMode:             [["off", "shadow", "enforce"],        "off",       "off",      false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
@@ -128,6 +129,8 @@ const LEGACY = {
   tvlFloorExitLiquidityMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "enforce"),
   // added 2026-12-01 (exit-fee-floor.js): no earlier parse; absent → off, unknown → shadow
   exitPriorityFeeFloorMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
+  // added 2026-12-06 (redeposit-basis.js): no earlier parse; absent and unknown → shadow
+  redepositBasisMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-12-01 (jupiter-build-shadow.js): no earlier parse; anything but "shadow" → off
   jupiterBuildShadowMode: (x) => (x === "shadow" ? "shadow" : "off"),
   // added 2026-12-01 (screening-poller.js, efficiency review Q1): no earlier parse; anything outside the set → off

@@ -19,6 +19,9 @@
 // for that tick. The capital sync is followed by a plausibility guard (advanceHeldReadingRef):
 // the held high and the path extremes are fed only when !capitalChanged and the PnL move is
 // explained by the price move (an unindexed deposit reads as profit). Nothing else moves.
+// Since 2026-12-06 a percent-basis switch from a counted same-range re-deposit (redeposit-basis.js,
+// state.js noteRedepositReading → pct_basis_switched_at) is treated like the range-change tick:
+// no tracker, no limit check, the held-reading guard starts over (heldBasisSwitchedNow).
 // Since 2026-11-26 the give-back alert (management) takes only a reading the held high would
 // also take (giveBackReadingUsable + that guard), and the guard is seeded at the hold start from
 // the last trusted non-held valuation (seedHeldReadingRefFromValuation).
@@ -46,7 +49,7 @@ export function observeHeldPosition(p, tracked, { source, deps, cfg = {}, confir
   forgetValuationReference(p.position);
   if (management) log("state", "Automatic exits suppressed for " + p.pair + ": operator HOLD is active");
 
-  const capitalChanged = syncHeldCapital(p, deps); // true: this reading may be on the old capital
+  const capitalChanged = syncHeldCapital(p, deps, tracked); // true: this reading may be on the old capital
   if (capitalChanged) _heldReadingRefs.delete(p.position);
   const feed = !capitalChanged && heldReadingPlausible(p, tracked, deps);
 
@@ -138,7 +141,8 @@ export function _heldReadingRefOf(position) { return _heldReadingRefs.get(positi
  * Range sync (2026-11-25, state.noteHoldRangeReading) runs first: an operator re-range while held
  * changes the percent basis, so a tick that records one is treated the same way (returns true).
  */
-function syncHeldCapital(p, deps) {
+function syncHeldCapital(p, deps, tracked = null) {
+  const basisSwitched = heldBasisSwitchedNow(p.position, tracked); // redeposit-basis.js, see the header
   let rangeChanged = false;
   try {
     rangeChanged = deps.noteHoldRangeReading?.(p.position, p)?.rangeChanged === true;
@@ -151,7 +155,24 @@ function syncHeldCapital(p, deps) {
   } catch (e) {
     deps.log("state_warn", `[CAPITAL_REBASE] ${p.pair}: capital sync on HOLD failed: ${e.message}`);
   }
-  return rangeChanged || capitalChanged;
+  return rangeChanged || capitalChanged || basisSwitched;
+}
+
+/** Last `pct_basis_switched_at` acted on, per position (in memory). */
+const _basisSwitchSeen = new Map();
+export const BASIS_SWITCH_FRESH_MS = 2 * 60_000;
+/**
+ * True once per percent-basis switch (state.js noteRedepositReading stamps pct_basis_switched_at),
+ * and only for a stamp younger than BASIS_SWITCH_FRESH_MS (an old stamp seen first after a restart
+ * is remembered, not acted on).
+ */
+export function heldBasisSwitchedNow(position, tracked, nowMs = Date.now()) {
+  const at = tracked?.pct_basis_switched_at;
+  if (!at) return false;
+  if (_basisSwitchSeen.get(position) === at) return false;
+  _basisSwitchSeen.set(position, at);
+  const t = Date.parse(at);
+  return Number.isFinite(t) && nowMs - t >= 0 && nowMs - t < BASIS_SWITCH_FRESH_MS;
 }
 
 export const HELD_READING_SLACK_PP = 5;

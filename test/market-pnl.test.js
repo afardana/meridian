@@ -310,8 +310,12 @@ describe("(a)(c) every existing row field and every request is the parent's", ()
   test("fixtures × solMode × display on/off × market price present/absent", async (t) => {
     if (!hasGit()) { t.skip("no git"); return; }
     const parent = await loadParent();
-    Object.assign(saved, { solMode: config.management.solMode, ttl: config.pnl.depositCacheTtlSec, sig: config.pnl.signatureCheckIntervalSec, en: config.management.marketPnlDisplayEnabled });
+    Object.assign(saved, { solMode: config.management.solMode, ttl: config.pnl.depositCacheTtlSec, sig: config.pnl.signatureCheckIntervalSec, en: config.management.marketPnlDisplayEnabled, rd: config.management.redepositBasisMode });
     config.pnl.signatureCheckIntervalSec = 1e9;
+    // The same-range re-deposit tracker (redeposit-basis.js, 2026-12-06) writes its own state in
+    // shadow; it is tested against the parent in test/redeposit-basis.test.js. Off here, so the
+    // tracked rows end exactly as the parent leaves them.
+    config.management.redepositBasisMode = "off";
     mock.timers.enable({ apis: ["Date"], now: NOW });
     routeFetch();
     try {
@@ -351,6 +355,7 @@ describe("(a)(c) every existing row field and every request is the parent's", ()
       config.management.solMode = saved.solMode;
       config.pnl.signatureCheckIntervalSec = saved.sig;
       config.management.marketPnlDisplayEnabled = saved.en;
+      config.management.redepositBasisMode = saved.rd;
     }
   });
 
