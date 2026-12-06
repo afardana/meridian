@@ -98,3 +98,6 @@ Turnover is one window of one API field (`volume` at the screening timeframe).
   −10.84 % → Δ ◎+0.0591.
 - Σ Δ ◎+0.0596, 2 better / 0 worse, none ended ≤ −30 %. Both were closed by the operator, not by a
   rule.
+
+### 2026-12-06 — data-reading note: the shared bar moved to $5,000 (operator config change)
+The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was the $10,000 default). Held-back records from this time are streaks under $5,000, not $10,000: fewer and deeper. Report records before and after 2026-12-06T00:06Z separately.
