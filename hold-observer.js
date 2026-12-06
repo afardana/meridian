@@ -20,7 +20,7 @@
 // the held high and the path extremes are fed only when !capitalChanged and the PnL move is
 // explained by the price move (an unindexed deposit reads as profit). Nothing else moves.
 // Since 2026-12-06 a percent-basis switch from a counted same-range re-deposit (redeposit-basis.js,
-// state.js noteRedepositReading → pct_basis_switched_at) is treated like the range-change tick:
+// state.js noteRedepositReading → pct_basis_switch) is treated like the range-change tick:
 // no tracker, no limit check, the held-reading guard starts over (heldBasisSwitchedNow).
 // Since 2026-11-26 the give-back alert (management) takes only a reading the held high would
 // also take (giveBackReadingUsable + that guard), and the guard is seeded at the hold start from
@@ -30,6 +30,7 @@
 // Telegram sender and formatters, and index.js's own checkHoldThinLimit.
 
 import { maxExplainedDropPp } from "./hold-thin-limit.js";
+import { rememberBounded } from "./redeposit-basis.js";
 
 /**
  * One reading of a held position. `source`: "poller" | "management". `confirmTicks` is the
@@ -158,19 +159,19 @@ function syncHeldCapital(p, deps, tracked = null) {
   return rangeChanged || capitalChanged || basisSwitched;
 }
 
-/** Last `pct_basis_switched_at` acted on, per position (in memory). */
+/** Last `pct_basis_switch.at` acted on, per position (in memory, bounded: rememberBounded). */
 const _basisSwitchSeen = new Map();
 export const BASIS_SWITCH_FRESH_MS = 2 * 60_000;
 /**
- * True once per percent-basis switch (state.js noteRedepositReading stamps pct_basis_switched_at),
+ * True once per percent-basis switch (state.js noteRedepositReading stamps pct_basis_switch),
  * and only for a stamp younger than BASIS_SWITCH_FRESH_MS (an old stamp seen first after a restart
  * is remembered, not acted on).
  */
 export function heldBasisSwitchedNow(position, tracked, nowMs = Date.now()) {
-  const at = tracked?.pct_basis_switched_at;
+  const at = tracked?.pct_basis_switch?.at;
   if (!at) return false;
   if (_basisSwitchSeen.get(position) === at) return false;
-  _basisSwitchSeen.set(position, at);
+  rememberBounded(_basisSwitchSeen, position, at);
   const t = Date.parse(at);
   return Number.isFinite(t) && nowMs - t >= 0 && nowMs - t < BASIS_SWITCH_FRESH_MS;
 }

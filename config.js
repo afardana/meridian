@@ -402,6 +402,8 @@ export const config = {
     // that keeps the bin range doubles Meteora's gross deposits without moving any re-range
     // counter, so the PnL % halves. off | shadow (detect + record + log) | enforce (counted
     // re-deposits join the re-ranged test of the PnL % basis: measured on the capital).
+    // OPERATOR ONLY: user-config.json by hand, read at startup (restart to change) — not an
+    // update_config key, not hot-reloaded (the jupiterBuildShadowMode precedent).
     redepositBasisMode: modeFor("redepositBasisMode", u.redepositBasisMode),
     // Flow guard shadow, LOG ONLY (flow-guard.js, 2026-11-27): the default flow thresholds on
     // every open position the operator has NOT armed. off | shadow (arming is the live path).
@@ -1218,7 +1220,6 @@ export function reloadScreeningThresholds(overrides = null) {
     if (Number(fresh.graceLockShadowArmPct) > 0) config.management.graceLockShadowArmPct = Number(fresh.graceLockShadowArmPct);
     if (Number(fresh.graceLockShadowDropPct) > 0) config.management.graceLockShadowDropPct = Number(fresh.graceLockShadowDropPct);
     if (["off", "shadow"].includes(fresh.readingGuardMode)) config.management.readingGuardMode = fresh.readingGuardMode;
-    if (fresh.redepositBasisMode !== undefined) config.management.redepositBasisMode = modeFor("redepositBasisMode", fresh.redepositBasisMode);
     if (["off", "shadow"].includes(fresh.flowGuardShadowMode)) config.management.flowGuardShadowMode = fresh.flowGuardShadowMode;
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);

@@ -73,7 +73,8 @@ const DRIFT = {
 //   hold_limit_bounce_shadow (hold-limit-bounce-shadow.js, 2026-11-29)
 //   trail_reread_shadow (trail-reread-shadow.js, 2026-12-01)
 //   rug_binstep_held (bin-step-scale.js, 2026-12-02)
-//   redeposit_basis (redeposit-basis.js, 2026-12-06)
+//   redeposit_basis (redeposit-basis.js, 2026-12-06; absent while redepositBasisMode=off and nothing was counted —
+//   test/redeposit-basis.test.js; this file runs with the default mode, shadow)
 const ADDED_SINCE = ["max_hold_shadow", "post_stop_block_until", "post_stop_gate_would_skip", "grace_rug_paused", "grace_lock_shadow", "reading_guard_shadow", "avg_cost_basis", "low_yield_unverified", "tvl_relative_exit", "tvl_floor_shadow_compare", "flow_guard", "flow_guard_shadow", "hold_thin_limit_young", "base_token_created_at", "tvl_floor_distress", "tvl_floor_liquidity", "tvl_floor_liquidity_ref", "hold_limit_bounce_shadow", "trail_reread_shadow", "rug_binstep_held", "redeposit_basis"];
 // owner / adopted_at / capital_rebase (2026-11-25, record only): checked in test/perf-record-owner.test.js
 const OWNER_FIELDS = ["owner", "adopted_at", "capital_rebase"];

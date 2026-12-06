@@ -1647,9 +1647,10 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
   // capital from this very reading — the percent never steps. Off: nothing runs.
   const rdMode = redepositBasisMode(config.management);
   let rdNote = null;
+  const rdTotals = meteoraFlowTotals(meteora); // null: no usable record (failed /pnl, `{}`, garbage)
   if (tracked && !tracked.closed) {
     try {
-      const totals = rdMode !== "off" ? meteoraFlowTotals(meteora) : null;
+      const totals = rdMode !== "off" ? rdTotals : null;
       const rangeChanged = f.lower != null && f.upper != null && tracked.bin_range
         && tracked.bin_range.min != null && tracked.bin_range.max != null
         && (Number(tracked.bin_range.min) !== Number(f.lower) || Number(tracked.bin_range.max) !== Number(f.upper));
@@ -1662,7 +1663,7 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
   if (tracked && !tracked.closed) {
     try {
       noteRedepositReading(f.position, {
-        mode: rdMode, counted: rdNote?.counted ?? null,
+        mode: rdMode, counted: rdNote?.counted ?? null, totalsKnown: rdTotals != null,
         pnlSol: value.pnlSol, depositsSol: value.depositsSol,
         usable: value.quality === "valid" && !value.pnlPctSuspicious,
         pctNow: round(value.ourPct, 2), // the row's pnl_pct (the held high takes row values)

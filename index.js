@@ -6,6 +6,7 @@ import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order:
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
+import { rescaleValuationRef, rememberBounded } from "./redeposit-basis.js"; // same-range re-deposit: valuation reference across a percent-basis switch
 import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
 import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
@@ -361,7 +362,7 @@ const DEPLOY = config.management.deployAmountSol;
 const PNL_JUMP_HOLD_UP_MS = 60_000;
 const PNL_JUMP_HOLD_DOWN_MS = 30 * 60_000;
 const _lastValuation = new Map(); // position -> { key, pnl, bin, suspect, dir, since }
-const _basisSwitchRefSeen = new Map(); // position -> pct_basis_switched_at already acted on
+const _basisSwitchRefSeen = new Map(); // position -> pct_basis_switch.at already acted on (bounded, rememberBounded)
 function assessValuation(p, now = Date.now()) {
   // A capital change awaits its re-base (capital-rebase.js, 2026-10-17): the last valuation is on
   // the old capital, so the first one on the new capital starts a new reference instead of being
@@ -369,13 +370,18 @@ function assessValuation(p, now = Date.now()) {
   // not fall would otherwise read as a suspect "down" jump and pause the rules for up to 30 min).
   const trackedForRef = getTrackedPosition(p.position);
   if (trackedForRef?.capital_rebase_pending) _lastValuation.delete(p.position);
-  // Same for a percent-basis switch from a counted same-range re-deposit (redeposit-basis.js;
-  // state.js noteRedepositReading stamps pct_basis_switched_at): the first reading on the new basis
-  // starts a new reference (once per stamp).
-  const basisSwitchAt = trackedForRef?.pct_basis_switched_at;
-  if (basisSwitchAt && _basisSwitchRefSeen.get(p.position) !== basisSwitchAt) {
-    _basisSwitchRefSeen.set(p.position, basisSwitchAt);
-    _lastValuation.delete(p.position);
+  // A percent-basis switch from a counted same-range re-deposit (redeposit-basis.js; state.js
+  // noteRedepositReading stamps pct_basis_switch { at, from_sol, to_sol }): the reference is the
+  // same SOL PnL on the other base, so it is RESCALED by from / to, once per stamp — a suspect
+  // window keeps its trusted reading and start (rescaleValuationRef; unknown factor → new reference).
+  const basisSwitch = trackedForRef?.pct_basis_switch;
+  if (basisSwitch?.at && _basisSwitchRefSeen.get(p.position) !== basisSwitch.at) {
+    rememberBounded(_basisSwitchRefSeen, p.position, basisSwitch.at);
+    const ref = _lastValuation.get(p.position);
+    if (ref) {
+      const scaled = rescaleValuationRef(ref, basisSwitch.from_sol, basisSwitch.to_sol);
+      if (scaled) _lastValuation.set(p.position, scaled); else _lastValuation.delete(p.position);
+    }
   }
   const key = `${p.pnl_pct}|${p.active_bin}|${p.total_value_usd ?? ""}`;
   const last = _lastValuation.get(p.position);
