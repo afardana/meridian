@@ -230,14 +230,12 @@ describe("(2) whole base tree vs this tree", () => {
       for (let i = 0; i < base[s].steps.length; i++) {
         const B = base[s].steps[i], O = off[s].steps[i], S = sh[s].steps[i];
         const label = `seed ${base[s].seed} step ${i}`;
-        // hold_take_profit_pct (hold-take-profit.js, 2026-12-06) is a display field added to every row later (null here).
-        const noHtp = (r) => { const c = { ...r }; assert.equal(c.hold_take_profit_pct ?? null, null); delete c.hold_take_profit_pct; return c; };
-        assert.deepStrictEqual(noHtp(O.row), B.row, `off row ${label}`);
+        assert.deepStrictEqual(O.row, B.row, `off row ${label}`);
         assert.deepStrictEqual(O.exit, B.exit, `off exit ${label}`);
         for (const k of ["pre", "postVal", "post"]) assert.deepStrictEqual(O[k], stripRug(B[k]), `off ${k} ${label}`);
         for (const f of RUG_LATCH_FIELDS) assert.equal(O.post?.[f], undefined, `no ${f} ${label}`);
         for (const f of NEW_FIELDS) assert.equal(O.post[f], undefined, `off writes no ${f} ${label}`);
-        assert.deepStrictEqual(noHtp(S.row), B.row, `shadow row ${label}`);
+        assert.deepStrictEqual(S.row, B.row, `shadow row ${label}`);
         assert.deepStrictEqual(S.exit, B.exit, `shadow exit ${label}`);
         for (const k of ["pre", "postVal", "post"]) assert.deepStrictEqual(stripNew(S[k]), stripNew(stripRug(B[k])), `shadow ${k} ${label}`);
         assert.equal(S.post.pct_basis_switch, undefined, `shadow never re-bases ${label}`);

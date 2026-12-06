@@ -193,7 +193,7 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...reportThinLimitFields(p), // thin_pool, entry_tvl_usd, hold_thin_limit_exempt / _pct / _mode
         ...reportYoungTokenFields(p), // hold_thin_limit_young, base_token_age_h_at_entry, hold_thin_limit_young_hours
         hands_off_until: reportHandsOffUntil(p), // ISO while the operator's hands-off is in force, else null
-        hold_take_profit_pct: p.hold_take_profit_pct ?? null, // take profit on HOLD: the level in force for a held position in enforce, else null (hold-take-profit.js)
+        ...(p.hold_take_profit_pct != null ? { hold_take_profit_pct: p.hold_take_profit_pct } : {}), // take profit on HOLD: the level for a held position in enforce; absent otherwise (hold-take-profit.js)
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,

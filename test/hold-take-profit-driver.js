@@ -95,7 +95,7 @@ for (const seed of cfg.seeds) {
       active_bin: bin, lower_bin: lower, upper_bin: upper, in_range: bin >= lower && bin <= upper,
       bin_step: rnd() < 0.03 ? null : binStep, pnl_quality: ready ? "valid" : "extreme_divergence", pnl_management_ready: ready,
       pnl_pct_suspicious: suspect || undefined, flow_pending: rnd() < 0.02 || undefined,
-      pnl_pct_reported: rnd() < 0.5 ? Math.round(pnl * 100) / 100 : null,
+      pnl_pct_reported: rnd() < 0.9 ? Math.round(pnl * 100) / 100 : null, // Meteora's figure: the real level (an unindexed top-up is not in it); absent 10 % of the time
       total_value_usd: Math.round(capital * (100 + shown) * 60) / 100, net_deposit_sol: netDep, amount_sol: capital,
       pnl_sol_rule: Math.round(capital * shown) / 100,
     };

@@ -6,7 +6,7 @@ import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order:
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
-import { rescaleValuationRef, rememberBounded, reRangedForPctBasis, redepositBasisMode } from "./redeposit-basis.js"; // same-range re-deposit: valuation reference across a percent-basis switch
+import { rescaleValuationRef, rememberBounded } from "./redeposit-basis.js"; // same-range re-deposit: valuation reference across a percent-basis switch
 import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
 import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
@@ -34,7 +34,7 @@ import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, 
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
 import { handsOffActive, handsOffUntilLabel, handsOffRowSuffix, parseHandsOffBody, handsOffRefusal, heldPositionAction } from "./hands-off.js";
-import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, buildHoldTakeProfitExit, heldBackLine } from "./hold-take-profit.js";
+import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpAnchor, chainForHold, buildHoldTakeProfitExit, heldBackLine } from "./hold-take-profit.js";
 // ── Flow guard (flow-guard.js, 2026-11-27): operator-armed per-position flow stop ──
 import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 import { applyFlowGuardMode } from "./flow-guard-config.js";
@@ -4809,15 +4809,20 @@ export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
       log("hold_take_profit", `[HOLD_TAKE_PROFIT] no level in force (${cfg.levelReason}) — the take profit on HOLD is inert (holdTakeProfitMode=${cfg.mode})`);
     }
     const nowMs = Date.now();
-    // The chain of the guard's accepted readings, anchored below the level (in memory).
-    let chain = _holdTpChains.get(p.position) ?? null;
+    const binStep = Number(p.bin_step ?? tracked.bin_step) || null;
+    // The chain of the guard's accepted readings and this rule's anchor (in memory). A new hold
+    // (hold_set_at moved) drops the anchor: it belongs to one hold.
+    let chain = chainForHold(_holdTpChains.get(p.position) ?? null, tracked.hold_set_at);
     const guardPnl = Number(p.pnl_pct);
     if (guard && !guard.unusable && !guard.no_bin_step && Number.isFinite(guardPnl) && cfg.levelPct != null) {
       chain = advanceTpChain(chain, guard, guardPnl, cfg.levelPct, nowMs);
-      if (chain) rememberBounded(_holdTpChains, p.position, chain); else _holdTpChains.delete(p.position);
     }
-    const sameBasis = !reRangedForPctBasis(tracked, redepositBasisMode(config.management));
-    const res = noteHoldTakeProfitReading(p.position, p, config.management, { guard, chain, sameBasis, nowMs });
+    if (chain) chain = { ...chain, hold_set_at: tracked.hold_set_at ?? null };
+    const res = noteHoldTakeProfitReading(p.position, p, config.management, { guard, chain, binStep, nowMs });
+    // The anchor follows the latest usable reading under the level that the guard accepted
+    // (after the check, so a reading is never judged against itself).
+    if (chain && cfg.levelPct != null) chain = advanceTpAnchor(chain, holdTakeProfitReading(p, getTrackedPosition(p.position) ?? tracked), guard, cfg.levelPct, nowMs);
+    if (chain) rememberBounded(_holdTpChains, p.position, chain); else _holdTpChains.delete(p.position);
     if (!res) return null;
     const pair = p.pair || p.position.slice(0, 8);
     const level = cfg.levelPct;
@@ -4856,7 +4861,7 @@ export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
 
 /** Telegram text when the take profit on HOLD closes a held position (one per streak). */
 export function holdTakeProfitAlertText({ pair, pnlPct, heldSec, valuations, levelPct, owner = null }) {
-  return `🎯 <b>Take profit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)} has been at or over the ${levelPct}% take-profit level for ${Math.round(heldSec)}s (${valuations} valuations), every reading explained by the price move. ` +
+  return `🎯 <b>Take profit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)} has been at or over the ${levelPct}% take-profit level for ${Math.round(heldSec)}s (${valuations} valuations), each reading explained by the price move within 5 pp and confirmed by Meteora's own figure. ` +
     "This position was On Hold; closing now and selling the remainder to SOL." +
     "\n<i>Switch: holdTakeProfitMode (enforce | shadow | off) in user-config.json, restart to change.</i>";
 }
