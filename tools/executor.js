@@ -63,6 +63,7 @@ import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
+import { isValidPostCloseTrackEnabled, isValidPostCloseTrackHours, isValidPostCloseTrackPollSec } from "../post-close-track-config.js";
 import { isValidLowYieldMinutes, isValidLowYieldCooldownHours } from "../low-yield-guard.js";
 import { isValidExitFeeFloor } from "../exit-fee-floor.js";
 import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML, solscanTx } from "../telegram.js";
@@ -984,6 +985,10 @@ const toolMap = {
       // In-range rug rules scaled to bin step 100 (bin-step-scale.js, 2026-12-02); true / false.
       rugBinStepScaling: ["management", "rugBinStepScaling"],
       postCloseProbeEnabled: ["management", "postCloseProbeEnabled"],
+      // Post-close pool tracker (post-close-track.js) — capture only, like the probe above.
+      postCloseTrackEnabled: ["management", "postCloseTrackEnabled"],
+      postCloseTrackHours: ["management", "postCloseTrackHours"],
+      postCloseTrackPollSec: ["management", "postCloseTrackPollSec"],
       dustSweepEnabled: ["management", "dustSweepEnabled"],
       dustSweepMinUsd: ["management", "dustSweepMinUsd"],
       dustSweepMaxUsd: ["management", "dustSweepMaxUsd"],
@@ -1283,6 +1288,18 @@ const toolMap = {
       if (match[0] === "freshLaneMode" && !FRESH_LANE_MODES.includes(val)) { unknown.push(key); continue; } // capture only: no enforce
       if (match[0] === "freshLanePollSec") {
         if (!isValidFreshLanePollSec(val)) { unknown.push(key); continue; } // ≥ 30 s
+        normalizedVal = Number(val);
+      }
+      if (match[0] === "postCloseTrackEnabled") {
+        if (!isValidPostCloseTrackEnabled(val)) { unknown.push(key); continue; } // true / false
+        normalizedVal = val === true || val === "true";
+      }
+      if (match[0] === "postCloseTrackHours") {
+        if (!isValidPostCloseTrackHours(val)) { unknown.push(key); continue; } // 1–24 h
+        normalizedVal = Number(val);
+      }
+      if (match[0] === "postCloseTrackPollSec") {
+        if (!isValidPostCloseTrackPollSec(val)) { unknown.push(key); continue; } // 30–600 s
         normalizedVal = Number(val);
       }
       if (match[0] === "freshLaneTrackHours") {

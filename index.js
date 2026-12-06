@@ -206,11 +206,15 @@ export async function captureAdoptedEntryMetrics(positionAddress, poolAddress, o
 let _freshLane = null;
 let _freshLaneTimer = null;
 let _freshLaneStore = null;
+// One rate gate for the background readers of the discovery API (the lane and the post-close
+// tracker): a 429 or a low x-ratelimit-remaining on either one's answer pauses both.
+const _discoveryRateGate = createDiscoveryRateGate();
 function freshLane() {
   if (_freshLane) return _freshLane;
   _freshLane = createFreshLane({
     getConfig: () => config.screening,
     discoveryBase: "https://pool-discovery-api.datapi.meteora.ag",
+    rateGate: _discoveryRateGate,
     getTokenInfo,
     readMintAccount: (mint) => callRpcMethod("getAccountInfo", [mint, { encoding: "jsonParsed", commitment: "confirmed" }]).then((r) => r?.value ?? null),
     getQuote: (args) => getSwapQuote(args),
@@ -248,6 +252,36 @@ import { recordSolPrice, checkSolVolatility, getSolVolatilityStatus } from "./so
 import { formatRpcHealth, callRpcMethod } from "./tools/rpc.js";
 import { createFreshLane, startFreshLaneTimer } from "./fresh-lane-paper.js";
 import { createLanePaperStore } from "./db/lane-paper-store.js";
+import { createDiscoveryRateGate } from "./discovery-rate-gate.js";
+import { createPostCloseTracker, startPostCloseTrackTimer } from "./post-close-track.js";
+import { createPostCloseStore } from "./db/post-close-store.js";
+
+// ── Post-close pool tracker (2026-12-06 — CAPTURE ONLY) ──────────────────────────────────────
+// Every closed position's pool for postCloseTrackHours after the close, one batched discovery
+// request per poll. No RPC, no Jupiter, no LLM, no transaction; no rule reads what it writes;
+// every failure stays inside post-close-track.js / db/post-close-store.js. Own timer (startCronJobs).
+let _postCloseTracker = null;
+let _postCloseTrackTimer = null;
+let _postCloseStore = null;
+function postCloseTracker() {
+  if (_postCloseTracker) return _postCloseTracker;
+  _postCloseTracker = createPostCloseTracker({
+    getConfig: () => config.management,
+    getPositions: () => getTrackedPositions(false), // read only (no row is marked or mutated)
+    discoveryBase: "https://pool-discovery-api.datapi.meteora.ag",
+    rateGate: _discoveryRateGate,
+    isDraining,
+    store: (_postCloseStore = createPostCloseStore({ log })),
+    // The position's last poller bin at or before the close (price_ticks; pg only, [] under json).
+    readExitBin: async (position, closedAtMs) => {
+      const rows = await getPositionTickPath(position, { from: closedAtMs - 15 * 60_000, to: closedAtMs + 60_000 });
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i]?.active_bin != null && Number.isFinite(Number(rows[i].active_bin))) return Number(rows[i].active_bin);
+      return null;
+    },
+    log,
+  });
+  return _postCloseTracker;
+}
 import { isBlacklisted as isTokenBlacklisted } from "./token-blacklist.js";
 import { isDevBlocked as isDevWalletBlocked } from "./dev-blocklist.js";
 import { monitorEventLoopDelay } from "perf_hooks";
@@ -1046,6 +1080,7 @@ function schedulerStopSteps() {
     }],
     ["opportunity poll interval", () => { if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval); }],
     ["fresh lane timer", () => { if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; } }],
+    ["post-close track timer", () => { if (_postCloseTrackTimer) { try { _postCloseTrackTimer.stop(); } catch { /* capture only */ } _postCloseTrackTimer = null; } }],
     ["cron task list", () => { _cronTasks = []; }],
   ];
 }
@@ -4106,6 +4141,13 @@ export function startCronJobs() {
   } catch (e) {
     log("cron_error", `[FRESH_LANE] timer not started: ${e.message}`);
   }
+  // Post-close pool tracker (capture only): its own timer; postCloseTrackEnabled=false → each tick returns at once.
+  try {
+    if (_postCloseTrackTimer) _postCloseTrackTimer.stop();
+    _postCloseTrackTimer = startPostCloseTrackTimer(postCloseTracker(), () => config.management.postCloseTrackPollSec);
+  } catch (e) {
+    log("cron_error", `[POST_CLOSE_TRACK] timer not started: ${e.message}`);
+  }
 
   const balanceHistoryTask = cron.schedule(`*/5 * * * *`, recordBalanceHistory);
 
@@ -4308,7 +4350,9 @@ async function shutdown(signal) {
       ["flow readings", () => flushFlowReadings(), 5000],
       ["history archive", () => flushHistoryArchive(), 5000],
       ["liquidity ticks", () => flushLiquidityTicks(), 5000],
-      ["fresh lane store", () => _freshLaneStore?.flush(), 3000], // lane paper capture (plan 16), last and time-boxed
+      // lane paper capture (plan 16) + post-close tracker: one step, flushed in parallel under the
+      // lane's own 3 s bound, so the shutdown's worst case does not grow.
+      ["capture stores", () => Promise.all([_freshLaneStore?.flush(), _postCloseStore?.flush()]), 3000],
     ],
     exit: (code) => process.exit(code),
   });

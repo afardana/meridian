@@ -32,9 +32,10 @@
 import {
   LANE_ID, SOL_MINT, LANE_DEFINITION, laneListUrl, laneTrackUrl, laneRowChecks, laneSafetyChecks,
   laneQualifies, laneSnapshot, tickFromRow, unseenTick, episodeAllows, wouldEnterLine,
-  parseRateHeaders, parseMintSafety, freshLaneConfig, TRACK_BATCH_MAX, LANE_REENTRY_GAP_HOURS,
+  parseMintSafety, freshLaneConfig, TRACK_BATCH_MAX, LANE_REENTRY_GAP_HOURS,
   serverTimeOf, feeBucketStart,
 } from "./fresh-lane.js";
+import { createDiscoveryRateGate, API_429_BACKOFF_MS, API_LOW_REMAINING } from "./discovery-rate-gate.js";
 import fs from "node:fs";
 
 export const SAFETY_READS_PER_POLL = 2;
@@ -46,8 +47,9 @@ export const SELL_QUOTE_EVERY_MS = 15 * 60_000;
 export const ENTRY_QUOTE_MAX_DELAY_MS = 5 * 60_000;
 export const ENTRY_QUOTE_MAX_ATTEMPTS = 3;
 export const BUY_QUOTE_LAMPORTS = 500_000_000; // ◎0.5 = shape P's base side on ◎1 unit capital
-export const API_429_BACKOFF_MS = 10 * 60_000;
-export const API_LOW_REMAINING = 5;
+// The discovery API's 429 / low-remaining pause lives in discovery-rate-gate.js, shared with the
+// post-close tracker (deps.rateGate; one gate per process, so either reader's answer pauses both).
+export { API_429_BACKOFF_MS, API_LOW_REMAINING };
 export const ERROR_LOG_MS = 10 * 60_000;
 export const SUMMARY_EVERY_MS = 60 * 60_000;
 export const OPERATOR_RANK_FRESH_MS = 10 * 60_000;
@@ -92,7 +94,7 @@ export function createFreshLane(deps = {}) {
   const errAt = new Map();
   let quoteTimes = [];
   let quoteBackoffUntil = 0;
-  let apiBackoffUntil = 0;
+  const rateGate = deps.rateGate || createDiscoveryRateGate();
   let restored = false;
   let lastRestoreAt = -Infinity;
   let hourBucketRead = null;       // bucket start (ms) of the last timeframe=1h batch
@@ -117,14 +119,8 @@ export function createFreshLane(deps = {}) {
     try {
       const res = await f(url, ctrl ? { signal: ctrl.signal } : undefined);
       const t = now();
-      const rate = parseRateHeaders(res?.headers, t);
-      if (res?.status === 429) {
-        apiBackoffUntil = t + API_429_BACKOFF_MS;
-        throw new Error(`${what}: 429 rate limited — lane paused 10 min`);
-      }
-      if (rate.remaining != null && rate.remaining <= API_LOW_REMAINING) {
-        apiBackoffUntil = Math.max(apiBackoffUntil, Math.min(t + API_429_BACKOFF_MS, rate.resetMs ?? t + 10_000));
-      }
+      const { limited } = rateGate.note(res, t); // 429 → 10 min; remaining ≤ 5 → until the reset (shared)
+      if (limited) throw new Error(`${what}: 429 rate limited — lane paused 10 min`);
       if (!res?.ok) throw new Error(`${what}: HTTP ${res?.status}`);
       return { body: await res.json(), serverMs: serverTimeOf(res?.headers) };
     } finally {
@@ -448,7 +444,7 @@ export function createFreshLane(deps = {}) {
       const t = now();
       maybeSummary(t, cfg);
       if (!(await ensureRestored(t))) { stats.restoreWait++; return; }
-      if (t < apiBackoffUntil) { stats.backoff++; return; }
+      if (rateGate.isPaused(t)) { stats.backoff++; return; }
       stats.polls++;
       const budget = { left: SAFETY_READS_PER_POLL };
       let rows = null;
@@ -461,7 +457,7 @@ export function createFreshLane(deps = {}) {
       } catch (e) { noteError("list fetch", e); }
       if (rows) { try { await scanList(rows, cfg, t, budget); } catch (e) { noteError("list scan", e); } }
       try { await processOperators(t, budget); } catch (e) { noteError("operator capture", e); }
-      if (t < apiBackoffUntil) return; // the list answer asked us to slow down
+      if (rateGate.isPaused(t)) return; // the list answer asked us to slow down
       try { await track(cfg, t, rows); } catch (e) { noteError("tracking", e); }
     } catch (e) {
       noteError("poll", e);
@@ -502,7 +498,7 @@ export function createFreshLane(deps = {}) {
   return {
     tick,
     noteOperatorAdoption,
-    _state: () => ({ trades, paperByPool, pendingOperator, safetyCache, apiBackoffUntil, quoteBackoffUntil, restored, stats: { ...stats } }),
+    _state: () => ({ trades, paperByPool, pendingOperator, safetyCache, apiBackoffUntil: rateGate.pausedUntil(), quoteBackoffUntil, restored, stats: { ...stats } }),
   };
 }
 
