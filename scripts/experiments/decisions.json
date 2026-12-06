@@ -70,5 +70,11 @@
     "at": "2026-12-02",
     "summary": "Not met: running the round-trip harvest on HOLD / inside a profit grace gains in total (Σ Δ ◎+2.20 over 31) but loses in most cases (8 better / 18 worse) and the first half by time is negative (−◎0.146); without two disasters the total is −◎0.031.",
     "note": "Registered before the data cut (docs/experiments/hold-roundtrip-harvest.md), prompted by Warren-SOL HeNB35Ja 2026-12-02 (excluded). 31 positions since 2026-09-26 (7 on HOLD, 24 in a grace). Checks 4 (better ≥ 1.5 × worse) and 6 (both halves > 0) fail. The total is FACTORY-SOL (◎+1.120) and Snowball-SOL (◎+1.111). In 15 of 31 the price re-entered the range after the first qualifying moment (median 4.6 min): the rule's state proves all-SOL, not that the price has left. After 93 real harvests the price was back in the old range in 61 / 80 / 84 % after 1 / 3 / 6 h. Report: docs/research/2026-12-02-roundtrip-on-hold-study.md. A new look needs a new registration."
+  },
+  "flow-guard": {
+    "decision": "closed_not_met",
+    "at": "2026-12-06",
+    "summary": "Not met at 15 would-fires: 10 / 15 closed lower (pass, at the bar) and Σ −◎2.37 (pass), but without the largest contributor (EET-SOL −◎1.73) only 9 / 14 closed lower (need ≥ 2/3).",
+    "note": "Threshold reached 2026-12-06 (15 would-fires, all operator positions). (a) 10/15 = 66.7 % pass; (b) Σ −◎2.372 pass (90 % CI −6.89 … +2.40); (c) fail: without EET-SOL FM34tCS1 (Δ −◎1.729) 9/14 = 64.3 % (< 2/3), Σ −◎0.643. Default arming is not proposed; the guard stays an operator tool, shadow capture continues. Post-hoc by condition: holder exodus 7/7 lower, Σ −◎3.464; liquidity pull 3/6, Σ +◎0.880; sell pressure 0/2, Σ +◎0.212. Holder-exodus-only registered forward-only as flow-guard-holder-exodus."
   }
 }
