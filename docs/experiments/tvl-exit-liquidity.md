@@ -105,3 +105,6 @@ Fortnite2 3gXtmFW3 TVL exit at 02:09Z — before the gate shipped at 03:44Z, For
 trailing / manual, FIONA 9e3B5Pna thin-pool hold limit). With `tvl_floor_liquidity.first_held_back_at`:
 **0 / 10**. Five carry `tvl_floor_liquidity_ref` (references are being taken). Nothing to report;
 next count with the weekly run, report at 10 or 2027-02-28.
+
+### 2026-12-06 — data-reading note: the shared bar moved to $5,000 (operator config change)
+The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was the $10,000 default). Held-back records from this time are streaks under $5,000, not $10,000: fewer and deeper. Report records before and after 2026-12-06T00:06Z separately. The fire that led to the change: Jesus-SOL goRhWhEw, 2026-12-05T17:36Z, ratio 0.483, −26.73 %.
