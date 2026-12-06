@@ -384,11 +384,6 @@ export const UNGRADED = Object.freeze([
     note: "[SLIPPAGE_CAP_SHADOW] would cap is log only. Needs the cap that would have applied and the realized slippage (bps) of the exit swap on the record's exit_swap, so capped-and-failed vs filled can be modelled.",
   },
   {
-    id: "crash-regime-below",
-    configKey: "crashRegimeBelowMode",
-    note: "[CRASH_REGIME_SHADOW] … (crashRegimeBelowMode=shadow) is log only. Needs a crash_regime_below_shadow stamp (first would-close: at, pnl, bins below) on the record to compare with the realized close.",
-  },
-  {
     id: "adoption-pnl-shadow",
     configKey: "adoptionPnlShadowMode",
     note: "adoption_pnl_shadow is written to perf records, but it records a divergence between lifetime and managed-span PnL, not an outcome; it is null on every record so far (no material pre-adoption PnL seen). Needs a pass rule and the exit the managed-span figure would have taken (rule + pnl at that moment) before it can be graded.",
