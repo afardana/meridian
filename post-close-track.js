@@ -20,8 +20,11 @@
 //      URL length — through fetchWithDeadline (15 s, the lane's deadline). Skipped while the
 //      process drains for shutdown, while the discovery rate gate SHARED with the fresh lane is
 //      paused (429 → 10 min, x-ratelimit-remaining ≤ 5 → until the reset; this reader's answers
-//      pause the lane too), and while the last answer reported ≤ 10 requests left (headroom kept
-//      for the lane). A failed or partial answer writes no row.
+//      pause the lane too), and — yielding earlier than the lane — while the last answer (from
+//      either reader) left less than 50 % of x-ratelimit-limit, or ≤ 10 requests when no limit
+//      header came: the same API serves money-path reads (getPoolDetail for the TVL exit / health
+//      rows, the pre-deploy check, the exit-market row, screening) that do not consult the gate.
+//      A failed or partial answer writes no row.
 //   3. One row per followed pool (post_close_ticks): active bin derived from pool_price exactly as
 //      the lane derives it, price (SOL per base; null for a pool not quoted in SOL), TVL, active
 //      TVL, the 5-min bucket's volume and fee (with the bucket start), market cap, holders, the SOL
@@ -44,7 +47,8 @@ export const POST_CLOSE_FETCH_TIMEOUT_MS = 15_000; // the fresh lane's FETCH_TIM
 export const POST_CLOSE_MAX_URL_CHARS = 4_000;
 export const POST_CLOSE_HEARTBEAT_MS = 5 * 60_000;
 export const POST_CLOSE_USD_TOLERANCE = 0.005;     // TVL / market cap: within 0.5 % counts as unchanged
-export const POST_CLOSE_HEADROOM_RESERVE = 2 * API_LOW_REMAINING; // leave the last 10 requests to the lane
+export const POST_CLOSE_HEADROOM_FRACTION = 0.5;                  // skip own poll below 50 % of x-ratelimit-limit
+export const POST_CLOSE_HEADROOM_RESERVE = 2 * API_LOW_REMAINING; // … or ≤ 10 left when no limit header came
 export const FOLLOW_WRITES_PER_POLL = 5;
 export const EXIT_BIN_READ_TIMEOUT_MS = 5_000;
 export const ERROR_LOG_MS = 10 * 60_000;
@@ -184,7 +188,8 @@ export function shouldStore(lastStored, row, atMs, heartbeatMs = POST_CLOSE_HEAR
 /**
  * deps: { getConfig() → config.management, getPositions() → every tracked position (read only),
  *   fetchImpl, discoveryBase, rateGate (shared with the fresh lane), isDraining() → bool,
- *   store (db/post-close-store.js), readExitBin(position, closedAtMs) → bin | null (optional),
+ *   store (db/post-close-store.js), readExitBin(position, closedAtMs, { timeoutMs }) → bin | null
+ *   (optional; the store's readExitBin bounds its query with query_timeout),
  *   log(category, message), now() → ms }
  */
 export function createPostCloseTracker(deps = {}) {
@@ -208,9 +213,9 @@ export function createPostCloseTracker(deps = {}) {
     log(`[POST_CLOSE_TRACK] ${cause} failed: ${errMsg(e)} (further ${cause} errors muted 10 min)`);
   }
 
-  async function fetchChunk(url, t) {
+  async function fetchChunk(url) {
     const res = await fetchWithDeadline(url, {}, { timeoutMs: POST_CLOSE_FETCH_TIMEOUT_MS, label: "Post-close track", fetchImpl: deps.fetchImpl || null });
-    const { limited } = gate.note(res, t);
+    const { limited } = gate.note(res, now()); // the time the answer arrived (not the poll start)
     if (limited) throw new Error("429 rate limited — discovery readers paused 10 min");
     if (!res?.ok) throw new Error(`HTTP ${res?.status}`);
     const body = await res.json();
@@ -225,7 +230,7 @@ export function createPostCloseTracker(deps = {}) {
       if (budget-- <= 0) break; // the rest next poll
       let exitBin = null;
       if (typeof deps.readExitBin === "function") {
-        try { exitBin = num(await withTimeout(Promise.resolve(deps.readExitBin(c.position, c.closed_ms)), EXIT_BIN_READ_TIMEOUT_MS, "exit bin read")); }
+        try { exitBin = num(await withTimeout(Promise.resolve(deps.readExitBin(c.position, c.closed_ms, { timeoutMs: EXIT_BIN_READ_TIMEOUT_MS })), EXIT_BIN_READ_TIMEOUT_MS + 500, "exit bin read")); }
         catch (e) { noteError("exit bin read", e); }
       }
       try {
@@ -276,7 +281,7 @@ export function createPostCloseTracker(deps = {}) {
       for (const p of set.pools) hour.pools.add(p.pool);
       for (const c of set.closes) hour.positions.add(c.position);
 
-      if (gate.isPaused(t) || gate.lowHeadroom(t, POST_CLOSE_HEADROOM_RESERVE)) { hour.skippedRate++; }
+      if (gate.isPaused(t) || gate.headroomBelow(t, { fraction: POST_CLOSE_HEADROOM_FRACTION, absolute: POST_CLOSE_HEADROOM_RESERVE })) { hour.skippedRate++; }
       else {
         hour.polls++;
         const byAddr = new Map();
@@ -284,7 +289,7 @@ export function createPostCloseTracker(deps = {}) {
         let ok = true;
         for (const { url } of trackUrls(deps.discoveryBase, set.pools.map((p) => p.pool))) {
           try {
-            const r = await fetchChunk(url, t);
+            const r = await fetchChunk(url);
             if (serverMs == null) serverMs = r.serverMs;
             for (const x of r.rows) if (x?.pool_address) byAddr.set(x.pool_address, x);
           } catch (e) { ok = false; hour.failed++; noteError("pool fetch", e); break; }

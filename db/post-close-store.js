@@ -21,6 +21,7 @@ const FLUSH_MS = 5_000;
 const BATCH_LIMIT = 50;
 export const MAX_PENDING = 5_000;
 export const WRITE_TIMEOUT_MS = 15_000;
+export const EXIT_BIN_QUERY_TIMEOUT_MS = 5_000;
 const ERROR_LOG_MS = 10 * 60_000;
 
 export const TICK_COLS = ["pool_address", "at", "seen", "active_bin", "bin_step", "price", "tvl", "active_tvl", "volume_usd", "fee_usd", "volume_window_min", "volume_bucket_start", "market_cap", "holders", "sol_price_usd"];
@@ -39,7 +40,14 @@ const intOrNull = (v) => { const n = fin(v); return n == null ? null : Math.roun
 const followKey = (f) => JSON.stringify(FOLLOW_KEY_FIELDS.map((k) => f?.[k] ?? null));
 
 export function createPostCloseStore({ backend = usePg() ? "pg" : "json", query: rawQuery = pgQuery, dir = null, log = () => {}, now = () => Date.now(), maxPending = MAX_PENDING, writeTimeoutMs = WRITE_TIMEOUT_MS } = {}) {
-  const query = (q, p) => withTimeout(Promise.resolve().then(() => rawQuery(q, p)), writeTimeoutMs);
+  // Every query goes out as ONE node-postgres query config object carrying query_timeout, so a
+  // slow or hung query is failed by the client at the bound and pg-pool removes that client from
+  // the shared pool (PG_POOL_MAX 5) instead of keeping it busy; db/pool.js passes the object
+  // through unchanged (pool.query(config)). The outer withTimeout is a backstop for a fake / odd
+  // query function. node-postgres 8.21 has no per-query statement_timeout (it is a connection
+  // startup parameter only), so the bound is the client-side one.
+  const query = (text, values, ms = writeTimeoutMs) =>
+    withTimeout(Promise.resolve().then(() => rawQuery({ text, values, query_timeout: ms })), ms + 1_000);
   const errAt = new Map();
   const noteError = (cause, e) => {
     const t = now();
@@ -138,6 +146,23 @@ export function createPostCloseStore({ backend = usePg() ? "pg" : "json", query:
       if (seen.get(row.position_address) === key) return; // a restart: nothing new for this position
       if (appendLine(FOLLOWS_FILE, row)) { seen.set(row.position_address, key); stats.follows++; }
     }),
+    /**
+     * The position's last poller bin at or before the close (price_ticks, −15 min … +1 min), for
+     * the follow row. pg only (null under json); bounded with query_timeout (5 s). Never throws.
+     */
+    async readExitBin(position, closedAtMs, { timeoutMs = EXIT_BIN_QUERY_TIMEOUT_MS } = {}) {
+      if (backend !== "pg" || !position || !Number.isFinite(closedAtMs)) return null;
+      try {
+        const r = await query(
+          "SELECT active_bin FROM price_ticks WHERE position_address = $1 AND pnl_pct IS NOT NULL AND active_bin IS NOT NULL " +
+          "AND ts >= $2::timestamptz AND ts <= $3::timestamptz ORDER BY ts DESC LIMIT 1",
+          [position, new Date(closedAtMs - 15 * 60_000).toISOString(), new Date(closedAtMs + 60_000).toISOString()],
+          timeoutMs,
+        );
+        const b = Number(r?.rows?.[0]?.active_bin);
+        return r?.rows?.length && Number.isFinite(b) ? b : null;
+      } catch (e) { noteError("exit bin read", e); return null; }
+    },
     /** Drain everything queued (shutdown / tests). Never rejects. */
     flush() { if (backend !== "pg") return Promise.resolve(); return drain().catch(() => {}); },
     stop() { if (timer) clearInterval(timer); timer = null; },

@@ -272,12 +272,9 @@ function postCloseTracker() {
     rateGate: _discoveryRateGate,
     isDraining,
     store: (_postCloseStore = createPostCloseStore({ log })),
-    // The position's last poller bin at or before the close (price_ticks; pg only, [] under json).
-    readExitBin: async (position, closedAtMs) => {
-      const rows = await getPositionTickPath(position, { from: closedAtMs - 15 * 60_000, to: closedAtMs + 60_000 });
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i]?.active_bin != null && Number.isFinite(Number(rows[i].active_bin))) return Number(rows[i].active_bin);
-      return null;
-    },
+    // The position's last poller bin at or before the close (price_ticks; pg only, null under json),
+    // read by the store with a 5 s query_timeout.
+    readExitBin: (position, closedAtMs, opts) => _postCloseStore?.readExitBin(position, closedAtMs, opts) ?? null,
     log,
   });
   return _postCloseTracker;
