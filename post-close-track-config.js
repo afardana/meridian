@@ -1,6 +1,7 @@
 // post-close-track-config.js — the post-close pool tracker's three keys (management section).
 // Leaf module (no imports): read by config.js at load and hot reload, by tools/executor.js for
-// update_config validation, and by post-close-track.js at every poll. CAPTURE ONLY — no rule
+// update_config validation (enabled, hours — the poll interval is operator-only, user-config.json,
+// so no model can raise the request rate), and by post-close-track.js at every poll. CAPTURE ONLY — no rule
 // reads anything the tracker writes.
 
 export const POST_CLOSE_TRACK_DEFAULT_HOURS = 6;
@@ -30,4 +31,3 @@ export function postCloseTrackConfig(m = {}) {
 
 export const isValidPostCloseTrackEnabled = (v) => [true, false, "true", "false"].includes(v);
 export const isValidPostCloseTrackHours = (v) => num(v) != null && num(v) >= POST_CLOSE_TRACK_MIN_HOURS && num(v) <= POST_CLOSE_TRACK_MAX_HOURS;
-export const isValidPostCloseTrackPollSec = (v) => num(v) != null && num(v) >= POST_CLOSE_TRACK_MIN_POLL_SEC && num(v) <= POST_CLOSE_TRACK_MAX_POLL_SEC;

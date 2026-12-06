@@ -6,8 +6,11 @@
 // Both readers hit the same API from the same IP, so they share one gate: a 429 or a low
 // x-ratelimit-remaining on EITHER reader's answer pauses BOTH. The rules are the lane's own,
 // moved here unchanged: a 429 → 10 min pause; remaining ≤ 5 → pause until the reset (at most
-// 10 min; 10 s when the answer gives no reset). A reader may additionally keep headroom for the
-// other (`lowHeadroom`) without pausing anyone.
+// 10 min; 10 s when the answer gives no reset). A reader may additionally yield earlier without
+// pausing anyone (`headroomBelow`: the
+// post-close tracker skips its poll once less than half the window's requests are left, because
+// the money-path reads of the same API — getPoolDetail for the TVL exit, the pre-deploy check,
+// the exit-market row, screening — do not consult this gate).
 
 export const API_429_BACKOFF_MS = 10 * 60_000;
 export const API_LOW_REMAINING = 5;
@@ -49,13 +52,16 @@ export function createDiscoveryRateGate() {
       return { rate, limited };
     },
     /**
-     * True when the last answer (≤ 60 s old, or before its reset) reported `reserve` or fewer
-     * requests left — a lower-priority reader skips its poll then, leaving them to the other.
+     * True when the last answer (≤ 60 s old, or before its reset) left less than `fraction` of the
+     * window's limit (x-ratelimit-limit known and > 0), else — no limit header — `absolute` or
+     * fewer requests. A reader that yields early skips its own poll; nobody is paused.
      */
-    lowHeadroom(t, reserve) {
+    headroomBelow(t, { fraction = 0.5, absolute = 2 * API_LOW_REMAINING } = {}) {
       if (!last || last.remaining == null) return false;
       const fresh = last.resetMs != null ? t < last.resetMs : t - last.at < LAST_RATE_MAX_AGE_MS;
-      return fresh && last.remaining <= reserve;
+      if (!fresh) return false;
+      if (last.limit != null && last.limit > 0) return last.remaining < fraction * last.limit;
+      return last.remaining <= absolute;
     },
     _last: () => last,
   };

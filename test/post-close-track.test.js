@@ -256,15 +256,47 @@ test("rate gate shared with the fresh lane: a 429 on the tracker pauses the lane
   const h2 = harness({ rateGate: gate2 });
   await h2.tracker.tick();
   assert.equal(h2.calls.fetch, 0);
-  // headroom: 8 left (above the lane's pause of ≤ 5) → the lane may go on, the tracker waits for the reset
-  const gate3 = G.createDiscoveryRateGate();
-  gate3.note(res({}, { headers: { "x-ratelimit-remaining": "8", "x-ratelimit-reset": String(Math.floor((NOW + 30_000) / 1000)) } }), NOW);
-  assert.equal(gate3.isPaused(NOW), false);
-  const h3 = harness({ rateGate: gate3 });
-  await h3.tracker.tick();
-  assert.equal(h3.calls.fetch, 0, "headroom kept for the lane");
-  h3.clock.t = NOW + 31_000; await h3.tracker.tick();
-  assert.equal(h3.calls.fetch, 1, "after the reset");
+});
+
+test("headroom: the tracker (not the lane) skips its poll below 50 % of x-ratelimit-limit, or at ≤ 10 left without a limit header; the lane decides as before", async () => {
+  const reset = String(Math.floor((NOW + 30_000) / 1000));
+  const lanePolls = async (gate) => {
+    let calls = 0;
+    const lane = P.createFreshLane({
+      getConfig: () => ({ freshLaneMode: "shadow" }), discoveryBase: "https://disc", rateGate: gate,
+      fetchImpl: async () => { calls++; return res({ data: [] }); },
+      store: { async loadRecent() { return []; } }, now: () => NOW, log: () => {},
+    });
+    await lane.tick();
+    return calls > 0;
+  };
+  const trackerPolls = async (gate, t = NOW) => { const h = harness({ rateGate: gate }); h.clock.t = t; await h.tracker.tick(); return { polled: h.calls.fetch > 0, h }; };
+  const gateWith = (headers) => { const g = G.createDiscoveryRateGate(); g.note(res({}, { headers }), NOW); return g; };
+  // 40 of 100 left: the tracker yields, the lane (pauses only at ≤ 5) still polls
+  const g40 = gateWith({ "x-ratelimit-limit": "100", "x-ratelimit-remaining": "40", "x-ratelimit-reset": reset });
+  const r40 = await trackerPolls(g40);
+  assert.equal(r40.polled, false);
+  assert.equal(r40.h.tracker._state().hour.skippedRate, 1, "counted as skipped for the rate limit");
+  assert.equal(await lanePolls(gateWith({ "x-ratelimit-limit": "100", "x-ratelimit-remaining": "40", "x-ratelimit-reset": reset })), true, "the lane is unchanged");
+  // 50 of 100 is not below 50 %; after the reset the reading is stale → the tracker polls
+  assert.equal((await trackerPolls(gateWith({ "x-ratelimit-limit": "100", "x-ratelimit-remaining": "50", "x-ratelimit-reset": reset }))).polled, true);
+  assert.equal((await trackerPolls(g40, NOW + 31_000)).polled, true, "after the reset");
+  // no limit header: the ≤ 10 absolute rule
+  assert.equal((await trackerPolls(gateWith({ "x-ratelimit-remaining": "10", "x-ratelimit-reset": reset }))).polled, false);
+  assert.equal((await trackerPolls(gateWith({ "x-ratelimit-remaining": "11", "x-ratelimit-reset": reset }))).polled, true);
+  assert.equal(await lanePolls(gateWith({ "x-ratelimit-remaining": "8", "x-ratelimit-reset": reset })), true, "the lane still polls at 8 left");
+  assert.equal(await lanePolls(gateWith({ "x-ratelimit-remaining": "5", "x-ratelimit-reset": reset })), false, "and pauses at ≤ 5, as before");
+  // the lane's own decisions through its own answers: unchanged (its test file covers the rest)
+  const gate = G.createDiscoveryRateGate();
+  gate.note(res({}, { headers: { "x-ratelimit-limit": "100", "x-ratelimit-remaining": "6" } }), NOW);
+  assert.equal(gate.isPaused(NOW), false, "6 left pauses nobody");
+});
+
+test("the gate records the time the answer ARRIVED, not the poll start", async () => {
+  const gate = G.createDiscoveryRateGate();
+  const h = harness({ rateGate: gate, answer: (url, t) => { h.clock.t = t + 12_000; return res({}, { status: 429 }); } });
+  await h.tracker.tick();
+  assert.equal(gate.pausedUntil(), NOW + 12_000 + G.API_429_BACKOFF_MS);
 });
 
 test("failure isolation: a throwing fetch / registry / store / exit-bin read never escapes tick(); logged once per cause per 10 min", async () => {
@@ -342,12 +374,19 @@ test("config: defaults, clamps, load, hot reload and update_config validation", 
     reloadScreeningThresholds({ postCloseTrackEnabled: false, postCloseTrackHours: 30, postCloseTrackPollSec: 120 });
     assert.deepEqual([config.management.postCloseTrackEnabled, config.management.postCloseTrackHours, config.management.postCloseTrackPollSec], [false, 24, 120]);
     const { executeTool } = await import("../tools/executor.js");
-    assert.equal((await executeTool("update_config", { changes: { postCloseTrackEnabled: "true", postCloseTrackHours: 12, postCloseTrackPollSec: 90 }, reason: "test" })).success, true);
-    assert.deepEqual([config.management.postCloseTrackEnabled, config.management.postCloseTrackHours, config.management.postCloseTrackPollSec], [true, 12, 90]);
+    assert.equal((await executeTool("update_config", { changes: { postCloseTrackEnabled: "true", postCloseTrackHours: 12 }, reason: "test" })).success, true);
+    assert.deepEqual([config.management.postCloseTrackEnabled, config.management.postCloseTrackHours, config.management.postCloseTrackPollSec], [true, 12, 120]);
     await executeTool("update_config", { changes: { postCloseTrackHours: 48 }, reason: "test" });
-    await executeTool("update_config", { changes: { postCloseTrackPollSec: 10 }, reason: "test" });
     await executeTool("update_config", { changes: { postCloseTrackEnabled: "maybe" }, reason: "test" });
-    assert.deepEqual([config.management.postCloseTrackEnabled, config.management.postCloseTrackHours, config.management.postCloseTrackPollSec], [true, 12, 90], "invalid values are rejected");
+    await executeTool("update_config", { changes: { postCloseTrackPollSec: 30 }, reason: "test" });
+    assert.deepEqual([config.management.postCloseTrackEnabled, config.management.postCloseTrackHours, config.management.postCloseTrackPollSec], [true, 12, 120], "invalid values and the operator-only poll interval are rejected");
+    // the poll interval is operator-only: update_config and its tool description do not name it
+    const exe = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
+    const defs = fs.readFileSync(new URL("../tools/definitions.js", import.meta.url), "utf8");
+    assert.equal(/postCloseTrackPollSec/.test(exe), false);
+    assert.equal(/postCloseTrackPollSec/.test(defs), false);
+    assert.match(exe, /postCloseTrackEnabled: \["management", "postCloseTrackEnabled"\]/);
+    assert.match(exe, /postCloseTrackHours: \["management", "postCloseTrackHours"\]/);
   } finally {
     for (const k of ["postCloseTrackEnabled", "postCloseTrackHours", "postCloseTrackPollSec"]) config.management[k] = before[k];
   }
@@ -373,10 +412,10 @@ test("store (pg): table absent → logged once with the migrate hint, never thro
   ok.upsertFollow({ position_address: "P1", pool_address: POOL_A, closed_at: iso(NOW), exit_bin: -3.6, followed_from: iso(NOW), followed_until: iso(NOW + 6 * H) });
   await ok.flush();
   assert.equal(qs.length, 2);
-  assert.match(qs[0].q, /^INSERT INTO post_close_ticks \(pool_address,at,seen,active_bin,bin_step,price/);
-  assert.equal(qs[0].p.length, 2 * S.TICK_COLS.length);
-  assert.match(qs[1].q, /ON CONFLICT \(position_address\) DO UPDATE SET .*followed_from = LEAST/);
-  assert.equal(qs[1].p[6], -4, "exit bin as an integer");
+  assert.match(qs[0].q.text, /^INSERT INTO post_close_ticks \(pool_address,at,seen,active_bin,bin_step,price/);
+  assert.equal(qs[0].q.values.length, 2 * S.TICK_COLS.length);
+  assert.match(qs[1].q.text, /ON CONFLICT \(position_address\) DO UPDATE SET .*followed_from = LEAST/);
+  assert.equal(qs[1].q.values[6], -4, "exit bin as an integer");
   ok.stop();
 
   const bounded = S.createPostCloseStore({ backend: "pg", query: () => new Promise(() => {}), maxPending: 10, writeTimeoutMs: 50, log: () => {} });
@@ -409,6 +448,41 @@ test("store (json): jsonl files under the data dir; an unwritable dir is logged,
   const gi = fs.readFileSync(new URL("../.gitignore", import.meta.url), "utf8");
   assert.match(gi, /^post-close-ticks\.jsonl$/m);
   assert.match(gi, /^post-close-follows\.jsonl$/m);
+});
+
+test("store (pg): every query is ONE query config object with query_timeout (15 s writes, 5 s exit-bin read)", async () => {
+  const seen = [];
+  const fake = async (cfg, params) => {
+    seen.push({ cfg, params });
+    if (/FROM price_ticks/.test(cfg?.text)) return { rows: [{ active_bin: -412 }] };
+    return { rows: [] };
+  };
+  const st = S.createPostCloseStore({ backend: "pg", query: fake });
+  st.insertTick(T.rowFromApi(POOL_A, WINSTON, { at: NOW }));
+  st.upsertFollow({ position_address: "P1", pool_address: POOL_A, closed_at: iso(NOW), followed_from: iso(NOW), followed_until: iso(NOW + 6 * H) });
+  await st.flush();
+  assert.equal(await st.readExitBin("P1", NOW), -412);
+  assert.equal(seen.length, 3);
+  for (const { cfg, params } of seen) {
+    assert.equal(typeof cfg, "object", "a query config object, not a text + params pair");
+    assert.equal(params, undefined);
+    assert.equal(typeof cfg.text, "string");
+    assert.ok(Array.isArray(cfg.values));
+    assert.ok(Number.isFinite(cfg.query_timeout) && cfg.query_timeout > 0, cfg.text);
+  }
+  assert.deepEqual(seen.map((x) => x.cfg.query_timeout), [S.WRITE_TIMEOUT_MS, S.WRITE_TIMEOUT_MS, S.EXIT_BIN_QUERY_TIMEOUT_MS]);
+  assert.equal(S.WRITE_TIMEOUT_MS, 15_000);
+  assert.equal(S.EXIT_BIN_QUERY_TIMEOUT_MS, 5_000);
+  assert.match(seen[2].cfg.text, /ORDER BY ts DESC LIMIT 1/);
+  assert.deepEqual(seen[2].cfg.values, ["P1", iso(NOW - 15 * MIN), iso(NOW + MIN)]);
+  // a failing exit-bin read is null, never a throw; the json backend never queries
+  const bad = S.createPostCloseStore({ backend: "pg", query: async () => { throw new Error("Query read timeout"); }, log: () => {} });
+  assert.equal(await bad.readExitBin("P1", NOW), null);
+  assert.equal(await S.createPostCloseStore({ backend: "json", dir: os.tmpdir() }).readExitBin("P1", NOW), null);
+  st.stop(); bad.stop();
+  // the bot's real query path (db/pool.js) passes the config object through to node-postgres unchanged
+  const poolSrc = fs.readFileSync(new URL("../db/pool.js", import.meta.url), "utf8");
+  assert.match(poolSrc, /export function query\(text, params\) \{\n  return getPool\(\)\.query\(text, params\);/);
 });
 
 // ── reader helper ───────────────────────────────────────────────────────────────────────────
@@ -471,4 +545,5 @@ test("source guard: only index.js imports the tracker / store; the tracker impor
   assert.match(idx, /\["post-close track timer", \(\) => \{ if \(_postCloseTrackTimer\)/);
   assert.match(idx, /\["capture stores", \(\) => Promise\.all\(\[_freshLaneStore\?\.flush\(\), _postCloseStore\?\.flush\(\)\]\), 3000\]/);
   assert.match(idx, /rateGate: _discoveryRateGate,\n[\s\S]*rateGate: _discoveryRateGate,/);
+  assert.match(idx, /readExitBin: \(position, closedAtMs, opts\) => _postCloseStore\?\.readExitBin\(position, closedAtMs, opts\)/);
 });
