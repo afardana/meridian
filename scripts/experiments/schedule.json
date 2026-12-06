@@ -46,6 +46,14 @@
       "on_met": "proposal: offer default arming as a mode (never automatic); 2027-02-25 without 15 would-fires → closed insufficient",
       "on_met_kind": "proposal", "operator_question": null
     },
+    "flow-guard-holder-exodus": {
+      "by": "records", "recheck_days": 7,
+      "how": "export records with flow_guard_shadow.condition = holder_exodus and first_would_fire_at >= 2026-12-06T02:00Z; delta = (pnl_pct - pnl_pct_at_fire) / 100 x amount_sol_at_fire; pass rule in docs/experiments/flow-guard-holder-exodus.md",
+      "need": { "metric": "forward holder-exodus would-fires of the flow-guard shadow (from >= 5 pools)", "target": 10 },
+      "time_arm": null, "report_by": "2027-02-28",
+      "on_met": "proposal to the operator: default arming of the holder-exodus condition on operator positions (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
     "grace-backstop-stop": {
       "by": "records", "recheck_days": 7,
       "how": "export records closed >= 2026-10-17 with grace_stop_paused; fires = worst_pnl_pct <= -20",
