@@ -554,7 +554,9 @@ describe("(f) the model never sees the market fields", () => {
       const positions = values[0];
       for (const role of ["GENERAL", "MANAGER", "SCREENER", undefined]) {
         const a = cur.buildSystemPrompt(role, portfolio, positions, { open: 2 }, "lesson", null);
-        const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null);
+        // 2026-12-06: the hold-override line no longer lists "crash" among the automatic actions
+        // (the crash / rug exit rules were removed); that is the only other text change since the parent.
+        const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health");
         assert.equal(a, b, String(role));
         for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
       }

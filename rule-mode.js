@@ -3,7 +3,6 @@
 // Leaf module (no imports). Every mode key used to be parsed at its own call site, with its own
 // coercion and its own answer for a missing or unknown value. Those answers DIFFER BY DESIGN
 // and are kept exactly as they were (2026-11-05 refactor; no rule changes behaviour):
-//   - rugPersistMode: missing / unknown → enforce (the latch has no shadow stage);
 //   - tvlFloorExitMode / holdThinPoolLimitMode: ABSENT → enforce (operator asked for them live),
 //     a present but unknown value → shadow (a typo must never enforce);
 //   - rugFilterMode: missing → off, but an unknown string acted like log_only (it is neither
@@ -54,8 +53,6 @@ const spec = (s) => Object.freeze(s);
 export const RULE_MODE_SPECS = Object.freeze({
   // state.js profitGraceStopLossMode(); config.js load. Was: === "active" ? "active" : "paused".
   profitGraceStopLossMode: spec({ allowed: Object.freeze(["paused", "active"]), fallback: "paused", normalize: "strict" }),
-  // grace-rug-pause.js profitGraceRugMode() + config.js load (2026-11-24; no earlier parse).
-  profitGraceRugMode: spec({ allowed: Object.freeze(["active", "operator", "all"]), fallback: "operator", normalize: "strict" }),
   // grace-release-shadow.js graceEarlyReleaseMode() + config.js load. Was: === "off" ? "off" : "shadow"
   // (enforce is not built, so it reads as shadow).
   graceEarlyReleaseMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
@@ -96,8 +93,6 @@ export const RULE_MODE_SPECS = Object.freeze({
   // hivemind.js getHiveMindPullMode(): the raw value is sanitizeText()-ed first (trims, strips
   // <>` and collapses whitespace); then === "manual" ? "manual" : "auto".
   hiveMindPullMode: spec({ allowed: Object.freeze(["auto", "manual"]), fallback: "auto", normalize: "strict" }),
-  // rug-latch.js rugPersistConfig(). Absent / unknown → enforce (there is no shadow stage).
-  rugPersistMode: spec({ allowed: Object.freeze(["off", "enforce"]), fallback: "enforce", normalize: "strict" }),
   // first-entry-probation.js firstEntryProbationConfig(). Unknown → shadow.
   firstEntryProbationMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // max-hold.js maxHoldConfig(). Unknown → shadow (a typo must never enforce).
@@ -123,11 +118,6 @@ export const RULE_MODE_SPECS = Object.freeze({
   // fee-edge.js evaluateFeeEdgeGate() + tools/executor.js (String(x ?? "shadow"), enforce not
   // built → shadow); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   feeEdgeGateMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
-  // index.js socket crash twin: String(x ?? "shadow") === "off".
-  crashSocketMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
-  // index.js calm-regime rule: String(x ?? "shadow"), then !== "off" / === "enforce".
-  crashRegimeMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
-  crashRegimeBelowMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
   // harvest-straddle.js: String(x ?? "shadow").toLowerCase() — case-insensitive ("ENFORCE" enforces).
   harvestStraddleMode: spec({ allowed: OSE, fallback: "shadow", normalize: "lower", missing: "nullish" }),
   harvestStraddleTrendCeilingMode: spec({ allowed: OSE, fallback: "shadow", normalize: "lower", missing: "nullish" }),

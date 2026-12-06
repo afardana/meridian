@@ -502,9 +502,10 @@ export function notePollerActiveBin(pool, activeBin, pair) {
   } catch { /* never into the poller */ }
 }
 
-// Optional bin-event sink (index.js registers the socket-fed crash-detector shadow
-// here). Callback injection rather than an import so socket-monitor stays free of
-// index.js circular deps. The sink must never break the socket handler.
+// Optional bin-event sink: called with (pool, activeBin, now) on every decoded lbPair
+// notification. No production code registers one since the socket crash twin was removed
+// (2026-12-06); the socket tests use it to observe which pools' notifications are delivered.
+// The sink must never break the socket handler.
 let _binEventSink = null;
 export function setBinEventSink(fn) {
   _binEventSink = typeof fn === "function" ? fn : null;

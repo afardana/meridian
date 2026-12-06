@@ -21,7 +21,6 @@ import { advanceTvlFloorLiquidity, tvlFloorLiquidityConfig } from "./tvl-floor-l
 import { handsOffActive, handsOffRefusal, validateHandsOffUntil, handsOffUntilLabel } from "./hands-off.js";
 import { advanceHoldThinLimitDual, holdThinLimitConfig, thinPoolEntry, shouldWarnThinPoolAdoption, holdThinLimitPnl, avgCostBasisEnabled, youngTokenStatus, holdThinYoungTokenHours, advanceYoungTokenRecord, tokenCreatedFromPoolRow, validTokenCreatedMs } from "./hold-thin-limit.js";
 import { mergeEntryCost } from "./net-cost.js";
-import { evaluateRugLatch, rugPersistConfig, advanceRugLatchSummary } from "./rug-latch.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
 import { evaluateMaxHold, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
 import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
@@ -36,8 +35,7 @@ import { modeFor } from "./rule-mode.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
-import { profitGraceRugMode, graceRugPauseApplies, advanceGraceRugPaused, graceRugPausedLine } from "./grace-rug-pause.js";
-import { advanceRugBinStepHeld, rugBinStepHeldLine, RUG_BINSTEP_LOG_EVERY_MS, resolveBinStep } from "./bin-step-scale.js";
+import { resolveBinStep } from "./bin-step-scale.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
 const STATE_FILE = dataPath("state.json");
@@ -78,9 +76,8 @@ export function isRangeHarvestProfitExitSuppressed(profile, action) {
 // at +1% within 6–11 minutes of adoption (audit 01 §8). Since 2026-10-17 (operator: "The
 // grace is supposed to let everything happen within the timeframe") the same window also
 // pauses the stop loss, the young-token stop and the first-entry probation
-// (profitGraceStopLossMode, default "paused"; "active" = the old behaviour). The crash /
-// in-range rug / calm-regime fast paths, OOR-below, low yield, the TVL exit and the
-// thin-pool hold limit keep applying.
+// (profitGraceStopLossMode, default "paused"; "active" = the old behaviour). OOR-below, low
+// yield, the TVL exit and the thin-pool hold limit keep applying.
 const GRACE_PROFIT_ACTIONS = new Set(["TAKE_PROFIT", "TRAILING_TP", "ROUND_TRIP_HARVEST"]);
 
 // ── Exit object contract (single evaluator, audit 01 §5 Q4) ────────────────
@@ -100,15 +97,13 @@ export const EXIT_FAMILY_BY_ACTION = Object.freeze({
   LOW_YIELD: "low_yield",
   SURGE_DECAY: "surge_decay",
   TOXIC_CONVERSION: "toxic_conversion",
-  CRASH_FASTPATH: "crash",
-  RUG_FASTPATH: "rug",
   FIRST_ENTRY_PROBATION: "probation_stop", // first-entry-probation.js: −8 % within 240 min of a pool's first entry
   TVL_FLOOR: "tvl_floor", // built in the management cycle (tvl-floor-exit.js), not by the evaluator: it also runs on HOLD
   HOLD_THIN_LIMIT: "hold_limit", // built in the hold branches (hold-thin-limit.js): held thin-pool positions only
   FLOW_GUARD: "flow_guard", // flow-guard.js: operator-armed per-position flow stop, built in the management cycle (also on HOLD / hands-off)
   MAX_HOLD: "max_hold", // max-hold.js: a bot position held maxHoldMinutes (shadow by default; not urgent)
 });
-export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "TOXIC_CONVERSION", "CRASH_FASTPATH", "RUG_FASTPATH", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
+export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
 export function finalizeExit(exit) {
   if (!exit || typeof exit !== "object") return exit;
   if (!exit.family) exit.family = EXIT_FAMILY_BY_ACTION[exit.action] || "other";
@@ -167,8 +162,7 @@ export function profitGraceStopLossMode(mgmtConfig = {}) {
 /**
  * True while a profit grace (adoption window or `profit_grace_until`, not released — the window
  * profitGraceRemainingMin measures) holds back the stop loss, the young-token stop and the
- * first-entry probation. The crash / rug / calm-regime fast paths, the TVL exit and the
- * thin-pool hold limit never ask.
+ * first-entry probation. The TVL exit and the thin-pool hold limit never ask.
  */
 export function isStopPausedByGrace(pos, mgmtConfig = {}) {
   if (profitGraceStopLossMode(mgmtConfig) !== "paused") return false;
@@ -2516,7 +2510,6 @@ export function recordClose(position_address, reason) {
   pos.close_reason = reason;
   pos.tvl_floor_exit = null; // streak / HOLD-override stamp end with the position
   pos.hold_thin_limit = null;
-  clearRugLatchFields(pos); // an armed in-range rug latch ends with the position (summary kept for the record)
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
   pos.notes.push(`Closed at ${pos.closed_at}: ${reason}`);
   pushEvent(state, { action: "close", position: position_address, pool_name: pos.pool_name || pos.pool, reason });
@@ -3519,47 +3512,6 @@ export function noteHoldThinLimitMark(position_address, patch = {}, { confirm = 
   return true;
 }
 
-/**
- * In-range rug detection is paused inside a profit grace (grace-rug-pause.js, 2026-11-24):
- * true while this position's grace holds back the rug latch and the calm-pair rule's in-range
- * half (profitGraceRugMode: operator positions by default, "all" = every position, "active" =
- * never). The crash fast path below the range and the TVL exit never ask.
- */
-export function isRugPausedByGrace(posOrAddress, mgmtConfig = {}) {
-  const pos = typeof posOrAddress === "string" ? posAt(load(), posOrAddress) : posOrAddress;
-  if (!pos || pos.closed) return false;
-  return graceRugPauseApplies(pos, mgmtConfig, profitGraceRemainingMin(pos, mgmtConfig));
-}
-
-/**
- * A rug hit the grace held back: drop any armed latch (it must not fire on a later reading
- * inside the grace), keep `grace_rug_paused` for the perf record and log once per position.
- * Returns { first } or null when untracked / closed.
- */
-export function noteGraceRugPaused(position_address, { rule = "rug_latch", pnl = null, bin = null, reason = null } = {}, mgmtConfig = {}, nowMs = Date.now()) {
-  const state = load();
-  const pos = posAt(state, position_address);
-  if (!pos || pos.closed) return null;
-  const mode = profitGraceRugMode(mgmtConfig);
-  const res = advanceGraceRugPaused(pos.grace_rug_paused ?? null, { rule, pnl, bin, reason, remainingMin: profitGraceRemainingMin(pos, mgmtConfig), mode }, nowMs);
-  pos.grace_rug_paused = res.rec;
-  clearRugLatchFields(pos);
-  save(state);
-  if (res.first) log("state", graceRugPausedLine(pos.pool_name || position_address, res.rec, mode));
-  return { first: res.first };
-}
-
-/**
- * An in-range rug hit the bin-step scaling held back (bin-step-scale.js, 2026-12-02): the
- * unscaled gates hit, the scaled ones did not, so it is not a hit (no arm, no close). Keeps
- * `rug_binstep_held` = { count, first_at, last_at, rule, bins, bin_step, pnl_pct_at_first,
- * worst_pnl_pct } for the perf record — no rule reads it — and logs `[RUG_BINSTEP]` at most once
- * per position per 10 min. The object is updated in place on every held-back reading (the row is
- * marked by posAt, so the next save writes it); save() is called only on a material change
- * (first, deeper drop, lower pnl). Returns { first, logged } or null when untracked / closed / held.
- */
-const _rugBinStepLoggedAt = new Map(); // position_address -> ms of the last [RUG_BINSTEP] line
-
 /** Fill a missing tracked bin_step from a scan row's (write-once). Returns true when it wrote. Pure on `pos`. */
 export function backfillTrackedBinStep(pos, rowBinStep) {
   if (!pos || resolveBinStep(pos.bin_step) != null) return false;
@@ -3567,62 +3519,6 @@ export function backfillTrackedBinStep(pos, rowBinStep) {
   if (bs == null) return false;
   pos.bin_step = bs;
   return true;
-}
-export function noteRugBinStepHeld(position_address, { rule = "rug_latch", bins = null, binStep = null, scale = null, pnl = null } = {}, nowMs = Date.now()) {
-  const state = load();
-  const pos = posAt(state, position_address);
-  if (!pos || pos.closed || pos.hold_mode === true) return null;
-  const res = advanceRugBinStepHeld(pos.rug_binstep_held ?? null, { rule, bins, binStep, pnl }, nowMs);
-  pos.rug_binstep_held = res.rec;
-  if (res.material) save(state);
-  const last = _rugBinStepLoggedAt.get(position_address);
-  const logged = last == null || nowMs - last >= RUG_BINSTEP_LOG_EVERY_MS;
-  if (logged) {
-    _rugBinStepLoggedAt.set(position_address, nowMs);
-    if (_rugBinStepLoggedAt.size > 512) _rugBinStepLoggedAt.delete(_rugBinStepLoggedAt.keys().next().value);
-    log("rug_binstep", rugBinStepHeldLine(pos.pool_name || position_address, { bins, binStep, scale, rule }));
-  }
-  return { first: res.first, logged };
-}
-
-/**
- * In-range rug latch (rug-latch.js, 2026-10-17): feed one poller reading of a NON-held position
- * into its latch (`rug_latch` = { armed_at, low_bin, fire_pnl_pct, valuations, reason }, plus
- * `rug_latch_last_low` — the low of the last cancelled / expired latch, below which alone the
- * detector may re-arm). The latch lives on the position so it survives a restart; it is dropped
- * on close, on hold and while the detector or the latch is off. `rug_latch_summary` (armed /
- * cancelled / expired counts, last arm) stays for the perf record (rugLatchRecordFields).
- * Returns the pure verdict ({ action, state, … }) or null when untracked / closed / held.
- */
-export function noteRugLatchReading(position_address, reading, mgmtConfig = {}, nowMs = Date.now()) {
-  const state = load();
-  const pos = posAt(state, position_address);
-  if (!pos || pos.closed || pos.hold_mode === true) return null;
-  const res = evaluateRugLatch({ latch: pos.rug_latch ?? null, last_low: pos.rug_latch_last_low ?? null }, reading, rugPersistConfig(mgmtConfig), nowMs);
-  // rugPersistMode=off fires without a latch: nothing to summarise.
-  const summaryChanged = !res.immediate && ["arm", "cancel", "expire", "fire"].includes(res.action);
-  if (res.changed || summaryChanged) {
-    pos.rug_latch = res.state.latch;
-    pos.rug_latch_last_low = res.state.last_low;
-    if (summaryChanged) pos.rug_latch_summary = advanceRugLatchSummary(pos.rug_latch_summary, res.action, res.state.latch, nowMs);
-    save(state);
-  }
-  return res;
-}
-
-/** Drop an armed rug latch and its re-arm low (detector / latch switched off). Summary kept. */
-export function clearRugLatch(position_address) {
-  const state = load();
-  const pos = posAt(state, position_address);
-  if (!pos || (pos.rug_latch == null && pos.rug_latch_last_low == null)) return false;
-  clearRugLatchFields(pos);
-  save(state);
-  return true;
-}
-
-function clearRugLatchFields(pos) {
-  pos.rug_latch = null;
-  pos.rug_latch_last_low = null;
 }
 
 /**
@@ -3808,7 +3704,6 @@ export function setPositionHold(position_address, enabled = true, reason = null)
   pos.hold_set_at = hold ? new Date().toISOString() : null;
   if (hold) pos.ever_held = true; // sticky: marks the perf record (`was_held`) even after a release
   if (hold) pos.hold_downside_shadow = null; // a fresh hold is graded on its own
-  if (hold) clearRugLatchFields(pos); // no exit rule runs on a held position: an armed rug latch is dropped
   // Grace profit lock, LOG ONLY (grace-lock-shadow.js): a hold inside a grace ends that grace's
   // simulation as `interrupted: "hold"` (the grader excludes it); nothing live reads it.
   if (hold) { try { interruptGraceLockShadow(pos, { mgmt: config.management }); } catch { /* log only */ } }
@@ -3935,7 +3830,6 @@ export function releasePositionProfitGrace(position_address, mgmtConfig = {}) {
   if (!pos) return { ok: false, was_active: false, remaining_min: 0 };
   const remaining = profitGraceRemainingMin(pos, mgmtConfig);
   if (!(remaining > 0)) return { ok: true, was_active: false, remaining_min: 0 };
-  const rugPausedBeforeRelease = isRugPausedByGrace(pos, mgmtConfig); // read while the grace is still on
   // Grace counterfactual, LOG ONLY (grace-shadow.js): close the record of THIS grace (a record
   // left from an earlier grace is not this release's) before the window is cleared.
   let graceShadowText = null;
@@ -3967,7 +3861,7 @@ export function releasePositionProfitGrace(position_address, mgmtConfig = {}) {
     reason: `operator ended the profit grace with ${Math.ceil(remaining)}m left`,
   });
   save(state);
-  log("state", `[GRACE_RELEASE] ${pos.pool_name || position_address}: operator ended the profit grace with ${Math.ceil(remaining)}m left — ${graceReleaseClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused", rugPaused: rugPausedBeforeRelease })}`);
+  log("state", `[GRACE_RELEASE] ${pos.pool_name || position_address}: operator ended the profit grace with ${Math.ceil(remaining)}m left — ${graceReleaseClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused" })}`);
   if (graceShadowText) log("grace_shadow", graceShadowText);
   return { ok: true, was_active: true, remaining_min: remaining };
 }
@@ -4270,10 +4164,8 @@ export function evaluateTwapWickGuard(tickHistory, currentPnlPct, deferralsSoFar
  * Read-only — the caller (gateExit, in updatePnlAndCheckExits) owns mutating
  * twap_guard_deferrals and calling save().
  *
- * NEVER call this for a crash-tagged exit — crash fast-path exits are decided
- * entirely in index.js's own detectPriceCrash()/registerExitSignal path and
- * structurally never flow through this function's caller, so that exclusion
- * is enforced by composition, not by a runtime check here. See module comment.
+ * (It never applied to the crash / rug fast paths, which were decided in the
+ * poller and were removed 2026-12-06.)
  */
 function applyTwapWickGuard(pos, currentPnlPct, mgmtConfig) {
   const ticks = mgmtConfig.twapGuardTicks ?? DEFAULT_TWAP_GUARD_TICKS;
@@ -4304,8 +4196,7 @@ function applyTwapWickGuard(pos, currentPnlPct, mgmtConfig) {
 // −15 stop. −5 was REJECTED (two best winners dipped −5.8/−6.1 mid-hold → whipsaw).
 //
 // Unknown age (null) → NOT young → never tightens (fail open). Firing routes
-// through the same confirm-tick + gateExit TWAP wick guard as the plain stop, and
-// NEVER touches the crash fast-path (separate path).
+// through the same confirm-tick + gateExit TWAP wick guard as the plain stop.
 const DEFAULT_YOUNG_STOP_PCT = -10;
 const DEFAULT_YOUNG_STOP_MAX_AGE_HOURS = 12;
 const YOUNG_STOP_SHADOW_LOG_INTERVAL_MS = 60 * 60 * 1000; // rate-limit shadow would-close to 1/hr per position
@@ -5272,8 +5163,9 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
 
   let changed = false;
   // Bin step backfill, write-once (2026-12-02): a position adopted from a Meteora-fallback scan
-  // row is tracked with bin_step null, and the in-range rug rules' bin-step scaling falls back to
-  // that on rows without one (bin-step-scale.js). The first row that carries it fills it in.
+  // row is tracked with bin_step null; the readers that fall back to the tracked bin step (held-
+  // reading guard, thin-limit crossing check, TVL-exit distress price leg, net-cost …) get it from
+  // the first row that carries it.
   if (backfillTrackedBinStep(pos, positionData.bin_step)) changed = true;
   // ── External capital change (operator top-up / partial withdrawal) — evaluated FIRST ──
   // Order (2026-10-17): before the grace-end / hold-resume re-bases and the external-rebalance
@@ -5316,7 +5208,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     // Two sources share this window: the adoption grace (operator positions) and the
     // explicit window an in-place straddle sets (profit_grace_until) on any position.
     // Text only: each rule's status read through its own mode parser (grace-rule-status.js).
-    const downside = graceDownsideClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused", rugPaused: isRugPausedByGrace(pos, mgmtConfig) });
+    const downside = graceDownsideClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused" });
     if (adoptedProfitGraceRemainingMin(pos, mgmtConfig) > 0) {
       log("state", `[ADOPT_GRACE] ${pos.pool_name || position_address}: operator position — profit-taking rules (trailing TP, take-profit, harvest) and the above-range caps suppressed for ${Math.ceil(profitGraceMin)}m after adoption; ${downside}`);
     } else {
@@ -5484,10 +5376,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   if (pos.lazy) return null; // Lazy LP mode: bypass all exits
 
   // Gate a proposed mechanical exit through the TWAP wick guard (shadow-mode
-  // default). Returns the exit unchanged, or null if deferred this tick. NEVER
-  // called for crash exits — those are decided entirely in index.js's own
-  // detectPriceCrash()/registerExitSignal path and never construct an `exit`
-  // object via this function, so the exclusion holds by construction.
+  // default). Returns the exit unchanged, or null if deferred this tick.
   const gateExit = (exitResult) => {
     if (!exitResult) return exitResult;
     const decision = applyTwapWickGuard(pos, currentPnlPct, mgmtConfig);
@@ -5537,8 +5426,8 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // Every mechanical exit is decided here, in this order, and returns ONE object
   // carrying action / rule / reason / family / urgent / confirm_ticks. The former
   // index.js getDeterministicCloseRule (stop backstop, take profit, pumped-above,
-  // unfilled cap, OOR wait, low yield) is folded in; the crash / in-range-rug fast
-  // paths stay in the poller (they need its bin trails) and build the same shape.
+  // unfilled cap, OOR wait, low yield) is folded in (the crash / in-range-rug fast paths
+  // that built the same shape in the poller were removed 2026-12-06).
   //   1 young stop · 1b first-entry probation · 2 stop loss · 3 trailing TP · 4 take profit · 5 round-trip
   //   harvest · 6 pumped far above · 7 unfilled ladder cap · 8 OOR below · 9 OOR
   //   above (price-stable) · 10 low yield · 10b max hold (shadow) · 11 surge decay (OFF) · 12 toxic (OFF)
@@ -5587,7 +5476,6 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // confirm-tick timer + gateExit TWAP wrapper as the plain stop, its own
   // young_stop_violated_since field so it can't collide with the −50 stop.
   // Unknown age → not young → never fires.
-  // NEVER touches the crash fast-path (separate code path in index.js).
   if (!pnl_pct_suspicious && currentPnlPct != null && Number.isFinite(currentPnlPct)) {
     const youngStopPct = mgmtConfig.youngStopPct ?? DEFAULT_YOUNG_STOP_PCT;
     const youngStopMaxAgeHours = mgmtConfig.youngStopMaxAgeHours ?? DEFAULT_YOUNG_STOP_MAX_AGE_HOURS;
@@ -6127,7 +6015,6 @@ export function markPositionClosedAfterFailedRebalance(position_address, reason 
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
-  clearRugLatchFields(pos);
   pos.close_reason = reason;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(reason);
@@ -6158,7 +6045,6 @@ export function markPositionClosedByReconciliation(position_address, {
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
-  clearRugLatchFields(pos);
   pos.close_reason = note;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(note);

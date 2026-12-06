@@ -293,7 +293,6 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
       ledger_truth: (() => { try { return getLatestLedgerTruth(); } catch { return null; } })(),
       held_tokens: heldTokens,
       timing_line: timingLine,
-      crash_fast_path_enabled: !!config.management.crashFastPathEnabled,
       screening_funnel: _lastScreeningFunnel || null,
       // Profit-skimmer destination, masked (index.js skimDestinationReportField) — a second channel for a change.
       skim_destination: skimDestination && typeof skimDestination === "object"

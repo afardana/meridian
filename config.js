@@ -3,8 +3,6 @@ import { REPO_ROOT, repoPath, dataPath } from "./repo-root.js";
 import { RUG_FLOOR_TVL_USD, TVL_FLOOR_EXIT_MODES, TVL_FLOOR_DEFAULT_MIN_READINGS, TVL_FLOOR_DEFAULT_MIN_MINUTES } from "./tvl-floor-exit.js";
 import { holdThinLimitConfig, HOLD_THIN_LIMIT_MODES, avgCostBasisEnabled, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { normalizeReauditSince } from "./close-audit.js";
-import { rugPersistConfig, RUG_PERSIST_MODES } from "./rug-latch.js";
-import { binStepScalingEnabled } from "./bin-step-scale.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "./first-entry-probation.js";
 import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js";
 import { modeFor } from "./rule-mode.js";
@@ -613,15 +611,10 @@ export const config = {
     adoptedProfitGraceMinutes: u.adoptedProfitGraceMinutes ?? 60,
     // A profit grace (this adoption window, or a straddle's profit_grace_until) also pauses the
     // stop loss, the young-token stop and the first-entry probation (2026-10-17, operator: "The
-    // grace is supposed to let everything happen within the timeframe"). The crash / rug /
-    // calm-regime fast paths, TVL exit and thin-pool hold limit are unaffected.
+    // grace is supposed to let everything happen within the timeframe"). The TVL exit and the
+    // thin-pool hold limit are unaffected.
     // paused (default) | active (the stop runs inside the grace — the behaviour before 10-17).
     profitGraceStopLossMode: modeFor("profitGraceStopLossMode", u.profitGraceStopLossMode),
-    // In-range rug detection is paused inside a profit grace too (grace-rug-pause.js, 2026-11-24,
-    // operator after JIMMY-SOL): the rug latch and the calm-pair rule's in-range half do not
-    // close. active (they run in a grace, as before) | operator (default: paused on positions
-    // the operator opened) | all (every position in a grace). Crash-below and the TVL exit stay.
-    profitGraceRugMode: modeFor("profitGraceRugMode", u.profitGraceRugMode),
     // First-entry probation (first-entry-probation.js, 2026-10-17, SHADOW): a pool's first entry
     // (no bot close there in the prior 12 h) closes at firstEntryProbationPct within
     // firstEntryProbationMin of the deploy. off | shadow | enforce; pct must be < 0; min ≥ 10.
@@ -650,70 +643,10 @@ export const config = {
     poolHealthTvlDilutionRisePct: u.poolHealthTvlDilutionRisePct ?? 40,
     poolHealthVolumeDeathPct:  u.poolHealthVolumeDeathPct  ?? 60,
     poolHealthFeeRatioCollapsePct: u.poolHealthFeeRatioCollapsePct ?? 60,
-    // ── Price-crash fast-path (plan #04) — default OFF. Bypasses outOfRangeWaitMinutesBelow
-    //    ONLY when price is falling through the lower edge fast enough to be a rug/crash
-    //    (velocity-gated, never fires on mere OOR duration or upside breaks). Fires via the
-    //    PnL poller's existing confirm-tick + mechanical-close path. While OFF the detector
-    //    still runs in shadow mode: would-fire events are logged as `crash_shadow` for live
-    //    threshold calibration with zero closes. See docs/plans/04-price-crash-fastpath.md.
-    crashFastPathEnabled: u.crashFastPathEnabled ?? true,
-    crashBinsPerMin:      u.crashBinsPerMin      ?? 12, // min downward bins/min (≈12%/min at bin_step 100)
-    crashMinBinDistance:  u.crashMinBinDistance  ?? 8,  // min bins below lower edge to arm (anti-flicker)
-    crashConfirmTicks:    u.crashConfirmTicks    ?? 3,  // consecutive confirming polls (~9s at 3s cadence)
-    crashWindowSec:       u.crashWindowSec       ?? 90, // velocity trailing window (s)
-    crashMinSpanSec:      u.crashMinSpanSec      ?? 9,  // min trail span before trusting a velocity (s)
-    // ── Socket-fed crash detection (Phase 1: SHADOW ONLY). Every websocket lbPair write
-    //    feeds a twin of the crash detector to measure socket-vs-poller detection lead
-    //    time on live dumps ([CRASH_SOCKET_SHADOW] armed/would-close/poller-confirmed/
-    //    recovered lines). Never closes; "enforce" is Phase 2, not implemented.
-    crashSocketMode:           u.crashSocketMode           ?? "shadow", // off | shadow
-    crashSocketConfirmSpanSec: u.crashSocketConfirmSpanSec ?? 15, // min sec from arm before Phase-2 semantics would fire
-    // ── Pair-adaptive calm regime (crash-regime.js, 2026-09-26, P(DOOM)-SOL review). On a
-    //    calm pair (entry volatility < MaxVolatility, entry TVL ≥ MinTvl, token ≥ MinTokenAgeHours,
-    //    measured noise p95 ≤ NoiseGate bins/60 s) a sensitive rule runs beside the live
-    //    detectors: peak-to-current velocity ≥ clamp(K × noise, VMin, VMax), distance below the
-    //    edge ≥ clamp(noise/2, DMin, 8), in-range needs pnl ≤ −3 and ≥ 10 bins, one streak across
-    //    the edge, Confirm distinct valuations (1 when ≥ 2× the threshold). Noisy pairs are
-    //    untouched. 31-day replay (variant H8): +0.47 SOL vs live, 8 better / 5 worse.
-    crashRegimeMode:             u.crashRegimeMode             ?? "shadow", // off | shadow | enforce
-    crashRegimeBelowMode:        u.crashRegimeBelowMode        ?? "shadow", // below-range half: log-only unless enforce (2026-09-29)
-    crashRegimeNoiseGate:        u.crashRegimeNoiseGate        ?? 3,
-    crashRegimeNoisePrior:       u.crashRegimeNoisePrior       ?? 6,  // noise assumed until 20 samples (≈ noisy)
-    crashRegimeK:                u.crashRegimeK                ?? 2.5,
-    crashRegimeVMin:             u.crashRegimeVMin             ?? 6,
-    crashRegimeVMax:             u.crashRegimeVMax             ?? 20,
-    crashRegimeDMin:             u.crashRegimeDMin             ?? 3,
-    crashRegimeConfirm:          u.crashRegimeConfirm          ?? 2,
-    crashRegimeViolentPersistSec: u.crashRegimeViolentPersistSec ?? 30, // violent move must hold this long; 0 = fire on 1 valuation (pre-2026-09-30)
-    crashRegimeMaxVolatility:    u.crashRegimeMaxVolatility    ?? 6,
-    crashRegimeMinTvl:           u.crashRegimeMinTvl           ?? 50_000,
-    crashRegimeMinTokenAgeHours: u.crashRegimeMinTokenAgeHours ?? 24,
-    // ── In-range rug detector — the crash fast-path's sibling for dumps that run INSIDE
-    //    a wide bid ladder (TrumpCoin 2026-07-14: −64% mcap inside a 117-bin range →
-    //    −18.35% stop + 48.9% exit slippage). Fires only on velocity AND pnl jointly —
-    //    the 12-position tick study showed winners dip at ≤11 b/min and flat pools spike
-    //    to 18 b/min at pnl≈0, so neither gate alone separates. Ships OFF (shadow:
-    //    [RUG_SHADOW] would-fire lines); when ON it routes through the crash close path
-    //    (crashConfirmTicks, no TWAP defer, flips suppressed).
-    inRangeRugEnabled:    u.inRangeRugEnabled    ?? true,
-    rugBinsPerMin:        u.rugBinsPerMin        ?? 12,   // min in-range descent velocity (bins/min)
-    rugMinBinsDropped:    u.rugMinBinsDropped    ?? 10,   // min bins fallen within the window
-    rugMaxPnlPct:         u.rugMaxPnlPct         ?? -3,   // fire only at/below this pnl (never on profitable dips)
-    rugWindowSec:         u.rugWindowSec         ?? 300,  // trailing window (s) — dumps inside wide ladders are slower than OOR breaks
-    rugMinSpanSec:        u.rugMinSpanSec        ?? 60,   // min trail span before trusting a velocity (s)
-    // Latch (rug-latch.js, 2026-10-17, operator: no shadow stage): a detector hit arms a latch
-    // instead of closing; it fires once the drop has held rugPersistSec with pnl still ≤
-    // rugMaxPnlPct over ≥ 2 distinct valuations, and is cancelled when the bin recovers
-    // rugPersistRecoveryBins above its low (re-arms only at a new low). FTR-SOL 10-16 was
-    // closed at −8.92 % at the bottom of a wick and would have been +0.9 % 2 h later.
-    // off | enforce (off = the immediate close, crashConfirmTicks as before).
-    rugPersistMode:         rugPersistConfig(u).mode,
-    rugPersistSec:          rugPersistConfig(u).persistSec,     // min 5
-    rugPersistRecoveryBins: rugPersistConfig(u).recoveryBins,   // min 1
-    // In-range rug rules count bins at bin step 100 (bin-step-scale.js, 2026-12-02, operator after
-    // STONK-SOL, bin step 20, closed on a 3 % dip read as 15 bins): a hit must also clear the bin
-    // thresholds after × min(1, binStep / 100). false = the unscaled rules.
-    rugBinStepScaling:      binStepScalingEnabled(u),
+    // The crash fast path, the in-range rug detector / latch, the pair-adaptive calm-regime rule,
+    // the socket crash twin and their grace pause / bin-step scaling were removed on 2026-12-06
+    // (operator: "please remove rug and crash rules for good"). A leftover key of those rules
+    // in user-config.json is not read.
     // ── Per-pool range-harvest canary. Positions in an allowlisted pool keep
     //    earning through ordinary in-range PnL oscillation: absolute TP,
     //    trailing TP is suppressed. Downside
@@ -767,10 +700,8 @@ export const config = {
     //    rather than a real move, and the close is deferred one tick instead of acted
     //    on. Bounded to twapGuardMaxDeferrals consecutive deferrals per position, then
     //    the close proceeds regardless — this guard can never indefinitely block an
-    //    exit. NEVER applies to the crash fast-path (that has its own confirm-tick
-    //    design; delaying rug exits is dangerous) — crash exits are decided entirely
-    //    in index.js's detectPriceCrash()/registerExitSignal path and never flow
-    //    through this guard. While OFF, logs `[TWAP_GUARD_SHADOW]` would-defer lines
+    //    exit. (It never applied to the crash / rug fast paths, removed 2026-12-06.)
+    //    While OFF, logs `[TWAP_GUARD_SHADOW]` would-defer lines
     //    for calibration with zero behavior change. See state.js applyTwapWickGuard()/
     //    evaluateTwapWickGuard().
     twapGuardEnabled:        u.twapGuardEnabled        ?? false,
@@ -1198,7 +1129,6 @@ export function reloadScreeningThresholds(overrides = null) {
     // Explicit null = disabled (see the management block comment); absent = untouched.
     if (fresh.adoptedProfitGraceMinutes != null) config.management.adoptedProfitGraceMinutes = Number(fresh.adoptedProfitGraceMinutes);
     if (["paused", "active"].includes(fresh.profitGraceStopLossMode)) config.management.profitGraceStopLossMode = fresh.profitGraceStopLossMode;
-    if (["active", "operator", "all"].includes(fresh.profitGraceRugMode)) config.management.profitGraceRugMode = fresh.profitGraceRugMode;
     if (FIRST_ENTRY_PROBATION_MODES.includes(fresh.firstEntryProbationMode)) config.management.firstEntryProbationMode = fresh.firstEntryProbationMode;
     if (fresh.firstEntryProbationPct != null && Number(fresh.firstEntryProbationPct) < 0) config.management.firstEntryProbationPct = Number(fresh.firstEntryProbationPct);
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;
@@ -1246,10 +1176,6 @@ export function reloadScreeningThresholds(overrides = null) {
     // file: absent → 72, invalid → 0 (exemption off, warned once). Partial overrides leave it alone.
     if (overrides == null || fresh.holdThinPoolYoungTokenHours !== undefined) config.management.holdThinPoolYoungTokenHours = holdThinYoungTokenHours(fresh);
     if (TVL_FLOOR_EXIT_MODES.includes(fresh.tvlFloorExitMode)) config.management.tvlFloorExitMode = fresh.tvlFloorExitMode;
-    if (RUG_PERSIST_MODES.includes(fresh.rugPersistMode)) config.management.rugPersistMode = fresh.rugPersistMode;
-    if (fresh.rugPersistSec != null) config.management.rugPersistSec = rugPersistConfig(fresh).persistSec;
-    if (fresh.rugPersistRecoveryBins != null) config.management.rugPersistRecoveryBins = rugPersistConfig(fresh).recoveryBins;
-    if (fresh.rugBinStepScaling !== undefined) config.management.rugBinStepScaling = binStepScalingEnabled(fresh);
     if (Number(fresh.tvlFloorExitUsd) > 0) config.management.tvlFloorExitUsd = Number(fresh.tvlFloorExitUsd);
     if (fresh.tvlFloorExitMinReadings != null) config.management.tvlFloorExitMinReadings = Number(fresh.tvlFloorExitMinReadings);
     if (fresh.tvlFloorExitMinMinutes != null) config.management.tvlFloorExitMinMinutes = Number(fresh.tvlFloorExitMinMinutes);

@@ -15,7 +15,7 @@ assert.equal(inferPositionStrategyFromBins(bins([0,0,0,0,1,1,1,1,0,0,0,0])), nul
 for (const action of ["TAKE_PROFIT", "TRAILING_TP"]) {
   assert.equal(isRangeHarvestProfitExitSuppressed("range_harvest", action), true);
 }
-for (const action of ["STOP_LOSS", "YOUNG_STOP", "CRASH_FASTPATH", "RUG_FASTPATH", "LOW_YIELD", "ROUND_TRIP_HARVEST"]) {
+for (const action of ["STOP_LOSS", "YOUNG_STOP", "LOW_YIELD", "ROUND_TRIP_HARVEST"]) {
   assert.equal(isRangeHarvestProfitExitSuppressed("range_harvest", action), false);
 }
 

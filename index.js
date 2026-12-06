@@ -98,11 +98,8 @@ import { generateBriefing, generateBriefingData, saveDailyBriefing, getDailyBrie
 import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./report.js";
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
-import { createCrashRegimeState, evaluateCrashRegime, formatCrashRegimeReason } from "./crash-regime.js";
-import { inRangeRugCheck, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
-import { resolveBinStep } from "./bin-step-scale.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteRugBinStepHeld, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -282,7 +279,7 @@ function postCloseTracker() {
 import { isBlacklisted as isTokenBlacklisted } from "./token-blacklist.js";
 import { isDevBlocked as isDevWalletBlocked } from "./dev-blocklist.js";
 import { monitorEventLoopDelay } from "perf_hooks";
-import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setBinEventSink, setPositionDiscoverySignalSink, notePollerActiveBin } from "./tools/socket-monitor.js";
+import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setPositionDiscoverySignalSink, notePollerActiveBin } from "./tools/socket-monitor.js";
 import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints, readPositionValuationIsolated, peekDepositRecordForReread } from "./tools/pnl.js";
 import { formatLlmStatusLine, formatLlmStatusReport } from "./llm-status.js";
 
@@ -616,173 +613,12 @@ export { holdObserverDeps as _holdObserverDepsForTest };
 function clearPriceHistory(positionAddress) {
   clearRecentActiveBins(positionAddress);
   _lastValuation.delete(positionAddress);
-  _binTrail.delete(positionAddress);
-  _rugTrail.delete(positionAddress);
-  _rugLatchBlockedLogged.delete(positionAddress);
-  _rugLatchScaleHeldLogged.delete(positionAddress);
-  _crashFired.delete(positionAddress);
-  _socketBinTrail.delete(positionAddress);
-  _socketCrashEpisode.delete(positionAddress);
-  _crashRegime.delete(positionAddress);
   _lastSmartMoneyExodusCheck.delete(positionAddress);
   try { noteReadingGuardClosed(positionAddress); } catch { /* log only: an open reading-guard episode ends `closed` */ }
   try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` */ }
 }
 
-// Positions where the crash/rug fast-path fired this process (cleared on close).
-const _crashFired = new Set(); // position_address
-// Pair-adaptive calm-regime detector state (crash-regime.js), one per position.
-const _crashRegime = new Map(); // position_address -> state
 const _lastSmartMoneyExodusCheck = new Map(); // position_address -> timestamp
-
-// ─── Price-crash fast-path (plan #04) ──────────────────────────
-// Velocity-gated downside-break detector, hooked into the PnL poller tick.
-// In-process only (like _recentActiveBins) — never persisted, so a detector
-// fault can never corrupt state. Pure + total: returns {crash,reason} | null,
-// never throws (caller also wraps in try/catch).
-// Three gates: (1) OOR-below only — never fires up-range or in-range;
-// (2) already ≥ crashMinBinDistance bins below the lower edge (anti-flicker);
-// (3) downward velocity ≥ crashBinsPerMin sustained over ≥ crashMinSpanSec.
-// See docs/plans/04-price-crash-fastpath.md for the bin math + thresholds.
-const _binTrail = new Map(); // position_address -> [{ t: ms, bin: number }]
-
-// ─── In-range rug detector (TrumpCoin 2026-07-14 class) ────────
-// The crash fast-path above only fires OOR-below — a rug that dumps INSIDE a wide
-// bid ladder (117 bins bought the collapse "at 100% efficiency", then the drained
-// pool charged 48.9% exit slippage) is invisible to it. This sibling fires while
-// STILL IN RANGE when descent velocity is high AND PnL is already meaningfully
-// negative. The joint gate is the empirical separator (12-position tick study,
-// 2026-07-15): winners dip at up to ~11 b/min and flat pools spike to 18 b/min at
-// pnl≈0, but only genuine dumps combine ≥12 b/min with pnl ≤ −3%. Own trail with
-// a longer window — extending _binTrail's cutoff would dilute the crash detector's
-// first-vs-last velocity math. The rug velocity itself is measured from the trail's
-// window HIGH to the current bin since 2026-10-18 (mucron-SOL: a flat 4 min diluted a
-// 52-bin / 45 s drop to 8.8–11.6 b/min first-to-last; see inRangeRugHit).
-// In-process only; pure + total like detectPriceCrash.
-const _rugTrail = new Map(); // position_address -> [{ t: ms, bin: number }]
-
-// Returns inRangeRugCheck's { hit, heldBack } (2026-12-02: `binStep` = the scan row's bin_step,
-// else the tracked one; a hit must also clear the thresholds in bin-step-100 bins — bin-step-scale.js).
-function detectInRangeRug(position, tick, cfg, now = Date.now(), binStep = null) {
-  const activeBin = tick.active_bin != null ? Number(tick.active_bin) : null;
-  const lowerBin  = tick.lower_bin  != null ? Number(tick.lower_bin)  : null;
-  const pnlPct    = tick.pnl_pct    != null ? Number(tick.pnl_pct)    : null;
-  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return { hit: null, heldBack: null };
-
-  const trail = _rugTrail.get(position) ?? [];
-  trail.push({ t: now, bin: activeBin });
-  const cutoff = now - Number(cfg.rugWindowSec ?? 300) * 1000;
-  while (trail.length && trail[0].t < cutoff) trail.shift();
-  _rugTrail.set(position, trail);
-
-  // Gate math (in range, pnl ≤ rugMaxPnlPct, span / depth / velocity from the window high)
-  // lives in rug-latch.js so the latch test can replay it on recorded ticks.
-  return inRangeRugCheck(trail, { activeBin, lowerBin, pnlPct, binStep }, cfg);
-}
-// Positions whose "hit, not re-armed: needs a new low" line was logged (in-process, per low).
-const _rugLatchBlockedLogged = new Map(); // position_address -> last_low
-// Positions whose "would fire, not rug size in bin-step-100 terms" line was logged (per latch armed_at).
-const _rugLatchScaleHeldLogged = new Map(); // position_address -> armed_at
-
-// Shared crash-gate math (pure): same three gates for the poller-fed detector and
-// the socket-fed shadow twin below. Callers own their trails — this never mutates.
-function evaluateCrashGatesOnTrail(trail, activeBin, lowerBin, cfg) {
-  if (!(activeBin < lowerBin)) return null;                          // GATE 1: OOR-below only
-  const distBelow = lowerBin - activeBin;
-  if (distBelow < Number(cfg.crashMinBinDistance ?? 8)) return null; // GATE 2: min distance
-  if (trail.length < 2) return null;
-  const first = trail[0], last = trail[trail.length - 1];
-  const spanSec = (last.t - first.t) / 1000;
-  if (spanSec < Number(cfg.crashMinSpanSec ?? 9)) return null;       // GATE 3a: min time base
-  const binsDropped = first.bin - last.bin;                          // positive = price fell
-  if (binsDropped <= 0) return null;                                 // net not falling
-  const binsPerMin = binsDropped / (spanSec / 60);
-  if (binsPerMin < Number(cfg.crashBinsPerMin ?? 12)) return null;   // GATE 3b: velocity
-  return { distBelow, spanSec, binsDropped, binsPerMin };
-}
-
-function detectPriceCrash(position, tick, cfg, now = Date.now()) {
-  const activeBin = tick.active_bin != null ? Number(tick.active_bin) : null;
-  const lowerBin  = tick.lower_bin  != null ? Number(tick.lower_bin)  : null;
-  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return null;
-
-  // Maintain the trail regardless of range state (so history exists the
-  // moment the position goes OOR), trimmed to the trailing window.
-  const trail = _binTrail.get(position) ?? [];
-  trail.push({ t: now, bin: activeBin });
-  const cutoff = now - Number(cfg.crashWindowSec ?? 90) * 1000;
-  while (trail.length && trail[0].t < cutoff) trail.shift();
-  _binTrail.set(position, trail);
-
-  const hit = evaluateCrashGatesOnTrail(trail, activeBin, lowerBin, cfg);
-  if (!hit) return null;
-  return {
-    crash: true,
-    reason: `crash-below ${hit.binsDropped} bins/${hit.spanSec.toFixed(0)}s ` +
-            `(${hit.binsPerMin.toFixed(1)} b/min ≥ ${cfg.crashBinsPerMin ?? 12}, dist ${hit.distBelow})`,
-  };
-}
-
-// ─── Socket-fed crash detection — Phase 1: SHADOW ONLY ─────────
-// Every websocket lbPair write feeds a socket-side twin of the crash detector, so
-// live dumps measure how much earlier the socket sees a crash than the poller.
-// ZERO behavior change: never closes, never touches _binTrail/_crashFired, faults
-// are swallowed. crashSocketMode: "off" | "shadow" (default). Phase 2 ("enforce")
-// is deliberately NOT implemented — an unknown mode value degrades to shadow.
-// Episode logs (one each per below-range episode; episode resets on range recovery):
-//   armed            — first socket event where all crash gates pass
-//   would-close      — Phase-2 confirm semantics met (≥ crashConfirmTicks gate-passing
-//                      events spanning ≥ crashSocketConfirmSpanSec since arm)
-//   poller confirmed — lead time socket→poller detection (the payoff metric)
-//   recovered        — armed but price re-entered range with no poller confirm (false arm)
-const _socketBinTrail = new Map();      // position_address -> [{ t, bin }]
-const _socketCrashEpisode = new Map();  // position_address -> episode state
-
-function handleSocketBinEvent(poolAddress, activeBinRaw, now) {
-  const cfg = config.management;
-  if (modeFor("crashSocketMode", cfg.crashSocketMode) === "off") return;
-  const activeBin = Number(activeBinRaw);
-  if (!Number.isFinite(activeBin)) return;
-  const tracked = getTrackedPositions(true).find((p) => p.pool === poolAddress && p.hold_mode !== true);
-  if (!tracked) return;
-  tracked.pair = tracked.pair || tracked.pool_name || poolAddress.slice(0, 8);
-  const lowerBin = Number(tracked.bin_range?.min);
-  if (!Number.isFinite(lowerBin)) return;
-  const pos = tracked.position;
-
-  const trail = _socketBinTrail.get(pos) ?? [];
-  trail.push({ t: now, bin: activeBin });
-  const cutoff = now - Number(cfg.crashWindowSec ?? 90) * 1000;
-  while (trail.length && trail[0].t < cutoff) trail.shift();
-  _socketBinTrail.set(pos, trail);
-
-  const ep = _socketCrashEpisode.get(pos);
-  if (activeBin >= lowerBin) {
-    // Back in range: close out the episode. An arm with no poller confirm is the
-    // false-arm case Phase 2 must not fire on — log it with the wick duration.
-    if (ep && !ep.pollerLogged) {
-      log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] recovered ${tracked.pair}: back in range ${((now - ep.armedAt) / 1000).toFixed(0)}s after arm, poller never confirmed (false arm)`);
-    }
-    _socketCrashEpisode.delete(pos);
-    return;
-  }
-
-  const hit = evaluateCrashGatesOnTrail(trail, activeBin, lowerBin, cfg);
-  if (!hit) return;
-
-  if (!ep) {
-    _socketCrashEpisode.set(pos, { armedAt: now, confirms: 1, wouldCloseLogged: false, pollerLogged: false });
-    log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] armed ${tracked.pair}: ${hit.binsDropped} bins/${hit.spanSec.toFixed(0)}s (${hit.binsPerMin.toFixed(1)} b/min, dist ${hit.distBelow})`);
-    return;
-  }
-  ep.confirms += 1;
-  const confirmSpanSec = (now - ep.armedAt) / 1000;
-  const needed = Math.max(1, Number(cfg.crashConfirmTicks ?? 3));
-  if (!ep.wouldCloseLogged && ep.confirms >= needed && confirmSpanSec >= Number(cfg.crashSocketConfirmSpanSec ?? 15)) {
-    ep.wouldCloseLogged = true;
-    log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] would-close ${tracked.pair} ${confirmSpanSec.toFixed(0)}s after arm (${ep.confirms} confirming events — Phase 2 would fire here)`);
-  }
-}
 
 // ═══════════════════════════════════════════
 //  CYCLE TIMERS
@@ -1446,8 +1282,8 @@ const STATE_CHANGING_TOOLS = new Set(["close_position", "claim_fees", "swap_toke
 
 // Exit urgency (may skip closePosition's redundant pre-close claim, fastCloseSkipClaim)
 // travels on the exit object itself (`urgent`, stamped by state.js finalizeExit) —
-// the single evaluator is the only source of exit objects besides the crash/rug
-// fast paths below, which build the same shape.
+// the single evaluator is the only source of exit objects (the crash / rug fast paths that
+// built the same shape in the poller were removed 2026-12-06).
 const EXIT_LABEL = {
   young_stop: "Young stop", stop_loss: "Stop loss", trailing_tp: "Trailing TP", take_profit: "Take profit",
   round_trip: "Round-trip harvest", pumped_above: "Pumped above", unfilled_above: "Unfilled ladder",
@@ -3659,165 +3495,12 @@ export function startCronJobs() {
         // floor + adoption grace apply here too (the poller can fire low-yield).
         p.fresh_snapshots = getPoolSnapshots(p.pool).filter((s) => s.position === p.position).length;
         // Single ordered evaluator (state.js) + the close-efficiency gate (a deferred
-        // trailing exit is dropped for this tick; the crash/rug paths below still run).
+        // trailing exit is dropped for this tick).
         let exit = await applyExitGates(p, updatePnlAndCheckExits(p.position, p, config.management));
         // Grace counterfactual + profit lock, log only — after the evaluator, so a capital change
         // it reconciled on this tick is pending and the shadows skip the reading (2026-11-26).
         if (valuation.fresh && !valuation.suspect) feedGraceShadow(p, confirmTicks);
 
-        // Price-crash fast-path (plan #04) — outranks the (slow) OOR-time rule when a
-        // downside break is moving fast enough to be a rug. The detector always runs
-        // (shadow mode): when the flag is OFF a would-fire is only logged as
-        // `crash_shadow` for live threshold calibration — zero closes. Detector is
-        // total; still wrapped so a fault can't break the poller loop — on error we
-        // simply keep the normal signal above.
-        try {
-          const crash = detectPriceCrash(p.position, p, config.management);
-          if (crash) {
-            // Socket-shadow lead-time metric: how long before this poller detection
-            // did the socket twin arm? (One log per episode.)
-            const sep = _socketCrashEpisode.get(p.position);
-            if (sep && !sep.pollerLogged) {
-              sep.pollerLogged = true;
-              log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] poller confirmed ${p.pair} ${((Date.now() - sep.armedAt) / 1000).toFixed(0)}s after socket armed`);
-            }
-            // Mark this position as a velocity-crash even in shadow mode, so the
-            _crashFired.add(p.position);
-            if (config.management.crashFastPathEnabled) {
-              exit = finalizeExit({ action: "CRASH_FASTPATH", rule: "crash", reason: crash.reason, urgent: true, confirm_ticks: Math.max(1, Number(config.management.crashConfirmTicks ?? 3)) });
-            } else {
-              log("crash_shadow", `[shadow] would fast-close ${p.pair}: ${crash.reason} (crashFastPathEnabled=false)`);
-            }
-          }
-        } catch (e) {
-          log("cron_warn", `crash detector error (ignored): ${e.message}`);
-        }
-        // In-range rug detector — same contract as the crash fast-path (always runs,
-        // shadow-logs while OFF, crash outranks it when both fire on one tick).
-        // Latched since 2026-10-17 (rug-latch.js, rugPersistMode=enforce): a hit ARMS a latch
-        // on the position instead of closing; the latch fires on a fresh valuation once the
-        // drop has held rugPersistSec (30 s) with pnl still ≤ rugMaxPnlPct over ≥ 2 distinct
-        // valuations, and is cancelled when the bin recovers rugPersistRecoveryBins (3) above
-        // its low (FTR-SOL 10-16 closed at the bottom of a 35-bin wick). The latch IS the
-        // confirmation: confirm_ticks 1. rugPersistMode=off = the immediate close below.
-        try {
-          if (exit?.rule !== "crash") {
-            const rugCheck = detectInRangeRug(p.position, p, config.management, Date.now(), resolveBinStep(p.bin_step, heldRow?.bin_step));
-            // Bin-step scaling (2026-12-02, bin-step-scale.js): `rug` is the SCALED hit (closes:
-            // the immediate path, the shadow line, the grace record); the latch runs on the
-            // UNSCALED hit `rugRaw` exactly as before and may only fire once the scaled check has
-            // passed since it armed (scaleGate → rug-latch.js applyRugScaleGate).
-            const rug = rugCheck.hit;
-            const rugRaw = rugCheck.rawHit;
-            const scaleGate = rugCheck.scale < 1 ? { applies: true, pass: !!rug } : null;
-            const latchCfg = rugPersistConfig(config.management);
-            // Paused inside a profit grace (grace-rug-pause.js, 2026-11-24, operator): the
-            // detector still runs (its trail stays fed) but a hit neither arms the latch nor
-            // closes; the hit is kept on the position as grace_rug_paused. Crash-below above
-            // and the TVL exit are untouched.
-            const rugPaused = config.management.inRangeRugEnabled && isRugPausedByGrace(p.position, config.management);
-            if (rug && !rugPaused) _crashFired.add(p.position);
-            if (rugPaused) {
-              if (rug) noteGraceRugPaused(p.position, { rule: "rug_latch", pnl: p.pnl_pct, bin: p.active_bin, reason: rug.reason }, config.management);
-              else clearRugLatch(p.position);
-            } else if (!config.management.inRangeRugEnabled) {
-              clearRugLatch(p.position);
-              if (rug) log("rug_shadow", `[RUG_SHADOW] would fast-close ${p.pair}: ${rug.reason} (inRangeRugEnabled=false)`);
-            } else if (latchCfg.mode === "off") {
-              clearRugLatch(p.position);
-              if (rug) exit = finalizeExit({ action: "RUG_FASTPATH", rule: "crash", reason: rug.reason, urgent: true, confirm_ticks: Math.max(1, Number(config.management.crashConfirmTicks ?? 3)) });
-            } else {
-              const reading = { bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : NaN, fresh: valuation.fresh, suspect: valuation.suspect, hit: rugRaw, scaleGate };
-              const r = noteRugLatchReading(p.position, reading, config.management);
-              const l = r?.state?.latch;
-              if (r?.action === "arm") {
-                const sizeNote = scaleGate && l?.scaled_seen !== true ? ` — bin step ${rugCheck.heldBack?.binStep ?? "?"}: fires only if the move reaches rug size in bin-step-100 terms` : "";
-                log("rug_persist", `[RUG_PERSIST] armed ${p.pair}: ${rugRaw.reason} — at bin ${l.low_bin}; closes after ${latchCfg.persistSec}s unless the bin recovers ${latchCfg.recoveryBins} bins (rugPersistMode=enforce)${sizeNote}`);
-              } else if (r?.action === "hold" && r.heldByScale && _rugLatchScaleHeldLogged.get(p.position) !== l?.armed_at) {
-                _rugLatchScaleHeldLogged.set(p.position, l?.armed_at);
-                log("rug_persist", `[RUG_PERSIST] ${p.pair}: latch would fire at pnl ${fmtPct(reading.pnl)} but the move has not reached rug size in bin-step-100 terms — still armed, fires only once it does (rugBinStepScaling=true)`);
-              } else if (r?.action === "cancel") {
-                log("rug_persist", `[RUG_PERSIST] cancelled ${p.pair}: bin recovered ${r.recovered} bins (low ${r.state.last_low} → ${reading.bin}), pnl ${fmtPct(reading.pnl)} — re-arms only below bin ${r.state.last_low}`);
-              } else if (r?.action === "expire") {
-                log("rug_persist", `[RUG_PERSIST] expired ${p.pair}: latch older than ${latchCfg.windowSec}s without a fire (pnl ${fmtPct(reading.pnl)}) — dropped; re-arms only below bin ${r.state.last_low}`);
-              } else if (r?.action === "none" && r.blocked && _rugLatchBlockedLogged.get(p.position) !== r.state.last_low) {
-                _rugLatchBlockedLogged.set(p.position, r.state.last_low);
-                log("rug_persist", `[RUG_PERSIST] ${p.pair}: detector hit at bin ${reading.bin} not re-armed — needs a new low below bin ${r.state.last_low}`);
-              } else if (r?.action === "fire") {
-                const reason = rugLatchReason(l, { elapsedSec: r.elapsedSec, pnl: reading.pnl, bin: reading.bin, recoveryBins: latchCfg.recoveryBins });
-                log("rug_persist", `[RUG_PERSIST] fired ${p.pair}: ${reason}`);
-                exit = finalizeExit({ action: "RUG_FASTPATH", rule: "crash", reason, urgent: true, confirm_ticks: 1 });
-              }
-            }
-            // Held back by the bin-step scaling: an unscaled hit the scaled check removed. Record
-            // only, after the latch step and in its own try, so record-keeping can never skip it.
-            if (rugCheck.heldBack && !rugPaused && config.management.inRangeRugEnabled) {
-              try {
-                const hb = rugCheck.heldBack;
-                noteRugBinStepHeld(p.position, { rule: "rug_latch", bins: hb.binsDropped, binStep: hb.binStep, scale: hb.scale, pnl: p.pnl_pct });
-              } catch (e) {
-                log("cron_warn", `rug bin-step record error (ignored): ${e.message}`);
-              }
-            }
-          }
-        } catch (e) {
-          log("cron_warn", `rug detector error (ignored): ${e.message}`);
-        }
-        // Pair-adaptive calm regime (crash-regime.js, 2026-09-26). Runs on every non-suspect
-        // valuation so its noise estimate stays warm; acts only on calm, profile-eligible
-        // pairs (noisy pairs stay on the live detectors above). crashRegimeMode:
-        // off | shadow (log would-close) | enforce (close through the crash path).
-        try {
-          const regimeMode = modeFor("crashRegimeMode", config.management.crashRegimeMode);
-          if (regimeMode !== "off" && !valuation.suspect) {
-            const tracked = getTrackedPosition(p.position);
-            const st = _crashRegime.get(p.position) ?? createCrashRegimeState();
-            _crashRegime.set(p.position, st);
-            const lower = p.lower_bin != null ? Number(p.lower_bin) : Number(tracked?.bin_range?.min);
-            const r = evaluateCrashRegime(st, {
-              t: Date.now(), bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : null, lower, fresh: valuation.fresh,
-              binStep: resolveBinStep(p.bin_step, tracked?.bin_step), // in-range half scaled to bin step 100 (2026-12-02)
-            }, {
-              volatility: tracked?.volatility, entry_tvl: tracked?.entry_tvl, token_age_hours: tracked?.token_age_hours_at_deploy,
-            }, config.management);
-            // The below-range half runs log-only by default (crashRegimeBelowMode, 2026-09-29):
-            // its only live fire (e/acc-SOL) closed a 4-bin step at the range edge that
-            // recovered 60 %, and the 31-day replay credits it +0.33 pp in total; the
-            // in-range half carries the rule's edge. Below the range the live crash-below
-            // detector above still applies.
-            const belowMode = modeFor("crashRegimeBelowMode", config.management.crashRegimeBelowMode);
-            const actMode = r.where === "below" && belowMode !== "enforce"
-              ? (belowMode === "off" ? "off" : "shadow")
-              : regimeMode;
-            // An in-range hit the bin-step scaling held back (record only; it reset the streak,
-            // and a held-back tick cannot fire). Own try: record-keeping never skips the rule.
-            if (r.heldBack && actMode === "enforce") {
-              try {
-                if (!isRugPausedByGrace(p.position, config.management)) {
-                  noteRugBinStepHeld(p.position, { rule: "calm_regime", bins: r.heldBack.drop, binStep: r.heldBack.binStep, scale: r.heldBack.scale, pnl: p.pnl_pct });
-                }
-              } catch (e) {
-                log("cron_warn", `crash regime bin-step record error (ignored): ${e.message}`);
-              }
-            }
-            if (r.fire && actMode !== "off" && (!exit || exit.urgent !== true)) {
-              const reason = formatCrashRegimeReason(r, lower, Number(p.active_bin));
-              // The in-range half is a rug rule (family `rug`): paused inside a profit grace
-              // like the latch (grace-rug-pause.js). The below-range half keeps its own mode.
-              if (actMode === "enforce" && r.where !== "below" && isRugPausedByGrace(p.position, config.management)) {
-                noteGraceRugPaused(p.position, { rule: "calm_regime", pnl: p.pnl_pct, bin: p.active_bin, reason }, config.management);
-              } else if (actMode === "enforce") {
-                _crashFired.add(p.position);
-                exit = finalizeExit({ action: r.where === "below" ? "CRASH_FASTPATH" : "RUG_FASTPATH", rule: "crash", reason, urgent: true, confirm_ticks: 1 });
-              } else if (Date.now() - st.lastLogAt >= 10 * 60_000) {
-                st.lastLogAt = Date.now();
-                log("crash_regime_shadow", `[CRASH_REGIME_SHADOW] would-close ${p.pair} at pnl ${Number(p.pnl_pct).toFixed(2)}%: ${reason} (${r.where === "below" ? `crashRegimeBelowMode=${belowMode}` : `crashRegimeMode=${regimeMode}`})`);
-              }
-            }
-          }
-        } catch (e) {
-          log("cron_warn", `crash regime detector error (ignored): ${e.message}`);
-        }
         // ── Event-Driven Smart Money Exodus Watcher ──
         if (config.screening?.smartExodusAlertEnabled) {
           try {
@@ -3849,8 +3532,8 @@ export function startCronJobs() {
             log("cron_warn", `smart exodus detector error (ignored): ${e.message}`);
           }
         }
-        // Per-rule confirmation rides on the object (crash/rug: crashConfirmTicks;
-        // trailing overshoot: 1); everything else uses the poller default.
+        // Per-rule confirmation rides on the object (trailing overshoot: 1); everything else
+        // uses the poller default.
         const effectiveConfirm = exit?.confirm_ticks ?? confirmTicks;
         const signalContext = exit?.action === "TRAILING_TP"
           ? {
@@ -3929,7 +3612,7 @@ export function startCronJobs() {
         try {
           const actMap = new Map([[p.position, actionSpec]]);
           const rpt = await executeManagementActions([p], actMap, {});
-          clearPriceHistory(p.position); // drop _recentActiveBins + _binTrail for the closed position
+          clearPriceHistory(p.position); // drop _recentActiveBins + the valuation reference for the closed position
           log("state", `[PnL poll] ${p.pair}: ${rpt || "closed"}`);
         } catch (e) {
           log("cron_error", `Poll-triggered close failed: ${e.message}`);
@@ -4239,7 +3922,6 @@ export function startCronJobs() {
   _cronTasks._opportunityPollInterval = opportunityPollInterval;
 
   // WebSocket active bin monitor for low-latency range checks
-  setBinEventSink(handleSocketBinEvent); // socket-fed crash-detector shadow (Phase 1)
   // lesson-owner.js: tells a recovered bot deploy from an operator position for the lessons
   // filter (prompt text only).
   setLessonOwnerResolver(peekTrackedPosition); // read-only, called for every adopted perf record: no persistence mark
