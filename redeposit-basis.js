@@ -71,12 +71,71 @@ export function pctBasisSol(tracked, depositsSol, mode = "shadow") {
   return dep;
 }
 
-/** Does the redeposit term (and only it) move the basis on this reading? */
-export function redepositMovesBasis(tracked, depositsSol, mode) {
-  if (mode !== "enforce" || !(Number(tracked?.redeposit_count) > 0) || reRangedByOtherCounters(tracked)) return false;
-  const capital = Number(tracked?.amount_sol);
+/** A basis move smaller than this is no switch (both must be exceeded). */
+export const BASIS_SWITCH_MIN_SOL = 0.01;
+export const BASIS_SWITCH_MIN_FRAC = 0.02;
+/** A capital change explains a basis move when the two ratios agree within this fraction. */
+export const BASIS_CAPITAL_RATIO_TOL = 0.02;
+
+const r6s = (v) => Math.round(Number(v) * 1e6) / 1e6;
+
+/**
+ * The percent basis this reading is on: { sol, kind: "capital" | "deposits", capital_sol,
+ * redeposit } — `redeposit` true when the re-deposit term alone decides it (the older counters
+ * would leave it on the deposits).
+ */
+export function currentPctBasis(tracked, depositsSol, mode) {
+  const sol = pctBasisSol(tracked, depositsSol, mode);
+  const cap = Number(tracked?.amount_sol);
   const dep = Number(depositsSol);
-  return capital > 0 && dep > capital;
+  const kind = cap > 0 && sol === cap && dep !== cap ? "capital" : "deposits";
+  const redeposit = sol !== pctBasisSol(tracked, depositsSol, "shadow");
+  return { sol: r6s(sol), kind, capital_sol: Number.isFinite(cap) ? r6s(cap) : null, redeposit };
+}
+
+/**
+ * Compare the basis this reading is on with the stored one (`pct_basis_last`). Pure.
+ *   store  — something changed (or nothing stored yet): write `cur`
+ *   rebase — re-base the %-references: the basis moved by > 2 % and > ◎0.01, the re-deposit term
+ *            decides it now or decided it before, and the move is NOT explained by a capital
+ *            change (the reconciler moved amount_sol and the basis moved by the same ratio — the
+ *            capital re-base owns that one)
+ */
+export function decidePctBasisSwitch(prev, cur) {
+  const ok = prev && typeof prev === "object" && Number(prev.sol) > 0;
+  if (!ok) return { store: true, rebase: false, reason: "nothing stored" };
+  const ps = Number(prev.sol), cs = Number(cur.sol);
+  const pc = Number(prev.capital_sol), cc = Number(cur.capital_sol);
+  const changed = Math.abs(ps - cs) > 1e-9 || prev.kind !== cur.kind || prev.redeposit !== cur.redeposit
+    || (Number.isFinite(pc) !== Number.isFinite(cc)) || (Number.isFinite(pc) && Math.abs(pc - cc) > 1e-9);
+  if (!changed) return { store: false, rebase: false };
+  const moved = Math.abs(ps - cs) > Math.max(BASIS_SWITCH_MIN_SOL, BASIS_SWITCH_MIN_FRAC * Math.max(ps, cs));
+  if (!moved || !(cur.redeposit || prev.redeposit === true)) return { store: true, rebase: false, reason: moved ? "not the re-deposit term" : "basis did not move" };
+  const capChanged = pc > 0 && cc > 0 && Math.abs(pc - cc) > 1e-9;
+  if (capChanged && cs > 0 && Math.abs((cs / ps) / (cc / pc) - 1) <= BASIS_CAPITAL_RATIO_TOL) {
+    return { store: true, rebase: false, reason: "capital change (re-based by the capital path)" };
+  }
+  return { store: true, rebase: true };
+}
+
+/**
+ * index.js valuation reference after a basis switch: the same SOL PnL, a percent of another base —
+ * pnl × from / to. Every other field (suspect, direction, window start, bin) is kept, so a suspect
+ * window continues against the trusted reading on the new scale; `key` is cleared so no repeat
+ * matches across the scales. Unknown factor → null (start a new reference).
+ */
+export function rescaleValuationRef(entry, fromSol, toSol) {
+  if (!entry || typeof entry !== "object") return null;
+  const f = Number(fromSol) / Number(toSol);
+  if (!(f > 0) || !Number.isFinite(f)) return null;
+  return { ...entry, key: null, pnl: Number.isFinite(Number(entry.pnl)) ? Number(entry.pnl) * f : entry.pnl };
+}
+
+/** Map.set with an insertion-order bound (oldest dropped). */
+export function rememberBounded(map, key, value, max = 512) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
 }
 
 /** Round-trip thresholds for a capital. */
@@ -156,12 +215,16 @@ export function classifyMeteoraFlowStep(seen, totals, { capitalSol = null, flowP
   return { action: "track", seen: fresh, counted: null, reason: "small change" };
 }
 
-/** Meteora's totals of a /pnl record ({ deposits_sol, withdrawals_sol }), or null when absent. */
+/**
+ * Meteora's totals of a /pnl record ({ deposits_sol, withdrawals_sol }), or null when they are
+ * unknown: no record (a failed refresh served `{}`), a non-numeric / non-finite value, deposits
+ * not above 0 (the valuation then falls back to the capital) or negative withdrawals.
+ */
 export function meteoraFlowTotals(meteora) {
   const d = meteora?.allTimeDeposits?.total?.sol;
   const w = meteora?.allTimeWithdrawals?.total?.sol;
   const dn = num(d), wn = num(w);
-  if (dn == null || wn == null) return null;
+  if (dn == null || wn == null || !(dn > 0) || wn < 0) return null;
   return { deposits_sol: dn, withdrawals_sol: wn };
 }
 

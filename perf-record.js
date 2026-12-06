@@ -2,8 +2,7 @@
  * Perf-record assembly for the three close sites in tools/dlmm.js (2026-11-05).
  *
  * Leaf module: imports only state.js / rug-latch.js / first-entry-probation.js /
- * grace-lock-shadow.js / reading-guard-shadow.js / trail-reread-shadow.js / tvl-relative-exit.js / hold-limit-bounce-shadow.js /
- * redeposit-basis.js
+ * grace-lock-shadow.js / reading-guard-shadow.js / trail-reread-shadow.js / tvl-relative-exit.js / hold-limit-bounce-shadow.js
  * (no RPC, no SDK), so the record shape can be tested without a chain.
  *
  * ONE builder, buildPerfRecord(), assembles every field the three records share from the
@@ -30,7 +29,7 @@
  *       close and the external reconcile added / passed the raw stored value; identical for
  *       numeric inputs).
  */
-import { adoptionPrePnlSol, holdRecordFields, profitShadowRecordFields } from "./state.js";
+import { adoptionPrePnlSol, holdRecordFields, profitShadowRecordFields, redepositRecordFields } from "./state.js";
 import { rugLatchRecordFields } from "./rug-latch.js";
 import { firstEntryRecordFields } from "./first-entry-probation.js";
 import { graceLockShadowRecordField } from "./grace-lock-shadow.js";
@@ -40,7 +39,6 @@ import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
-import { redepositRecordField } from "./redeposit-basis.js";
 
 /**
  * How a close was scored (2026-10-07) — spread into every perf record.
@@ -183,7 +181,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     ...closeScoringStamp(source, tracked, { rebaseSkipped: close.adoption_rebase_skipped }),
     rebalance_count: tracked.rebalance_count ?? 0,
     rebalance_events: Array.isArray(tracked.rebalance_events) ? tracked.rebalance_events : null,
-    redeposit_basis: redepositRecordField(tracked), // redeposit-basis.js: same-range withdraw + re-deposits counted (count, first/last, deposits ratio, mode) or null
+    ...redepositRecordFields(tracked), // redeposit_basis (redeposit-basis.js): same-range re-deposits counted, null; absent in mode off with none
     straddle_gate_events: Array.isArray(tracked.straddle_gate_events) ? tracked.straddle_gate_events : null,
     parent_position: tracked.parent_position ?? null,
     // Price-path features tracked per poller tick (state.js updatePnlAndCheckExits)
