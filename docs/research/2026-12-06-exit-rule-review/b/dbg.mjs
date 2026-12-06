@@ -1,0 +1,11 @@
+import { loadPerf, loadPositions, loadPollerTicks, loadRangeSnapshots } from "./load.mjs";
+const name = process.argv[2], fam = process.argv[3];
+const perf = loadPerf().filter(r => r.pool_name === name && r.exit_family === fam && r.recorded_at >= "2026-09-26");
+const r = perf[0];
+const P = await loadPositions(); const row = P.get(r.position);
+const tk = (await loadPollerTicks(new Set([r.position]))).get(r.position);
+const S = (await loadRangeSnapshots()).get(r.position) || [];
+console.log(r.position, r.recorded_at, row.data.closed_at, row.lower_bin, row.upper_bin, "snaps", S.length, S.slice(0,2), "rebal", JSON.stringify(row.data.rebalance_events||null).slice(0,200));
+const close = Date.parse(row.data.closed_at || r.recorded_at);
+const n = tk.t.length;
+for (let i = 0; i < n; i++) if (tk.t[i] > close - (Number(process.argv[4])||15) * 60e3) console.log(new Date(tk.t[i]).toISOString().slice(11,19), tk.a[i], tk.p[i]);
