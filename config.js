@@ -17,6 +17,7 @@ import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquid
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
+import { postCloseTrackConfig } from "./post-close-track-config.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -729,6 +730,14 @@ export const config = {
     //    See docs/plans/05-post-close-probe.md. /exits shows the rollup.
     postCloseProbeEnabled: u.postCloseProbeEnabled ?? true,
     postCloseProbeMinutes: u.postCloseProbeMinutes ?? [30, 60, 180],
+    // ── Post-close pool tracker (post-close-track.js, 2026-12-06) — CAPTURE ONLY. Follows every
+    //    closed position's pool for postCloseTrackHours (1–24, default 6) with one batched
+    //    Meteora discovery request per postCloseTrackPollSec (30–600, default 60) → tables
+    //    post_close_ticks / post_close_follows (migration 010). No RPC, no Jupiter, no LLM; no rule
+    //    reads it. Off with postCloseTrackEnabled=false.
+    postCloseTrackEnabled: postCloseTrackConfig(u).enabled,
+    postCloseTrackHours: postCloseTrackConfig(u).hours,
+    postCloseTrackPollSec: postCloseTrackConfig(u).pollSec,
     // ── Wallet dust sweep — auto-swap leftover non-SOL tokens back to SOL.
     //    Catches dust from failed/bypassed auto-swaps and partial fills. Only sweeps
     //    tokens worth >= dustSweepMinUsd (below that, swap gas/route minimums make it
@@ -1198,6 +1207,9 @@ export function reloadScreeningThresholds(overrides = null) {
     if (FRESH_LANE_MODES.includes(fresh.freshLaneMode)) s.freshLaneMode = fresh.freshLaneMode;
     if (fresh.freshLanePollSec != null) s.freshLanePollSec = freshLaneConfig(fresh).pollSec;
     if (fresh.freshLaneTrackHours != null) s.freshLaneTrackHours = freshLaneConfig(fresh).trackHours;
+    if (fresh.postCloseTrackEnabled !== undefined) config.management.postCloseTrackEnabled = postCloseTrackConfig(fresh).enabled;
+    if (fresh.postCloseTrackHours != null) config.management.postCloseTrackHours = postCloseTrackConfig(fresh).hours;
+    if (fresh.postCloseTrackPollSec != null) config.management.postCloseTrackPollSec = postCloseTrackConfig(fresh).pollSec;
     if (MAX_HOLD_MODES.includes(fresh.maxHoldMode)) config.management.maxHoldMode = fresh.maxHoldMode;
     if (fresh.maxHoldMinutes != null) config.management.maxHoldMinutes = nearestGridMinutes(fresh.maxHoldMinutes);
     if (MAX_HOLD_MODES.includes(fresh.maxHoldEvolveMode)) config.management.maxHoldEvolveMode = fresh.maxHoldEvolveMode;

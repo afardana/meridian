@@ -61,6 +61,9 @@ ledger-truth.json
 # Fresh top-performer lane paper capture under the json backend (db/lane-paper-store.js; pg uses tables)
 lane-paper-trades.jsonl
 lane-paper-ticks.jsonl
+# Post-close pool tracker under the json backend (db/post-close-store.js; pg uses tables)
+post-close-ticks.jsonl
+post-close-follows.jsonl
 fresh-lane-pending.json
 # Profit-skimmer send journal (append-only; the record of every skim sent — never delete by hand)
 skim-journal.jsonl
