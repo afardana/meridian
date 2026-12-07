@@ -166,3 +166,14 @@ identical readings is stored as its first reading, heartbeats ≤ 60 s apart and
 trailing close), not ticks. If the re-grade re-runs the tick replay (path = the position's own
 `price_ticks`), read the value at a time as the latest row at or before it, and rebuild per-poll readings
 with `fillSteadyGaps` (db/tick-dedupe.js) wherever the replay counts readings or confirmations.
+
+### 2026-12-07 — weekly re-evaluation: report date 2026-12-09 comes before the sample
+4 of 20 bot trailing-TP closes since the change (2026-11-25 10:29 UTC); none since 2026-11-28 02:14
+WIB (no bot close at all since then), so 4 / 20 is what the 2026-12-09 report date will find. The
+re-grade on 4 closes cannot apply the revert rule; the operator decides on 12-09 whether to wait for
+20. Exit-rule changes in the window, listed per the confound note above (all affect live closes from
+their date): 2026-12-06 `tvlFloorExitUsd` 10,000 → 5,000; 2026-12-06 the crash fast path, in-range rug
+latch and calm-pair crash rule removed from the code (they could close bot positions before trailing);
+2026-12-06 `redepositBasisMode` enforce (PnL % basis after a same-range re-deposit; operator
+positions); 2026-12-06 take profit on HOLD at 45 % (held positions only). None of the 4 closes so far
+is after these dates.
