@@ -166,7 +166,7 @@ test("shadow stamps every member and changes no pnl_sol_net", () => {
   const [g] = G.buildCloseGroups(members);
   const v = G.evaluateGroupAudit(g, flowsOf(0.04));
   const res = applyGroupVerdict(members, v, { mode: "shadow", at: AT });
-  assert.deepEqual(res, { changed: 3, applied: 0, reverted: 0, kept_applied: 0, ledger_delta_sol: 0 });
+  assert.deepEqual(res, { changed: 3, applied: 0, reverted: 0, kept_applied: 0, restamped: 0, ledger_delta_sol: 0 });
   assert.equal(JSON.stringify(members.map((r) => [r.pnl_sol_net, r.pnl_sol_net_modelled, r.pnl_sol_net_source, r.chain_audit.status])), before);
   const [S, A, B] = members.map((r) => r.chain_audit.group);
   assert.deepEqual([S.share_sol, A.share_sol, B.share_sol], [0, -0.01, -0.03]);
@@ -194,7 +194,7 @@ test("enforce applies: modelled kept, source wallet_group, own status untouched;
   const v = G.evaluateGroupAudit(g, flowsOf(0.04));
   applyGroupVerdict(members, v, { mode: "shadow", at: AT });           // first deploy: shadow
   const res = applyGroupVerdict(members, v, { mode: "enforce", at: AT }); // then the switch
-  assert.deepEqual(res, { changed: 2, applied: 2, reverted: 0, kept_applied: 0, ledger_delta_sol: -0.04 });
+  assert.deepEqual(res, { changed: 2, applied: 2, reverted: 0, kept_applied: 0, restamped: 0, ledger_delta_sol: -0.04 });
   const [S, A, B] = members;
   assert.deepEqual([S.pnl_sol_net, S.pnl_sol_net_modelled, S.pnl_sol_net_source, S.chain_audit.group.applied], [0.03, 0.05, "wallet", false], "an applied member is untouched");
   assert.deepEqual([A.pnl_sol_net, A.pnl_sol_net_modelled, A.pnl_sol_net_source], [0, 0.01, "wallet_group"]);
@@ -209,7 +209,7 @@ test("enforce applies: modelled kept, source wallet_group, own status untouched;
   assert.equal(applyGroupVerdict(members, G.evaluateGroupAudit(G.buildCloseGroups(members)[0], { stored: c.stamp }), { mode: "enforce" }).changed, 0);
   assert.deepEqual([A.pnl_sol_net, B.pnl_sol_net], [0, 0.01]);
   // back in shadow, an allocation already made is left alone
-  assert.deepEqual(applyGroupVerdict(members, { ...v, shares: { A: 0.5, B: 0.5 } }, { mode: "shadow" }), { changed: 0, applied: 0, reverted: 0, kept_applied: 2, ledger_delta_sol: 0 });
+  assert.deepEqual(applyGroupVerdict(members, { ...v, shares: { A: 0.5, B: 0.5 } }, { mode: "shadow" }), { changed: 0, applied: 0, reverted: 0, kept_applied: 2, restamped: 0, ledger_delta_sol: 0 });
   // ledger-truth counts the records and the SOL moved
   const led = summarizeLedger(members);
   assert.deepEqual([led.group_settled, Math.round(led.group_settled_sol * 1e6) / 1e6, led.group_shadow], [2, -0.04, 0]);
@@ -462,6 +462,42 @@ test("the cycle: a member whose close was not read gets no verdict and is retrie
   // not retried before 30 min
   out = await run();
   assert.equal(out.read, null);
+});
+
+test("a version bump re-reads each group once: same verdict → stamp refreshed, the cycle moves on (2026-12-07 stall)", async () => {
+  // Two groups of two tokens; the first is settled, then CLOSE_AUDIT_VERSION moves on (its stamp
+  // is stale). Before the fix the re-read of the OLDEST group produced the same verdict,
+  // applyGroupVerdict wrote nothing (same substance), the stamp kept the old version, and every
+  // later cycle re-read that same group silently — the second group was never read.
+  const mk = (position, closeSec, held, extra) => ({ position, base_mint: MINT, pool_name: "TOK-SOL", recorded_at: iso(T0 + closeSec + 5), minutes_held: held, pnl_sol: 0, chain_audit: { status: "incomplete", version: V }, ...extra });
+  const records = [mk("P1", 1000, 16, { amount_sol: 1, pnl_sol_net: 0 }), mk("P2", 2000, 25, { amount_sol: 2, pnl_sol_net: 0.08 })];
+  const other = [
+    { ...mk("Q1", 5000, 10, { amount_sol: 1, pnl_sol_net: 0 }), base_mint: "MINT2", pool_name: "OTH-SOL", tx_window: { t0: T0 + 4400, t1: T0 + 5000 } },
+    { ...mk("Q2", 5100, 10, { amount_sol: 1, pnl_sol_net: 0 }), base_mint: "MINT2", pool_name: "OTH-SOL", tx_window: { t0: T0 + 4500, t1: T0 + 5100 } },
+  ];
+  const all = [...records, ...other];
+  const lines = [], sent = [];
+  const session = {};
+  const run = (recs) => G.runGroupAuditCycle({
+    mode: "enforce", now: NOW, since: iso(T0), session, getRecords: () => recs, getPositions: () => [], store: memStore(recs),
+    chain: async () => ({ rpc: fakeRpc([]), PublicKey: FakeKey, wallet: W }), log: (l) => lines.push(l), send: (h) => sent.push(h), sleepMs: 0,
+  });
+  let out = await run(records);
+  assert.deepEqual([out.read.status, out.applied, sent.length], ["group_ok", 2, 1]);
+  const settled = records.map((r) => [r.pnl_sol_net, r.pnl_sol_net_source]);
+  // the bump: the stored group stamps are now of an older close-audit version
+  for (const r of records) r.chain_audit.group.audit_version = V - 1;
+  assert.equal(G.classifyGroup(G.buildCloseGroups(records)[0], { now: NOW }).state, "audit");
+  const n = lines.length;
+  out = await run(all);
+  assert.deepEqual([out.read.id, out.read.status, out.applied], ["MINT:P1", "group_ok", 0], "the oldest group is re-read first");
+  assert.match(lines[n] ?? "", /^\[CLOSE_AUDIT_GROUP\] unchanged TOK-SOL MINT:P1 \(2 positions, 2 unsettled\): re-read at close-audit version \d+, same group_ok \(wallet ◎\+0\.049000 vs ledger ◎\+0\.080000\) — stamp refreshed, nothing applied$/);
+  assert.deepEqual(records.map((r) => r.chain_audit.group.audit_version), [V, V], "the stamp carries the current version");
+  assert.deepEqual(records.map((r) => [r.pnl_sol_net, r.pnl_sol_net_source]), settled, "no net result moves");
+  assert.equal(sent.length, 1, "no second Telegram line for an unchanged verdict");
+  // next cycle: the first group is settled (cached), so the read goes to the OTHER group
+  out = await run(all);
+  assert.equal(out.read?.id, "MINT2:Q1", "the cycle moves on instead of re-reading the first group");
 });
 
 test("the cycle: exact windows that split an estimated group — no verdict on the wrong set", async () => {
