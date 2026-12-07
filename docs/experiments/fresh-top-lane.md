@@ -210,3 +210,13 @@ For information only (not a grade): Σ net −◎1.086 on ◎1 units (−◎1.22
 without a buy quote, 0 fee gaps. Shape S primary Σ −◎0.330 (3 at ≤ −10 %). Operator lane (41, not
 counted) Σ −◎1.175. Every check 2–5 fails as of today; if that holds on 2026-12-12 the verdict is
 `drop`.
+
+### 2026-12-07 — weekly re-evaluation (status only, not a grade)
+`fresh_lane_sim.js` on the 2026-12-07 export (103 lane trades, 47,996 ticks). Paper, shape P,
+primary: 50 ended entries over 9.0 days (need ≥ 40 over ≥ 14 days) → check 1 fails on the span only
+→ **insufficient**, action wait; the registered rule is applied at the 2026-12-12 daily run (first
+run whose newest paper entry is at or after 2026-12-11 16:35 UTC). For information only: Σ net
+−◎1.942 on ◎1 units (−◎2.076 without the two best), 17 / 50 at ≤ −10 % (34 %), halves −0.743 /
+−1.199, fees halved Σ −◎2.089 — checks 2–5 all fail, so the expected verdict on 12-12 is `drop`.
+0 entries without a buy quote, 0 fee gaps; 3 still open (LAURA ×2, BITCOINER), not graded. Shape S
+primary Σ −◎0.849 (6 at ≤ −10 %). Operator lane (50, not counted) Σ −◎1.847.
