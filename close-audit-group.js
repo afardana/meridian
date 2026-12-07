@@ -524,6 +524,12 @@ export async function runGroupAuditCycle({
     }
     if (!res || !res.changed) return res;
     const tag = `${pairOf(g)} ${g.id} (${g.members.length} positions, ${g.members.length - verdict.settled_individually.length} unsettled)`;
+    if ((res.restamped ?? 0) === res.changed) {
+      // re-read after a method version bump with the same result: stamp refreshed, nothing moved,
+      // no Telegram (the verdict was announced when it was first made)
+      log(`[CLOSE_AUDIT_GROUP] unchanged ${tag}: re-read at close-audit version ${verdict.audit_version}, same ${verdict.status}${verdict.wallet_sol != null ? ` (wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)})` : ""} — stamp refreshed, nothing applied`);
+      return res;
+    }
     if (verdict.status === "group_ok") {
       const shares = Object.entries(verdict.shares || {}).map(([p, v]) => `${p.slice(0, 8)} ${sol(v)}`).join(", ");
       log(`[CLOSE_AUDIT_GROUP] ${mode === "enforce" ? "applied" : "would-apply"} ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} (bound ◎${verdict.bound_sol}) → ${shares || "nothing to spread"}; ledger effect ${sol(mode === "enforce" ? res.ledger_delta_sol : verdict.wallet_sol - booked)}${res.kept_applied ? ` — ${res.kept_applied} earlier allocation(s) left as they are (shadow)` : ""}${verdict.rpc_reads != null ? `; ${verdict.rpc_reads} RPC reads` : ""}`);

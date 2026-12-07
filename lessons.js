@@ -524,6 +524,8 @@ const sameGroupSubstance = (a, b) => !!a && !!b
   && GROUP_STAMP_SUBSTANCE.every((k) => (a[k] ?? null) === (b[k] ?? null))
   && JSON.stringify(a.members) === JSON.stringify(b.members)
   && JSON.stringify(a.settled_individually) === JSON.stringify(b.settled_individually);
+/** Same group method version and close-audit version (what currentGroupStamp requires). */
+const sameGroupVersion = (a, b) => (a?.version ?? null) === (b?.version ?? null) && (a?.audit_version ?? null) === (b?.audit_version ?? null);
 
 /**
  * Put a group verdict on its members (mutates `members`, the perf records). Pure otherwise.
@@ -540,7 +542,7 @@ const sameGroupSubstance = (a, b) => !!a && !!b
  * not even to undo an allocation made earlier in enforce (`kept_applied`).
  */
 export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new Date().toISOString() } = {}) {
-  const out = { changed: 0, applied: 0, reverted: 0, kept_applied: 0, ledger_delta_sol: 0 };
+  const out = { changed: 0, applied: 0, reverted: 0, kept_applied: 0, restamped: 0, ledger_delta_sol: 0 };
   if (!verdict || !Array.isArray(members)) return out;
   const settled = new Set(verdict.settled_individually || []);
   const { shares = {}, ...rest } = verdict;
@@ -552,7 +554,18 @@ export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new 
     const prev = rec.chain_audit?.group;
     const hasAllocation = rec.pnl_sol_net_source === "wallet_group";
     if (mode !== "enforce" && hasAllocation) { out.kept_applied++; continue; }
-    if (sameGroupSubstance(prev, stamp) && prev.applied === apply && hasAllocation === apply) continue;
+    if (sameGroupSubstance(prev, stamp) && prev.applied === apply && hasAllocation === apply) {
+      if (sameGroupVersion(prev, stamp)) continue;
+      // The same verdict re-read under a newer method (CLOSE_AUDIT_VERSION / group version bump):
+      // only the stamp is refreshed — no net result moves. Without this the stamp kept the old
+      // version, classifyGroup kept calling the group "audit", and the cycle re-read the SAME
+      // (oldest) group every cycle without a log line — no other group was ever read again
+      // (2026-11-25 → 2026-12-07, after the v10 / v11 bumps).
+      rec.chain_audit = { ...(rec.chain_audit || {}), group: stamp };
+      out.restamped++;
+      out.changed++;
+      continue;
+    }
     const before = ledgerValueOf(rec);
     if (apply) {
       const modelled = rec.pnl_sol_net_modelled != null ? Number(rec.pnl_sol_net_modelled) : ledgerValueOf(rec);
