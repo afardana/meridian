@@ -7,6 +7,17 @@ on reports regarding thin pool, and hard-to-read Experiments message."
 Branch `claude/telegram-revamp` (from `experimental` e87c4e5). Text and presentation only: no rule,
 exit, sizing, config default or decision changes. The full message inventory is in the appendix.
 
+## 0. Hand-back (for the coordinator)
+
+- Branch `claude/telegram-revamp` (worktree `/private/tmp/claude-501/-Users-Angga-Repos-meridian/telegram-revamp`),
+  6 commits on `experimental` e87c4e5 (25bce9a … bda86aa, plus this doc update). Not pushed, not deployed.
+- Tests: `npm run test:unit -- --jobs 2` → 216 / 216 passed after the review fixes (jobs 2: ~32 % RAM free).
+- Independent review (subagent) on the diff: one bug (USD sign in `fmtSignedSolUsd`) and one gap (header total
+  after a claim) — both fixed in bda86aa with tests; differential test tightened; nits fixed.
+- Deploy: bot restart needed (index.js, telegram.js, state.js, …). `scripts/experiments/*` need no restart; the
+  daily experiment run should switch to `telegram-summary.js | notify.js --html` (§1.3).
+- No coordinator session was listed when handing back, so this file is the hand-back.
+
 ## 1. What changed (before → after)
 
 ### 1.1 Management Cycle header — wallet total (commit 25bce9a)
