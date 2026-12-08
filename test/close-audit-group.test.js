@@ -500,6 +500,35 @@ test("a version bump re-reads each group once: same verdict → stamp refreshed,
   assert.equal(out.read?.id, "MINT2:Q1", "the cycle moves on instead of re-reading the first group");
 });
 
+test("shadow after enforce: an allocation is kept, but a version-only re-read still refreshes the stamp", () => {
+  const members = fresh();
+  const [g] = G.buildCloseGroups(members);
+  const v = G.evaluateGroupAudit(g, flowsOf(0.04));
+  applyGroupVerdict(members, v, { mode: "enforce", at: AT });
+  const [, A, B] = members;
+  const nets = [A.pnl_sol_net, B.pnl_sol_net];
+  for (const r of [A, B]) r.chain_audit.group.audit_version = (v.audit_version ?? 0) - 1;
+  const res = applyGroupVerdict(members, v, { mode: "shadow", at: AT });
+  assert.deepEqual([res.kept_applied, res.restamped, res.changed, res.applied, res.ledger_delta_sol], [2, 2, 2, 0, 0]);
+  assert.deepEqual([A.chain_audit.group.audit_version, B.chain_audit.group.audit_version], [v.audit_version, v.audit_version]);
+  assert.deepEqual([A.pnl_sol_net, B.pnl_sol_net], nets, "no net result moves");
+  assert.deepEqual([A.chain_audit.group.applied, A.chain_audit.group.mode], [true, "enforce"], "the allocation's own stamp is otherwise unchanged");
+  // a second identical shadow pass writes nothing
+  assert.equal(applyGroupVerdict(members, v, { mode: "shadow", at: AT }).changed, 0);
+});
+
+test("a backlog group (last close more than 24 h ago) is applied and logged, but sends no Telegram line", async () => {
+  const mk = (position, closeSec, held, extra) => ({ position, base_mint: MINT, pool_name: "TOK-SOL", recorded_at: iso(T0 + closeSec + 5), minutes_held: held, pnl_sol: 0, chain_audit: { status: "incomplete", version: V }, ...extra });
+  const records = [mk("P1", 1000, 16, { amount_sol: 1, pnl_sol_net: 0 }), mk("P2", 2000, 25, { amount_sol: 2, pnl_sol_net: 0.08 })];
+  const lines = [], sent = [];
+  const out = await G.runGroupAuditCycle({
+    mode: "enforce", now: NOW + 3 * 86400_000, since: iso(T0), session: {}, getRecords: () => records, getPositions: () => [], store: memStore(records),
+    chain: async () => ({ rpc: fakeRpc([]), PublicKey: FakeKey, wallet: W }), log: (l) => lines.push(l), send: (h) => sent.push(h), sleepMs: 0,
+  });
+  assert.deepEqual([out.read.status, out.applied, sent.length], ["group_ok", 2, 0]);
+  assert.match(lines.at(-1), /^\[CLOSE_AUDIT_GROUP\] applied TOK-SOL MINT:P1 /);
+});
+
 test("the cycle: exact windows that split an estimated group — no verdict on the wrong set", async () => {
   // P3 closed 900 s after P2's last transaction; its record says it was held 20 min, so the
   // estimate (start = close − 20 min − 10 min) chains it to P1/P2. On chain it lived 100 s.

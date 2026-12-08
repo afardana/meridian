@@ -534,7 +534,9 @@ export async function runGroupAuditCycle({
       const shares = Object.entries(verdict.shares || {}).map(([p, v]) => `${p.slice(0, 8)} ${sol(v)}`).join(", ");
       log(`[CLOSE_AUDIT_GROUP] ${mode === "enforce" ? "applied" : "would-apply"} ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} (bound ◎${verdict.bound_sol}) → ${shares || "nothing to spread"}; ledger effect ${sol(mode === "enforce" ? res.ledger_delta_sol : verdict.wallet_sol - booked)}${res.kept_applied ? ` — ${res.kept_applied} earlier allocation(s) left as they are (shadow)` : ""}${verdict.rpc_reads != null ? `; ${verdict.rpc_reads} RPC reads` : ""}`);
       // one Telegram line per group settled in enforce; shadow stays silent
-      if (mode === "enforce" && res.applied > 0) send(groupSummaryText(escape(pairOf(g)), verdict, res.applied));
+      // Backlog groups (last close more than 24 h ago, e.g. after a method bump or a stall) are
+      // logged only, so a catch-up of dozens of groups does not become dozens of chat lines.
+      if (mode === "enforce" && res.applied > 0 && g.last_close_ms >= now - 24 * 3600_000) send(groupSummaryText(escape(pairOf(g)), verdict, res.applied));
       out.applied += res.applied;
     } else if (verdict.status === "group_mismatch") {
       log(`[CLOSE_AUDIT_GROUP] MISMATCH ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} beyond the bound ◎${verdict.bound_sol} — nothing applied`);
