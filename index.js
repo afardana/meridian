@@ -124,6 +124,7 @@ import { fmtWib } from "./wib-time.js";
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
+import { formatMgmtWalletHeader } from "./mgmt-header.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getCachedLpStudy, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
@@ -1942,7 +1943,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     const displayUnclaimed = config.management.solMode
       ? `${totalUnclaimed.toFixed(4)}${totalUnclaimedTrueUsd > 0 ? ` ($${totalUnclaimedTrueUsd.toFixed(2)})` : ""}`
       : totalUnclaimed.toFixed(2);
-    await liveMessage?.note(`📊 Evaluating ${positions.length} active position(s) · ${cur}${displayValue} AUM...`);
+    await liveMessage?.note(`📊 Evaluating ${positions.length} active position(s) · ${cur}${displayValue} in positions...`);
     
     // Calculate countdown remaining for next screening
     const timeSinceLastScreen = Date.now() - _screeningLastTriggered;
@@ -1954,7 +1955,20 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Bubbles are edited in place, so the Telegram timestamp is frozen at creation
     // — surface the actual refresh time in the content (WIB, whatever the host zone).
     const updatedAt = fmtWib(Date.now(), "time_s");
-    mgmtReport = `💼 <b>${cur}${displayValue}</b> · 💵 fees <b>${cur}${displayUnclaimed}</b> · ⏱️ next screen <code>${nextScreenText}</code>` +
+    // solMode (prod): the wallet total — positions + idle + fees + rent — from this
+    // cycle's rows and the last balance sample, no extra RPC (mgmt-header.js, plan 18).
+    const header = config.management.solMode
+      ? formatMgmtWalletHeader({
+          positionsSol: totalValue,
+          unclaimedSol: totalUnclaimed,
+          positionCount: positionData.length,
+          aum: _lastSampledAum,
+          orders: _lastSampledOrders,
+          solPriceUsd: getSolPriceUsd(),
+          nextScreenText,
+        })
+      : `💼 <b>${cur}${displayValue}</b> · 💵 fees <b>${cur}${displayUnclaimed}</b> · ⏱️ next screen <code>${nextScreenText}</code>`;
+    mgmtReport = header +
                  `\n\n` +
                  reportLines.join("\n\n") +
                  `\n\n<b>${positions.length} position(s)</b> · ${actionSummary} · 🕐 updated <code>${updatedAt}</code>` +
@@ -2876,6 +2890,9 @@ function positionsTowardCap(positions) {
 // dashboard-report publish so it can carry the held-token list without making its
 // own (network) wallet call. See the assignment in recordBalanceHistory().
 let _lastSampledAum = null;
+// The same sample's open-limit-order read ({ sol, count } | null) — shown beside the
+// management header's wallet total, never in it (mgmt-header.js).
+let _lastSampledOrders = null;
 // Previous sample's total, to spot a deposit/withdrawal-sized step between two samples.
 let _lastSampledTotalSol = null;
 let _baselineScanInFlight = false;
@@ -2976,6 +2993,7 @@ async function recordBalanceHistory({ freshPositions = true } = {}) {
     // totalSol excludes order escrow by contract (the dashboard adds open orders on
     // top of it). null when the feed is down and no recent value is cached.
     const orders = await getOpenLimitOrderValue(wallet.wallet).catch(() => null);
+    _lastSampledOrders = orders;
 
     await recordBalanceEntry({
       ts: new Date().toISOString(),
