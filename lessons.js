@@ -553,7 +553,18 @@ export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new 
     const stamp = { at, ...rest, share_sol: share, applied: apply, mode };
     const prev = rec.chain_audit?.group;
     const hasAllocation = rec.pnl_sol_net_source === "wallet_group";
-    if (mode !== "enforce" && hasAllocation) { out.kept_applied++; continue; }
+    if (mode !== "enforce" && hasAllocation) {
+      // Shadow never undoes an earlier enforce allocation. When the re-read says the same thing
+      // under a newer method version, the stamp's version fields still move on, or the group
+      // stays "audit" and is re-read every cycle (the same stall as below, in shadow).
+      if (prev && sameGroupSubstance(prev, stamp) && !sameGroupVersion(prev, stamp)) {
+        rec.chain_audit = { ...(rec.chain_audit || {}), group: { ...prev, version: stamp.version, audit_version: stamp.audit_version } };
+        out.restamped++;
+        out.changed++;
+      }
+      out.kept_applied++;
+      continue;
+    }
     if (sameGroupSubstance(prev, stamp) && prev.applied === apply && hasAllocation === apply) {
       if (sameGroupVersion(prev, stamp)) continue;
       // The same verdict re-read under a newer method (CLOSE_AUDIT_VERSION / group version bump):
