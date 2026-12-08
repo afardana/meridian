@@ -84,6 +84,7 @@ export function formatExperimentsTelegram(report, { done = [], waiting = [], not
   for (const r of report?.revert_checks ?? []) {
     if (r.verdict === "revert") decide.push(`↩️ <b>${esc(r.id)}</b> — revert to shadow (${esc(r.reason)})`);
     else if (r.verdict === "keep") decide.push(`✅ <b>${esc(r.id)}</b> — keeps enforce (${esc(r.reason)})`);
+    else decide.push(`⚠️ <b>${esc(r.id)}</b> — revert check ${esc(String(r.verdict ?? "?").replace(/_/g, " "))}${r.reason ? ` (${esc(r.reason)})` : ""}`);
   }
   if (decide.length) L.push("", "<b>Needs a decision</b>", ...decide);
 

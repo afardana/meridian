@@ -38,7 +38,7 @@ test("no USD when the SOL price is unknown; tokens and open limit orders shown, 
     positionsSol: 1,
     unclaimedSol: 0,
     positionCount: 1,
-    aum: { ...AUM, rent_sol: 0, recoverable_rent_sol: 0, tokens_sol: 0.25 },
+    aum: { ...AUM, unclaimed_sol: 0, rent_sol: 0, recoverable_rent_sol: 0, tokens_sol: 0.25 },
     orders: { sol: 0.5, count: 2 },
     solPriceUsd: 0,
   });
@@ -61,7 +61,7 @@ test("a sample taken before a deploy/close is not added: positions only, idle pe
     nextScreenText: "4m 10s",
   });
   assert.match(out, /^💼 <b>◎3\.5000<\/b> in positions \(\$206\.75\) · 💵 fees ◎0\.0100 · ⏱️ next screen <code>4m 10s<\/code>\n/);
-  assert.match(out, /idle pending \(a position opened or closed since the last wallet read\)$/);
+  assert.match(out, /idle pending \(the wallet changed since the last read\)$/);
   assert.ok(!out.includes("wallet ("), "no wallet total from a mismatched sample");
 });
 
@@ -70,8 +70,16 @@ test("no sample yet after a restart", () => {
   assert.equal(out, "💼 <b>◎1.9920</b> in positions · 💵 fees ◎0.0035\n   idle pending (no wallet read yet)");
 });
 
-test("an older sample without position_count is still used", () => {
+test("a sample without position_count is not used", () => {
   const { position_count, ...old } = AUM;
   const out = formatMgmtWalletHeader({ positionsSol: 1.992, unclaimedSol: 0.0035, positionCount: 1, aum: old });
-  assert.match(out, /^💼 <b>◎3\.4973<\/b> wallet/);
+  assert.match(out, /^💼 <b>◎1\.9920<\/b> in positions/);
+});
+
+test("a claim since the sample (fees moved into idle after the read) does not undercount the total", () => {
+  // sample: fees ◎0.0400 unclaimed; this cycle: claimed, ◎0.0010 left — the sample's idle lacks the claim
+  const out = formatMgmtWalletHeader({ positionsSol: 1.992, unclaimedSol: 0.001, positionCount: 1, aum: { ...AUM, unclaimed_sol: 0.04 } });
+  assert.match(out, /idle pending \(the wallet changed since the last read\)$/);
+  // fees that grew, or fell by less than the tolerance, keep the total
+  assert.match(formatMgmtWalletHeader({ positionsSol: 1.992, unclaimedSol: 0.0035, positionCount: 1, aum: { ...AUM, unclaimed_sol: 0.0038 } }), /wallet/);
 });

@@ -34,9 +34,12 @@ export function fmtSignedSolUsd(sol, usd = null, opts = {}) {
   const s = Number(sol);
   if (!Number.isFinite(s)) return "?";
   const u = Number(usd);
-  const sign = s < 0 || (s === 0 && Number.isFinite(u) && u < 0) ? "−" : "+";
-  const abs = fmtSolUsd(Math.abs(s), Number.isFinite(u) && u !== 0 ? Math.abs(u) : null, opts);
-  return sign + abs.replace("($", `(${sign}$`);
+  const solSign = s < 0 ? "−" : "+";
+  // The USD side keeps its own sign: a true-USD PnL can differ in sign when the SOL price moved.
+  const usdKnown = Number.isFinite(u) && u !== 0;
+  const usdSign = usdKnown ? (u < 0 ? "−" : "+") : solSign;
+  const abs = fmtSolUsd(Math.abs(s), usdKnown ? Math.abs(u) : null, opts);
+  return solSign + abs.replace("($", `(${usdSign}$`);
 }
 
 /** Token amount for a message: 1,234,567 / 12.35 / 0.001234 (no raw 9-digit floats). */

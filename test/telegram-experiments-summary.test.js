@@ -24,7 +24,7 @@ const REPORT = {
     { id: "post-stop-cooldown", action: "none", verdict: "already_enforced" },
     { id: "x<y>", action: "escalate", verdict: "met" },
   ],
-  revert_checks: [{ id: "old-rule", verdict: "revert", reason: "early_exit 5 > good_exit 3 over 8 scored closes" }],
+  revert_checks: [{ id: "old-rule", verdict: "revert", reason: "early_exit 5 > good_exit 3 over 8 scored closes" }, { id: "gate-x", verdict: "not_gradable_from_records", reason: "needs <counterfactual>" }],
   ungraded: [],
 };
 
@@ -36,6 +36,7 @@ test("one line per open experiment, decisions first, footer counts; WIB time; es
     "<b>Needs a decision</b>",
     "❓ <b>x&lt;y&gt;</b> — met, but not without its largest record → your call",
     "↩️ <b>old-rule</b> — revert to shadow (early_exit 5 &gt; good_exit 3 over 8 scored closes)",
+    "⚠️ <b>gate-x</b> — revert check not gradable from records (needs &lt;counterfactual&gt;)",
     "",
     "<b>Open (2)</b>",
     "⏳ max-hold — 22/30 · needs 8 more closes or until 19 Dec (11 d)",

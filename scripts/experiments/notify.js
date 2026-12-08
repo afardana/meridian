@@ -51,8 +51,8 @@ try {
     const { sanitizeTelegramHTML, truncateTelegramHTML } = await import("../../telegram.js");
     const safe = truncateTelegramHTML(sanitizeTelegramHTML(text));
     out = await send({ text: safe, parse_mode: "HTML", disable_web_page_preview: true });
-    if (!out.json?.ok) {
-      const plain = safe.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    if (!out.json?.ok && out.res.status === 400) {
+      const plain = safe.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
       out = await send({ text: plain.slice(0, 4000) });
     }
   } else {

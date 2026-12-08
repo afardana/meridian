@@ -10,15 +10,18 @@
 //     cycle old);
 //   - open limit orders: the same sample's order read, shown BESIDE the total, never in
 //     it (AUM excludes order escrow by contract).
-// When the sample saw a different number of positions than this cycle (a deploy or close
-// landed in between), its idle figure belongs to a different wallet state and adding it
-// would double-count or drop that position's SOL: the header then shows positions only
-// and says the idle figure is pending.
+// The sample's idle figure belongs to a different wallet state, and adding it would double-count or
+// drop SOL, when (a) it saw a different number of positions than this cycle (a deploy / close landed
+// in between, or a just-discovered position is not adopted yet), or (b) the unclaimed fees fell since
+// the sample by more than FEE_DROP_TOL_SOL (a claim moved fees into idle). The header then shows
+// positions only and says the idle figure is pending. Not detectable here: an operator withdrawal or
+// a limit-order fill between the sample and the cycle (the total is then off for one cycle).
 //
 // Leaf module: pure, no imports, SOL amounts only. Every figure here is SOL; real USD is
 // only ever total × the cached SOL price (never a `*_usd` field — unit landmine).
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+export const FEE_DROP_TOL_SOL = 0.0005;
 const sol = (v, dec = 4) => `◎${Number(v || 0).toFixed(dec)}`;
 
 /**
@@ -44,11 +47,12 @@ export function formatMgmtWalletHeader({
   const usd = (s) => (solPriceUsd > 0 && isNum(s) ? ` ($${(s * solPriceUsd).toFixed(2)})` : "");
   const next = nextScreenText ? ` · ⏱️ next screen <code>${String(nextScreenText).replace(/[<>&]/g, "")}</code>` : "";
 
-  const sampleUsable = aum && isNum(aum.idle_sol)
-    && (!isNum(aum.position_count) || aum.position_count === positionCount);
+  const countOk = aum && isNum(aum.idle_sol) && isNum(aum.position_count) && aum.position_count === positionCount;
+  const feesOk = !aum || !isNum(aum.unclaimed_sol) || aum.unclaimed_sol - unclaimedSol <= FEE_DROP_TOL_SOL;
+  const sampleUsable = countOk && feesOk;
 
   if (!sampleUsable) {
-    const why = aum ? "idle pending (a position opened or closed since the last wallet read)" : "idle pending (no wallet read yet)";
+    const why = aum ? "idle pending (the wallet changed since the last read)" : "idle pending (no wallet read yet)";
     return `💼 <b>${sol(positionsSol)}</b> in positions${usd(positionsSol)} · 💵 fees ${sol(unclaimedSol)}${next}\n` +
       `   ${why}`;
   }

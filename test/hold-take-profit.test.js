@@ -731,10 +731,19 @@ function runDriver(root, mode) {
 }
 let _base = null;
 const baseRun = () => (_base ??= runDriver(treeAt(BASE_COMMIT), null));
-// Telegram wording was shortened after the base commit (plan 18, 2026-12-08 — text only): compare each
-// message by its title line, which still pins which alert fired and when.
-const titleOf = (m) => String(m ?? "").split("\n")[0];
-const normTg = (run) => run.map((seed) => ({ ...seed, steps: seed.steps.map((x) => (Array.isArray(x.telegram) ? { ...x, telegram: x.telegram.map(titleOf) } : x)) }));
+// Telegram wording was shortened after the base commit (plan 18, 2026-12-08 — text only). Compare
+// every message in full after dropping the removed "Switch: <key>" footers; the reworded stop-level
+// alert is compared by its title and every number on its first body line (PnL, level, minutes).
+const STOP_TITLE = "🧊 <b>Held position at the stop level</b>";
+const normMsg = (m) => {
+  let t = String(m ?? "").replace(/\n<i>Switch[^<]*<\/i>$/, "").replace(/ Switch: holdDownsideAlertEnabled\.<\/i>$/, "</i>");
+  if (t.startsWith(STOP_TITLE)) {
+    const body = t.split("\n")[1] ?? "";
+    t = `${STOP_TITLE} ${(body.match(/-?\d+(?:\.\d+)?/g) || []).join(" ")}`;
+  }
+  return t;
+};
+const normTg = (run) => run.map((seed) => ({ ...seed, steps: seed.steps.map((x) => (Array.isArray(x.telegram) ? { ...x, telegram: x.telegram.map(normMsg) } : x)) }));
 const noTp = (o) => { if (o == null) return o; const c = JSON.parse(JSON.stringify(o)); delete c.hold_take_profit; return c; };
 
 describe("(6) base tree vs this tree", () => {
@@ -771,7 +780,7 @@ describe("(6) base tree vs this tree", () => {
         assert.deepStrictEqual(c.exit, b.exit, `seed ${b.seed} step ${i} exit`);
         assert.deepStrictEqual(noTp(c.post), noTp(b.post), `state ${s}/${i}`);
         assert.deepStrictEqual(c.logs.filter((l) => !l.includes("HOLD_TAKE_PROFIT")), b.logs, `logs ${s}/${i}`);
-        assert.deepStrictEqual(c.telegram.map(titleOf), b.telegram.map(titleOf));
+        assert.deepStrictEqual(c.telegram.map(normMsg), b.telegram.map(normMsg));
         assert.deepStrictEqual(noTp(c.record), noTp(b.record));
         would += c.logs.filter((l) => l.includes("[HOLD_TAKE_PROFIT_SHADOW] would-close")).length;
       }

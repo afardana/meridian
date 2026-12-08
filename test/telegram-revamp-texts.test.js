@@ -25,6 +25,7 @@ test("signed SOL/USD and token amounts", () => {
   assert.equal(T.fmtSignedSolUsd(-0.0412, -5.81), "−◎0.0412 (−$5.81)");
   assert.equal(T.fmtSignedSolUsd(0.0412, 5.81), "+◎0.0412 (+$5.81)");
   assert.equal(T.fmtSignedSolUsd(-0.01), "−◎0.0100 (−$1.40)", "USD derived from the SOL price");
+  assert.equal(T.fmtSignedSolUsd(0.04, -5.81), "+◎0.0400 (−$5.81)", "true-USD PnL keeps its own sign");
   assert.equal(T.fmtTokenAmount(1234567.891), "1,234,568");
   assert.equal(T.fmtTokenAmount(12.3456), "12.35");
   assert.equal(T.fmtTokenAmount(0.00123456), "0.001235");
