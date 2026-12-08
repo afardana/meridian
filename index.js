@@ -4910,29 +4910,43 @@ export function avgCostBasisAlertText({ pair, from_sol, to_sol, flows = 1, basis
     "\n<i>Switch: holdThinPoolAvgCostBasis (true | false).</i>";
 }
 
-/** Alert B text: a held position's trusted reading reached the stop level (once per hold). */
+/**
+ * Alert B text: a held position's trusted reading reached the stop level (once per hold).
+ * Trimmed 2026-12-08 (plan 18): the thin-pool line appears only while that limit is in
+ * enforce, in one short sentence; no config key names.
+ */
 export function holdDownsideAlertText({ pair, verdict, heldMin, tracked, mgmt, owner = null }) {
   const cfg = holdThinLimitConfig(mgmt);
   const entry = thinPoolEntry(tracked, cfg);
   const level = verdict.rule === "young_stop" ? "young-token stop" : "stop loss";
-  return `🧊 <b>Held position at the stop level</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(verdict.pnl_pct)} reached the ${level} level (${verdict.threshold_pct}%)` +
+  let thinLine = "";
+  if (entry.thin && cfg.mode === "enforce") {
+    const y = youngTokenStatus(tracked, mgmt);
+    thinLine = tracked?.hold_thin_limit_exempt === true
+      ? `\nThin pool: exempt from the ${cfg.limitPct}% thin-pool limit.`
+      : (y.young === true
+        ? `\nThin pool: the ${cfg.limitPct}% thin-pool limit skips this young token.`
+        : `\nThin pool: the limit closes it at ${cfg.limitPct}% — exempt it on the dashboard card to keep holding.`);
+  }
+  return `🧊 <b>Held position at the stop level</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(verdict.pnl_pct)} hit the ${level} (${verdict.threshold_pct}%)` +
     `${heldMin != null ? `, ${heldMin} min into the hold` : ""}. Held — nothing closed.` +
-    (entry.thin && cfg.mode === "enforce"
-      ? (tracked?.hold_thin_limit_exempt === true
-        ? `\nThin pool (TVL at entry ${usdInt(entry.entry_tvl_usd)}): exempt from the ${cfg.limitPct}% thin-pool limit (dashboard card) — it will not be closed there.`
-        : (youngTokenStatus(tracked, mgmt).young === true
-          ? `\nThin pool (TVL at entry ${usdInt(entry.entry_tvl_usd)}): the ${cfg.limitPct}% thin-pool hold limit does NOT apply to this position (${youngTokenLabel(youngTokenStatus(tracked, mgmt))}) — it will not be closed there${tvlFloorExitConfig(mgmt).mode === "enforce" ? `; the TVL exit still applies (pool TVL under ${usdInt(tvlFloorExitConfig(mgmt).floorUsd)}${tvlExitDistressClause(mgmt)})` : ""}.`
-          : `\nThin pool (TVL at entry ${usdInt(entry.entry_tvl_usd)}): the thin-pool limit closes it at ${cfg.limitPct}% — exempt it from the dashboard card to keep holding.`))
-      : "") +
-    "\n<i>/unset hands it back to the rules. Switch: holdDownsideAlertEnabled.</i>";
+    thinLine +
+    "\n<i>/unset hands it back to the rules.</i>";
 }
 
 /**
  * Alert A text: an adopted operator position sits in a pool under the thin-pool bar and/or
- * already under the TVL exit's minimum (2026-11-24). Every rule is described by its actual
- * mode: the TVL exit closes a position under its minimum whether it is held or not (and has
- * no per-position exemption), so a pool that is already under it gets a plain warning; in
- * shadow it only logs; off → the TVL exit is not mentioned. Text only — no rule reads it.
+ * already under the TVL exit's minimum (2026-11-24). Trimmed 2026-12-08 (plan 18, operator:
+ * "too much details on reports regarding thin pool"): only what the operator can act on.
+ *  - Pool already under the TVL-exit minimum, TVL exit enforce → 🚨, the close condition in one
+ *    sentence and the per-position override (hands-off, on HOLD).
+ *  - Same, TVL exit shadow → one line: it only logs.
+ *  - Thin pool and the thin-pool hold limit in ENFORCE → one line: on HOLD it closes at the
+ *    limit (exempt on the dashboard card); a young token, which the limit skips, gets nothing.
+ *  - A rule that is off / shadow is not explained; the generic "the TVL exit closes it if TVL
+ *    falls under the minimum" reminder is gone (true of every position).
+ * Returns null when nothing is left to say — the caller then sends nothing (the one-off latch
+ * is already written, so it never retries). Text only — no rule reads it.
  */
 export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, owner = null, young = null }) {
   const cfg = holdThinLimitConfig(mgmt);
@@ -4943,46 +4957,21 @@ export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, 
   const thin = known && tvl < cfg.tvlUsd;
   const underFloor = known && tvl < tvlExit.floorUsd;
   const floor = usdInt(tvlExit.floorUsd);
-  const urgent = underFloor && tvlExit.mode === "enforce";
-  // Distress gate (2026-11-28): in enforce TVL alone no longer closes; off / shadow keep the old text.
-  const distressOn = tvlFloorDistressConfig(mgmt).mode === "enforce";
-  // Liquidity gate (2026-11-29): in enforce the pool's liquidity must also have left.
-  const liqCfg = tvlFloorLiquidityConfig(mgmt, { warn: null });
-  const liquidityOn = liqCfg.mode === "enforce";
-  const conds = [...(distressOn ? [distressTriggerText(tvlFloorDistressConfig(mgmt))] : []), ...(liquidityOn ? [liquidityTriggerText(liqCfg)] : [])];
-  const gateKeys = ["tvlFloorExitMode", ...(distressOn ? ["tvlFloorExitDistressMode"] : []), ...(liquidityOn ? ["tvlFloorExitLiquidityMode"] : [])];
-  const keyList = gateKeys.length === 2 ? gateKeys.join(" and ") : `${gateKeys.slice(0, -1).join(", ")} and ${gateKeys[gateKeys.length - 1]}`;
-  const title = urgent
-    ? "🚨 <b>Pool already under the TVL-exit minimum — adopted position</b>"
-    : "⚠️ <b>Thin pool — adopted position</b>";
-  const lines = [
-    `${tagPair(escapeHTML(pair), owner)}${size}: pool TVL at entry ${usdInt(entryTvlUsd)}` +
-      (thin ? ` — under the bot's own ${usdInt(cfg.tvlUsd)} entry bar.` : "."),
-  ];
-  if (tvlExit.mode === "enforce") {
-    lines.push(underFloor
-      ? (conds.length
-        ? `It is already under the ${floor} TVL-exit minimum: the bot closes this position only if, on about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min while pool TVL stays under ${floor} (one per management cycle, checked against the on-chain reserves), ${conds.join(", and ")}. HOLD does not prevent that close, and there is no per-position exemption — the switches are the ${keyList} config keys.`
-        : `It is already under the ${floor} TVL-exit minimum: the bot will close this position after about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min (one per management cycle, checked against the on-chain reserves) unless pool TVL rises back above ${floor}. HOLD does not prevent this, and there is no per-position exemption — the only switch is the tvlFloorExitMode config key.`)
-      : (conds.length
-        ? `Held or not (HOLD does not prevent it), the TVL exit closes it if pool TVL falls under ${floor} and ${conds.join(", and ")}.`
-        : `Held or not, the TVL exit closes it if pool TVL falls under ${floor} (HOLD does not prevent it).`));
-  } else if (tvlExit.mode === "shadow") {
-    lines.push(underFloor
-      ? `It is already under the ${floor} TVL-exit minimum, but tvlFloorExitMode=shadow: the TVL exit only logs a would-close and will not close it.`
-      : `If pool TVL falls under ${floor} the TVL exit only logs a would-close (tvlFloorExitMode=shadow).`);
+  const head = `${tagPair(escapeHTML(pair), owner)}${size}`;
+  const limitLine = thin && cfg.mode === "enforce" && young?.young !== true
+    ? `On HOLD the thin-pool limit closes it at ${cfg.limitPct}% — exempt it on the dashboard card to keep holding.`
+    : null;
+  if (underFloor && tvlExit.mode === "enforce") {
+    return `🚨 <b>Adopted pool is under the TVL-exit minimum</b>\n${head}: pool TVL at entry ${usdInt(entryTvlUsd)}, minimum ${floor}.\n` +
+      `The TVL exit closes it even on HOLD after about ${tvlExit.minReadings} readings over ${tvlExit.minMinutes}+ min under ${floor}${tvlExitDistressClause(mgmt)}. ` +
+      "Per-position override: hands-off (on HOLD)." +
+      (limitLine ? `\n${limitLine}` : "");
   }
-  // Young-token exemption (2026-11-28): only when the creation time is known; else today's text.
-  const youngHere = thin && cfg.mode === "enforce" && young?.young === true;
-  if (thin) {
-    lines.push(cfg.mode === "enforce"
-      ? (youngHere
-        ? `If you put it on hold: the ${cfg.limitPct}% thin-pool hold limit does NOT apply to this position (${youngTokenLabel(young)})${tvlExit.mode === "enforce" ? `; the TVL exit still does (pool TVL under ${floor}${tvlExitDistressClause(mgmt)})` : ""}.`
-        : `If you put it on hold: the thin-pool limit closes it at ${cfg.limitPct}% PnL (you can exempt it from the dashboard card).`)
-      : `If you put it on hold: the thin-pool limit (${cfg.limitPct}%) is NOT closing anything (holdThinPoolLimitMode=${cfg.mode}${cfg.mode === "shadow" ? " — it only logs a would-close" : ""}).`);
-  }
-  const switches = [...(thin ? ["holdThinPoolLimitMode"] : []), ...(youngHere ? ["holdThinPoolYoungTokenHours"] : []), ...(tvlExit.mode !== "off" ? ["tvlFloorExitMode"] : []), ...(tvlExit.mode === "enforce" && distressOn ? ["tvlFloorExitDistressMode"] : []), ...(tvlExit.mode === "enforce" && liquidityOn ? ["tvlFloorExitLiquidityMode"] : []), "adoptThinPoolWarnEnabled"];
-  return `${title}\n${lines.join("\n")}\n<i>Switches: ${switches.join(", ")}.</i>`;
+  const shadowFloor = underFloor && tvlExit.mode === "shadow";
+  if (!shadowFloor && !limitLine) return null;
+  return `⚠️ <b>Thin pool — adopted position</b>\n${head}: pool TVL at entry ${usdInt(entryTvlUsd)}` +
+    (shadowFloor ? `, under the ${floor} TVL-exit minimum (the TVL exit is log-only — it will not close it).` : ".") +
+    (limitLine ? `\n${limitLine}` : "");
 }
 
 /**
@@ -4999,8 +4988,10 @@ function warnThinPoolAdoption(positionAddress) {
     ...(w.thin ? [`thin pool (TVL at entry ${usdInt(w.entry_tvl_usd)} < ${usdInt(holdThinLimitConfig(config.management).tvlUsd)})`] : []),
     ...(w.under_tvl_exit_floor ? [`already under the ${usdInt(tvlFloorExitConfig(config.management).floorUsd)} TVL-exit minimum (tvlFloorExitMode=${w.tvl_exit_mode})`] : []),
   ].join("; ");
-  log("state", `[THIN_POOL_ADOPT] ${pos.pool_name || positionAddress.slice(0, 8)}: adopted — ${why} — operator warned`);
-  sendHTML(thinPoolAdoptionAlertText({ pair: pos.pool_name || positionAddress.slice(0, 8), amountSol: pos.amount_sol, entryTvlUsd: w.entry_tvl_usd, mgmt: config.management, owner: pos, young: youngTokenStatus(pos, config.management) })).catch(() => {});
+  log("state", `[THIN_POOL_ADOPT] ${pos.pool_name || positionAddress.slice(0, 8)}: adopted — ${why}`);
+  const text = thinPoolAdoptionAlertText({ pair: pos.pool_name || positionAddress.slice(0, 8), amountSol: pos.amount_sol, entryTvlUsd: w.entry_tvl_usd, mgmt: config.management, owner: pos, young: youngTokenStatus(pos, config.management) });
+  // null = nothing the operator can act on (rules off / shadow): logged above, no message.
+  if (text) sendHTML(text).catch(() => {});
   return true;
 }
 

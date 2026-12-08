@@ -340,29 +340,27 @@ const { sanitizeTelegramHTML } = await import("../telegram.js");
   assert.equal(fireText,
     "🚨 <b>Thin-pool hold limit — HOLD overridden</b>\nFACTORY-SOL: PnL -26.10% has been at or under the -25% limit for 65s (3 valuations). Pool TVL at entry $42,623, under the $100,000 thin-pool bar.\n" +
     "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL.\n<i>Switch: holdThinPoolLimitMode (enforce | shadow | off).</i>");
-  // distress gate off (tvl-floor-distress.js): the pre-2026-11-28 text, TVL alone
+  // Trimmed 2026-12-08 (plan 18): thin pool + limit in enforce → one actionable line, no key names.
   const a = I.thinPoolAdoptionAlertText({ pair: "FACTORY-SOL", amountSol: 1.4802, entryTvlUsd: 42622.68, mgmt: { tvlFloorExitDistressMode: "off", tvlFloorExitLiquidityMode: "off" } });
   assert.equal(a,
-    "⚠️ <b>Thin pool — adopted position</b>\nFACTORY-SOL (◎1.480): pool TVL at entry $42,623 — under the bot's own $100,000 entry bar.\n" +
-    "Held or not, the TVL exit closes it if pool TVL falls under $10,000 (HOLD does not prevent it).\n" +
-    "If you put it on hold: the thin-pool limit closes it at -25% PnL (you can exempt it from the dashboard card).\n<i>Switches: holdThinPoolLimitMode, tvlFloorExitMode, adoptThinPoolWarnEnabled.</i>");
-  // default (distress gate enforce, 2026-11-28): the TVL exit also needs a loss or heavy selling
-  assert.equal(I.thinPoolAdoptionAlertText({ pair: "FACTORY-SOL", amountSol: 1.4802, entryTvlUsd: 42622.68, mgmt: { tvlFloorExitLiquidityMode: "off" } }),
-    "⚠️ <b>Thin pool — adopted position</b>\nFACTORY-SOL (◎1.480): pool TVL at entry $42,623 — under the bot's own $100,000 entry bar.\n" +
-    "Held or not (HOLD does not prevent it), the TVL exit closes it if pool TVL falls under $10,000 and the position is at or under -10% (or, with no usable PnL, the price at least 30% under entry) or the pool shows heavy selling with the price falling (1h volume at least 2× pool TVL with the price at least 5% under entry).\n" +
-    "If you put it on hold: the thin-pool limit closes it at -25% PnL (you can exempt it from the dashboard card).\n<i>Switches: holdThinPoolLimitMode, tvlFloorExitMode, tvlFloorExitDistressMode, adoptThinPoolWarnEnabled.</i>");
-  const aShadow = I.thinPoolAdoptionAlertText({ pair: "X-SOL", amountSol: null, entryTvlUsd: 5000, mgmt: { holdThinPoolLimitMode: "shadow", tvlFloorExitMode: "off" } });
-  assert.match(aShadow, /^⚠️ <b>Thin pool — adopted position<\/b>\nX-SOL: pool TVL at entry \$5,000/);
-  // 2026-11-24: mode-aware — shadow says it only logs; tvlFloorExitMode=off leaves the TVL exit out entirely.
-  assert.match(aShadow, /If you put it on hold: the thin-pool limit \(-25%\) is NOT closing anything \(holdThinPoolLimitMode=shadow — it only logs a would-close\)\./);
-  assert.doesNotMatch(aShadow, /TVL exit|tvlFloorExitMode/);
+    "⚠️ <b>Thin pool — adopted position</b>\nFACTORY-SOL (◎1.480): pool TVL at entry $42,623.\n" +
+    "On HOLD the thin-pool limit closes it at -25% — exempt it on the dashboard card to keep holding.");
+  // the distress gate no longer changes the above-floor text (no generic TVL-exit reminder)
+  assert.equal(I.thinPoolAdoptionAlertText({ pair: "FACTORY-SOL", amountSol: 1.4802, entryTvlUsd: 42622.68, mgmt: { tvlFloorExitLiquidityMode: "off" } }), a);
+  // limit in shadow / off, pool above the TVL-exit minimum: nothing to act on → no message
+  assert.equal(I.thinPoolAdoptionAlertText({ pair: "X-SOL", amountSol: null, entryTvlUsd: 42000, mgmt: { holdThinPoolLimitMode: "shadow" } }), null);
+  assert.equal(I.thinPoolAdoptionAlertText({ pair: "X-SOL", amountSol: null, entryTvlUsd: 42000, mgmt: { holdThinPoolLimitMode: "off" } }), null);
+  // under the TVL-exit minimum with the TVL exit in shadow: one line, it only logs
+  const aShadow = I.thinPoolAdoptionAlertText({ pair: "X-SOL", amountSol: null, entryTvlUsd: 5000, mgmt: { holdThinPoolLimitMode: "off", tvlFloorExitMode: "shadow" } });
+  assert.equal(aShadow, "⚠️ <b>Thin pool — adopted position</b>\nX-SOL: pool TVL at entry $5,000, under the $10,000 TVL-exit minimum (the TVL exit is log-only — it will not close it).");
+  assert.doesNotMatch(aShadow, /holdThinPoolLimitMode|tvlFloorExitMode|Switch/);
   const v = { rule: "stop_loss", threshold_pct: -15, pnl_pct: -15.4 };
   const bThin = I.holdDownsideAlertText({ pair: "FACTORY-SOL", verdict: v, heldMin: 42, tracked: { entry_tvl: 42622.68 }, mgmt: {} });
   assert.equal(bThin,
-    "🧊 <b>Held position at the stop level</b>\nFACTORY-SOL: PnL -15.40% reached the stop loss level (-15%), 42 min into the hold. Held — nothing closed.\n" +
-    "Thin pool (TVL at entry $42,623): the thin-pool limit closes it at -25% — exempt it from the dashboard card to keep holding.\n<i>/unset hands it back to the rules. Switch: holdDownsideAlertEnabled.</i>");
+    "🧊 <b>Held position at the stop level</b>\nFACTORY-SOL: PnL -15.40% hit the stop loss (-15%), 42 min into the hold. Held — nothing closed.\n" +
+    "Thin pool: the limit closes it at -25% — exempt it on the dashboard card to keep holding.\n<i>/unset hands it back to the rules.</i>");
   const bBig = I.holdDownsideAlertText({ pair: "CRAWL-SOL", verdict: { rule: "young_stop", threshold_pct: -10, pnl_pct: -10.5 }, heldMin: null, tracked: { entry_tvl: 336184 }, mgmt: {} });
-  assert.equal(bBig, "🧊 <b>Held position at the stop level</b>\nCRAWL-SOL: PnL -10.50% reached the young-token stop level (-10%). Held — nothing closed.\n<i>/unset hands it back to the rules. Switch: holdDownsideAlertEnabled.</i>");
+  assert.equal(bBig, "🧊 <b>Held position at the stop level</b>\nCRAWL-SOL: PnL -10.50% hit the young-token stop (-10%). Held — nothing closed.\n<i>/unset hands it back to the rules.</i>");
   assert.doesNotMatch(I.holdDownsideAlertText({ pair: "F-SOL", verdict: v, heldMin: 1, tracked: { entry_tvl: 42622 }, mgmt: { holdThinPoolLimitMode: "shadow" } }), /thin-pool limit/);
   assert.doesNotMatch(I.holdDownsideAlertText({ pair: "F-SOL", verdict: v, heldMin: 1, tracked: { entry_tvl: null }, mgmt: {} }), /thin-pool limit/);
   // every text survives the HTML sanitiser unchanged (no raw < > & outside tags), pair names are escaped
