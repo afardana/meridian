@@ -1891,8 +1891,9 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
         }
       }
 
-      const val = dualCur(p.total_value_usd, p.total_value_true_usd);
-      const unclaimed = dualCur(p.unclaimed_fees_usd, p.unclaimed_fees_true_usd);
+      // Plan 18: no per-row $ in solMode — the header carries the wallet total in $.
+      const val = dualCur(p.total_value_usd, null);
+      const unclaimed = dualCur(p.unclaimed_fees_usd, null);
       const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : (act.hold_mode ? `On Hold${handsOffRowSuffix(getTrackedPosition(p.position))}` : act.action) + flowGuardRowSuffix(getTrackedPosition(p.position));
       // pnl_pct is the API's (lags fee accrual); pnl_pct_derived is the local
       // fee-inclusive total (balance + unclaimed fees − deposit). Show Σ when
@@ -1904,12 +1905,12 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       pnlStr += netPnlSuffix(p); // two-sided positions: estimated net of entry + exit swap costs
       const pnlNum = p.pnl_pct_derived ?? p.pnl_pct ?? 0;
       const pnlEmoji = pnlNum >= 0 ? "📈" : "📉";
-      const yieldStr = p.fee_per_tvl_24h != null ? `${p.fee_per_tvl_24h.toFixed(2)}%` : "?%";
+      const yieldStr = p.fee_per_tvl_24h != null ? `${p.fee_per_tvl_24h.toFixed(1)}%` : "?%";
 
       // Two compact lines per position: identity/status/action, then the numbers.
       const ageStr = p.age_minutes != null ? fmtDuration(p.age_minutes) : "?";
       let line = `<b>${index + 1}.</b> <a href="https://app.meteora.ag/dlmm/${p.pool}"><b>${tagPair(escapeHTML(p.pair), ownerOf(p))}</b></a> ${trendArrow} · ${statusText} · <b>${statusLabel}</b>` +
-                 `\n   💰<code>${val}</code> · ${pnlEmoji} ${pnlStr} · ⏱️ ${ageStr} · 💎<code>${unclaimed}</code> (${yieldStr}/24h)` +
+                 `\n   💰<code>${val}</code> · ${pnlEmoji} ${pnlStr} · ⏱️ ${ageStr} · 💎<code>${unclaimed}</code> · ${yieldStr}/24h` +
                  OorDetail;
 
       if (p.instruction) line += `\n   └ 📝 <i>"${escapeHTML(p.instruction)}"</i>`;
@@ -1971,7 +1972,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     mgmtReport = header +
                  `\n\n` +
                  reportLines.join("\n\n") +
-                 `\n\n<b>${positions.length} position(s)</b> · ${actionSummary} · 🕐 updated <code>${updatedAt}</code>` +
+                 `\n\n<b>${positions.length} position${positions.length === 1 ? "" : "s"}</b> · ${actionSummary} · 🕐 updated <code>${updatedAt}</code>` +
                  `\n${formatLlmStatusLine({ roleModel: config.llm.managementModel })}`;
 
     // Publish the same data to the dashboard-report doc (single source of
@@ -4333,8 +4334,7 @@ export function tvlFloorExitAlertText({ pairHtml, held, streak, spanMin, chainTv
     (liquidity ? `Liquidity: ${escapeHTML(liquidity)} (valued at the entry price).\n` : "") +
     (held
       ? "This position was On Hold. The TVL floor is the one rule that closes a held position; closing now and selling the remainder to SOL."
-      : "Closing now and selling the remainder to SOL.") +
-    "\n<i>Switch off with tvlFloorExitMode=off (or shadow).</i>";
+      : "Closing now and selling the remainder to SOL.");
 }
 
 /**
@@ -4794,8 +4794,7 @@ export function holdThinLimitAlertText({ pair, pnlPct, heldSec, valuations, entr
   const basisNote = rawPnlPct != null && Number.isFinite(Number(rawPnlPct)) ? ` on the cost basis of what is left after a partial withdrawal (${fmtPct(rawPnlPct)} on net capital)` : "";
   return `🚨 <b>Thin-pool hold limit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)}${basisNote} has been at or under the ${cfg.limitPct}% limit for ${Math.round(heldSec)}s (${valuations} valuations). ` +
     `Pool TVL at entry ${usdInt(entryTvlUsd)}, under the ${usdInt(cfg.tvlUsd)} thin-pool bar.\n` +
-    "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL." +
-    "\n<i>Switch: holdThinPoolLimitMode (enforce | shadow | off).</i>";
+    "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL.";
 }
 
 // ── Take profit on HOLD (hold-take-profit.js, 2026-12-06) ────────────────────────────────────
@@ -4893,8 +4892,7 @@ export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
 /** Telegram text when the take profit on HOLD closes a held position (one per streak). */
 export function holdTakeProfitAlertText({ pair, pnlPct, heldSec, valuations, levelPct, owner = null }) {
   return `🎯 <b>Take profit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)} has been at or over the ${levelPct}% take-profit level for ${Math.round(heldSec)}s (${valuations} valuations), each reading explained by the price move within 5 pp and confirmed by Meteora's own figure. ` +
-    "This position was On Hold; closing now and selling the remainder to SOL." +
-    "\n<i>Switch: holdTakeProfitMode (enforce | shadow | off) in user-config.json, restart to change.</i>";
+    "This position was On Hold; closing now and selling the remainder to SOL.";
 }
 
 /**
@@ -4906,8 +4904,7 @@ export function avgCostBasisAlertText({ pair, from_sol, to_sol, flows = 1, basis
   const several = Number(flows) > 1;
   return `🧮 <b>Held position — ${several ? "capital changes (net withdrawal)" : "partial withdrawal"}</b>\n${tagPair(escapeHTML(pair), owner)}: capital ${sol(from_sol)} → ${sol(to_sol)}${several ? ` over ${Number(flows)} changes` : ""}. ` +
     `The card now shows ${fmtPct(plain_pnl_pct)} on net capital; the thin-pool hold limit measures ${fmtPct(limit_pnl_pct)} on the cost of what is left (${sol(basis_sol)}) ` +
-    `and closes only when both figures are at or under the ${limit_pct}% limit.` +
-    "\n<i>Switch: holdThinPoolAvgCostBasis (true | false).</i>";
+    `and closes only when both figures are at or under the ${limit_pct}% limit.`;
 }
 
 /**
@@ -4988,9 +4985,9 @@ function warnThinPoolAdoption(positionAddress) {
     ...(w.thin ? [`thin pool (TVL at entry ${usdInt(w.entry_tvl_usd)} < ${usdInt(holdThinLimitConfig(config.management).tvlUsd)})`] : []),
     ...(w.under_tvl_exit_floor ? [`already under the ${usdInt(tvlFloorExitConfig(config.management).floorUsd)} TVL-exit minimum (tvlFloorExitMode=${w.tvl_exit_mode})`] : []),
   ].join("; ");
-  log("state", `[THIN_POOL_ADOPT] ${pos.pool_name || positionAddress.slice(0, 8)}: adopted — ${why}`);
   const text = thinPoolAdoptionAlertText({ pair: pos.pool_name || positionAddress.slice(0, 8), amountSol: pos.amount_sol, entryTvlUsd: w.entry_tvl_usd, mgmt: config.management, owner: pos, young: youngTokenStatus(pos, config.management) });
-  // null = nothing the operator can act on (rules off / shadow): logged above, no message.
+  // null = nothing the operator can act on (rules off / shadow): logged, no message.
+  log("state", `[THIN_POOL_ADOPT] ${pos.pool_name || positionAddress.slice(0, 8)}: adopted — ${why} — ${text ? "operator warned" : "no rule can act, no message"}`);
   if (text) sendHTML(text).catch(() => {});
   return true;
 }

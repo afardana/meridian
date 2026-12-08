@@ -731,14 +731,18 @@ function runDriver(root, mode) {
 }
 let _base = null;
 const baseRun = () => (_base ??= runDriver(treeAt(BASE_COMMIT), null));
+// Telegram wording was shortened after the base commit (plan 18, 2026-12-08 — text only): compare each
+// message by its title line, which still pins which alert fired and when.
+const titleOf = (m) => String(m ?? "").split("\n")[0];
+const normTg = (run) => run.map((seed) => ({ ...seed, steps: seed.steps.map((x) => (Array.isArray(x.telegram) ? { ...x, telegram: x.telegram.map(titleOf) } : x)) }));
 const noTp = (o) => { if (o == null) return o; const c = JSON.parse(JSON.stringify(o)); delete c.hold_take_profit; return c; };
 
 describe("(6) base tree vs this tree", () => {
   test("mode off (key absent): every hold-branch output, log, Telegram, position state and record identical", (t) => {
     if (!hasGit()) { t.skip("no git"); return; }
-    const base = baseRun();
-    const cur = runDriver(WT, null);
-    const off = runDriver(WT, "off");
+    const base = normTg(baseRun());
+    const cur = normTg(runDriver(WT, null));
+    const off = normTg(runDriver(WT, "off"));
     let steps = 0, held = 0, hi = 0, fake = 0, exits = 0, logs = 0, capital = 0, rerange = 0, handsOff = 0, holds = 0;
     for (let s = 0; s < base.length; s++) {
       assert.deepStrictEqual(cur[s], base[s], `seed ${base[s].seed}: absent`);
@@ -767,7 +771,7 @@ describe("(6) base tree vs this tree", () => {
         assert.deepStrictEqual(c.exit, b.exit, `seed ${b.seed} step ${i} exit`);
         assert.deepStrictEqual(noTp(c.post), noTp(b.post), `state ${s}/${i}`);
         assert.deepStrictEqual(c.logs.filter((l) => !l.includes("HOLD_TAKE_PROFIT")), b.logs, `logs ${s}/${i}`);
-        assert.deepStrictEqual(c.telegram, b.telegram);
+        assert.deepStrictEqual(c.telegram.map(titleOf), b.telegram.map(titleOf));
         assert.deepStrictEqual(noTp(c.record), noTp(b.record));
         would += c.logs.filter((l) => l.includes("[HOLD_TAKE_PROFIT_SHADOW] would-close")).length;
       }

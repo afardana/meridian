@@ -339,7 +339,7 @@ const { sanitizeTelegramHTML } = await import("../telegram.js");
   const fireText = I.holdThinLimitAlertText({ pair: "FACTORY-SOL", pnlPct: -26.1, heldSec: 65, valuations: 3, entryTvlUsd: 42622.68, cfg });
   assert.equal(fireText,
     "🚨 <b>Thin-pool hold limit — HOLD overridden</b>\nFACTORY-SOL: PnL -26.10% has been at or under the -25% limit for 65s (3 valuations). Pool TVL at entry $42,623, under the $100,000 thin-pool bar.\n" +
-    "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL.\n<i>Switch: holdThinPoolLimitMode (enforce | shadow | off).</i>");
+    "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL.");
   // Trimmed 2026-12-08 (plan 18): thin pool + limit in enforce → one actionable line, no key names.
   const a = I.thinPoolAdoptionAlertText({ pair: "FACTORY-SOL", amountSol: 1.4802, entryTvlUsd: 42622.68, mgmt: { tvlFloorExitDistressMode: "off", tvlFloorExitLiquidityMode: "off" } });
   assert.equal(a,

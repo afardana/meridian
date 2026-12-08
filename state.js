@@ -51,6 +51,9 @@ const POSITION_STRATEGY_ALIASES = {
   "bid-ask": "bid_ask",
   bid_ask: "bid_ask",
 };
+/** HTML-escape dynamic text in Telegram alerts sent from this module (plan 18). */
+const escTg = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 export const RANGE_HARVEST_PROFILE = "range_harvest";
 const PROFIT_EXIT_ACTIONS = new Set(["TAKE_PROFIT", "TRAILING_TP"]);
 
@@ -6357,7 +6360,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
     log("state", `Reconciliation: Auto-closed phantom position ${posId}`);
 
     await sendTelegramMessage(
-      `⚠️ <b>Drift Warning: Phantom Position</b>\nPosition <code>${posId}</code> (${pos.pool_name || pos.pool}) was tracked as open in local state, but not found on-chain. Local state has been auto-healed and marked as closed.`
+      `⚠️ <b>Position gone on-chain</b>\n${escTg(pos.pool_name || pos.pool)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open in the bot's records but is not on-chain any more — marked closed.`
     , "HTML").catch(e => log("telegram_error", `Failed to send phantom alert: ${e.message}`));
   }
 
@@ -6404,8 +6407,8 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
 
     await sendTelegramMessage(
       adopted
-        ? `🩹 <b>Drift Healed: Orphaned Position Adopted</b>\nPosition <code>${posId}</code> (${p.pair}) was active on-chain but untracked in local state — most likely a deploy that reported failure yet landed. It has been auto-adopted and is now managed normally.`
-        : `🚨 <b>Drift Alert: Orphaned Position</b>\nPosition <code>${posId}</code> (${p.pair}) is active on-chain, but is NOT tracked as open in local state and could not be auto-adopted.\n<b>Action Required:</b> Re-import or manage this position manually.`
+        ? `🩹 <b>Untracked position adopted</b>\n${escTg(p.pair)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open on-chain but not in the bot's records (likely a deploy that reported failure yet landed). Now managed normally.`
+        : `🚨 <b>Untracked position — could not adopt</b>\n${escTg(p.pair)} (<code>${escTg(posId)}</code>) is open on-chain but not in the bot's records, and adopting it failed.\n<b>Action:</b> try /adopt, or manage it in the Meteora UI.`
     , "HTML").catch(e => log("telegram_error", `Failed to send orphaned alert: ${e.message}`));
   }
 
@@ -6424,7 +6427,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
         }
         const reportedStr = p.pnl_pct_reported != null ? `${p.pnl_pct_reported}%` : `${(p.pnl_pct - p.pnl_pct_diff).toFixed(2)}%`;
         await sendTelegramMessage(
-          `⚠️ <b>Drift Warning: PnL Discrepancy</b>\nPosition <code>${p.position.slice(0, 8)}...</code> (${p.pair}) has a PnL discrepancy.\nOn-chain derived: ${p.pnl_pct}%\nMeteora reported: ${reportedStr}\nDifference: ${p.pnl_pct_diff}%.`
+          `⚠️ <b>PnL readings disagree</b>\n${escTg(p.pair)} (<code>${escTg(p.position.slice(0, 8))}…</code>): ours ${escTg(p.pnl_pct)}% vs Meteora ${escTg(reportedStr)} (diff ${escTg(p.pnl_pct_diff)} pp).`
         , "HTML").catch(e => log("telegram_error", `Failed to send PnL discrepancy alert: ${e.message}`));
       }
     }
