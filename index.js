@@ -2729,7 +2729,7 @@ IMPORTANT:
     } else {
       screenReport = funnelAppend ? `${content}\n\n─────────────\n${funnelAppend}` : content;
       // Display only: remember the model's answer so later "skipped" reports can show it.
-      noteScreenVerdict({ at: Date.now(), text: stripThink(content), deployed: deployedThisCycle, candidates: passing });
+      noteScreenVerdict({ at: Date.now(), text: content, deployed: deployedThisCycle, candidates: passing });
     }
     if (outcome.decision) {
       appendDecision({
