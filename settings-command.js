@@ -18,6 +18,9 @@
  * Values are served only in the shape the item's kind allows — toggle: boolean; number: a
  * finite number (a plain decimal string such as "3", which update_config and config.js can
  * leave in user-config.json, is served as the number); choice: one of the item's own choices.
+ * Exception (2026-12-09, LLM page): a choice item marked allowCustom (screening / management /
+ * chat model) serves its own choices (full model ids, which contain "/") and any stored
+ * lower-case provider/model id (servedValueForEntry); such items also carry choice_labels.
  * Unset (null / absent) is served as null for any item. Anything else is withheld: the field
  * becomes null and `value_hidden` / `stored_hidden` says which one, so a later free-text item
  * could not leak a value. A consumer must never write a withheld null back.
@@ -79,6 +82,24 @@ export function valueForKind(entry, v) {
   return undefined; // an unknown kind serves nothing
 }
 
+// A model id in provider/model form ("claude-cli/claude-opus-5-5", "google/gemini-3.7-flash"):
+// lower-case, one or two slashes, ≤ 80 chars. Only for choice items marked allowCustom (the LLM
+// page). A slashless string (e.g. a key-shaped value) is withheld.
+const MODEL_ID = /^[a-z0-9][a-z0-9._-]*(\/[a-z0-9][a-z0-9._:-]*){1,2}$/;
+
+/**
+ * valueForKind, plus the LLM page's choice items: their own choices are model ids with a "/",
+ * which the generic label rule refuses, and a stored id outside the choices (a legacy alias,
+ * an OpenRouter id, LLM_MODEL from .env) is a legitimate "custom" value.
+ */
+export function servedValueForEntry(entry, v) {
+  if (entry?.kind === "choice" && entry.allowCustom === true && typeof v === "string") {
+    if (Array.isArray(entry.choices) && entry.choices.includes(v)) return v;
+    return v.length <= 80 && MODEL_ID.test(v) ? v : undefined;
+  }
+  return valueForKind(entry, v);
+}
+
 const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 
 /**
@@ -111,14 +132,16 @@ export function buildSettingsDoc(cfg, { draining = false } = {}) {
       unit: h.unit ?? "",
       digits: Number.isInteger(h.digits) ? h.digits : null,
       choices: Array.isArray(h.choices) ? [...h.choices] : null,
+      choice_labels: h.choiceLabels && typeof h.choiceLabels === "object" ? { ...h.choiceLabels } : null,
+      allow_custom: h.allowCustom === true,
       nullable: h.nullable === true,
       check: plainCheck(h.check),
       help: String(h.help ?? ""),
       accepts: String(h.accepts ?? ""),
     };
     const rawStored = storedSettingValue(key, cfg);
-    const value = valueForKind(h, settingValue(key, cfg));
-    const stored = valueForKind(h, rawStored);
+    const value = servedValueForEntry(h, settingValue(key, cfg));
+    const stored = servedValueForEntry(h, rawStored);
     item.value = value === undefined ? null : value;
     item.stored = stored === undefined ? null : stored;
     if (value === undefined) item.value_hidden = true;
