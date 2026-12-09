@@ -48,23 +48,27 @@ export const SETTINGS_PAGES = Object.freeze({
 });
 
 /**
- * Models the LLM page offers (2026-12-09): the only ids the VM's Claude Code CLI 2.1.285 was
- * verified to accept (Haiku 5.5 and Fable 5.2 answer "unrecognized_model" on that version, so
- * they are NOT offered). The stored value is always the full id; buttons show the label.
+ * Models the LLM page offers (2026-12-09): ids the VM's Claude Code CLI 2.1.340 was verified to
+ * accept with the bot's token, --effort low / medium included (2.1.285 rejected Haiku 5.5 and
+ * Fable 5.2 as unrecognized_model; the CLI auto-updated the same morning). Haiku 4.5 is not
+ * offered any more (Haiku 5.5 replaces it). The stored value is always the full id; buttons show
+ * the label.
  */
 export const LLM_MODEL_CHOICES = Object.freeze([
+  "claude-cli/claude-fable-5-2",
   "claude-cli/claude-opus-5-5",
   "claude-cli/claude-sonnet-5-5",
-  "claude-cli/claude-haiku-4-5",
+  "claude-cli/claude-haiku-5-5",
 ]);
 export const LLM_MODEL_LABELS = Object.freeze({
+  "claude-cli/claude-fable-5-2": "Fable 5.2",
   "claude-cli/claude-opus-5-5": "Opus 5.5",
   "claude-cli/claude-sonnet-5-5": "Sonnet 5.5",
-  "claude-cli/claude-haiku-4-5": "Haiku 4.5",
+  "claude-cli/claude-haiku-5-5": "Haiku 5.5",
 });
 
 const LLM_COMMON_HELP = "Applies from the next LLM call without a restart and is saved to user-config.json. If the Claude CLI fails or is rate-limited, the step runs on the OpenRouter fallback (claudeCliFallbackModel).";
-const LLM_TIER_HELP = "Opus: strongest, slowest, most quota. Sonnet: balanced. Haiku: fastest, cheapest, weakest judgement.";
+const LLM_TIER_HELP = "Fable: strongest, slowest, most quota. Opus: strong. Sonnet: balanced. Haiku: fastest, cheapest, weakest judgement.";
 const LLM_ACCEPTS = `${LLM_MODEL_CHOICES.map((id) => `${LLM_MODEL_LABELS[id]} (${id})`).join(", ")}; any other stored id shows as custom until a button replaces it`;
 const llmEntry = (label, role) => ({
   label, page: "llm", kind: "choice", choices: LLM_MODEL_CHOICES, choiceLabels: LLM_MODEL_LABELS, allowCustom: true,

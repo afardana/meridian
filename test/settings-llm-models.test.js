@@ -1,6 +1,6 @@
 process.env.OPENAI_API_KEY = "mock-key"; // agent.js builds its client at import (index.js is imported for the HTTP test)
 // Telegram /settings → LLM models page (2026-12-09): screening / management / chat model as a
-// choice among the three ids verified on the VM's Claude CLI 2.1.285. Every change goes through
+// choice among the four ids verified on the VM's Claude CLI 2.1.340. Every change goes through
 // update_config (which persists to user-config.json); a stored id outside the three renders as
 // "custom"; GET /command/settings serves the three items. Run through `npm run test:unit --
 // settings-llm-models` (the runner gives it a fresh MERIDIAN_DATA_DIR).
@@ -24,7 +24,8 @@ const { sanitizeTelegramHTML } = await import("../telegram.js");
 
 const OPUS = "claude-cli/claude-opus-5-5";
 const SONNET = "claude-cli/claude-sonnet-5-5";
-const HAIKU = "claude-cli/claude-haiku-4-5";
+const HAIKU = "claude-cli/claude-haiku-5-5";
+const FABLE = "claude-cli/claude-fable-5-2";
 const MODEL_KEYS = ["screeningModel", "managementModel", "generalModel"];
 
 const original = { ...config.llm };
@@ -58,7 +59,7 @@ const readUserConfig = () => {
 };
 const flat = (kb) => kb.flat();
 
-test("the LLM page: three items, friendly labels, ✓ on the current model, full ids in the text", () => {
+test("the LLM page: four choices, friendly labels, ✓ on the current model, full ids in the text", () => {
   setModels(OPUS, SONNET, SONNET);
   const { text, keyboard } = menu.renderSettingsMenu("llm");
   assert.match(text, /^<b>Settings: LLM models<\/b>/);
@@ -74,11 +75,11 @@ test("the LLM page: three items, friendly labels, ✓ on the current model, full
   assert.equal(label("screeningModel"), "Screening model: Opus 5.5");
   assert.equal(label("managementModel"), "Management model: Sonnet 5.5");
   assert.equal(label("generalModel"), "Chat model: Sonnet 5.5");
-  const row = (key) => keyboard.find((r) => r.length === 3 && r[0].callback_data.startsWith(`cfg:set:${key}:`));
-  assert.deepEqual(row("screeningModel").map((b) => b.text), ["Opus 5.5 ✓", "Sonnet 5.5", "Haiku 4.5"]);
+  const row = (key) => keyboard.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith(`cfg:set:${key}:`));
+  assert.deepEqual(row("screeningModel").map((b) => b.text), ["Fable 5.2", "Opus 5.5 ✓", "Sonnet 5.5", "Haiku 5.5"]);
   assert.deepEqual(row("screeningModel").map((b) => b.callback_data), LLM_MODEL_CHOICES.map((id) => `cfg:set:screeningModel:${id}`));
-  assert.deepEqual(row("managementModel").map((b) => b.text), ["Opus 5.5", "Sonnet 5.5 ✓", "Haiku 4.5"]);
-  assert.deepEqual(row("generalModel").map((b) => b.text), ["Opus 5.5", "Sonnet 5.5 ✓", "Haiku 4.5"]);
+  assert.deepEqual(row("managementModel").map((b) => b.text), ["Fable 5.2", "Opus 5.5", "Sonnet 5.5 ✓", "Haiku 5.5"]);
+  assert.deepEqual(row("generalModel").map((b) => b.text), ["Fable 5.2", "Opus 5.5", "Sonnet 5.5 ✓", "Haiku 5.5"]);
   // Reachable from Main and from the navigation rows of every page.
   assert.ok(flat(menu.renderSettingsMenu("main").keyboard).some((b) => b.callback_data === "cfg:page:llm" && b.text === "LLM models"));
   for (const page of Object.keys(SETTINGS_PAGES)) {
@@ -87,17 +88,17 @@ test("the LLM page: three items, friendly labels, ✓ on the current model, full
 });
 
 test("only the three verified ids are offered; help entries name the role, the restart-free change, the fallback", () => {
-  assert.deepEqual([...LLM_MODEL_CHOICES], [OPUS, SONNET, HAIKU]);
-  assert.deepEqual({ ...LLM_MODEL_LABELS }, { [OPUS]: "Opus 5.5", [SONNET]: "Sonnet 5.5", [HAIKU]: "Haiku 4.5" });
+  assert.deepEqual([...LLM_MODEL_CHOICES], [FABLE, OPUS, SONNET, HAIKU]);
+  assert.deepEqual({ ...LLM_MODEL_LABELS }, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.5", [SONNET]: "Sonnet 5.5", [HAIKU]: "Haiku 5.5" });
   for (const key of MODEL_KEYS) {
     const e = SETTINGS_HELP[key];
     assert.equal(e.page, "llm");
     assert.equal(e.kind, "choice");
-    assert.deepEqual([...e.choices], [OPUS, SONNET, HAIKU]);
+    assert.deepEqual([...e.choices], [FABLE, OPUS, SONNET, HAIKU]);
     assert.match(e.help, /next LLM call without a restart/);
     assert.match(e.help, /user-config\.json/);
     assert.match(e.help, /claudeCliFallbackModel/);
-    assert.match(e.help, /Opus: strongest, slowest, most quota\. Sonnet: balanced\. Haiku: fastest, cheapest, weakest judgement\./);
+    assert.match(e.help, /Fable: strongest, slowest, most quota\. Opus: strong\. Sonnet: balanced\. Haiku: fastest, cheapest, weakest judgement\./);
     for (const id of LLM_MODEL_CHOICES) assert.ok(e.accepts.includes(id), `${key}: accepts names ${id}`);
   }
   assert.match(SETTINGS_HELP.screeningModel.help, /SCREENER.*money decision/);
@@ -107,7 +108,7 @@ test("only the three verified ids are offered; help entries name the role, the r
   setModels(HAIKU, SONNET, OPUS);
   const parts = menu.buildPageHelp("llm");
   assert.equal(parts.length, 1);
-  assert.ok(parts[0].includes(`<b>Screening model</b> (<code>screeningModel</code>) — now <b>Haiku 4.5 (${HAIKU})</b>`), parts[0]);
+  assert.ok(parts[0].includes(`<b>Screening model</b> (<code>screeningModel</code>) — now <b>Haiku 5.5 (${HAIKU})</b>`), parts[0]);
   assert.ok(parts[0].includes(`<b>Chat model</b> (<code>generalModel</code>) — now <b>Opus 5.5 (${OPUS})</b>`));
 });
 
@@ -125,8 +126,8 @@ test("a button tap writes the full id through update_config, live and in user-co
   assert.equal(edit.id, 77);
   assert.match(edit.html, /^<b>Settings: LLM models<\/b>/, "returns to the LLM page");
   assert.ok(edit.html.includes(`ℹ️ <b>Screening model</b> is now <b>Opus 5.5 (${OPUS})</b>`), edit.html);
-  const row = edit.kb.find((r) => r.length === 3 && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
-  assert.deepEqual(row.map((b) => b.text), ["Opus 5.5 ✓", "Sonnet 5.5", "Haiku 4.5"]);
+  const row = edit.kb.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
+  assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.5 ✓", "Sonnet 5.5", "Haiku 5.5"]);
 
   await menu.handleSettingsCallback(cb(`cfg:set:managementModel:${HAIKU}`), g.deps);
   assert.equal(config.llm.managementModel, HAIKU);
@@ -150,13 +151,13 @@ test("tapping the current model writes nothing ('already')", async () => {
 });
 
 test("a stored id outside the three renders as custom (no ✓) and a tap replaces it", async () => {
-  for (const custom of ["claude-cli/sonnet", "google/gemini-3.7-flash", "glm-5.3-flash", "claude-cli/claude-haiku-5-5"]) {
+  for (const custom of ["claude-cli/sonnet", "google/gemini-3.7-flash", "glm-5.3-flash", "claude-cli/claude-haiku-4-5"]) {
     setModels(custom, SONNET, SONNET);
     const { text, keyboard } = menu.renderSettingsMenu("llm");
     assert.ok(text.includes(`Screening model: custom · <code>${custom}</code>`), text);
     assert.equal(flat(keyboard).find((b) => b.callback_data === "cfg:noop:screeningModel").text, `Screening model: custom: ${custom}`);
-    const row = keyboard.find((r) => r.length === 3 && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
-    assert.deepEqual(row.map((b) => b.text), ["Opus 5.5", "Sonnet 5.5", "Haiku 4.5"], "no ✓ on any button");
+    const row = keyboard.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
+    assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5"], "no ✓ on any button");
     assert.match(menu.buildPageHelp("llm")[0], new RegExp(`now <b>custom: ${custom.replace(/[.\/]/g, "\\$&")}</b>`));
   }
   // A custom value carrying HTML is escaped, never rendered.
@@ -184,7 +185,7 @@ test("the label row is inert; an id that is not offered is refused without a wri
   await menu.handleSettingsCallback(cb("cfg:noop:screeningModel"), g.deps);
   assert.deepEqual(g.calls.answers, [""]);
   for (const data of [
-    "cfg:set:screeningModel:claude-cli/claude-haiku-5-5", // rejected by the CLI on the VM, not offered
+    "cfg:set:screeningModel:claude-cli/claude-mythos-5", // not offered
     "cfg:set:screeningModel:claude-cli/sonnet",
     "cfg:set:screeningModel:opus",
     "cfg:set:screeningModel:",
@@ -200,7 +201,7 @@ test("the label row is inert; an id that is not offered is refused without a wri
 });
 
 test("every button on every page fits Telegram's 64-byte callback limit", () => {
-  for (const models of [[OPUS, SONNET, HAIKU], ["claude-cli/sonnet", "x".repeat(200), null]]) {
+  for (const models of [[FABLE, OPUS, SONNET, HAIKU], ["claude-cli/sonnet", "x".repeat(200), null]]) {
     setModels(...models);
     for (const page of Object.keys(SETTINGS_PAGES)) {
       for (const b of flat(menu.renderSettingsMenu(page).keyboard)) {
@@ -243,8 +244,8 @@ test("buildSettingsDoc: the three model items with labels and current values; cu
   for (const key of MODEL_KEYS) {
     const it = items[key];
     assert.equal(it.kind, "choice");
-    assert.deepEqual(it.choices, [OPUS, SONNET, HAIKU]);
-    assert.deepEqual(it.choice_labels, { [OPUS]: "Opus 5.5", [SONNET]: "Sonnet 5.5", [HAIKU]: "Haiku 4.5" });
+    assert.deepEqual(it.choices, [FABLE, OPUS, SONNET, HAIKU]);
+    assert.deepEqual(it.choice_labels, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.5", [SONNET]: "Sonnet 5.5", [HAIKU]: "Haiku 5.5" });
     assert.equal(it.allow_custom, true);
     assert.ok(!it.value_hidden && !it.stored_hidden, key);
   }
