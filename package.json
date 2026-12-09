@@ -45,5 +45,10 @@
   },
   "devDependencies": {
     "typescript": "^5.9.3"
+  },
+  "allowScripts": {
+    "bigint-buffer": true,
+    "bufferutil": true,
+    "utf-8-validate": true
   }
 }
