@@ -14,6 +14,10 @@
  *   digits    decimals on the ✏ button
  *   choices   for kind "choice"
  *   button    short prefix for choice buttons ("Exit" → "Exit: enforce ✓"); none = bare value
+ *   choiceLabels  { value: label } — a choice button shows the label, the stored value stays
+ *             the full value (LLM page: "Opus 5.5" for claude-cli/claude-opus-5-5)
+ *   allowCustom  true: a stored value outside `choices` is legitimate (shown as "custom: <id>",
+ *             no ✓); a tap on a button still writes only one of the choices
  *   nullable  true only where "off" (null) is really stored and means something
  *   check     menu-side input check { min, max, minExclusive, maxExclusive, integer } — ONLY for
  *             keys update_config does not validate itself, and only refusing values the code
@@ -40,6 +44,32 @@ export const SETTINGS_PAGES = Object.freeze({
   strategy: "Strategy",
   screen: "Screen",
   tvl: "TVL exit",
+  llm: "LLM models",
+});
+
+/**
+ * Models the LLM page offers (2026-12-09): the only ids the VM's Claude Code CLI 2.1.285 was
+ * verified to accept (Haiku 5.5 and Fable 5.2 answer "unrecognized_model" on that version, so
+ * they are NOT offered). The stored value is always the full id; buttons show the label.
+ */
+export const LLM_MODEL_CHOICES = Object.freeze([
+  "claude-cli/claude-opus-5-5",
+  "claude-cli/claude-sonnet-5-5",
+  "claude-cli/claude-haiku-4-5",
+]);
+export const LLM_MODEL_LABELS = Object.freeze({
+  "claude-cli/claude-opus-5-5": "Opus 5.5",
+  "claude-cli/claude-sonnet-5-5": "Sonnet 5.5",
+  "claude-cli/claude-haiku-4-5": "Haiku 4.5",
+});
+
+const LLM_COMMON_HELP = "Applies from the next LLM call without a restart and is saved to user-config.json. If the Claude CLI fails or is rate-limited, the step runs on the OpenRouter fallback (claudeCliFallbackModel).";
+const LLM_TIER_HELP = "Opus: strongest, slowest, most quota. Sonnet: balanced. Haiku: fastest, cheapest, weakest judgement.";
+const LLM_ACCEPTS = `${LLM_MODEL_CHOICES.map((id) => `${LLM_MODEL_LABELS[id]} (${id})`).join(", ")}; any other stored id shows as custom until a button replaces it`;
+const llmEntry = (label, role) => ({
+  label, page: "llm", kind: "choice", choices: LLM_MODEL_CHOICES, choiceLabels: LLM_MODEL_LABELS, allowCustom: true,
+  help: `${role} ${LLM_COMMON_HELP} ${LLM_TIER_HELP}`,
+  accepts: LLM_ACCEPTS,
 });
 
 export const SETTINGS_HELP = Object.freeze({
@@ -292,6 +322,11 @@ export const SETTINGS_HELP = Object.freeze({
     help: "How much of the pool's liquidity at entry (other LPs only, valued at the entry price) must have been withdrawn before the TVL exit may close. Higher waits for a bigger withdrawal. No effect on closes unless the liquidity gate is enforce.",
     accepts: `a number in the range ${tvlLiquidityRangeText("tvlFloorExitLiquidityLeftPct")} (% withdrawn)`,
   },
+
+  // ─── LLM models ─────────────────────────────────────────────────────────
+  screeningModel: llmEntry("Screening model", "The SCREENER: reads each screening run's candidates and decides whether to deploy, into which pool and how much — a money decision."),
+  managementModel: llmEntry("Management model", "The MANAGER: judges open positions that need an LLM decision (operator instructions, reviews) and can close them — a money decision."),
+  generalModel: llmEntry("Chat model", "GENERAL: answers free-text Telegram and REPL requests; it can call every tool, so a request can still deploy or close."),
 });
 
 /** The help entry for a config key, or null. */
