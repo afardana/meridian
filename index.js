@@ -121,6 +121,7 @@ import { runTrailReread, releaseTrailReread, trailRereadConfig } from "./trail-r
 import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
+import { noteScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
@@ -2727,6 +2728,8 @@ IMPORTANT:
       screenReport = `ℹ️ ${content}`;
     } else {
       screenReport = funnelAppend ? `${content}\n\n─────────────\n${funnelAppend}` : content;
+      // Display only: remember the model's answer so later "skipped" reports can show it.
+      noteScreenVerdict({ at: Date.now(), text: stripThink(content), deployed: deployedThisCycle, candidates: passing });
     }
     if (outcome.decision) {
       appendDecision({
@@ -5275,10 +5278,16 @@ function buildFunnelReport(stageCounts, allFiltered = []) {
 function reportScreeningSkip({ kind, declined, verdict, passing }) {
   if (kind === "declined_set") {
     log("cron", `Screening: identical candidate set declined ${Math.round(declined.ageMs / 60000)}m ago — skipping LLM re-ask (${declined.minLeft}m cooldown left)`);
-    return `Screening skipped — same candidate set already declined ${Math.round(declined.ageMs / 60000)}m ago.`;
+    return skipReportWithVerdict({
+      base: `Screening skipped — same candidate set already declined ${Math.round(declined.ageMs / 60000)}m ago.`,
+      now: Date.now(), cooldownMinLeft: declined.minLeft,
+    });
   }
   log("cron", `[VERDICT_CACHE] all ${passing.length} candidate(s) carry a fresh NO-DEPLOY verdict (<${verdict.ttlMin}m, mcap ±20% / holders ±30% unmoved) — skipping LLM re-ask`);
-  return `Screening skipped — all ${passing.length} candidate(s) recently declined with unchanged metrics (verdict cache).`;
+  return skipReportWithVerdict({
+    base: `Screening skipped — all ${passing.length} candidate(s) recently declined with unchanged metrics (verdict cache).`,
+    now: Date.now(),
+  });
 }
 
 // Stage signals for Darwinian weighting — captured before the LLM decides. Built from the
