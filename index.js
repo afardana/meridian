@@ -109,6 +109,7 @@ import { latestBalanceTs, recordBalanceEntry } from "./balance-history.js";
 import { isBalanceJump } from "./balance-jump.js";
 import { countPositionsTowardCap } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
+import { resolveBinStep } from "./bin-step-scale.js";
 import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
@@ -382,7 +383,16 @@ const DEPLOY = config.management.deployAmountSol;
 // pnlJumpSuspectPp between two valuations is treated as suspect:
 //   up   — always (fake peaks); held PNL_JUMP_HOLD_UP_MS so a real pump on a two-sided
 //          position still reaches the profit rules.
-//   down — only while the active bin did NOT fall. For a token/SOL LP the SOL value
+//   down — while the active bin did NOT fall, or (bin step known, 2026-12-10) when the
+//          drop exceeds what the bin fall explains by more than pnlJumpSuspectPp
+//          (valuation-jump.js; TWO-SOL 2026-12-09: −2.75 % → −38.04 % at a 2-bin fall was
+//          trusted). Exception: while the reference is a level reached by an "up" jump that
+//          was accepted only because it persisted (an unindexed top-up read as profit, within
+//          PNL_JUMP_HOLD_DOWN_MS of the acceptance and still within the cap of that level),
+//          the drop back is judged by the old "bin did not fall" test — otherwise the real
+//          reading after such a fake high would stay suspect for 30 min with every exit rule
+//          paused (30-day replay: 19 more such 30-min episodes without this exception, 2 with).
+//          For a token/SOL LP the SOL value
 //          cannot drop while the price rises, so that reading is an unindexed capital
 //          flow, not a loss (tOpenAI-SOL 2026-09-29: +1.61% → −49.20% with the bin
 //          rising 376 → 384 fired the stop loss). A real crash moves the bin down and
@@ -393,6 +403,7 @@ const PNL_JUMP_HOLD_UP_MS = 60_000;
 const PNL_JUMP_HOLD_DOWN_MS = 30 * 60_000;
 const _lastValuation = new Map(); // position -> { key, pnl, bin, suspect, dir, since }
 const _basisSwitchRefSeen = new Map(); // position -> pct_basis_switch.at already acted on (bounded, rememberBounded)
+const _pnlJumpLevel = new Map(); // position -> { at, pnl } of an "up" jump accepted by persistence (see above)
 function assessValuation(p, now = Date.now()) {
   // A capital change awaits its re-base (capital-rebase.js, 2026-10-17): the last valuation is on
   // the old capital, so the first one on the new capital starts a new reference instead of being
@@ -412,9 +423,15 @@ function assessValuation(p, now = Date.now()) {
       const scaled = rescaleValuationRef(ref, basisSwitch.from_sol, basisSwitch.to_sol);
       if (scaled) _lastValuation.set(p.position, scaled); else _lastValuation.delete(p.position);
     }
+    const lvl = _pnlJumpLevel.get(p.position);
+    if (lvl) {
+      const scaledLvl = rescaleValuationRef(lvl, basisSwitch.from_sol, basisSwitch.to_sol);
+      if (scaledLvl) _pnlJumpLevel.set(p.position, { at: lvl.at, pnl: scaledLvl.pnl }); else _pnlJumpLevel.delete(p.position);
+    }
   }
   const key = `${p.pnl_pct}|${p.active_bin}|${p.total_value_usd ?? ""}`;
   const last = _lastValuation.get(p.position);
+  if (!last) _pnlJumpLevel.delete(p.position);
   if (last && last.key === key) {
     if (last.suspect) p.pnl_pct_suspicious = true;
     // A trusted reading that has stood unchanged past the refresh cycle counts again
@@ -436,6 +453,9 @@ function assessValuation(p, now = Date.now()) {
     dir = classifyPnlJump({
       lastPnl: last.pnl, lastBin: last.bin, pnl, bin, capPp: cap,
       riseOnFallPp: config.management?.pnlRiseOnFallPp ?? 2, riseOnFallBins: config.management?.pnlRiseOnFallBins ?? 3,
+      // A drop the bin fall cannot explain is suspect too (2026-12-10, TWO-SOL phantom −38 %) —
+      // not while the reference is a persistence-accepted jump level (null = the old test).
+      binStep: jumpLevelActive(_pnlJumpLevel.get(p.position), now) ? null : resolveBinStep(p.bin_step, trackedForRef?.bin_step),
     });
   }
   if (dir) {
@@ -443,16 +463,25 @@ function assessValuation(p, now = Date.now()) {
     const holdMs = dir === "up" ? PNL_JUMP_HOLD_UP_MS : PNL_JUMP_HOLD_DOWN_MS;
     if (now - since < holdMs) {
       if (!(last.suspect && last.dir === dir)) {
-        log("pnl_jump", `[PNL_JUMP] ${p.pair}: ${jump >= 0 ? "+" : ""}${jump.toFixed(2)}pp in one valuation (${last.pnl.toFixed(2)}% → ${pnl.toFixed(2)}%${dir === "down" ? `, active bin ${last.bin} → ${bin}: price not falling` : (Number.isFinite(bin) && Number.isFinite(last.bin) && bin < last.bin ? `, active bin ${last.bin} → ${bin}: price falling` : "")}) — treating as suspect, exit rules and peak confirmation skipped for up to ${Math.round(holdMs / 60_000)}m unless it reverts`);
+        log("pnl_jump", `[PNL_JUMP] ${p.pair}: ${jump >= 0 ? "+" : ""}${jump.toFixed(2)}pp in one valuation (${last.pnl.toFixed(2)}% → ${pnl.toFixed(2)}%${dir === "down" ? `, active bin ${last.bin} → ${bin}: ${Number.isFinite(bin) && bin < last.bin ? `price fell ${last.bin - bin} bin(s), far less than the drop` : "price not falling"}` : (Number.isFinite(bin) && Number.isFinite(last.bin) && bin < last.bin ? `, active bin ${last.bin} → ${bin}: price falling` : "")}) — treating as suspect, exit rules and peak confirmation skipped for up to ${Math.round(holdMs / 60_000)}m unless it reverts`);
       }
       _lastValuation.set(p.position, { key, pnl: last.pnl, bin: last.bin, suspect: true, dir, since, freshAt: now, trustedAt: last.trustedAt ?? (last.suspect ? null : last.freshAt) });
       p.pnl_pct_suspicious = true;
       return { fresh: true, suspect: true };
     }
     log("pnl_jump", `[PNL_JUMP] ${p.pair}: ${pnl.toFixed(2)}% persisted ${Math.round((now - since) / 60_000)}m — accepting it as the new level`);
+    if (dir === "up") _pnlJumpLevel.set(p.position, { at: now, pnl }); else _pnlJumpLevel.delete(p.position);
+  } else {
+    // a trusted reading keeps the jump level only while it is still at that level
+    const lvl = _pnlJumpLevel.get(p.position);
+    if (lvl && !(jumpLevelActive(lvl, now) && Number.isFinite(pnl) && pnl >= lvl.pnl - cap)) _pnlJumpLevel.delete(p.position);
   }
   _lastValuation.set(p.position, { key, pnl, bin, suspect: false, freshAt: now });
   return { fresh: true, suspect: false };
+}
+
+function jumpLevelActive(lvl, now) {
+  return !!lvl && Number.isFinite(lvl.at) && now - lvl.at < PNL_JUMP_HOLD_DOWN_MS;
 }
 
 /**
