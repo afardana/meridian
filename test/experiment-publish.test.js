@@ -472,11 +472,9 @@ test("real local export: builds and fits", { skip: HAS_EXPORT ? false : "no loca
     assert.equal(tr.verdict, "applied_under_revert_check");
     assert.equal(typeof tr.progress.n, "number", "trailing-threshold is counted from the records (A10)");
   }
-  const hs = d.experiments.find((e) => e.id === "hold-stop-25");
-  assert.ok(hs, "hold-stop-25 on the board");
-  assert.equal(hs.kind, "replay");
-  assert.equal(hs.verdict, "registered");
-  assert.equal(hs.waiting_on_operator, false);
+  // 2026-12-10: hold-stop-25 graded not_met and recorded in decisions.json — finished, not open.
+  assert.ok(d.finished.some((f) => f.id === "hold-stop-25" && f.source === "decisions"), "hold-stop-25 finished");
+  assert.ok(!d.experiments.some((e) => e.id === "hold-stop-25"));
 });
 
 test("entry detection: direct run, PM2 (pm_exec_path), import", () => {
