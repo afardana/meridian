@@ -82,5 +82,11 @@
     "at": "2026-12-06",
     "summary": "Closed without a replay: the operator had the rug and crash rules removed on 2026-12-06, so the rule under test no longer exists (9 operator fires at closing).",
     "note": "Registered 2026-12-05 (replay at 10 operator fires). On 2026-12-06 the operator ordered the rug and crash closing rules removed for every position; the calm-pair in-range rule is gone. No verdict was computed. Context from the exit-rule review of the same day (not this experiment's method): 11 in-range rug closes on operator positions, 2 right / 9 wrong at +180 min."
+  },
+  "hold-stop-25": {
+    "at": "2026-12-10",
+    "decision": "closed_not_met",
+    "summary": "Not met at 14 fires on 67 qualifying holds: Σ Δ −◎4.54 (−◎2.73 without the largest), 4 better / 10 worse, both halves negative; drop clause applies.",
+    "note": "Forward replay 2026-12-10 (holds started ≥ 2026-11-26 that the live thin-pool limit did not cover — TVL ≥ $100k, operator exemption, hands-off, young-token exemption, or limit off since 12-02 01:50Z). 14 fires; checks 2–6 fail (Σ −◎4.544; −◎2.730 without the largest; 4/10; halves −1.969 / −2.575; worst −◎1.814 > ½ Σ; −◎4.038 without the two topped-up positions). Replay reproduces the 5 live limit closes of the period. Context, not graded: −20 % 16 fires −◎2.49, −30 % 10 fires −◎3.52. No config change; holdThinPoolTvlUsd untouched; the 2026-10-02 / 10-11 rejections of a held-position stop stand."
   }
 }

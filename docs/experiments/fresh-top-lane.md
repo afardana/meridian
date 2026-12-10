@@ -220,3 +220,23 @@ run whose newest paper entry is at or after 2026-12-11 16:35 UTC). For informati
 −1.199, fees halved Σ −◎2.089 — checks 2–5 all fail, so the expected verdict on 12-12 is `drop`.
 0 entries without a buy quote, 0 fee gaps; 3 still open (LAURA ×2, BITCOINER), not graded. Shape S
 primary Σ −◎0.849 (6 at ≤ −10 %). Operator lane (50, not counted) Σ −◎1.847.
+
+### 2026-12-09 — daily re-evaluation (status only, not a grade)
+`fresh_lane_sim.js` on the 2026-12-09 export (122 lane trades, 57,624 ticks). Paper, shape P,
+primary: 61 ended entries over 11.0 days (first entry 2026-11-27 16:35 UTC; need ≥ 40 over ≥ 14
+days) → check 1 fails on the span only → **insufficient**, action wait; the registered rule is
+applied at the first run whose newest paper entry is at or after 2026-12-11 16:35 UTC (the
+2026-12-12 daily run). For information only (not a grade): Σ net −◎2.403 on ◎1 units (−◎2.561
+without the two best), 20 / 61 at ≤ −10 % (32.8 %), halves −0.558 / −1.846, fees halved Σ −◎2.637
+(−2.755 without the two best, 20 disasters, halves −0.664 / −1.973) — checks 2–5 all fail, so the
+expected verdict on 12-12 is `drop`. 0 entries without a buy quote, 0 fee gaps; 2 still open
+(RUMORS, Clownflare), not graded. Shape S primary Σ −◎1.048 (7 at ≤ −10 % over 63 rows). Operator
+lane (59, not counted) Σ −◎2.012.
+
+### 2026-12-10 09:20 WIB — **insufficient** (1,660-record export)
+`fresh_lane_sim.js` on the 2026-12-10 export (133 lane trades, 61,428 ticks). Paper, shape P,
+primary: 65 ended entries over 11.9 days (need ≥ 40 over ≥ 14 days) → check 1 fails on the span
+only → **insufficient**, action wait; the registered rule applies at the 2026-12-12 run. For
+information only: Σ net −◎2.463 (−◎2.635 without the two best), 21 / 65 at ≤ −10 % (32.3 %), halves
+−0.809 / −1.654, fees halved Σ −◎2.735 — checks 2–5 all fail, expected verdict on 12-12 `drop`.
+0 entries without a buy quote, 0 fee gaps; 2 still open (QEPE, TWO), not graded.
