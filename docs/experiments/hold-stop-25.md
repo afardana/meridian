@@ -106,3 +106,46 @@ identical readings is stored as its first reading, heartbeats ≤ 60 s apart and
 3 min starts over" — unchanged, a gap over 3 min between rows of a position is still a real pause; "an
 unchanged valuation counts again after 30 s" — the repeats are not stored, so rebuild the readings with
 `fillSteadyGaps` (db/tick-dedupe.js) before simulating the proof on holds after that date.
+
+### 2026-12-10 — forward re-run (export 2026-12-10 09:15 WIB, 1,660 records) — **not_met**
+Hold starts from `position_events` (`hold` / `resume`, ≥ 2026-11-25 17:00Z), closed, joined to the last
+perf record; poller ticks from `price_ticks` (`fillSteadyGaps`, cadence 5 s) through the shipped
+`advanceHoldThinLimit` (−25 %, 60 s, bin step from the record, ref null at the hold start, key
+pnl|bin|price). Check of the replay: it reproduces all 5 live limit closes of the period to the reading
+and fires on none of the 5 other covered holds. "Live limit did not apply" taken literally, from prod
+state and VM logs: entry TVL ≥ $100k (11); operator exempt (10, mapped pair + time → position);
+hands-off (1); young-token exemption (live from 2026-11-28, log-only — not in the registered list, but the
+limit did not apply); `holdThinPoolLimitMode` off from 2026-12-02 01:50Z (every thin hold after that).
+A fire inside a still-covered part would have been a live close, so each window is simulated from its
+hold start. **68 qualifying holds**, 1 excluded for basis (EET-SOL FM34tCS1: stored % on the doubled gross
+deposits of a same-range re-deposit, −29 % vs −56 % booked); 67 graded, **14 fires**. Cost: base side
+= whole position at every fire (`position_liquidity_ticks` liq_y 0) → 1.5 % of value. Δ = managed −
+`pnl_sol_net`; capital = the record's percent base, the value before any later top-up.
+
+| pair | pos | entry TVL | hold start (Z) | fire (Z) | fire % | final % | Δ ◎ |
+|---|---|---|---|---|---|---|---|
+| FIONA-SOL | 3jyL5hyk | 114.6k | 11-26 23:42 | 11-29 15:36 | −26.30 | −48.38 | +0.8532 |
+| WINSTON-SOL | 2MFT8j5w | 22.2k | 11-27 14:45 | 11-27 15:06 | −31.52 | +17.85 | −1.1908 (top-up after) |
+| Snowball-SOL | UzWyKKJ2 | 41.2k | 11-28 02:27 | 11-28 10:26 | −25.25 | +11.09 | −0.4576 |
+| JIMMY-SOL | 6rc5ij9j | 49.3k | 11-28 13:31 | 11-29 05:17 | −26.10 | −26.13 | −0.0205 |
+| Fortnite2-SOL | 3gXtmFW3 | 11.8k | 11-29 01:32 | 11-29 02:02 | −26.30 | −33.99 | +0.1011 |
+| INFINITE-SOL | 5JWbMYAz | 24.7k | 11-30 17:01 | 11-30 17:32 | −26.92 | +16.76 | −1.2277 |
+| BUFFETT-SOL | GBucwDoQ | 35.8k | 12-02 01:52 | 12-02 03:11 | −32.27 | −30.56 | −0.0270 |
+| Warren-SOL | 47to7pwh | 148.8k | 12-02 08:23 | 12-02 10:25 | −31.23 | −24.06 | −0.1083 |
+| Jellykit-SOL | HNkxvx6K | 24.0k | 12-02 13:22 | 12-02 16:05 | −30.99 | +15.28 | −1.4637 |
+| Jesus-SOL | 4d8rbvBQ | 48.5k | 12-04 12:04 | 12-04 12:38 | −26.33 | +45.81 | −1.8139 |
+| P=NIS-SOL | 7NwR5EC3 | 53.1k | 12-05 02:10 | 12-05 02:51 | −28.13 | −26.59 | +0.6842 (top-up after) |
+| Jesus-SOL | goRhWhEw | 29.4k | 12-05 05:26 | 12-05 16:06 | −26.73 | −26.73 | −0.0184 |
+| Pinu-SOL | B1ohDRX7 | 15.9k | 12-06 06:42 | 12-06 08:54 | −34.13 | −28.60 | −0.1088 |
+| TWO-SOL | BjQhMMwv | 7.7k | 12-09 16:08 | 12-09 16:10 | −36.59 | −42.14 | +0.2539 |
+
+Checks: (1) 14 ≥ 10 ✓; (2) Σ Δ ◎−4.5443 ✗, without the largest (Jesus 4d8rbvBQ) ◎−2.7304 ✗; (3) 4 better
+/ 10 worse ✗; (4) halves ◎−1.9693 / ◎−2.5750 ✗; (5) worst ◎−1.8139 > ½ Σ ✗; (6) without the two
+top-up-after positions Σ ◎−4.0377, ◎−2.2238 without the largest ✗. Drop clause applies (≥ 10 fires,
+Σ Δ ≤ 0): the 2026-10-02 / 2026-10-11 rejections stand; not looked at again without new evidence.
+Robust to the exclusion (EET at a rescaled basis would add ≈ ◎+0.9). Descriptive: −20 % 16 fires Σ
+◎−2.4934 (9 / 7); −30 % 10 fires Σ ◎−3.5201 (3 / 7). Live limit closes in the period (5; post-close mcap
++60 / +180 min): Snowball Bnm46T7f −31.68 % (+11.3 / +16.4 %), MoonBoy EbcXot25 −29.52 (+34.1 / +46.5),
+FIONA 9e3B5Pna −26.41 (+8.0 / +10.2), JIMMY FwXvtLC1 −28.43 (−16.8 / −18.1), BUFFETT 2yH7mnWA −31.08
+(+1.8 / −57.0). No action (`not_met` → nothing changes; `holdThinPoolTvlUsd` untouched).
+Scripts: session scratchpad `hs25/` (`sim.mjs`, `delta.mjs`).
