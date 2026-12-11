@@ -88,5 +88,12 @@
     "decision": "closed_not_met",
     "summary": "Not met at 14 fires on 67 qualifying holds: Σ Δ −◎4.54 (−◎2.73 without the largest), 4 better / 10 worse, both halves negative; drop clause applies.",
     "note": "Forward replay 2026-12-10 (holds started ≥ 2026-11-26 that the live thin-pool limit did not cover — TVL ≥ $100k, operator exemption, hands-off, young-token exemption, or limit off since 12-02 01:50Z). 14 fires; checks 2–6 fail (Σ −◎4.544; −◎2.730 without the largest; 4/10; halves −1.969 / −2.575; worst −◎1.814 > ½ Σ; −◎4.038 without the two topped-up positions). Replay reproduces the 5 live limit closes of the period. Context, not graded: −20 % 16 fires −◎2.49, −30 % 10 fires −◎3.52. No config change; holdThinPoolTvlUsd untouched; the 2026-10-02 / 10-11 rejections of a held-position stop stand."
+  },
+  "trailing-threshold": {
+    "at": "2026-12-11",
+    "decision": "closed",
+    "enforced_since": "2026-11-25",
+    "summary": "Closed by the operator as kept at 2 / 1.0 (trailingDropPct 1.0, trigger 2) before the revert check reached 20 closes: 10 bot trailing closes since the change, all net positive, mean ◎+0.031 / median ◎+0.021 vs the 2 / 1.5 era median ◎+0.006 — revert rule not triggered.",
+    "note": "Replay 2026-11-25 met with deviation (V9 2 / 1.0 Σ Δ ◎+0.172, 62 / 8); applied in prod 2026-11-25. Revert check (Σ pnl_sol_net per bot trailing close vs the 2 / 1.5 era median) was at 10 / 20 on 2026-12-11; the operator closed it on 2026-12-11 with the setting kept. Confounds in the window: tvlFloorExitUsd 5,000, crash/rug rules removed, redepositBasisMode enforce, take profit on HOLD (all 2026-12-06). No config change. A later change of trailingTriggerPct / trailingDropPct needs a new registration."
   }
 }
