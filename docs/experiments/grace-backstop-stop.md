@@ -150,3 +150,7 @@ Pass rule (provisional — check 1 fails):
 - Action: none (keep waiting; one more real held-back record reaches check 1). The direction of the
   B = 20 result hinges on one 5-SOL position the operator put on HOLD seconds after the crossing; a
   `met` would still lead only to a proposal (`graceBackstopStopPct`, shadow first), operator's decision.
+
+### 2026-12-12 09:00 WIB (1,720-record export) — **insufficient**, unchanged
+No record with `grace_stop_paused` closed since the 2026-12-10 grading; the counted population stays
+11 real held-back stops (of 13 mechanical) with 7 fires at B = 20. Check 1 still fails by one record.
