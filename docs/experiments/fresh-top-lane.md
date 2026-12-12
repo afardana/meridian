@@ -248,3 +248,12 @@ only → **insufficient**, action wait; the registered rule applies at the 2026-
 entry ≥ 2026-12-11 16:35 UTC). For information only: Σ net −◎2.646 (−◎2.818 without the two best),
 23 / 71 at ≤ −10 % (32.4 %), halves −0.899 / −1.747, fees halved Σ −◎2.881 — checks 2–5 all fail,
 expected verdict on 12-12 `drop`. 2 entries without a buy quote, 0 fee gaps; 2 still open.
+
+### 2026-12-12 09:00 WIB — **insufficient** (1,720-record export)
+`fresh_lane_sim.js` on the 2026-12-12 export (173 lane trades, 79,735 ticks). Paper, shape P,
+primary: 74 ended entries over 13.9 days (need ≥ 40 over ≥ 14 days) → check 1 fails on the span
+by ≈ 2 h (the span is first to last ENDED entry, so it trails the capture start) → **insufficient**,
+action wait. For information only: Σ net −◎2.694 (−◎2.866 without the two best), 24 / 74 at ≤ −10 %
+(32.4 %), halves −0.993 / −1.701, fees halved Σ −◎3.055 — checks 2–5 all fail; the 12-13 run will
+find the span past 14 days and the rule then gives `drop`. 2 entries without a buy quote, 0 fee gaps;
+3 still open.
