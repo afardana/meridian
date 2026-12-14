@@ -267,5 +267,5 @@ Every variant is negative (best S:stop15:1 −◎1.206); operator-lane entries l
 The registered rule says drop. This weekly run does not write decisions.json; recording the drop is left to
 the daily loop / operator. Not covered: live fills, real slippage beyond the quotes, ◎ sizes other than 1.
 
-### 2026-12-14 15:20 WIB — drop recorded (daily loop)
+### 2026-12-14 15:05 WIB — drop recorded (daily loop)
 The 14:45 verdict (not_met → drop) is recorded in `scripts/experiments/decisions.json` as dropped. No Phase 3. `freshLaneMode` stays at shadow (paper capture only) until the operator decides whether to switch it off — its cost is one discovery request per 45 s and ≤ 4 read-only Jupiter quotes a minute on the shared key.
