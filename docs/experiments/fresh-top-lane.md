@@ -257,3 +257,12 @@ action wait. For information only: Σ net −◎2.694 (−◎2.866 without the t
 (32.4 %), halves −0.993 / −1.701, fees halved Σ −◎3.055 — checks 2–5 all fail; the 12-13 run will
 find the span past 14 days and the rule then gives `drop`. 2 entries without a buy quote, 0 fee gaps;
 3 still open.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **not_met → drop** (rule applied)
+`fresh_lane_sim.js --trades … --ticks …` on the export (199 lane trades, 95,022 ticks). Paper, shape P, primary:
+89 ended entries over 15.6 days (2 without a buy quote, 0 fee gaps, 0 open). 1. sample PASS (≥ 40 over ≥ 14 d).
+2. fail: Σ net −◎2.571 on ◎1 units, −◎2.807 without the two best. 3. fail: 26 / 89 = 29.2 % at ≤ −10 %.
+4. fail: halves −◎1.291 / −◎1.280. 5. fail with fees halved (Σ −◎3.219, 28 disasters, halves −1.447 / −1.772).
+Every variant is negative (best S:stop15:1 −◎1.206); operator-lane entries likewise (P primary −◎3.129 over 110).
+The registered rule says drop. This weekly run does not write decisions.json; recording the drop is left to
+the daily loop / operator. Not covered: live fills, real slippage beyond the quotes, ◎ sizes other than 1.

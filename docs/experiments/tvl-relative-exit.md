@@ -159,3 +159,8 @@ the time means no reading was taken then, as on the full series — such a case 
 
 ### 2026-12-06 — data-reading note: the shared bar moved to $5,000 (operator config change)
 The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was the $10,000 default). This shadow's first bar (other liquidity < `tvlFloorExitUsd`) and the old rule's "ready" moment both read that key, so from this time a disagreement is measured on a $5,000 bar. The pass rule is unchanged; report would-fires and old-ready moments before and after 2026-12-06T00:06Z separately and do not pool them in checks 1–3 without saying so. Capture still runs to 2026-12-18.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — insufficient; **21-day minimum reached 2026-12-18**
+27 disagreements (need 10), day 17 of 21. Check 1: 15 gradeable cases (6 answered by the close PnL, 4 at/above;
+9 need price_ticks, graded by hand at the decision). Check 2: 3 positions ≤ −30 % with the old rule ready, all
+closed by the old rule before the new one fired (unknown). Check 3: 1 (Fortnite2 16.87 → 29.15 %) — at the limit.

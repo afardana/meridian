@@ -200,3 +200,11 @@ None yet — no enforce path exists.
 
 ## Grading log
 (none yet)
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **met → build_enforce (proposal)**, verdict changed from insufficient
+37 usable episodes (≥ 30). 1. Σ Δ◎ +◎0.109 PASS (90 % CI +0.025 … +0.225). 2. without the largest (MOONCAT
+12-11 +◎0.063) +◎0.045 PASS. 3. cancelled +◎0.067 vs −0.5 × confirmed +◎0.042 PASS. 4. disagreement 0 / 37 PASS.
+Robust re-run without MOONCAT passes every check. Per the rule: `met` → a proposal to the operator to build the
+enforce mode, never automatic. Caveat from the design: the re-read shares the first reading's Meteora deposit record
+and SOL price, so independence is partial — 0 disagreements in 37 is consistent with that as much as with a
+quiet market; the prize is ≈ ◎0.003 per episode.

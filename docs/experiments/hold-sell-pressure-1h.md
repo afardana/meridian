@@ -76,3 +76,11 @@ None (nothing is built).
 
 ### 2026-12-06 — **registered** (registration)
 From the exit-rule review (`docs/research/2026-12-06-exit-rule-review.md`). 0 forward fires.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — forward replay: **3 fires / 15, 2 pools / 6** (insufficient)
+Same 15 holds; flow_readings inside each hold window (1,015 readings), PnL = the last poller reading at or before
+each flow reading. Fires (2 consecutive readings with 1h sell/buy ≥ 1.3 and PnL ≤ 0): TWO-SOL 3F6rxwZL 09:21 UTC
+12-13 (1.72, −1.07 %; final +30.07 %, Δ gross −◎1.245), BEAT-SOL HRzGPzAX 05:13 UTC 12-13 (1.31, −7.47 %; final
+−70.87 %, +◎1.268), BEAT-SOL FasV3rVV 15:33 UTC 12-13 (1.37, −11.94 %; final −52.47 %, +◎1.551). Σ Δ gross
+≈ +◎1.57 before exit costs; better 2 / worse 1. Not covered: exit costs, the `v/` engine (ad-hoc SQL, same
+definitions); flow readings exist only for positions the shadow covered.

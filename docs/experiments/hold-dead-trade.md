@@ -74,3 +74,13 @@ None (nothing is built).
 
 ### 2026-12-06 — **registered** (registration)
 From the exit-rule review (`docs/research/2026-12-06-exit-rule-review.md`). 0 forward fires.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — forward replay: **2 fires / 12, 1 pool / 6** (insufficient)
+15 holds started ≥ 2026-12-07 and closed; 7 reached PnL ≤ −10 % on HOLD. Pool snapshots (pool-memory doc +
+history_archive) read on the VM; condition met on two consecutive snapshots only for the two BEAT-SOL positions
+(same pool EPkvEGji): HRzGPzAX (◎2) fire 09:27 UTC 12-13, vol/TVL 0.07 → 0.21, PnL at fire (median of the last 3
+distinct poller readings) −14.74 %, final −70.87 %; FasV3rVV (◎3.83) fire 19:30 UTC 12-13, 0.21, −31.12 %, final
+−52.47 %. Approximate Δ◎ (exit cost from the record's net − gross gap, scaled): +◎1.06 and +◎0.79, Σ ≈ +◎1.85.
+The other five (CONCENTRIC ×3, TA 7KamAJ, TWO BjQh) never had vol/TVL ≤ 0.25 while ≤ −10 % (min 0.65 … 1.99).
+Not covered: the doubled-deposit rescale check (no capital_rebase on either record); exit cost ×3 not computed.
+This was done with ad-hoc SQL, not the `v/` engine (same definitions; a re-run through `v/` is still owed).
