@@ -1,7 +1,7 @@
 ---
 id: fresh-top-lane
 config_key: freshLaneMode / freshLanePollSec / freshLaneTrackHours
-status: registered — capture starting
+status: dropped 2026-12-14 (not_met at 89 ended entries / 15.6 d; decisions.json)
 mode: shadow (paper capture only; no transaction, no LLM, no live rule touched)
 registered_at: 2026-11-27
 enforce_built: false
@@ -266,3 +266,6 @@ find the span past 14 days and the rule then gives `drop`. 2 entries without a b
 Every variant is negative (best S:stop15:1 −◎1.206); operator-lane entries likewise (P primary −◎3.129 over 110).
 The registered rule says drop. This weekly run does not write decisions.json; recording the drop is left to
 the daily loop / operator. Not covered: live fills, real slippage beyond the quotes, ◎ sizes other than 1.
+
+### 2026-12-14 15:20 WIB — drop recorded (daily loop)
+The 14:45 verdict (not_met → drop) is recorded in `scripts/experiments/decisions.json` as dropped. No Phase 3. `freshLaneMode` stays at shadow (paper capture only) until the operator decides whether to switch it off — its cost is one discovery request per 45 s and ≤ 4 read-only Jupiter quotes a minute on the shared key.
