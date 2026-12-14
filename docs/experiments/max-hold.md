@@ -48,3 +48,8 @@ early_exit > good_exit → revert. (Separately, max-hold.js's own evolver revert
 - **warning:** the export has no bot close after 2026-11-13. If none arrive, the 6-week time arm
   makes this `met` on 2026-12-19 with n = 19 affected closes (below the evolver's own minimum of
   20), and automatic promotion would follow. Decide before then whether that is acceptable.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — insufficient (25 / 30, day 37 of 42); **time arm 2026-12-19 in 5 days**
+At the cap T = 360: Σ Δ◎ −◎0.310 (−◎0.020 without the largest, TWO-SOL 12-14 −◎0.290), better 10 / worse 13,
+halves +◎0.215 / −◎0.526 — every one of the five checks fails today. Unless the next five days reverse it, the
+12-19 verdict will be not_met (no promotion).

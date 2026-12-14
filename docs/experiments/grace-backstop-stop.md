@@ -154,3 +154,27 @@ Pass rule (provisional — check 1 fails):
 ### 2026-12-12 09:00 WIB (1,720-record export) — **insufficient**, unchanged
 No record with `grace_stop_paused` closed since the 2026-12-10 grading; the counted population stays
 11 real held-back stops (of 13 mechanical) with 7 fires at B = 20. Check 1 still fails by one record.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **met as written** (operator decision)
+Three records with `grace_stop_paused` closed on 12-12, checked against `price_ticks` (poller rows):
+- TA-SOL 8xArLy9a (operator, ◎1.497): **not counted** — valuation artefact. −13.22 % → −18.74 % at an unchanged
+  bin −494 (01:26:32 → 01:26:37 UTC), then −16.24 % with the bin 3 HIGHER, then −10.68 %; real minimum −14.87 %
+  at bin −496. Finished +4.58 %.
+- TA-SOL 7KamAJ4p (operator, ◎1.5): real grind −514 → −530; first −15.92, record worst −18.87, final −19.50
+  (closed by hand after the grace). No B20 fire by the record. Note: the poller shows −20.23 % at 04:28:12–32
+  UTC (one valuation, 20 s, inside the grace) that the record's `worst_pnl_pct` does not carry.
+- BEAT-SOL EN2FSr5k (operator, ◎1.9995): real, bin −453 → −465 and back; first −15.10, worst −19.62, final
+  −15.24 (the −15 % stop after the grace). No fire.
+
+Population now 13 real held-back stops (11 + TA 7KamAJ + BEAT), fires at B = 20: 7 (unchanged).
+1. 13 ≥ 12 records, 7 ≥ 6 fires → PASS.
+2. Σ (B20 − paused) over the 7 fires = +◎1.221 → PASS (unchanged).
+3. without the largest (TWO BjQh +◎1.007) = +◎0.214 → PASS.
+4. Σ (B20 − active-15) over the 13 = +◎0.291 − ◎0.024 (TA 7KamAJ) + ◎0.037 (BEAT) = **+◎0.305** → PASS.
+5. recoveries cut 1 of 7 → PASS. 6. allowance 4 pp: +◎0.949 → PASS.
+**Verdict as registered: met** → per the pass rule, building `graceBackstopStopPct` (shadow first) is a proposal,
+and it reverses part of the operator's 2026-10-17 instruction: operator decision either way. Nothing changed.
+Caveats carried from 12-10: TWO BjQh is 82 % of check 2 and is graded on its real readings (the record's −38.04 is
+an artefact); the "two valuations ≤ −B" sensitivity fails check 4 (−◎0.543 then; +◎0.013 added now — still fails).
+Tick-based sensitivity counting TA 7KamAJ's −20.23 as a fire: check 2 +◎1.184, check 3 +◎0.177, check 4 +◎0.267,
+recoveries 1 of 8 — still met. The decision rests on very few positions, most of them operator positions.

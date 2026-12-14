@@ -59,3 +59,6 @@ None (nothing is built).
 
 ### 2026-12-06 — **registered** (registration)
 Registered from the by-condition cut of the closed `flow-guard` experiment. 0 forward records.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — recount 5 / 10, 3 pools / 5
+Pinu ×2 (−◎0.0005, −◎0.215), CALYPSO +◎0.162, CONCENTRIC ×2 (+◎0.009, +◎1.713); Σ +◎1.667, lower 2 / 5.
