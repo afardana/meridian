@@ -172,7 +172,14 @@ export function createTrailRereadEnforcer(deps = {}) {
           `overshoot_pct=${Number(exitContext.overshoot_pct ?? 0).toFixed(2)} ` +
           `confirm_ticks=reread confirmation_delay_ms=${delay ?? "unknown"} ` +
           `first_breach_at=${ctx.startedAt || "unknown"} confirmed_at=${exitContext.confirmed_at}`);
-        const actionSpec = await buildExitAction(pFire, gated, { exit_context: exitContext });
+        let actionSpec;
+        try {
+          actionSpec = await buildExitAction(pFire, gated, { exit_context: exitContext });
+        } catch (e) {
+          // Nothing was sent: the episode is not a re-read close.
+          note(addr, firstAt, { fired_by_reread: false, enforce_close_failed: `close not sent: ${String(e?.message || e).slice(0, 160)}` });
+          throw e;
+        }
         safeLog("state", `[PnL poll] ${gated.action} confirmed (independent re-read): ${pair} — ${gated.reason} — closing directly`);
         let rpt = null;
         try {
@@ -187,7 +194,9 @@ export function createTrailRereadEnforcer(deps = {}) {
           return { fired: true };
         }
         stats.close_failed++;
-        note(addr, firstAt, { fired_by_reread: false, enforce_close_failed: String(rpt || "not closed").slice(0, 200) });
+        // The close was SENT: it may still have landed (the row not yet marked closed at this check).
+        // The episode keeps fired_by_reread: true so the revert check counts it; close_confirmed: false.
+        note(addr, firstAt, { close_confirmed: false, enforce_close_failed: String(rpt || "not closed").slice(0, 200) });
         safeLog("trail_reread", `[TRAIL_REREAD] ${pair}: the close on the re-read did not complete (${String(rpt || "not closed").slice(0, 160)}) — the live rule decides from the next reading (trailRereadShadowMode=enforce)`);
         return { fired: false, closeFailed: true };
       },

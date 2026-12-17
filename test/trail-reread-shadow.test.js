@@ -44,7 +44,7 @@ let addrSeq = 0;
 const addr = () => `TRR_ADDR_${addrSeq++}`;
 
 // ── config ─────────────────────────────────────────────────────────────────────────────────────
-test("config: default shadow, enforce built (2026-12-17), update_config takes off | shadow | enforce", () => {
+test("config: default shadow, enforce built (2026-12-17, operator-only), update_config takes off | shadow only", () => {
   assert.equal(config.management.trailRereadShadowMode, "shadow");
   assert.deepEqual(T.trailRereadConfig({}), { mode: "shadow" });
   assert.deepEqual(T.trailRereadConfig({ trailRereadShadowMode: "off" }), { mode: "off" });
@@ -53,7 +53,7 @@ test("config: default shadow, enforce built (2026-12-17), update_config takes of
   assert.equal(T.trailRereadConfig({ trailRereadShadowMode: "ENFORCE" }).mode, "shadow", "strict case");
   const exe = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
   assert.match(exe, /trailRereadShadowMode: \["management", "trailRereadShadowMode"\]/);
-  assert.match(exe, /"trailRereadShadowMode" && !\["off", "shadow", "enforce"\]\.includes\(val\)/);
+  assert.match(exe, /"trailRereadShadowMode" && !\["off", "shadow"\]\.includes\(val\)/);
   const cfg = fs.readFileSync(new URL("../config.js", import.meta.url), "utf8");
   assert.match(cfg, /trailRereadShadowMode:\s+TRAIL_REREAD_STORED_MODES\.includes\(u\.trailRereadShadowMode\)/);
   assert.match(cfg, /fresh\.trailRereadShadowMode/);
@@ -746,7 +746,7 @@ test("grader: insufficient under 30, met, not_met, drop, closed insufficient at 
   assert.equal(g.verdict, "met", JSON.stringify(g.checks));
   assert.equal(g.metrics.episodes.sum_delta_sol, 0.03);
   assert.equal(g.metrics.contradicted, 4);
-  assert.equal(L.actionFor(g), "promote"); // enforce built 2026-12-17; the robust re-run passes
+  assert.equal(L.actionFor(g), "escalate"); // enforce built 2026-12-17 but never automatic (autoPromote false)
   // not_met: too many disagreements (check 4) with Σ > 0
   const nm = grade([...Array.from({ length: 20 }, () => rec()), ...Array.from({ length: 10 }, () => rec({ agrees: false }))]);
   assert.equal(nm.verdict, "not_met");

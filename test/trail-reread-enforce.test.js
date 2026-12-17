@@ -46,6 +46,9 @@ test("the close reason names the re-read and adds none of oor / below / floor / 
   const r = T.trailRereadEnforceReason(base, 1.3);
   assert.equal(r, "Trailing TP: peak 3.10% → current 1.40% (threshold 1.60% = peak − 1.50pp; dropped 1.70pp >= 1.50pp; overshot 0.20pp < 0.50pp, confirmed by an independent re-read at 1.30%)");
   assert.ok(r.startsWith("Trailing TP"), "family trailing_tp from the prefix");
+  // trailingOvershootPct 0: no overshoot clause — the phrase goes inside the parenthesis
+  assert.equal(T.trailRereadEnforceReason("Trailing TP: peak 3.10% → current 1.40% (threshold 1.60% = peak − 1.50pp; dropped 1.70pp >= 1.50pp)", 1.3),
+    "Trailing TP: peak 3.10% → current 1.40% (threshold 1.60% = peak − 1.50pp; dropped 1.70pp >= 1.50pp; confirmed by an independent re-read at 1.30%)");
   const added = T.trailRereadEnforceReason("Trailing TP: x", 1.3).slice("Trailing TP: x".length);
   for (const w of ["oor", "below", "floor", "above", "volume"]) {
     assert.ok(!added.toLowerCase().includes(w), w);
@@ -264,16 +267,33 @@ test("close-efficiency gate defers → no close and the live streak is left alon
   assert.ok(!h.calls.includes("claim:consume"));
 });
 
-test("a close that fails → recorded as not fired; a throw is contained", async () => {
+test("a close that was sent but not closed at the check → still fired by the re-read, close_confirmed false; a throw is contained", async () => {
   for (const o of [{ closeFails: true }, { closeThrows: true }]) {
     const h = harness(o);
     h.breach();
     const r = await h.enf.onResult("X", agreeingEp().first_at, agreeingEp());
     assert.equal(r.fired, false);
     assert.equal(r.closeFailed, true);
-    assert.ok(h.calls.some((c) => c.startsWith("note:") && c.includes('"fired_by_reread":false')));
+    const n = h.calls.find((c) => c.startsWith("note:"));
+    assert.ok(n && n.includes('"close_confirmed":false') && !n.includes("fired_by_reread"), n);
     assert.equal(h.flags.mgmtBusy, false);
   }
+});
+
+test("a close that was never sent (buildExitAction throws) → fired_by_reread false", async () => {
+  const calls = [];
+  const e2 = E.createTrailRereadEnforcer({
+    mode: () => "enforce", waitBlocker: () => null, processBlocker: () => null, claimState: () => null,
+    runExclusive: async (check, work) => { const b = check(); if (b) return { ran: false, reason: b }; return { ran: true, result: await work() }; },
+    applyExitGates: async (_p, x) => x, buildExitAction: async () => { throw new Error("no builder"); },
+    executeManagementActions: async () => { calls.push("execute"); return "x"; }, isClosed: () => false, clearPriceHistory: () => {},
+    noteEnforce: (a, f, fields) => calls.push(`note:${JSON.stringify(fields)}`), log: () => {},
+  });
+  e2.noteBreach("X", agreeingEp().first_at, { p: { position: "X", pair: "X-SOL", pnl_pct: 1.4 }, exit: { action: "TRAILING_TP", reason: "Trailing TP: x)" }, registration: { started_at: "S" } });
+  const r = await e2.onResult("X", agreeingEp().first_at, agreeingEp());
+  assert.equal(r.fired, false);
+  assert.ok(!calls.includes("execute"));
+  assert.ok(calls.some((c) => c.includes('"fired_by_reread":false') && c.includes("close not sent")));
 });
 
 // ── the state side through the real state functions ─────────────────────────────────────────────
@@ -453,7 +473,7 @@ test("shadow episodes carry no enforce field; shadow and off give the same exits
 });
 
 // ── whole base tree vs this tree: modes shadow and off are byte-identical ───────────────────────
-const BASE_COMMIT = "5c4128c"; // experimental before the enforce mode (2026-12-17)
+const BASE_COMMIT = "32fe180"; // experimental before the enforce mode (2026-12-17)
 const WT = fileURLToPath(new URL("..", import.meta.url));
 const DRIVER = fileURLToPath(new URL("./trail-reread-enforce-driver.js", import.meta.url));
 const tmpDirs = [];
@@ -485,47 +505,89 @@ test("modes shadow and off: every registration, tracked row and perf record equa
 const DEF = experimentById("trailing-reread-confirm");
 const NOW = Date.parse("2026-12-30T00:00:00Z");
 let recSeq = 0;
-function rec({ outcome = "confirmed", fired = false, threshold = 1.5, final = 1.1, quality = null, at = null } = {}) {
+function rec({ outcome = "confirmed", fired = false, unconfirmed = false, threshold = 1.5, final = 1.1, quality = null, at = null } = {}) {
   const i = recSeq++;
   const fa = at || new Date(Date.parse("2026-12-02T00:00:00Z") + i * 3_600_000).toISOString();
   return {
     position: `R${i}`, pool_name: `R${i}-SOL`, recorded_at: fa, pnl_pct: final, amount_sol: 1, exit_family: "trailing_tp",
     ...(quality ? { post_close: { exit_quality: { verdict: quality } } } : {}),
-    trail_reread_shadow: { episodes: 1, recent: [{ first_at: fa, first_pnl_pct: 1.3, threshold_pct: threshold, capital_sol: 1, reread_status: "ok", reread_pnl_pct: 1.3, agrees: true, gap_pp: 0.1, live_outcome: fired ? "fired_by_reread" : outcome, live_signal_pnl_pct: outcome === "confirmed" ? 1.2 : null, ...(fired ? { enforced: true, fired_by_reread: true } : {}) }], open: null, counts: {} },
+    trail_reread_shadow: { episodes: 1, recent: [{ first_at: fa, first_pnl_pct: 1.3, threshold_pct: threshold, capital_sol: 1, reread_status: "ok", reread_pnl_pct: 1.3, agrees: true, gap_pp: 0.1, live_outcome: unconfirmed ? "unresolved" : fired ? "fired_by_reread" : outcome, live_signal_pnl_pct: outcome === "confirmed" ? 1.2 : null, ...(fired || unconfirmed ? { enforced: true, fired_by_reread: true } : {}), ...(unconfirmed ? { close_confirmed: false } : {}) }], open: null, counts: {} },
   };
 }
 
-test("grader: enforce built → met + robust re-run gives promote; enforced episodes are not summed", () => {
+test("grader: enforce built but never automatic → met gives escalate (the operator decides); enforced episodes are not summed", () => {
   assert.equal(DEF.enforceBuilt, true);
+  assert.equal(DEF.autoPromote, false);
   assert.equal(DEF.revertCloses, "trail_reread_fired");
   const g = L.gradeExperiment(DEF, Array.from({ length: 30 }, () => rec()), { now: NOW });
   assert.equal(g.verdict, "met");
-  assert.equal(L.actionFor(g), "promote");
+  assert.equal(g.robust.all_pass, true);
+  assert.equal(L.actionFor(g), "escalate");
   const withFired = L.gradeExperiment(DEF, [...Array.from({ length: 30 }, () => rec()), rec({ fired: true, final: 9 })], { now: NOW });
   assert.equal(withFired.metrics.episodes.sum_delta_sol, g.metrics.episodes.sum_delta_sol);
   assert.equal(L.gradeExperiment(DEF, [], { now: NOW, cfg: { trailRereadShadowMode: "enforce" } }).verdict, "already_enforced");
+  // other experiments keep promote (no autoPromote field)
+  assert.equal(L.actionFor({ verdict: "met", enforceBuilt: true, mode: "shadow", robust: { all_pass: true } }), "promote");
+  const sched = JSON.parse(fs.readFileSync(new URL("../scripts/experiments/schedule.json", import.meta.url), "utf8"));
+  assert.equal(sched.experiments["trailing-reread-confirm"].on_met_kind, "proposal");
 });
 
-test("revert check: closes fired by the re-read only; spurious agreement reverts at once; else the 8-scored early > good rule", () => {
+test("revert check (amended 2026-12-17): fired closes only; 2 spurious agreements; early exits against the live-confirmed control", () => {
   const promoted = "2026-12-18T00:00:00Z";
   const late = (o) => rec({ ...o, at: new Date(Date.parse("2026-12-19T00:00:00Z") + (recSeq++) * 60_000).toISOString() });
-  // live trailing closes (not fired by the re-read) never count
-  const live = Array.from({ length: 10 }, () => late({ quality: "early_exit" }));
+  const n = (k, o) => Array.from({ length: k }, () => late(o));
+  // live trailing closes (not fired by the re-read) never count as the rule's
+  const live = n(10, { quality: "early_exit" });
   assert.equal(L.revertCheck(DEF, live, promoted).n_closes, 0);
   assert.equal(L.revertCheck(DEF, live, promoted).verdict, "insufficient");
-  // spurious agreement: realised 1.2 pp above the threshold → revert, n = 1
-  const sp = L.revertCheck(DEF, [late({ fired: true, threshold: 1.5, final: 2.7, quality: "good_exit" })], promoted);
-  assert.equal(sp.verdict, "revert");
-  assert.match(sp.reason, /above the threshold/);
+  // spurious agreement: one close 1.2 pp above the threshold is not enough; two are
+  const one = L.revertCheck(DEF, [late({ fired: true, threshold: 1.5, final: 2.7, quality: "good_exit" })], promoted);
+  assert.equal(one.verdict, "insufficient");
+  assert.equal(one.above_threshold.length, 1);
+  const two = L.revertCheck(DEF, [late({ fired: true, threshold: 1.5, final: 2.7 }), late({ fired: true, threshold: 1.5, final: 3.0 })], promoted);
+  assert.equal(two.verdict, "revert");
+  assert.match(two.reason, /above the threshold/);
   // 1.0 pp above is not more than 1 pp
-  assert.equal(L.revertCheck(DEF, [late({ fired: true, threshold: 1.5, final: 2.5 })], promoted).verdict, "insufficient");
-  // 8 scored, early > good → revert; early ≤ good → keep
-  const bad = [...Array.from({ length: 5 }, () => late({ fired: true, quality: "early_exit" })), ...Array.from({ length: 3 }, () => late({ fired: true, quality: "good_exit" }))];
-  assert.equal(L.revertCheck(DEF, bad, promoted).verdict, "revert");
-  const ok = [...Array.from({ length: 4 }, () => late({ fired: true, quality: "early_exit" })), ...Array.from({ length: 4 }, () => late({ fired: true, quality: "good_exit" }))];
-  assert.equal(L.revertCheck(DEF, ok, promoted).verdict, "keep");
+  assert.equal(L.revertCheck(DEF, [late({ fired: true, threshold: 1.5, final: 2.5 }), late({ fired: true, threshold: 1.5, final: 2.5 })], promoted).verdict, "insufficient");
+  // a close sent but unconfirmed at the check counts as the rule's
+  const unc = L.revertCheck(DEF, [late({ unconfirmed: true, final: 2.7 }), late({ fired: true, final: 2.9 })], promoted);
+  assert.equal(unc.n_closes, 2);
+  assert.equal(unc.unconfirmed_closes, 1);
+  assert.equal(unc.verdict, "revert");
+  // 8 scored, early 5 > good 3 (62.5 %); control 4 scored with 1 early (25 %) → +37.5 pp → revert
+  const fired = [...n(5, { fired: true, quality: "early_exit" }), ...n(3, { fired: true, quality: "good_exit" })];
+  const ctrlLow = [...n(1, { quality: "early_exit" }), ...n(3, { quality: "good_exit" })];
+  const rv = L.revertCheck(DEF, [...fired, ...ctrlLow], promoted);
+  assert.equal(rv.verdict, "revert", rv.reason);
+  assert.equal(rv.control.n_scored, 4);
+  // the same fired closes, control at 50 % → +12.5 pp < 20 → keep
+  const ctrlHigh = [...n(2, { quality: "early_exit" }), ...n(2, { quality: "good_exit" })];
+  assert.equal(L.revertCheck(DEF, [...fired, ...ctrlHigh], promoted).verdict, "keep");
+  // no scored control close → insufficient, not revert
+  assert.equal(L.revertCheck(DEF, fired, promoted).verdict, "insufficient");
+  // early ≤ good → keep whatever the control
+  const ok = [...n(4, { fired: true, quality: "early_exit" }), ...n(4, { fired: true, quality: "good_exit" })];
+  assert.equal(L.revertCheck(DEF, [...ok, ...n(4, { quality: "good_exit" })], promoted).verdict, "keep");
   // before promotion: not counted
   assert.equal(L.revertCheck(DEF, Array.from({ length: 9 }, () => rec({ fired: true, quality: "early_exit" })), promoted).n_closes, 0);
+});
+
+test("update_config refuses trailRereadShadowMode=enforce (operator-only, user-config.json); load and hot reload keep it", async () => {
+  const { executeTool } = await import("../tools/executor.js");
+  const { config, reloadScreeningThresholds } = await import("../config.js");
+  const before = config.management.trailRereadShadowMode;
+  try {
+    assert.equal((await executeTool("update_config", { changes: { trailRereadShadowMode: "off" }, reason: "test" })).success, true);
+    assert.equal(config.management.trailRereadShadowMode, "off");
+    await executeTool("update_config", { changes: { trailRereadShadowMode: "enforce" }, reason: "test" });
+    assert.equal(config.management.trailRereadShadowMode, "off", "enforce is rejected by update_config");
+    assert.equal((await executeTool("update_config", { changes: { trailRereadShadowMode: "shadow" }, reason: "test" })).success, true);
+    assert.equal(config.management.trailRereadShadowMode, "shadow");
+    if (typeof reloadScreeningThresholds === "function") {
+      reloadScreeningThresholds({ trailRereadShadowMode: "enforce" });
+      assert.equal(config.management.trailRereadShadowMode, "enforce", "hot reload from user-config.json takes enforce");
+    }
+  } finally { config.management.trailRereadShadowMode = before; }
 });
 
 // ── wiring (index.js cannot be driven with fakes) ───────────────────────────────────────────────

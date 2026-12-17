@@ -1199,7 +1199,9 @@ const toolMap = {
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "holdLimitBounceMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
-      if (match[0] === "trailRereadShadowMode" && !["off", "shadow", "enforce"].includes(val)) { unknown.push(key); continue; } // enforce built 2026-12-17
+      // off | shadow only: enforce (an exit-timing rule, 2026-12-17) is set by the operator in user-config.json
+      // (read at startup and on hot reload), never by a model — like the other operator-only exit keys.
+      if (match[0] === "trailRereadShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; }
       if (match[0] === "tvlFloorExitDistressMode" && !isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
       if (TVL_DISTRESS_NUMERIC_KEYS.includes(match[0])) {
         if (!isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }

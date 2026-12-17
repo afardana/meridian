@@ -21,8 +21,11 @@
 //   revertCloses   optional: "trail_reread_fired" = the rule's closes share their exit_family with
 //                  the live rule they replace, so the revert check takes the records whose
 //                  trail_reread_shadow carries an episode fired_by_reread (lib.js revertCheck)
-//   revertMaxAboveThresholdPp   optional (with revertCloses): any such close whose record pnl_pct is
-//                  more than this many pp above the episode's threshold_pct → revert at once
+//   revertMaxAboveThresholdPp / revertMinAboveThreshold   optional (with revertCloses): that many such
+//                  closes whose record pnl_pct is more than this many pp above the episode's threshold_pct → revert
+//   revertEarlyShareMarginPp   optional (with revertCloses): the early_exit test reverts only when the
+//                  rule's early_exit share is ≥ this many pp above the live-confirmed control's
+//   autoPromote    optional, false = a met verdict never gives "promote" (action "escalate": the operator decides)
 //   population     "bot" (default: bot deploys only) | "bot_and_operator" (bot and adopted
 //                  operator records pooled, rebalance legs excluded; reported per owner)
 //
@@ -274,14 +277,19 @@ export const EXPERIMENTS = Object.freeze([
     codeDefault: "shadow",
     modeKind: "mode",
     grader: "trail_reread",
-    enforceBuilt: true, // built 2026-12-17 on the operator's approval (trail-reread-enforce.js); met + robust re-run → promote
+    enforceBuilt: true, // built 2026-12-17 on the operator's approval (trail-reread-enforce.js)
+    autoPromote: false, // the registered rule says "never automatic": met → escalate (the operator sets enforce in user-config.json)
     kind: "exit_rule",
     exitFamily: "trailing_tp",
-    // Revert rule (docs/experiments/trailing-reread-confirm.md, written 2026-12-17 before any enforced data):
-    // closes fired by the re-read (episode fired_by_reread) since promotion; ≥ 8 scored with early_exit >
-    // good_exit → back to shadow; any of them with record pnl_pct > threshold_pct + 1 pp → back to shadow.
+    // Revert rule (docs/experiments/trailing-reread-confirm.md, written 2026-12-17 before any enforced data,
+    // amended the same day after review): closes fired by the re-read (episode fired_by_reread, sent but
+    // unconfirmed included) since promotion; ≥ 2 of them with record pnl_pct > threshold_pct + 1 pp → back to
+    // shadow; ≥ 8 scored with early_exit > good_exit AND an early_exit share ≥ 20 pp above the live-confirmed
+    // trailing closes of the same window → back to shadow.
     revertCloses: "trail_reread_fired",
     revertMaxAboveThresholdPp: 1,
+    revertMinAboveThreshold: 2,
+    revertEarlyShareMarginPp: 20,
     shadowSince: "2026-12-01",
     registeredAt: "2026-12-01",
     ruleSource: "docs/experiments/trailing-reread-confirm.md, Pass rule (registered 2026-12-01, before any capture)",
