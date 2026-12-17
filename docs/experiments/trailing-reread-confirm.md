@@ -196,7 +196,9 @@ only HOW the slot and the endpoint are obtained differs from the Definitions abo
   started). No record keeps `pending`.
 
 ## Enforce (built 2026-12-17, operator approval of the 2026-12-14 proposal)
-`trailRereadShadowMode` = **enforce** (code: `trail-reread-enforce.js`, wired in index.js). When the
+`trailRereadShadowMode` = **enforce** — set only by the operator in user-config.json (read at
+startup and on hot reload; `update_config` accepts off | shadow only; never promoted
+automatically, a met verdict stays a proposal). Code: `trail-reread-enforce.js`, wired in index.js. When the
 poller's first trailing registration opens an episode and its re-read comes back usable and
 agreeing (as defined above, slot not behind), the trailing exit closes at once through the poller's
 own close path (the breach tick's exit object, the close-efficiency gate again on the re-read's
@@ -209,25 +211,34 @@ limit-order / skim close is in flight; and the poller would be allowed to run no
 cycle, no screening cycle outside Q1 enforce, no discovery read, no skim broadcast; a running
 poller tick or discovery read is waited for at most 3 s). Otherwise the live rule decides, as in
 shadow. The episode then carries `enforced: true`, `fired_by_reread: true`, `enforce_fired_at` and
-ends `fired_by_reread`; a decline is recorded as `enforce_declined`, a failed close as
-`enforce_close_failed` with `fired_by_reread: false`. Enforced episodes are not in the shadow sums.
+ends `fired_by_reread`; a decline is recorded as `enforce_declined`; a close that was sent but
+whose row was not closed at the check keeps `fired_by_reread: true` with `close_confirmed: false`
+and `enforce_close_failed` (only a close that was never sent gets `fired_by_reread: false`). Enforced episodes are not in the shadow sums.
 
 ## Revert rule
-Written 2026-12-17, before any enforced data (the mode is shadow in production on this date). It
-applies once the mode is `enforce` (promotion time = when the key was set). The rule's closes keep
-exit_family `trailing_tp`, so "closes by the rule" are the perf records carrying a
-`trail_reread_shadow` episode with `fired_by_reread: true` (or `live_outcome: "fired_by_reread"`),
-closed after promotion, population `bot_and_operator` (rebalance legs out). Back to `shadow` when
-EITHER:
-1. **Spurious agreement:** any such close whose record `pnl_pct` is more than **1 pp above** the
-   episode's `threshold_pct` (the threshold in force at the first breach) — the first reading and
-   the re-read both said "under the threshold" and the close realised well above it, i.e. both were
-   wrong (the shared Meteora deposit record / SOL price is the known blind spot) — at once, n = 1; or
-2. **Registry standard exit-rule check:** ≥ **8** such closes with a scored `post_close.exit_quality`
-   and `early_exit` outnumbering `good_exit`.
-With ≥ 8 scored and neither → keep. Under 8 scored and no spurious agreement → insufficient (keep
-enforcing). Graded by `scripts/experiments/lib.js` `revertCheck` (`revertCloses:
-"trail_reread_fired"`, `revertMaxAboveThresholdPp: 1`).
+Written 2026-12-17, before any enforced data (the mode is shadow in production on this date).
+**Amended 2026-12-17 before any enforced data, after review:** the spurious-agreement test needs 2
+closes instead of 1 (a single close can be a real price bounce while the close lands); the
+early-exit test gets a control group; a close that was sent but not yet confirmed at the check
+counts as a close by the rule. It applies once the mode is `enforce` (promotion time = when the
+operator set the key in user-config.json; enforce is never set automatically — a met verdict is a
+proposal). The rule's closes keep exit_family `trailing_tp`, so "closes by the rule" are the perf
+records carrying a `trail_reread_shadow` episode with `fired_by_reread: true` (or
+`live_outcome: "fired_by_reread"`; `close_confirmed: false` = sent, not confirmed at the check —
+counted), closed after promotion, population `bot_and_operator` (rebalance legs out). The
+**control** = the live-confirmed trailing closes of the same window: exit_family `trailing_tp`
+records without such an episode. Back to `shadow` when EITHER:
+1. **Spurious agreement:** at least **2** such closes whose record `pnl_pct` is more than **1 pp
+   above** the episode's `threshold_pct` (the threshold in force at the first breach) — the first
+   reading and the re-read both said "under the threshold" and the close realised well above it
+   (the shared Meteora deposit record / SOL price is the known blind spot); or
+2. **Early exits against the control:** ≥ **8** such closes with a scored
+   `post_close.exit_quality`, `early_exit` outnumbering `good_exit`, AND their `early_exit` share
+   at least **20 pp** higher than the control's scored `early_exit` share in the same window.
+With ≥ 8 scored and neither → keep. Under 8 scored (or no scored control close) and fewer than 2
+spurious agreements → insufficient (keep enforcing). Graded by `scripts/experiments/lib.js`
+`revertCheck` (`revertCloses: "trail_reread_fired"`, `revertMaxAboveThresholdPp: 1`,
+`revertMinAboveThreshold: 2`, `revertEarlyShareMarginPp: 20`).
 
 ## Grading log
 (none yet)

@@ -518,7 +518,9 @@ export function setTrailRereadEnforceFields(pos, firstAt, fields = {}) {
 export function trailRereadEnforceReason(baseReason, rereadPnlPct) {
   const base = String(baseReason || "Trailing TP");
   const what = `confirmed by an independent re-read at ${pct(rereadPnlPct)}`;
-  return base.includes("confirmed on a second reading") ? base.replace("confirmed on a second reading", what) : `${base}, ${what}`;
+  if (base.includes("confirmed on a second reading")) return base.replace("confirmed on a second reading", what);
+  // trailingOvershootPct 0: the reason has no overshoot clause — put the phrase inside the parenthesis.
+  return base.endsWith(")") ? `${base.slice(0, -1)}; ${what})` : `${base}, ${what}`;
 }
 
 /** `[TRAIL_REREAD] <pair>: re-read agrees … — closing on the re-read (trailRereadShadowMode=enforce)` */
