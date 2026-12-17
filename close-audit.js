@@ -45,7 +45,10 @@ const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v))
 // Bump when the audit's method changes: records audited by an older version are re-queued.
 // v11 (2026-11-30): version-1 transactions are read (tx-version.js) instead of being dropped as
 // unrelated wallet traffic; one that still cannot be read makes the audit incomplete (retry).
-export const CLOSE_AUDIT_VERSION = 11;
+// v12 (2026-12-17): a DLMM limit-order operation (place / cancel / close-if-empty) is never a
+// sale or purchase of the token: in the tail it ends the count like another position's start,
+// during the window it makes the audit incomplete (isLimitOrderOperation).
+export const CLOSE_AUDIT_VERSION = 12;
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -73,6 +76,22 @@ const MIN_SWAP_SOL = 1e-4;
 const POSITION_OP = /Instruction: (InitializePosition|AddLiquidity|RemoveLiquidity|RemoveAllLiquidity|ClaimFee|ClaimReward|RebalanceLiquidity|ClosePosition)/;
 export function isPositionOperation(tx) {
   return (tx?.meta?.logMessages || []).some((l) => typeof l === "string" && POSITION_OP.test(l));
+}
+
+/**
+ * Is this a DLMM limit-order operation (2026-12-17)? Read from the instruction log like
+ * isPositionOperation: the DLMM program logs `Program log: Instruction: PlaceLimitOrder`,
+ * `… CancelLimitOrder`, `… CloseLimitOrderIfEmpty` (IDL place_limit_order / cancel_limit_order /
+ * close_limit_order_if_empty, SDK 1.9.14). A placement moves the wallet's tokens (an ask) or SOL
+ * (a bid) into an order account the wallet still owns; a cancel brings them — or what the order
+ * filled into — back. Neither is a sale or a purchase of the token, so the flows never count one.
+ * CALYPSO-SOL F3tfnHiE 2026-12-14: the operator placed the close's whole remainder (184,752
+ * tokens) into an ask 34 s after the close; counted as a disposal for ◎0.000731 of rent, the
+ * remainder's ≈ ◎2.2 vanished and the group audit read wallet −◎3.394 vs ledger −◎1.109.
+ */
+const LIMIT_ORDER_OP = /Instruction: (PlaceLimitOrder|CancelLimitOrder|CloseLimitOrderIfEmpty)/;
+export function isLimitOrderOperation(tx) {
+  return (tx?.meta?.logMessages || []).some((l) => typeof l === "string" && LIMIT_ORDER_OP.test(l));
 }
 
 /**
@@ -268,24 +287,34 @@ export function summarizeFlows({ posTxs = [], walletTxs = [], wallet, baseMint }
     const slot = Number(tx?.slot) || 0, t = Number(tx?.blockTime) || 0;
     return lastPosTime != null && (slot && lastPosSlot ? slot > lastPosSlot : t > lastPosTime);
   };
+  // A limit-order operation in this token is such a sign too (2026-12-17): whatever it places or
+  // returns belongs to the order, not to a sale of this position's remainder.
   let cut = null;
   for (const tx of [...walletTxs].sort(txOrder)) {
     if (!inTail(tx)) continue;
     const d = walletDeltas(tx, wallet, baseMint);
     if (!d || !d.touchesMint) continue;
-    const foreign = isPositionOperation(tx) ? (d.dTok !== 0 || d.dWsolSol !== 0) : (d.dTok > 0 || (d.dTok === 0 && d.dWsolSol > 0));
-    if (foreign) { cut = { slot: Number(tx?.slot) || 0, t: Number(tx?.blockTime) || 0 }; break; }
+    const limitOrder = isLimitOrderOperation(tx);
+    const foreign = limitOrder || (isPositionOperation(tx) ? (d.dTok !== 0 || d.dWsolSol !== 0) : (d.dTok > 0 || (d.dTok === 0 && d.dWsolSol > 0)));
+    if (foreign) { cut = { slot: Number(tx?.slot) || 0, t: Number(tx?.blockTime) || 0, kind: limitOrder ? "limit_order" : "position", tokens: d.dTok }; break; }
   }
   const pastCut = (tx) => {
     if (!cut || !inTail(tx)) return false;
     const slot = Number(tx?.slot) || 0;
     return cut.slot && slot ? slot >= cut.slot : (Number(tx?.blockTime) || 0) >= cut.t;
   };
-  let tailExcluded = 0;
+  let tailExcluded = 0, limitOrderOps = 0;
   for (const tx of [...walletTxs].sort(txOrder)) {
     const d = walletDeltas(tx, wallet, baseMint);
     if (!d || !d.touchesMint) continue;
     if (pastCut(tx)) { tailExcluded++; continue; }
+    // A limit-order operation is never counted (a tail one is always at or past the cut above).
+    // One that MOVES this token while the position is alive makes the wallet's flows of the
+    // token unattributable, like a sibling position's operation.
+    if (isLimitOrderOperation(tx)) {
+      if (d.dTok !== 0 && !inTail(tx)) limitOrderOps++;
+      continue;
+    }
     // Every position operation of THIS position is already in posTxs. One on the wallet side
     // belongs to another position — typically the bot redeploying into the same pool minutes
     // after the close, whose deposit lists the wallet's (empty) token account and was counted
@@ -362,7 +391,25 @@ export function summarizeFlows({ posTxs = [], walletTxs = [], wallet, baseMint }
     route_account_released_sol: routeRentOf(routeNet, -1),
     // set when another position's activity in the tail ended the count early
     tail_cutoff_time: cut ? cut.t : null, tail_excluded: tailExcluded,
+    // what ended it: "position" (another position's start) | "limit_order" (2026-12-17), and the
+    // tokens that transaction moved for the wallet (< 0: tokens placed into an order)
+    tail_cutoff_kind: cut ? cut.kind : null, tail_cutoff_tokens: cut ? cut.tokens : null,
+    // limit-order operations that moved this token while the position was alive (2026-12-17)
+    limit_order_ops: limitOrderOps,
   };
+}
+
+/**
+ * Why an unsold remainder cannot be attributed when the tail count was cut short. Pure.
+ * `whose`: "this one's" (individual audit) | "the group's".
+ */
+export function tailCutoffWhy(flows, whose = "this one's") {
+  if (flows?.tail_cutoff_kind === "limit_order") {
+    return num(flows.tail_cutoff_tokens) < 0
+      ? "the remainder went into a limit order before it was sold"
+      : `a limit order in this token was cancelled or closed before ${whose} remainder was sold`;
+  }
+  return `another position in this token started before ${whose} remainder was sold`;
 }
 
 export function auditTolerance(capitalSol) {
@@ -429,6 +476,11 @@ export function evaluateCloseAudit(record, flows) {
   if (num(flows.sibling_position_ops) > 0) {
     return { status: "incomplete", why: "another position in this token overlapped", ...base };
   }
+  // A limit order in this token placed or cancelled (moving the token) while this position was
+  // alive: its tokens or SOL are not the position's, and the order's fills are not known here.
+  if (num(flows.limit_order_ops) > 0) {
+    return { status: "incomplete", why: "a limit order in this token overlapped", ...base };
+  }
   // The wallet acquired this token and this position did not deposit it within 60 s. What it
   // was for is not known from the flows (a hand trade, a transfer in, a purchase for something
   // else), so they cannot be attributed. A straddle's buy is the position's own even when it
@@ -451,7 +503,7 @@ export function evaluateCloseAudit(record, flows) {
   // Another position took over the token before this one's remainder was sold: whatever
   // happened to the remainder afterwards is mixed with the new position's flows.
   if (residualMatters && flows.tail_cutoff_time != null) {
-    return { status: "incomplete", why: "another position in this token started before this one's remainder was sold", residual_sol: residualSol != null ? Math.round(residualSol * 1e6) / 1e6 : null, ...base };
+    return { status: "incomplete", why: tailCutoffWhy(flows, "this one's"), residual_sol: residualSol != null ? Math.round(residualSol * 1e6) / 1e6 : null, ...base };
   }
   if (residualMatters) return { status: "incomplete", why: "token flows do not net to zero", residual_sol: residualSol != null ? Math.round(residualSol * 1e6) / 1e6 : null, ...base };
   return { status: Math.abs(base.diff_sol) <= tol ? "ok" : "mismatch", ...base };
