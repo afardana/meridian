@@ -28,7 +28,7 @@ import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailSt
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
-import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose } from "./trail-reread-shadow.js";
+import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
@@ -2818,6 +2818,60 @@ export function noteTrailRereadResult(position_address, firstAt, result) {
     save(state);
     return out;
   } catch { return null; /* log only */ }
+}
+
+/**
+ * Trailing re-read ENFORCE (2026-12-17, trail-reread-enforce.js): the state side of a close on an
+ * agreeing re-read. `consume` false: check only — null = the state allows the close, else why not
+ * (trailRereadEnforceBlocker). `consume` true: the same check and, when clean, in ONE synchronous
+ * step clear the live trailing streak exactly as registerExitSignal does when it fires, and mark
+ * the open episode `enforced` / `fired_by_reread`; returns null then. Never throws (a throw reads
+ * as a refusal).
+ */
+export function claimTrailRereadEnforce(position_address, { firstAt, startedAt, consume = false, mgmtConfig = config.management, nowMs = Date.now() } = {}) {
+  try {
+    const mode = trailRereadConfig(mgmtConfig).mode;
+    const ctxFor = (pos) => (pos ? {
+      firstAt, startedAt, mode,
+      graceRemainingMin: profitGraceRemainingMin(pos, mgmtConfig),
+      profitSuppressed: isProfitExitSuppressed(pos, "TRAILING_TP", mgmtConfig),
+      handsOff: handsOffActive(pos, nowMs),
+      pendingFlow: pendingFlowFor(pos, nowMs) != null,
+    } : { firstAt, startedAt, mode });
+    const peek = peekTrackedPosition(position_address);
+    const why = trailRereadEnforceBlocker(peek, ctxFor(peek));
+    if (why || !consume) return why;
+    const state = load();
+    const pos = posAt(state, position_address);
+    const again = trailRereadEnforceBlocker(pos, ctxFor(pos));
+    if (again) return again;
+    pos.pending_exit_action = null;
+    pos.pending_exit_count = 0;
+    pos.pending_exit_started_at = null;
+    pos.pending_exit_context = null;
+    if (!markTrailRereadEnforceFire(pos, firstAt, nowMs)) return "the episode is no longer open (the live rule ended it)";
+    save(state);
+    log("state", `Position ${position_address} exit signal "TRAILING_TP" confirmed (independent re-read)`);
+    return null;
+  } catch (e) {
+    return `state check failed: ${e?.message || e}`;
+  }
+}
+
+/**
+ * Trailing re-read ENFORCE bookkeeping on the episode `firstAt` (a decline reason, a failed close).
+ * Never writes a closed row. Never throws.
+ */
+export function noteTrailRereadEnforce(position_address, firstAt, fields = {}) {
+  try {
+    const peek = peekTrackedPosition(position_address);
+    if (!peek || peek.closed) return false;
+    const state = load();
+    const pos = posAt(state, position_address);
+    if (!setTrailRereadEnforceFields(pos, firstAt, fields)) return false;
+    save(state);
+    return true;
+  } catch { return false; }
 }
 
 /** Trailing re-read, LOG ONLY: an episode still open when the position closed ends `superseded`. */

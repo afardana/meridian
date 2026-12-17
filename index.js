@@ -40,7 +40,7 @@ import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuard
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
-import { getPoolActiveBinFresh, waitForPositionReadsIdle } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -100,7 +100,7 @@ import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./repo
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -119,6 +119,7 @@ import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
 import { runTrailReread, releaseTrailReread, trailRereadConfig } from "./trail-reread-shadow.js";
+import { createTrailRereadEnforcer } from "./trail-reread-enforce.js"; // trailRereadShadowMode=enforce (2026-12-17)
 import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
@@ -544,23 +545,18 @@ function readingGuardAfter(p, before, valuation, { exit = null, registration = n
 }
 
 /**
- * Trailing re-read confirmation, LOG ONLY (trail-reread-shadow.js, 2026-12-01, efficiency E4;
+ * Trailing re-read confirmation (trail-reread-shadow.js, 2026-12-01, efficiency E4;
  * docs/experiments/trailing-reread-confirm.md). Called once the live path has acted on a reading
  * (poller: right after registerExitSignal; management cycle: after the evaluator; both: on a
  * not-ready reading, which clears the live streak). Opens an episode at a trailing TP's first
  * breach and closes it from what the live rule then did. At the start it fires ONE isolated
- * re-read (tools/pnl.js readPositionValuationIsolated), detached: never awaited here, its result
- * reaches only the episode. It is a plain pooled read (no minContextSlot, no endpoint steering).
- * Changes no exit, peak, signal, timing or message. Never throws.
+ * re-read (tools/pnl.js readPositionValuationIsolated), detached: never awaited here. It is a plain
+ * pooled read (no minContextSlot, no endpoint steering). Mode shadow: its result reaches only the
+ * episode. Mode enforce (2026-12-17): an agreeing re-read closes the position through the poller's
+ * close path (trail-reread-enforce.js; the breach tick's row and exit are remembered here). Never throws.
  */
-let _trailRereadEnforceWarned = false;
 function trailRereadAfter(p, { exit = null, registration = null, valuation = null, source, notReady = false, readSlots = null }) {
   try {
-    const cfg = trailRereadConfig(config.management);
-    if (cfg.enforceRequested && !_trailRereadEnforceWarned) {
-      _trailRereadEnforceWarned = true;
-      log("trail_reread_shadow", "[TRAIL_REREAD_SHADOW] trailRereadShadowMode=enforce is not built — running as shadow (log only)");
-    }
     const tracked = peekTrackedPosition(p.position);
     const obs = notReady ? { kind: "not_ready", source, pair: p.pair } : {
       kind: "reading", source, pair: p.pair,
@@ -576,11 +572,38 @@ function trailRereadAfter(p, { exit = null, registration = null, valuation = nul
       gate: { draining: isDraining(), closeInFlight: _commandCloseInFlight === true || tracked?.closed === true },
     };
     const r = noteTrailRereadReading(p.position, obs, config.management);
-    if (r?.launch) launchTrailReread(p.position, p.pool, r.launch);
+    if (r?.launch) {
+      _trailRereadEnforcer.noteBreach(p.position, r.launch.first_at, { p, exit, registration }); // memory only
+      launchTrailReread(p.position, p.pool, r.launch);
+    }
   } catch (e) {
     log("cron_warn", `[TRAIL_REREAD_SHADOW] ${p.pair}: ${e.message}`);
   }
 }
+
+/**
+ * Trailing re-read ENFORCE wiring (trail-reread-enforce.js, 2026-12-17). The process-flag side
+ * (`_trailRereadRuntime`: the bounded-wait test, the process blockers and the exclusive runner
+ * that takes the management flag + the poller tick flags) is registered by startCronJobs, whose
+ * closure owns the poller's flags, and dropped by stopCronJobs — with the jobs stopped the enforce
+ * path never closes anything.
+ */
+let _trailRereadRuntime = null;
+const _trailRereadEnforcer = createTrailRereadEnforcer({
+  mode: () => trailRereadConfig(config.management).mode,
+  waitBlocker: () => _trailRereadRuntime?.waitBlocker() ?? null,
+  processBlocker: (addr, opts) => (_trailRereadRuntime ? _trailRereadRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
+  runExclusive: (check, work) => (_trailRereadRuntime ? _trailRereadRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
+  claimState: (addr, opts) => claimTrailRereadEnforce(addr, { ...opts, mgmtConfig: config.management }),
+  applyExitGates: (p, exit) => applyExitGates(p, exit),
+  buildExitAction: (p, exit, extra) => buildExitAction(p, exit, extra),
+  executeManagementActions: (positions, map) => executeManagementActions(positions, map, {}),
+  isClosed: (addr) => peekTrackedPosition(addr)?.closed === true,
+  clearPriceHistory: (addr) => clearPriceHistory(addr),
+  noteEnforce: (addr, firstAt, fields) => noteTrailRereadEnforce(addr, firstAt, fields),
+  log,
+});
+export { _trailRereadEnforcer as _trailRereadEnforcerForTest };
 
 /** Start the one isolated re-read of an episode (its in-flight slot is already reserved). Detached. */
 function launchTrailReread(positionAddress, pool, launch) {
@@ -595,7 +618,11 @@ function launchTrailReread(positionAddress, pool, launch) {
     started = true;
     void runTrailReread({
       read: () => readPositionValuationIsolated(positionAddress, { tracked: trackedCopy, pool, deposit }),
-      onResult: (result) => { noteTrailRereadResult(positionAddress, launch.first_at, result); },
+      onResult: (result) => {
+        const applied = noteTrailRereadResult(positionAddress, launch.first_at, result);
+        // Enforce only (mode shadow / off: returns at once, nothing else happens). Never awaited here.
+        void _trailRereadEnforcer.onResult(positionAddress, launch.first_at, applied?.changed ? applied.episode : null).catch(() => {});
+      },
     });
   } catch {
     if (!started) {
@@ -648,7 +675,8 @@ function clearPriceHistory(positionAddress) {
   _lastValuation.delete(positionAddress);
   _lastSmartMoneyExodusCheck.delete(positionAddress);
   try { noteReadingGuardClosed(positionAddress); } catch { /* log only: an open reading-guard episode ends `closed` */ }
-  try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` */ }
+  try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` (or `fired_by_reread`) */ }
+  try { if (peekTrackedPosition(positionAddress)?.closed) _trailRereadEnforcer.forget(positionAddress); } catch { /* memory only */ }
 }
 
 const _lastSmartMoneyExodusCheck = new Map(); // position_address -> timestamp
@@ -947,6 +975,7 @@ function schedulerStopSteps() {
     ["opportunity poll interval", () => { if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval); }],
     ["fresh lane timer", () => { if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; } }],
     ["post-close track timer", () => { if (_postCloseTrackTimer) { try { _postCloseTrackTimer.stop(); } catch { /* capture only */ } _postCloseTrackTimer = null; } }],
+    ["trail re-read close runner", () => { _trailRereadRuntime = null; }],
     ["cron task list", () => { _cronTasks = []; }],
   ];
 }
@@ -3329,6 +3358,41 @@ export function startCronJobs() {
       _pnlDiscoveryRetryTimer = null;
       runPnlDiscovery().catch((e) => log("cron_warn", `Queued PnL discovery failed (ignored): ${e.message}`));
     }, delayMs);
+  };
+  // Trailing re-read ENFORCE (trail-reread-enforce.js, 2026-12-17): the poller-flag side, here
+  // because this closure owns _pnlPollBusy / _pnlDiscoveryBusy. `processBlocker` = the poller's own
+  // skip test (owned: the caller already holds the management + poller flags) plus the process
+  // drain, the close slot and a close of this position in flight. `runExclusive` checks everything
+  // and takes the management flag + the poller tick flags in ONE synchronous step, so no poller
+  // tick, management cycle or discovery read starts while the close on the re-read runs.
+  const trailRereadProcessBlocker = (addr, { owned = false } = {}) => {
+    if (isDraining()) return "the process is shutting down";
+    if (_commandCloseInFlight) return "a dashboard close, limit-order close or skim holds the close slot";
+    if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+    const skip = pollerSkipReason({ managementBusy: owned ? false : _managementBusy, screeningBusy: _screeningBusy, pollBusy: owned ? false : (_pnlPollBusy || _pnlPollTickActive), discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
+    return skip ? `the poller would not run now (${skip})` : null;
+  };
+  const runTrailRereadExclusive = async (check, work) => {
+    const blocker = check();
+    if (blocker || _managementBusy || _pnlPollBusy || _pnlPollTickActive) {
+      return { ran: false, reason: blocker || "the management flag or a poller tick is held" };
+    }
+    const releaseManagementFlag = _managementFlag.take("trail_reread_close");
+    try {
+      _pnlPollBusy = true;
+      _pnlPollTickActive = true;
+      return { ran: true, result: await work() };
+    } finally {
+      releaseManagementFlag(); // only this close's hold
+      _pnlPollBusy = false;
+      _pnlPollTickActive = false;
+      if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
+    }
+  };
+  _trailRereadRuntime = {
+    waitBlocker: () => (_pnlPollBusy || _pnlPollTickActive ? "a poller tick is running" : _pnlDiscoveryBusy ? "an owner-discovery read is running" : null),
+    processBlocker: trailRereadProcessBlocker,
+    runExclusive: runTrailRereadExclusive,
   };
   const runPnlDiscovery = async () => {
     // A busy guard must defer discovery, not drop it. The old return-only guard

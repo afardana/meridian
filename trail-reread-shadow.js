@@ -36,8 +36,11 @@
  *                         breach restarted the streak; a restart; open TRAIL_REREAD_MAX_OPEN_MS;
  *                         the mode switched off
  *
- * The only write is `pos.trail_reread_shadow`. No rule module reads it (test-guarded); the
- * re-read's figures reach nothing but this field (tools/pnl.js readPositionValuationIsolated).
+ * The only write is `pos.trail_reread_shadow`. No rule module reads it (test-guarded); in modes
+ * off / shadow the re-read's figures reach nothing but this field (tools/pnl.js
+ * readPositionValuationIsolated). Mode enforce (2026-12-17): trail-reread-enforce.js closes the
+ * position on an agreeing re-read; the episode then carries enforced / fired_by_reread and ends
+ * `fired_by_reread` at the close (the helpers at the end of this file are its pure half).
  * In-memory: the per-position last re-read time, the in-flight count, this process's boot id.
  *
  * Leaf module: rule-mode.js only.
@@ -53,14 +56,22 @@ export const TRAIL_REREAD_DAILY_CAP = 20;
 export const TRAIL_REREAD_DAY_MS = 24 * 60 * 60_000;
 export const TRAIL_REREAD_MAX_OPEN_MS = 15 * 60_000;
 export const TRAIL_REREAD_RECENT = 12;
-export const TRAIL_REREAD_OUTCOMES = Object.freeze(["confirmed", "cancelled", "superseded", "unresolved"]);
-/** Accepted values of the mode key as stored (config.js keeps "enforce" so it can be logged once). */
+export const TRAIL_REREAD_OUTCOMES = Object.freeze(["confirmed", "cancelled", "superseded", "unresolved", "fired_by_reread"]);
+/** The live reason of an episode the enforce path closed on its agreeing re-read. */
+export const TRAIL_REREAD_FIRED_REASON = "closed on the agreeing re-read (trailRereadShadowMode=enforce)";
+/** Accepted values of the mode key as stored (anything else reads as shadow). */
 export const TRAIL_REREAD_STORED_MODES = Object.freeze(["off", "shadow", "enforce"]);
+/**
+ * Enforce (2026-12-17, operator): how long the close on an agreeing re-read may wait for the
+ * poller tick (or owner-discovery read) that is running when the re-read answers. Past it the
+ * enforce path does nothing and the live rule decides. Never longer.
+ */
+export const TRAIL_REREAD_ENFORCE_WAIT_MS = 3_000;
+export const TRAIL_REREAD_ENFORCE_WAIT_STEP_MS = 100;
 
-/** { mode: off | shadow (no enforce exists: "enforce" and unknown read as shadow), enforceRequested }. */
+/** { mode: off | shadow | enforce } — absent and any unknown value read as shadow (rule-mode.js). */
 export function trailRereadConfig(mgmt = {}) {
-  const raw = mgmt?.trailRereadShadowMode;
-  return { mode: modeFor("trailRereadShadowMode", raw), enforceRequested: raw === "enforce" };
+  return { mode: modeFor("trailRereadShadowMode", mgmt?.trailRereadShadowMode) };
 }
 
 const fin = (v) => (v == null || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null);
@@ -193,7 +204,10 @@ export function stepTrailReread(store, address, obs, nowMs, { bootId = TRAIL_RER
   const kind = obs?.kind;
   if (kind === "mode_off") { if (s?.open) end("unresolved", "trailRereadShadowMode=off"); return { store: s, changed, events, launch: null }; }
   if (kind === "closed") {
-    if (s?.open) end("superseded", "closed by another path");
+    if (s?.open) {
+      if (s.open.fired_by_reread === true) end("fired_by_reread", TRAIL_REREAD_FIRED_REASON);
+      else end("superseded", "closed by another path");
+    }
     if (s && closePendingRereads(s) > 0) changed = true;
     return { store: s, changed, events, launch: null };
   }
@@ -419,7 +433,103 @@ export function trailRereadRecordField(pos, nowMs = Date.now()) {
   const s = pos?.trail_reread_shadow;
   if (!s || typeof s !== "object") return null;
   const c = cloneStore(s);
-  if (c.open) endEpisode(c, "superseded", "closed by another path", nowMs);
+  if (c.open) {
+    if (c.open.fired_by_reread === true) endEpisode(c, "fired_by_reread", TRAIL_REREAD_FIRED_REASON, nowMs);
+    else endEpisode(c, "superseded", "closed by another path", nowMs);
+  }
   closePendingRereads(c); // a re-read still in flight at the close is never "pending" in the record
   return c;
+}
+
+// ── Enforce (2026-12-17, operator approval; docs/experiments/trailing-reread-confirm.md) ────────
+//
+// In mode enforce an AGREEING usable re-read closes the position at once, as if the second
+// distinct valuation had confirmed the breach — through the poller's own close path (index.js +
+// trail-reread-enforce.js). Everything below is pure; no rule module reads the episode.
+
+/** The episode with `firstAt` (open first, then the kept ones), or null. Read only. */
+export function findTrailRereadEpisode(pos, firstAt) {
+  const s = pos?.trail_reread_shadow;
+  if (!s || typeof s !== "object") return null;
+  if (s.open && s.open.first_at === firstAt) return s.open;
+  return (Array.isArray(s.recent) ? s.recent : []).find((ep) => ep?.first_at === firstAt) || null;
+}
+
+/** Does this applied re-read agree in the enforce sense (usable, agrees, gap within X)? Pure. */
+export function trailRereadAgreesForEnforce(ep) {
+  if (!ep || ep.reread_status !== "ok" || ep.agrees !== true) return false;
+  const reread = fin(ep.reread_pnl_pct), threshold = fin(ep.threshold_pct), first = fin(ep.first_pnl_pct);
+  if (reread == null || threshold == null || first == null) return false;
+  if (ep.slot_check === "slot" && !(Number(ep.slot_delta) >= 0)) return false;
+  return reread <= threshold + 1e-9 && Math.abs(reread - first) <= TRAIL_REREAD_AGREE_PP + 1e-9;
+}
+
+/**
+ * Why the enforce path must NOT close this position on the re-read of episode `firstAt` — or null
+ * when it may. State-side conditions only (the process flags are index.js's). Pure.
+ * ctx = { firstAt, startedAt (the live streak's pending_exit_started_at at the first breach), mode,
+ * graceRemainingMin, profitSuppressed, handsOff, pendingFlow }.
+ */
+export function trailRereadEnforceBlocker(pos, ctx = {}) {
+  if (ctx.mode !== "enforce") return `trailRereadShadowMode=${ctx.mode ?? "?"}`;
+  if (!pos) return "position not tracked";
+  if (pos.closed) return "position already closed";
+  if (pos.hold_mode === true) return "position is on HOLD";
+  if (ctx.handsOff === true) return "position is hands-off";
+  if (Number(ctx.graceRemainingMin) > 0) return "a profit grace is active";
+  if (ctx.profitSuppressed === true) return "profit exits are suppressed for this position";
+  if (pos.capital_rebase_pending) return "a capital re-base is pending";
+  if (ctx.pendingFlow) return "a bot flow is pending";
+  if (pos.hold_resume_rebase) return "a hold-release re-base is pending";
+  if (pos.trailing_active !== true) return "trailing is no longer armed";
+  const ep = pos.trail_reread_shadow?.open;
+  if (!ep || ep.first_at !== ctx.firstAt) return "the episode is no longer open (the live rule ended it)";
+  if (ep.enforced === true) return "the enforce path already acted on this episode";
+  if (!trailRereadAgreesForEnforce(ep)) return "the re-read does not agree";
+  if (pos.pending_exit_action !== "TRAILING_TP") return "the live trailing streak is no longer pending";
+  if (Number(pos.pending_exit_count) !== 1) return "the live trailing streak is past its first reading";
+  if (!ctx.startedAt || pos.pending_exit_started_at !== ctx.startedAt) return "the live trailing streak restarted since the first breach";
+  return null;
+}
+
+/** Mark the OPEN episode as closed by the enforce path (set right before the close). Mutates `pos`. */
+export function markTrailRereadEnforceFire(pos, firstAt, nowMs = Date.now()) {
+  const ep = pos?.trail_reread_shadow?.open;
+  if (!ep || ep.first_at !== firstAt) return false;
+  ep.enforced = true;
+  ep.fired_by_reread = true;
+  ep.enforce_fired_at = iso(nowMs);
+  ep.enforce_declined = null;
+  return true;
+}
+
+/** Write enforce bookkeeping fields onto the episode `firstAt` (open or kept). Mutates `pos`. */
+export function setTrailRereadEnforceFields(pos, firstAt, fields = {}) {
+  const ep = findTrailRereadEpisode(pos, firstAt);
+  if (!ep) return false;
+  Object.assign(ep, fields);
+  return true;
+}
+
+/**
+ * The close reason: the live trailing reason with "confirmed on a second reading" replaced by the
+ * re-read (or the re-read appended). Never introduces oor / below / floor / above / volume.
+ */
+export function trailRereadEnforceReason(baseReason, rereadPnlPct) {
+  const base = String(baseReason || "Trailing TP");
+  const what = `confirmed by an independent re-read at ${pct(rereadPnlPct)}`;
+  return base.includes("confirmed on a second reading") ? base.replace("confirmed on a second reading", what) : `${base}, ${what}`;
+}
+
+/** `[TRAIL_REREAD] <pair>: re-read agrees … — closing on the re-read (trailRereadShadowMode=enforce)` */
+export function trailRereadEnforceFireLine(pair, ep) {
+  return `[TRAIL_REREAD] ${pair}: re-read agrees (pnl ${pct(ep.reread_pnl_pct)} ≤ threshold ${pct(ep.threshold_pct)}, gap ${Number(ep.gap_pp).toFixed(2)} pp) — closing on the re-read (trailRereadShadowMode=enforce)`;
+}
+
+/** `[TRAIL_REREAD] <pair>: not closing on the re-read — <why>; the live rule decides (trailRereadShadowMode=enforce)` */
+export function trailRereadEnforceDeclineLine(pair, ep, why) {
+  const rr = ep?.reread_status === "ok"
+    ? `re-read ${ep.agrees ? "agrees" : "disagrees"} at pnl ${pct(ep.reread_pnl_pct)} (threshold ${pct(ep.threshold_pct)}, gap ${ep.gap_pp == null ? "?" : Number(ep.gap_pp).toFixed(2)} pp)`
+    : `re-read ${ep?.reread_status ?? "?"}`;
+  return `[TRAIL_REREAD] ${pair}: ${rr} — not closing on the re-read: ${why}; the live rule decides (trailRereadShadowMode=enforce)`;
 }

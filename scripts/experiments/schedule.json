@@ -36,8 +36,8 @@
       "by": "grader", "recheck_days": 1,
       "need": { "metric": "trailing first-breach episodes with a usable re-read (pooled across records; the record counter cannot count episodes)", "target": 30 },
       "time_arm": "2027-03-01", "report_by": null,
-      "on_met": "build_enforce proposal (changes exit timing; never automatic); drop at 30 with Σ Δ ≤ 0; 2027-03-01 under 30 → closed insufficient",
-      "on_met_kind": "proposal", "operator_question": null
+      "on_met": "promote (enforce built 2026-12-17 on the operator's approval; robust re-run must pass), then the revert check on closes fired by the re-read; drop at 30 with Σ Δ ≤ 0; 2027-03-01 under 30 → closed insufficient",
+      "on_met_kind": "auto_promote", "operator_question": null
     },
     "flow-guard": {
       "by": "grader", "recheck_days": 1,
