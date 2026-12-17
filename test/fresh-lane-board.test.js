@@ -50,9 +50,8 @@ test("the scoreboard row counts paper entries; without the lane rows it says why
 });
 
 test("the board shows it as an open replay experiment, registered, with n = paper entries", () => {
-  const docFile = path.join(ROOT, "docs/experiments/fresh-top-lane.md");
-  const doc = fs.existsSync(docFile) ? fs.readFileSync(docFile, "utf8")
-    : "---\nid: fresh-top-lane\nstatus: registered\nmode: shadow\nregistered_at: 2026-11-27\nenforce_built: false\n---\n# Fresh lane\n## Claim\nx\n## Pass rule\n1. a\n2. b\n## Grading log\n### 2026-11-27 — **registered** (registration)\n";
+  // A fixed registration doc: the real one has moved on (dropped 2026-12-14); this test is about the count.
+  const doc = "---\nid: fresh-top-lane\nstatus: registered\nmode: shadow\nregistered_at: 2026-11-27\nenforce_built: false\n---\n# Fresh lane\n## Claim\nx\n## Pass rule\n1. a\n2. b\n## Grading log\n### 2026-11-27 — **registered** (registration)\n";
   const board = buildBoard({ records: [], modes: { freshLaneMode: "shadow" }, modesSource: "export", schedule, decisions: {}, docs: { "fresh-top-lane": doc }, readme: "", now: NOW, laneTrades: lanes });
   const e = board.experiments.find((x) => x.id === "fresh-top-lane");
   assert.ok(e);
