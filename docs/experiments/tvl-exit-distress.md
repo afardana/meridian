@@ -9,6 +9,12 @@ enforce_built: true
 
 # TVL exit closes only when the pool also shows distress
 
+## Claim
+The TVL exit closes positions whose pool only drifted under the minimum (false closes, WLFI / Snowball 2026-11-28); requiring a sign of distress as well (a loss, a deep price drop, or heavy selling) holds those back while real collapses still close.
+
+## Pass rule
+None: this is a live rule the operator instructed (2026-11-28), not a shadow test. It has a fixed report rule (below) and the operator decides on the report.
+
 ## What is live
 Operator instruction of 2026-11-28 ("Please make the thin TVL exit depend on other factors too,
 so the latest one, the WLFI, would not have happened … They were not real collapses"): the TVL
