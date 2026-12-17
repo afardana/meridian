@@ -1,7 +1,7 @@
 ---
 id: tvl-exit-distress
 config_key: tvlFloorExitDistressMode
-status: registered (operator instruction, live 2026-11-28; forward records only)
+status: kept by the operator 2026-12-17 (report at 18 / 10; decisions.json)
 mode: live (the distress gate is in effect; every hold-back is recorded)
 registered_at: 2026-11-28
 enforce_built: true
@@ -114,3 +114,6 @@ The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was 
   change came after the first hold-back, so those cases are not split out here (not covered).
 No record ending ≤ −30 % → the "gate let a collapse through" branch does not apply; reported as it is. Nothing changes
 automatically (operator decision).
+
+### 2026-12-17 09:10 WIB — operator decision: keep the gate as it is
+On the 12-14 report (18 held back, Σ Δ +◎3.45, 13 better / 3 worse, none ≤ −30 %) the operator decided to keep `tvlFloorExitDistressMode` at enforce with the current thresholds. Recorded in `scripts/experiments/decisions.json`. Records continue; a change to the gate needs a new registration.

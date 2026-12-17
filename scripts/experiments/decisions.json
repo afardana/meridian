@@ -100,6 +100,12 @@
     "at": "2026-12-14",
     "decision": "dropped",
     "summary": "Dropped at 89 ended paper entries over 15.6 days: Σ net −◎2.571 per ◎1 (−◎2.807 without the two best), 29.2 % at ≤ −10 % (need ≤ 10 %), both halves negative, negative with fees halved — checks 2–5 fail. No Phase 3.",
-    "note": "Registered rule applied at the 2026-12-14 weekly re-evaluation (fresh_lane_sim.js, shape P primary); recorded by the daily loop. Every variant negative (best S:stop15:1 −◎1.206); operator-lane entries −◎3.129 over 110. freshLaneMode left at shadow (paper capture: one discovery request per 45 s + ≤ 4 Jupiter quotes/min on the shared key) pending the operator's word on switching it off. A new look needs a new registration."
+    "note": "Registered rule applied at the 2026-12-14 weekly re-evaluation (fresh_lane_sim.js, shape P primary); recorded by the daily loop. Every variant negative (best S:stop15:1 −◎1.206); operator-lane entries −◎3.129 over 110. freshLaneMode left at shadow (paper capture: one discovery request per 45 s + ≤ 4 Jupiter quotes/min on the shared key) pending the operator's word on switching it off. A new look needs a new registration. Operator 2026-12-17: switch the capture off — freshLaneMode=off in prod user-config.json since 2026-12-17 09:06 WIB (backup user-config.json.20261217-090559.fresh-lane-off; bot restarted idle). Stored lane tables kept."
+  },
+  "tvl-exit-distress": {
+    "at": "2026-12-17",
+    "decision": "kept",
+    "summary": "Report at 18 / 10 held-back records: Σ Δ +◎3.45 (+◎1.81 without the largest), 13 better / 3 worse, none ended ≤ −30 %. Operator 2026-12-17: keep the distress gate as it is.",
+    "note": "No config change (tvlFloorExitDistressMode stays enforce). Records keep being written; a change to the gate needs a new registration."
   }
 }

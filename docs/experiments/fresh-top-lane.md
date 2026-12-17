@@ -269,3 +269,6 @@ the daily loop / operator. Not covered: live fills, real slippage beyond the quo
 
 ### 2026-12-14 15:05 WIB — drop recorded (daily loop)
 The 14:45 verdict (not_met → drop) is recorded in `scripts/experiments/decisions.json` as dropped. No Phase 3. `freshLaneMode` stays at shadow (paper capture only) until the operator decides whether to switch it off — its cost is one discovery request per 45 s and ≤ 4 read-only Jupiter quotes a minute on the shared key.
+
+### 2026-12-17 09:10 WIB — capture switched off (operator)
+`freshLaneMode=off` in prod user-config.json since 09:06 WIB (backup `user-config.json.20261217-090559.fresh-lane-off`, bot restarted idle; no lane tick after 09:06:00). The stored `lane_paper_trades` / `lane_paper_ticks` stay; one paper entry is left with status `open` (never ended).
