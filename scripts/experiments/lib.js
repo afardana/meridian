@@ -1396,6 +1396,7 @@ export function revertCheck(def, records, promotedAtIso) {
   if (!def.exitFamily) return { id: def.id, verdict: "not_applicable", reason: "no exit family: not a promotable exit rule" };
   const at = Date.parse(promotedAtIso);
   if (!Number.isFinite(at)) return { id: def.id, verdict: "insufficient", reason: `unreadable promotion time ${promotedAtIso}` };
+  if (def.revertCloses === "trail_reread_fired") return trailRereadRevertCheck(def, records, at);
   const closes = (Array.isArray(records) ? records : []).filter((r) => r?.exit_family === def.exitFamily && tsOf(r) > at);
   const scored = closes.filter((r) => SCORED_EXIT_QUALITY.includes(r?.post_close?.exit_quality?.verdict));
   const count = (v) => scored.filter((r) => r.post_close.exit_quality.verdict === v).length;
@@ -1404,6 +1405,40 @@ export function revertCheck(def, records, promotedAtIso) {
   if (scored.length < REVERT_MIN_N) return { id: def.id, promoted_at: new Date(at).toISOString(), ...counts, verdict: "insufficient", reason: `${scored.length}/${REVERT_MIN_N} scored closes by the rule since promotion` };
   const revert = early > good;
   return { id: def.id, promoted_at: new Date(at).toISOString(), ...counts, verdict: revert ? "revert" : "keep", reason: `early_exit ${early} ${revert ? ">" : "≤"} good_exit ${good} over ${scored.length} scored closes` };
+}
+
+/** The episode of a record that the enforce path closed on its re-read (trailing re-read confirmation), or null. */
+export function trailRereadFiredEpisode(r) {
+  const g = r?.trail_reread_shadow;
+  if (!g || typeof g !== "object" || !Array.isArray(g.recent)) return null;
+  return g.recent.find((ep) => ep && (ep.fired_by_reread === true || ep.live_outcome === "fired_by_reread")) || null;
+}
+
+/**
+ * Revert check of the trailing re-read confirmation (docs/experiments/trailing-reread-confirm.md,
+ * Revert rule, 2026-12-17): its closes share exit_family trailing_tp with the live rule, so the
+ * closes are the records carrying an episode fired_by_reread, closed after promotion. (1) any of
+ * them with record pnl_pct > episode threshold_pct + revertMaxAboveThresholdPp → revert at once;
+ * (2) ≥ REVERT_MIN_N scored with early_exit > good_exit → revert; ≥ REVERT_MIN_N → keep.
+ */
+function trailRereadRevertCheck(def, records, at) {
+  const rows = (Array.isArray(records) ? records : [])
+    .filter((r) => tsOf(r) > at && inPopulation(def, r))
+    .map((r) => ({ r, ep: trailRereadFiredEpisode(r) }))
+    .filter((x) => x.ep);
+  const closes = rows.map((x) => x.r);
+  const maxAbove = Number(def.revertMaxAboveThresholdPp ?? 1);
+  const above = rows.filter(({ r, ep }) => num(r.pnl_pct) != null && num(ep.threshold_pct) != null && Number(r.pnl_pct) > Number(ep.threshold_pct) + maxAbove)
+    .map(({ r, ep }) => ({ ...recordRef(r), pnl_pct: num(r.pnl_pct), threshold_pct: num(ep.threshold_pct) }));
+  const scored = closes.filter((r) => SCORED_EXIT_QUALITY.includes(r?.post_close?.exit_quality?.verdict));
+  const count = (v) => scored.filter((r) => r.post_close.exit_quality.verdict === v).length;
+  const early = count("early_exit"), good = count("good_exit");
+  const counts = { n_closes: closes.length, n_scored: scored.length, early_exit: early, good_exit: good, flat: count("flat"), marginal: count("marginal"), net_sol: r6(sum(closes, netSol)), above_threshold: above };
+  const base = { id: def.id, promoted_at: new Date(at).toISOString(), ...counts };
+  if (above.length) return { ...base, verdict: "revert", reason: `${above.length} close(s) fired by the re-read realised more than ${maxAbove} pp above the threshold in force (${above.map((a) => `${a.pool_name ?? a.position}: ${a.pnl_pct}% vs ${a.threshold_pct}%`).join("; ")})` };
+  if (scored.length < REVERT_MIN_N) return { ...base, verdict: "insufficient", reason: `${scored.length}/${REVERT_MIN_N} scored closes fired by the re-read since promotion` };
+  const revert = early > good;
+  return { ...base, verdict: revert ? "revert" : "keep", reason: `early_exit ${early} ${revert ? ">" : "≤"} good_exit ${good} over ${scored.length} scored closes fired by the re-read` };
 }
 
 export function gradeAll(defs, records, { cfg = {}, now = Date.now(), only = null, promoted = {}, ungraded = [], decisions = {} } = {}) {

@@ -18,6 +18,11 @@
 //   tagField       the perf-record field carrying the verdict (population = records carrying it)
 //   minTagged / minDays / dropAtN / dropClause   the rule's sample/time threshold and drop clause
 //   exitFamily     exit_family of a close made BY the rule once enforced (revert check)
+//   revertCloses   optional: "trail_reread_fired" = the rule's closes share their exit_family with
+//                  the live rule they replace, so the revert check takes the records whose
+//                  trail_reread_shadow carries an episode fired_by_reread (lib.js revertCheck)
+//   revertMaxAboveThresholdPp   optional (with revertCloses): any such close whose record pnl_pct is
+//                  more than this many pp above the episode's threshold_pct → revert at once
 //   population     "bot" (default: bot deploys only) | "bot_and_operator" (bot and adopted
 //                  operator records pooled, rebalance legs excluded; reported per owner)
 //
@@ -269,8 +274,14 @@ export const EXPERIMENTS = Object.freeze([
     codeDefault: "shadow",
     modeKind: "mode",
     grader: "trail_reread",
-    enforceBuilt: false, // met → a proposal to build the enforce mode (changes exit timing); never automatic
+    enforceBuilt: true, // built 2026-12-17 on the operator's approval (trail-reread-enforce.js); met + robust re-run → promote
     kind: "exit_rule",
+    exitFamily: "trailing_tp",
+    // Revert rule (docs/experiments/trailing-reread-confirm.md, written 2026-12-17 before any enforced data):
+    // closes fired by the re-read (episode fired_by_reread) since promotion; ≥ 8 scored with early_exit >
+    // good_exit → back to shadow; any of them with record pnl_pct > threshold_pct + 1 pp → back to shadow.
+    revertCloses: "trail_reread_fired",
+    revertMaxAboveThresholdPp: 1,
     shadowSince: "2026-12-01",
     registeredAt: "2026-12-01",
     ruleSource: "docs/experiments/trailing-reread-confirm.md, Pass rule (registered 2026-12-01, before any capture)",

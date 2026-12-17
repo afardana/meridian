@@ -2888,6 +2888,11 @@ function logExitTelemetry(exitContext, phase, fields = {}) {
 // double-count recordClose in the learning loop. One in-flight close per
 // position address, across all callers.
 const _closesInFlight = new Set();
+/** Is a close of this position in flight right now (any caller)? Read only (trail-reread-enforce.js). */
+export function isPositionCloseInFlight(position_address) {
+  if (position_address == null) return false;
+  try { return _closesInFlight.has(normalizeMint(position_address)); } catch { return _closesInFlight.has(String(position_address)); }
+}
 
 /**
  * Hold-limit bounce shadow, LOG ONLY (hold-limit-bounce-shadow.js, 2026-11-29): the thin-pool

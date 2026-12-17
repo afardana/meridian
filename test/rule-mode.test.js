@@ -40,7 +40,7 @@ const KEYS = {
   graceLockShadowMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   readingGuardMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   holdLimitBounceMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
-  trailRereadShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
+  trailRereadShadowMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   freshLaneMode:                   [["off", "shadow"],                   "shadow",    "shadow",   false],
   tvlRelativeExitMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   closeAuditGroupMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -103,7 +103,8 @@ const LEGACY = {
   // added 2026-11-29 (hold-limit-bounce-shadow.js): no earlier parse; the spec IS the definition
   holdLimitBounceMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-12-01 (trail-reread-shadow.js): no earlier parse; the spec IS the definition
-  trailRereadShadowMode: (x) => (x === "off" ? "off" : "shadow"),
+  // enforce built 2026-12-17 (trail-reread-enforce.js)
+  trailRereadShadowMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-11-27 (fresh-lane.js): no earlier parse; the spec IS the definition
   freshLaneMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-27 (flow-guard.js): no earlier parse; the spec IS the definition
