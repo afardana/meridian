@@ -23,7 +23,7 @@
 // The group's wallet total is a MEASUREMENT. A member's share of the residual is an ALLOCATION
 // (pro rata by capital): the chain cannot say which sibling paid which swap.
 
-import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts } from "./close-audit.js";
+import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy } from "./close-audit.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 import { modeFor } from "./rule-mode.js";
 
@@ -281,6 +281,9 @@ export function evaluateGroupAudit(group, flows) {
       const who = (flows.foreign_positions || []).map((a) => String(a).slice(0, 8)).join(", ");
       return { status: "group_incomplete", retry: flows.foreign_known === true, why: `a position outside the group moved this token inside its window${who ? ` (${who})` : " (not a tracked position)"}`, ...part };
     }
+    // A limit order in this token moved the token inside the window (2026-12-17): never a sale
+    // or a purchase of a member's tokens, and its fills are not known here.
+    if (num(flows.limit_order_ops) > 0) return { status: "group_incomplete", why: "a limit order in this token overlapped the group's window", ...part };
     // The wallet acquired the token and no member deposited it (and no member straddled: a
     // straddle's buy is the position's own even when it was unwound instead of deposited).
     const straddled = members.some((r) => Number(r.straddle_count) > 0 || r.lane === "straddle");
@@ -291,7 +294,7 @@ export function evaluateGroupAudit(group, flows) {
     const unpricedDust = residualSol == null && residualTok > 1e-6 && Math.abs(ledger - wallet) <= dustFloor;
     const residualMatters = !unpricedDust && Math.abs(residualTok) > 1e-6 && (residualSol == null || residualSol > Math.max(0.002, 0.005 * capital));
     if (residualMatters) {
-      const why = flows.tail_cutoff_time != null ? "another position in this token started before the group's remainder was sold" : "token flows of the group do not net to zero";
+      const why = flows.tail_cutoff_time != null ? tailCutoffWhy(flows, "the group's") : "token flows of the group do not net to zero";
       return { status: "group_incomplete", why, residual_token_sol: residualSol != null ? r6(residualSol) : null, ...part };
     }
   }

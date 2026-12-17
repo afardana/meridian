@@ -76,7 +76,7 @@ test("the fixture is complete for every reader (incl. the inner instructions net
   assert.equal(rawParsedTxProblem(t, { innerInstructions: true }), "no inner instructions");
   const u = clone(V1); delete u.meta.preTokenBalances[0].uiTokenAmount.uiAmountString;
   assert.match(rawParsedTxProblem(u), /without uiAmountString/);
-  assert.equal(CLOSE_AUDIT_VERSION, 11);
+  assert.equal(CLOSE_AUDIT_VERSION, 12);
 });
 
 test("close audit: a version-1 exit swap is read once and counted like a version-0 one", async () => {
