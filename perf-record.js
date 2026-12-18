@@ -38,6 +38,7 @@ import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
+import { straddleLeftoverRecordField } from "./straddle-flow.js";
 import { config } from "./config.js";
 import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
 
@@ -191,6 +192,8 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     entry_vs_first_open_pct: tracked.entry_vs_first_open_pct ?? null,
     lane: tracked.lane ?? null,
     straddle_count: tracked.straddle_count ?? 0,
+    // base tokens straddle stage C left in the wallet (straddle-flow.js) — record + modelled net; absent without one
+    ...(straddleLeftoverRecordField(tracked) ? { straddle_leftover: straddleLeftoverRecordField(tracked) } : {}),
     adoption_lifetime: close.adoption_lifetime,
     ...closeScoringStamp(source, tracked, { rebaseSkipped: close.adoption_rebase_skipped }),
     rebalance_count: tracked.rebalance_count ?? 0,

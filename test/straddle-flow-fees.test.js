@@ -27,7 +27,10 @@ const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8
 // (the stage-A send sits in a try since 2026-10-08; the fees are still noted before it)
 assert.match(dlmm, /noteClaimableFees\(pd, solPerBaseA\);(?:(?!sendRebalance)[\s\S]){0,700}try \{\s*await sendRebalance\(respA, "straddle:withdraw"\);/);
 assert.match(dlmm, /noteClaimableFees\(pd, solPerBase\);\s*await sendRebalance\(respC, "straddle:deposit"\);/);
-assert.match(dlmm, /const out = principalOutSol\(netOutSol\(resp, solPerBase\), claimedFeesSol\);/);
+// 2026-12-18: the flow is the landed one (straddle-flow.js), the simulation's netOutSol only as fallback;
+// either way the principal is booked net of the claimed fees.
+assert.match(dlmm, /const out = principalOutSol\(flow\.out, claimedFeesSol\);/);
+assert.match(dlmm, /flow = \{ out: netOutSol\(resp, solPerBase\), source: "simulation"/);
 
 // The claimed fees are booked in the claim ledger in the same step (the indexer lags by minutes).
 assert.match(dlmm, /if \(claimedFeesSol > 0\) \{[\s\S]{0,260}recordClaim\(position_address, \{ sol: claimedFeesSol,/);

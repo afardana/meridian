@@ -1,6 +1,7 @@
 // modelled-net.js — the record's MODELLED net result, composed in one place (2026-11-25).
 //
 //   pnl_sol_net (modelled) = pnl_sol − gas − exit-swap gas − exit slippage − entry premium
+//                            (+ straddle leftover, 2026-12-18)
 //
 // Before this date the modelled figure was pnl_sol − total_gas_sol − exit_slippage_sol. Two costs
 // the bot already measures were left out (docs/research/2026-11-25-wallet-vs-modelled-gap.md, 85
@@ -15,9 +16,17 @@
 //                  deposit at the pool price and the straddle's own-flow basis (noteFlow) uses that
 //                  same price, so the premium is in neither; the flow-basis offset only carries the
 //                  move between that price and the landing price. ◎0.067 over the 85.
+//   straddle leftover (2026-12-18, straddle-flow.js)  base tokens a straddle's stage C left in the
+//                  wallet (`straddle_leftover`): never deposited, sold later outside the position.
+//                  Their price change since the stage-B buy = tokens × `exit_swap.ref_price_sol` −
+//                  `sol_at_b_price` (the premium above that price is already in the entry premium).
+//                  An estimate at the close price; 0 without a leftover or a reference price. Only
+//                  records that carry a leftover get the `straddle_leftover` component key.
 // Wallet-audited records keep the wallet figure as their net result; this is the figure they keep
 // in `pnl_sol_net_modelled` and the one the close audit compares against. Stored records are not
 // recomputed: readers keep reading the stored fields.
+
+import { straddleLeftoverNetSol } from "./straddle-flow.js";
 
 const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 const r6 = (v) => Math.round(v * 1e6) / 1e6;
@@ -27,7 +36,7 @@ export const ENTRY_PREMIUM_SOURCES = new Set(["measured", "straddle"]);
 
 /**
  * The parts of the modelled net. Pure. null when the record has no gross SOL result.
- * @returns {{ gross:number, gas:number, exit_swap_gas:number, exit_slippage:number, entry_premium:number, net:number }|null}
+ * @returns {{ gross:number, gas:number, exit_swap_gas:number, exit_slippage:number, entry_premium:number, straddle_leftover?:number, net:number }|null}
  */
 export function modelledNetComponents(rec) {
   const gross = num(rec?.pnl_sol);
@@ -36,9 +45,12 @@ export function modelledNetComponents(rec) {
   const swapGas = Math.max(0, num(rec?.exit_swap?.gas_sol) ?? 0);
   const slip = num(rec?.exit_slippage_sol) ?? 0;
   const premium = ENTRY_PREMIUM_SOURCES.has(rec?.entry_cost_source) ? (num(rec?.entry_cost_sol) ?? 0) : 0;
+  const hasLeftover = rec?.straddle_leftover != null && typeof rec.straddle_leftover === "object";
+  const leftover = hasLeftover ? (straddleLeftoverNetSol(rec) ?? 0) : 0;
   return {
     gross: r6(gross), gas: r6(gas), exit_swap_gas: r6(swapGas), exit_slippage: r6(slip), entry_premium: r6(premium),
-    net: r6(gross - gas - swapGas - slip - premium),
+    ...(hasLeftover ? { straddle_leftover: r6(leftover) } : {}),
+    net: r6(gross - gas - swapGas - slip - premium + leftover),
   };
 }
 

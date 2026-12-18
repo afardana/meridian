@@ -380,6 +380,9 @@ export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_so
     // present when the swap result carried them.
     ...(fee_bps != null && Number.isFinite(Number(fee_bps)) ? { fee_bps: Number(fee_bps) } : {}),
     ...(typeof router === "string" && router ? { router: router.slice(0, 20) } : {}),
+    // The close's pool reference price, kept only where the modelled net needs it: a straddle's
+    // leftover base tokens are valued at it (straddle-flow.js, 2026-12-18).
+    ...(rec.straddle_leftover && Number(ref_price_sol) > 0 ? { ref_price_sol: Number(ref_price_sol) } : {}),
   };
   if (slippage_usd != null && Number.isFinite(rec.pnl_usd)) {
     rec.pnl_usd_net_exit_swap = Math.round((rec.pnl_usd - slippage_usd) * 100) / 100;
