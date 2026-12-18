@@ -491,10 +491,57 @@ export function clearPendingFlow(position_address, why = "indexer caught up") {
 
 /**
  * Infer a clearly-shaped DLMM distribution from normalized per-bin values.
- * Conservative by design: sparse/single-sided or ambiguous shapes remain
- * `manual` rather than receiving an invented strategy label.
+ * Conservative by design: sparse or ambiguous shapes remain `manual` rather than
+ * receiving an invented strategy label. Two-sided shapes and spot are judged first,
+ * exactly as before 2026-12-18; a ONE-SIDED ladder (every funded bin holds the same
+ * asset) is then judged by its trend from the active-bin end to the far end
+ * (inferOneSidedShape) — before that date one-sided curve / bid-ask read as manual.
  */
 export function inferPositionStrategyFromBins(bins) {
+  return inferSymmetricShape(bins) ?? inferOneSidedShape(bins);
+}
+
+/**
+ * One-sided curve / bid-ask (2026-12-18). The SDK's one-sided distributions (1.9.14,
+ * toAmountIntoBins): a SOL ladder below the price is highest at the active bin for Curve and
+ * at the far (lowest) bin for BidAsk; a token ladder above the price mirrors it. Only a
+ * ladder whose funded bins all hold one asset (`s` "y" = SOL side → the active end is the
+ * highest bin; "x" → the lowest; the active bin may hold both) is judged — a partly converted
+ * ladder is not guessed. Bins are ordered by bin id when `b` is given. Values are the per-bin
+ * value at the bin's own price (constant under conversion), normalized to the largest.
+ */
+function inferOneSidedShape(bins) {
+  if (!Array.isArray(bins) || bins.length < 9) return null;
+  const rows = bins.map((bin) => ({ b: Number(bin?.b), v: Number(bin?.v), s: bin?.s }));
+  if (rows.some((r) => !Number.isFinite(r.v) || r.v < 0)) return null;
+  if (rows.every((r) => Number.isFinite(r.b))) rows.sort((a, b) => a.b - b.b);
+  const funded = rows.filter((r) => r.v > 0);
+  const hasX = funded.some((r) => r.s === "x");
+  const hasY = funded.some((r) => r.s === "y");
+  if (hasX === hasY) return null; // two assets (or no side known): not a one-sided ladder
+  const values = rows.map((r) => r.v);
+  if (values.filter((v) => v > 0.02).length < Math.ceil(values.length * 0.7)) return null;
+  const fromActive = hasY ? [...values].reverse() : values; // index 0 = the active-bin end
+  const band = Math.max(2, Math.floor(fromActive.length * 0.3));
+  const avg = (xs) => xs.reduce((sum, v) => sum + v, 0) / xs.length;
+  const near = avg(fromActive.slice(0, band));
+  const far = avg(fromActive.slice(-band));
+  const dir = near >= far * 1.35 ? -1 : far >= near * 1.35 ? 1 : 0; // -1 falls away from the active end
+  if (dir === 0) return null;
+  // Mostly monotone in that direction (steps smaller than 0.5 % of the peak are flat).
+  let along = 0;
+  let steps = 0;
+  for (let i = 1; i < fromActive.length; i++) {
+    const d = fromActive[i] - fromActive[i - 1];
+    if (Math.abs(d) < 0.005) continue;
+    steps++;
+    if (Math.sign(d) === dir) along++;
+  }
+  if (steps === 0 || along / steps < 0.75) return null;
+  return dir < 0 ? "curve" : "bid_ask";
+}
+
+function inferSymmetricShape(bins) {
   if (!Array.isArray(bins) || bins.length < 9) return null;
   const values = bins
     .map((bin) => Number(bin?.v))
@@ -2050,6 +2097,17 @@ export function syncConfiguredManagementProfiles() {
  * deployment provenance. Returns the resolved strategy or null when ambiguous.
  */
 export function reconcileAdoptedPositionStrategy(positionAddress, bins) {
+  // Write-once per range (2026-12-18): this runs on every scan, and the shape a ladder reads as
+  // can drift (fees, a partly converted ladder whose bins now hold both assets), which flipped a
+  // stored spot to curve / bid_ask and back. Once inferred for a range the label stays until the
+  // range changes (a re-range: the account's lower / upper bin moved).
+  const rangeKey = binsRangeKey(bins);
+  const peek = peekTrackedPosition(positionAddress);
+  if (peek?.adopted && peek.strategy_source === "onchain_shape" && peek.strategy && peek.strategy !== "manual"
+      && rangeKey && (peek.strategy_inferred_range == null || peek.strategy_inferred_range === rangeKey)) {
+    if (peek.strategy_inferred_range == null) noteStrategyInferredRange(positionAddress, rangeKey);
+    return peek.strategy;
+  }
   const inferred = inferPositionStrategyFromBins(bins);
   if (!inferred) return null;
   const pos = getTrackedPosition(positionAddress);
@@ -2061,10 +2119,29 @@ export function reconcileAdoptedPositionStrategy(positionAddress, bins) {
   if (pos.strategy !== inferred || source !== "onchain_shape") {
     repairPositionStrategy(positionAddress, inferred, {
       source: "onchain_shape",
-      reason: "inferred from normalized on-chain bin distribution",
+      reason: rangeKey && pos.strategy_inferred_range && pos.strategy_inferred_range !== rangeKey
+        ? `re-inferred after a re-range (${pos.strategy_inferred_range} → ${rangeKey})`
+        : "inferred from normalized on-chain bin distribution",
     });
   }
+  if (rangeKey) noteStrategyInferredRange(positionAddress, rangeKey);
   return inferred;
+}
+
+/** "lo:hi" bin ids of a normalized bin list (null without bin ids). */
+function binsRangeKey(bins) {
+  if (!Array.isArray(bins) || !bins.length) return null;
+  const ids = bins.map((bin) => Number(bin?.b));
+  if (!ids.every(Number.isFinite)) return null;
+  return `${Math.min(...ids)}:${Math.max(...ids)}`;
+}
+
+function noteStrategyInferredRange(positionAddress, rangeKey) {
+  const state = load();
+  const pos = posAt(state, positionAddress);
+  if (!pos || pos.strategy_inferred_range === rangeKey) return;
+  pos.strategy_inferred_range = rangeKey;
+  save(state);
 }
 
 /**

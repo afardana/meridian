@@ -174,8 +174,9 @@ test("wiring in tools/dlmm.js, state.js and perf-record.js", () => {
   assert.match(body, /landed amounts unavailable \(\$\{flow\.reason\}\) — booked from the simulation/);
   assert.match(body, /stageCLeftover\(\{ tx: landedTxFor\.get\(respC\)/);
   assert.match(body, /buy_premium_sol: straddleEntryCost\(\{ swapSol, boughtTokens: boughtX, solPerBase \}\),\s*leftover,/);
-  // The straddle decisions are untouched: top-up, headroom and the buy still use boughtX.
-  assert.match(body, /const topUpRaw = straddleTopUpRaw\(boughtX, decX, headroomBps, feeBpsX\);/);
+  // Stage C tops up the bought base plus what stage A's X headroom returned (2026-12-18,
+  // straddleBaseSplit); the entry cost above still uses the bought base only.
+  assert.match(body, /const topUpRaw = straddleTopUpRaw\(straddleX, decX, headroomBps, feeBpsX\);/);
   assert.match(dlmm, /return await settledSend\(conn, txHash, label, \{ deferFee: opts\?\.deferFee === true, slot, keepTx: opts\?\.keepTx === true \}\);/);
   const state = fs.readFileSync(new URL("../state.js", import.meta.url), "utf8");
   assert.match(state, /pos\.straddle_leftover = merged;/);
