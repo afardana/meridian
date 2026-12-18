@@ -164,3 +164,25 @@ The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was 
 27 disagreements (need 10), day 17 of 21. Check 1: 15 gradeable cases (6 answered by the close PnL, 4 at/above;
 9 need price_ticks, graded by hand at the decision). Check 2: 3 positions ≤ −30 % with the old rule ready, all
 closed by the old rule before the new one fired (unknown). Check 3: 1 (Fortnite2 16.87 → 29.15 %) — at the limit.
+
+### 2026-12-18 09:30 WIB — decision date reached (21 days, 27 disagreements); graded by hand, registered rule only
+Population as the grader: 15 check-1 cases (12 more closed by the old rule, excluded), 3 check-2 cases ≤ −30 %, 5 would-fires.
+- **Check 1 — PASS.** 11 / 15 at or above the old-ready PnL 60 min later (73 %), Σ +87.41 pp. Six answered by the close PnL
+  (4 at/above, Σ +31.60), nine from `price_ticks` (latest poller row ≤ 1 min before old-ready + 60 min in every case).
+  Split as the 12-06 note requires: before 2026-12-06T00:06Z 7 cases, 4 at/above (57 %, under the 60 % bar), Σ +49.91;
+  after 8 cases, 7 at/above (87.5 %), Σ +37.50. The check is defined on all cases; the earlier period alone would not pass.
+  Ten of the fifteen cases come from two tokens (Fortnite2 ×4, CONCENTRIC ×6).
+- **Check 2 — 3 unknown, 0 caught, 0 failed.** All three were closed by the fixed TVL exit before the new rule fired:
+  Fortnite2 3gXtmFW3 (no new-rule streak; a sibling position's ticks cover only 02:22–03:37, i.e. not the first 13 min,
+  and they are its own PnL), BUFFETT GBucwDoQ (new-rule streak since 03:27, earliest fire ≈ 03:57; nothing covers the
+  window), EET FM34tCS1 (streak since 00:45, earliest fire ≈ 01:15; post-close tracking starts 05:07; its −55.95 % is the
+  cache-fallback figure on the same-range re-deposit basis — its last live tick read −29.09 %, so on the live basis it may
+  not be a ≤ −30 % case at all). Per the Confound section these are "unknown"; the ticks needed to resolve them do not exist.
+- **Check 3 — PASS** (1 case, at the limit: Fortnite2 9jwRof7U 16.87 → 29.15 %).
+
+**Verdict: insufficient — checks 1 and 3 pass; check 2 cannot be established.** The Confound section classes an
+old-closed ≤ −30 % case as "unknown" and the grader holds `insufficient` while any is unresolved (reading A). Reading B
+(unknown does not block) would give `met` → a proposal only. Which reading applies is put to the operator; nothing changed.
+Capture continues (90-day arm 2027-02-25). Since 2026-11-28/29 the distress and liquidity gates hold the old rule back on
+most thin-pool readings, so a future collapse is more likely to reach the new rule before the old one closes it — that is
+the only way check 2 can resolve.
