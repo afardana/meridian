@@ -183,12 +183,15 @@ recoveries 1 of 8 — still met. The decision rests on very few positions, most 
 ### 2026-12-18 — built (shadow)
 Operator: "build the -20% stop inside the profit grace" (log only first). `grace-backstop.js` + evaluator step 2b
 (state.js): while the grace pauses the stops (`profitGraceStopLossMode=paused`), a trusted SOL-basis reading of the
-stop loss's own figure (`effective_pnl_pct` ?? `pnl_pct`, not suspect, no capital re-base or bot flow pending) at or
-under `graceBackstopStopPct` (−20) logs `[GRACE_BACKSTOP_SHADOW] would-close …` once per position and records
-`grace_backstop` { mode, threshold_pct, first_at, pnl_pct, worst_pnl_pct, would_fire_count (crossings), fired_at,
-grace_kind, grace_remaining_min } on the perf record. `graceBackstopStopMode` off | **shadow** | enforce;
+stop loss's own figure (`effective_pnl_pct` ?? `pnl_pct`, not suspect, no capital re-base pending; a straddle's pending
+flow does not block it) at or under the threshold in force — `graceBackstopStopPct` (−20), never tighter than
+`stopLossPct` — logs `[GRACE_BACKSTOP_SHADOW] would-close …` once per grace and records `grace_backstop` { mode,
+threshold_pct, first_at, pnl_pct, worst_pnl_pct, would_fire_count (crossings), last_signal_at, grace_kind,
+grace_started_at, grace_remaining_min } (one record per grace; a position straddled twice keeps the last) on the perf
+record. `graceBackstopStopMode` off | **shadow** | enforce;
 enforce (exit `GRACE_BACKSTOP_STOP`, family `grace_backstop`, urgent, two distinct valuations on the poller like the
-stop loss) is operator-only in user-config.json — `update_config` takes off | shadow. The forward records are graded
+stop loss) is operator-only in user-config.json — `update_config` takes off | shadow; `graceBackstopStopPct` is
+operator-only too. The forward records are graded
 against this doc's policies: the record's `pnl_pct` at the first qualifying reading is the backstop's would-fire level
 (the registered −B − 2 pp allowance stays the comparison); `would_fire_count` > 1 marks a crossing that recovered and
 came back. Note for the grading: the shadow takes ONE qualifying reading; the enforce path needs two distinct

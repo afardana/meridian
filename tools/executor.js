@@ -58,7 +58,7 @@ import { log, logAction } from "../logger.js";
 import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
-import { GRACE_BACKSTOP_UPDATE_MODES, isValidGraceBackstopPct } from "../grace-backstop.js";
+import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
@@ -924,9 +924,8 @@ const toolMap = {
       // A profit grace pauses the stop loss / young stop / first-entry probation too. paused | active.
       profitGraceStopLossMode: ["management", "profitGraceStopLossMode"],
       // Grace backstop stop (grace-backstop.js) — off | shadow only here (enforce is operator-only,
-      // user-config.json); pct −60 … −5.
+      // user-config.json). graceBackstopStopPct is operator-only too: not an update_config key.
       graceBackstopStopMode: ["management", "graceBackstopStopMode"],
-      graceBackstopStopPct: ["management", "graceBackstopStopPct"],
       // First-entry probation (first-entry-probation.js) — off | shadow | enforce; pct < 0; minutes (min 10).
       firstEntryProbationMode: ["management", "firstEntryProbationMode"],
       firstEntryProbationPct: ["management", "firstEntryProbationPct"],
@@ -1203,10 +1202,6 @@ const toolMap = {
       // off | shadow only: enforce (a close inside the profit grace, 2026-12-18) is set by the operator in
       // user-config.json, never by a model — like trailRereadShadowMode.
       if (match[0] === "graceBackstopStopMode" && !GRACE_BACKSTOP_UPDATE_MODES.includes(val)) { unknown.push(key); continue; }
-      if (match[0] === "graceBackstopStopPct") {
-        if (!isValidGraceBackstopPct(val)) { unknown.push(key); continue; }
-        normalizedVal = Number(val);
-      }
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce

@@ -12,7 +12,9 @@
 //                          (operator only: user-config.json; update_config takes off | shadow)
 //   graceBackstopStopPct   −20; a finite number in [−60, −5]; anything else → −20 with one
 //                          config_warn per process per value (load, hot reload and the evaluator
-//                          use this one reader).
+//                          use this one reader). Operator only too (not an update_config key). The
+//                          threshold in force is never tighter than the live stop loss:
+//                          min(graceBackstopStopPct, stopLossPct) (effectiveGraceBackstopPct).
 
 import { modeFor } from "./rule-mode.js";
 
@@ -76,23 +78,35 @@ export function graceBackstopReason(pnlPct, pct, remainingMin) {
   return `Grace backstop stop: PnL ${fmt(pnlPct)}% <= ${pct}% inside the profit grace (stop loss paused; ${Math.ceil(Number(remainingMin) || 0)} min left)`;
 }
 
-/** The once-per-position shadow line. */
+/**
+ * The threshold in force: never tighter than the live stop loss — min(graceBackstopStopPct,
+ * stopLossPct) when stopLossPct is a finite negative number, else graceBackstopStopPct.
+ */
+export function effectiveGraceBackstopPct(pct, stopLossPct) {
+  const sl = typeof stopLossPct === "string" && stopLossPct.trim() !== "" ? Number(stopLossPct) : stopLossPct;
+  return typeof sl === "number" && Number.isFinite(sl) && sl < 0 ? Math.min(pct, sl) : pct;
+}
+
+/** The once-per-grace shadow line. */
 export function graceBackstopShadowLine(pair, pnlPct, pct, remainingMin) {
   return `[GRACE_BACKSTOP_SHADOW] would-close ${pair}: PnL ${fmt(pnlPct)}% ≤ ${pct}% inside the profit grace, ${Math.ceil(Number(remainingMin) || 0)} min left (graceBackstopStopMode=shadow)`;
 }
 
 /**
  * Advance the record on a qualifying reading (pnl ≤ pct inside a paused grace). Mutates and
- * returns { rec, first, changed }. `would_fire_count` counts crossings: a qualifying reading
- * that follows a trusted reading above the line (see noteGraceBackstopAbove), not every tick.
+ * returns { rec, first, changed }. One record per grace: a reading of a different grace
+ * (`graceStartedAt` differs from the stored `grace_started_at`) starts a fresh record (`first`
+ * again). `would_fire_count` counts crossings: a qualifying reading that follows a trusted reading
+ * above the line (see noteGraceBackstopAbove), not every tick.
  */
-export function noteGraceBackstopHit(rec, { pnlPct, pct, mode, graceKind, remainingMin, nowIso }) {
+export function noteGraceBackstopHit(rec, { pnlPct, pct, mode, graceKind, graceStartedAt, remainingMin, nowIso }) {
   const v = Number(pnlPct);
-  if (!rec || typeof rec !== "object") {
+  if (!rec || typeof rec !== "object" || (rec.grace_started_at ?? null) !== (graceStartedAt ?? null)) {
     return {
       rec: {
         mode, threshold_pct: pct, first_at: nowIso, pnl_pct: v, worst_pnl_pct: v, would_fire_count: 1,
-        fired_at: null, grace_kind: graceKind ?? null, grace_remaining_min: Math.ceil(Number(remainingMin) || 0), below: true,
+        last_signal_at: null, grace_kind: graceKind ?? null, grace_started_at: graceStartedAt ?? null,
+        grace_remaining_min: Math.ceil(Number(remainingMin) || 0), below: true,
       },
       first: true, changed: true,
     };

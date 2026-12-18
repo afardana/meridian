@@ -85,7 +85,7 @@ test("config reader: modes, pct range, one warning per invalid value", () => {
   for (const v of [-60.01, -4.99, 0, null, undefined, "", "x", NaN]) assert.equal(GB.isValidGraceBackstopPct(v), false, String(v));
 });
 
-test("update_config takes off | shadow and a pct in range, refuses enforce; load and hot reload use the reader", async () => {
+test("update_config takes the mode off | shadow only and never the pct; load and hot reload use the reader", async () => {
   const { executeTool } = await import("../tools/executor.js");
   const before = { mode: config.management.graceBackstopStopMode, pct: config.management.graceBackstopStopPct };
   assert.equal(before.mode, "shadow", "default without user-config: shadow");
@@ -97,14 +97,11 @@ test("update_config takes off | shadow and a pct in range, refuses enforce; load
     assert.equal(config.management.graceBackstopStopMode, "off", "enforce is rejected by update_config (operator only)");
     assert.equal((await executeTool("update_config", { changes: { graceBackstopStopMode: "shadow" }, reason: "test" })).success, true);
     assert.equal(config.management.graceBackstopStopMode, "shadow");
-    assert.equal((await executeTool("update_config", { changes: { graceBackstopStopPct: -25 }, reason: "test" })).success, true);
-    assert.equal(config.management.graceBackstopStopPct, -25);
-    await executeTool("update_config", { changes: { graceBackstopStopPct: -2 }, reason: "test" });
-    assert.equal(config.management.graceBackstopStopPct, -25, "out of range is rejected");
-    await executeTool("update_config", { changes: { graceBackstopStopPct: -70 }, reason: "test" });
-    assert.equal(config.management.graceBackstopStopPct, -25, "out of range is rejected");
-    reloadScreeningThresholds({ graceBackstopStopMode: "enforce" });
-    assert.equal(config.management.graceBackstopStopMode, "enforce", "hot reload from user-config.json takes enforce");
+    const r = await executeTool("update_config", { changes: { graceBackstopStopPct: -25 }, reason: "test" });
+    assert.notEqual(r.success, true, "the pct is operator-only: not an update_config key");
+    assert.equal(config.management.graceBackstopStopPct, -20);
+    reloadScreeningThresholds({ graceBackstopStopMode: "enforce", graceBackstopStopPct: -30 });
+    assert.deepEqual([config.management.graceBackstopStopMode, config.management.graceBackstopStopPct], ["enforce", -30], "hot reload from user-config.json takes both");
     reloadScreeningThresholds({ graceBackstopStopMode: "ENFORCE", graceBackstopStopPct: 3 });
     assert.deepEqual([config.management.graceBackstopStopMode, config.management.graceBackstopStopPct], ["shadow", -20], "unknown → shadow, invalid → -20");
   } finally {
@@ -112,7 +109,31 @@ test("update_config takes off | shadow and a pct in range, refuses enforce; load
     config.management.graceBackstopStopPct = before.pct;
   }
   const defs = fs.readFileSync(new URL("../tools/definitions.js", import.meta.url), "utf8");
-  assert.match(defs, /graceBackstopStopMode \(off\|shadow — [^)]*enforce is operator-only in user-config\.json\)/);
+  assert.match(defs, /graceBackstopStopMode \(off\|shadow — [^)]*enforce and its threshold are operator-only in user-config\.json\)/);
+  assert.doesNotMatch(defs, /graceBackstopStopPct/);
+  const ex = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
+  assert.doesNotMatch(ex, /graceBackstopStopPct: \[/, "not in CONFIG_MAP");
+});
+
+test("the threshold in force is never tighter than the live stop loss", () => {
+  assert.equal(GB.effectiveGraceBackstopPct(-5, -15), -15);
+  assert.equal(GB.effectiveGraceBackstopPct(-20, -15), -20);
+  assert.equal(GB.effectiveGraceBackstopPct(-20, -25), -25);
+  assert.equal(GB.effectiveGraceBackstopPct(-20, null), -20);
+  assert.equal(GB.effectiveGraceBackstopPct(-20, undefined), -20);
+  assert.equal(GB.effectiveGraceBackstopPct(-20, 5), -20, "a non-negative stop is ignored");
+  assert.equal(GB.effectiveGraceBackstopPct(-20, NaN), -20);
+  assert.equal(GB.effectiveGraceBackstopPct(-20, "-30"), -30);
+  // in the evaluator: pct −5 with stopLossPct −15 → −15 in force
+  const P = adopted();
+  const m = mgmt("shadow", { graceBackstopStopPct: -5 });
+  try {
+    assert.equal(tick(P, -10, m).exit, null);
+    assert.equal(S.getTrackedPosition(P).grace_backstop, undefined, "-10 is above the −15 in force");
+    const lines = captureLogs(() => assert.equal(tick(P, -15.2, m).exit, null));
+    assert.ok(lines.some((l) => l.includes("[GRACE_BACKSTOP_SHADOW] would-close MAN-SOL: PnL -15.20% ≤ -15%")));
+    assert.equal(S.getTrackedPosition(P).grace_backstop.threshold_pct, -15);
+  } finally { done(P); }
 });
 
 // ── the reason, the family, the exit object ────────────────────────────────────────────────────
@@ -153,12 +174,13 @@ test("shadow: no exit, one would-close line per position, the record follows the
     assert.ok(!lines.some((l) => l.includes("[GRACE_BACKSTOP_SHADOW]")), "once per position");
     const pos = S.getTrackedPosition(P);
     const r = pos.grace_backstop;
-    assert.deepEqual([r.mode, r.threshold_pct, r.pnl_pct, r.worst_pnl_pct, r.would_fire_count, r.fired_at, r.grace_kind, r.grace_remaining_min],
+    assert.deepEqual([r.mode, r.threshold_pct, r.pnl_pct, r.worst_pnl_pct, r.would_fire_count, r.last_signal_at, r.grace_kind, r.grace_remaining_min],
       ["shadow", -20, -21, -25, 2, null, "adoption", 60]);
+    assert.equal(r.grace_started_at, pos.adopted_at, "the adoption grace starts at adopted_at");
     assert.equal(typeof r.first_at, "string");
     assert.equal(pos.grace_stop_paused.worst_pnl_pct, -25, "grace_stop_paused unchanged in behaviour");
     const rec = buildPerfRecord({ source: "closed_api", tracked: pos, close: { position: P, pool: pos.pool, pool_name: "MAN-SOL", minutes_held: 3, minutes_oor: 0 } });
-    assert.deepEqual(Object.keys(rec.grace_backstop).sort(), ["fired_at", "first_at", "grace_kind", "grace_remaining_min", "mode", "pnl_pct", "threshold_pct", "worst_pnl_pct", "would_fire_count"]);
+    assert.deepEqual(Object.keys(rec.grace_backstop).sort(), ["first_at", "grace_kind", "grace_remaining_min", "grace_started_at", "last_signal_at", "mode", "pnl_pct", "threshold_pct", "worst_pnl_pct", "would_fire_count"]);
     assert.equal("below" in rec.grace_backstop, false, "the working flag is not in the record");
   } finally { done(P); }
 });
@@ -179,9 +201,9 @@ test("enforce: fires on the poller only after two distinct valuations, urgent, t
     assert.equal(t2.reg.fire, true, "the second distinct valuation fires");
     const pos = S.getTrackedPosition(P);
     assert.equal(pos.grace_backstop.mode, "enforce");
-    assert.equal(typeof pos.grace_backstop.fired_at, "string");
+    assert.equal(typeof pos.grace_backstop.last_signal_at, "string");
     const rec = buildPerfRecord({ source: "closed_api", tracked: pos, close: { position: P, pool: pos.pool, pool_name: "MAN-SOL", minutes_held: 3, minutes_oor: 0, close_reason: t2.exit.reason } });
-    assert.equal(rec.grace_backstop.fired_at, pos.grace_backstop.fired_at);
+    assert.equal(rec.grace_backstop.last_signal_at, pos.grace_backstop.last_signal_at);
     // a repeated valuation does not fire
     const Q = adopted();
     try {
@@ -201,12 +223,12 @@ test("enforce: a straddle's profit_grace_until counts as a grace; the TWAP guard
     pos.profit_grace_until = new Date(Date.now() + 40 * 60_000).toISOString();
     for (const v of [-2, -2.1, -2, -2.2, -2.1]) S.updatePnlAndCheckExits(P, data(v), m);
     assert.equal(S.updatePnlAndCheckExits(P, data(-21), m), null, "a wild single tick is deferred by the TWAP guard");
-    assert.equal(S.getTrackedPosition(P).grace_backstop.fired_at, null);
+    assert.equal(S.getTrackedPosition(P).grace_backstop.last_signal_at, null);
     assert.equal(S.getTrackedPosition(P).grace_backstop.grace_kind, "straddle");
   } finally { done(P); }
 });
 
-test("never: outside a grace, with profitGraceStopLossMode=active, on HOLD, on an untrusted reading, with a flow pending; mode off", () => {
+test("never: outside a grace, with profitGraceStopLossMode=active, on HOLD, on an untrusted reading; mode off", () => {
   const e = mgmt("enforce");
   // no grace: the plain stop loss applies, not the backstop
   let P = botPos();
@@ -222,8 +244,6 @@ test("never: outside a grace, with profitGraceStopLossMode=active, on HOLD, on a
     ["suspect", { pnl_pct_suspicious: true }],
     ["not management-ready", { pnl_management_ready: false }],
     ["usd basis", { pnl_basis: "usd" }],
-    ["flow_pending row", { flow_pending: true }],
-    ["pending_flow", {}, (pos) => { pos.pending_flow = { net_sol_expected: 1, at: new Date().toISOString() }; }],
     ["mispriced tick", { pnl_pct: -95, effective_pnl_pct: -95, total_value_usd: 50 }],
   ]) {
     P = adopted();
@@ -253,7 +273,64 @@ test("never: outside a grace, with profitGraceStopLossMode=active, on HOLD, on a
   const block = st.slice(st.indexOf("// ── 2b. Grace backstop stop"), st.indexOf("// ── 3. Trailing TP"));
   assert.match(block, /if \(stopPaused\) \{/);
   assert.match(block, /!pnlSuspect && effectivePnlPct != null/);
-  assert.match(block, /!pos\.capital_rebase_pending && !positionData\.flow_pending && pendingFlowFor\(pos\) == null/);
+  assert.match(block, /!pos\.capital_rebase_pending;/);
+  assert.doesNotMatch(block, /pendingFlowFor|flow_pending/, "a straddle's pending flow does not blind the backstop");
+});
+
+test("a straddled position with a live pending_flow inside its grace: shadow records, enforce fires after confirmation", () => {
+  const mk = () => {
+    const P = botPos();
+    const pos = S.getTrackedPosition(P);
+    pos.deployed_at = minsAgo(30);
+    pos.straddled_at = minsAgo(5);
+    pos.profit_grace_until = new Date(Date.now() + 55 * 60_000).toISOString();
+    pos.pending_flow = { net_sol_expected: 0.5, at: minsAgo(5) };
+    return P;
+  };
+  let P = mk();
+  try {
+    assert.equal(S.pendingFlowFor(S.getTrackedPosition(P)) != null, true, "the flow is live");
+    const lines = captureLogs(() => assert.equal(tick(P, -21, mgmt("shadow"), { flow_pending: true }).exit, null));
+    assert.ok(lines.some((l) => l.includes("[GRACE_BACKSTOP_SHADOW] would-close BOT-SOL")));
+    const r = S.getTrackedPosition(P).grace_backstop;
+    assert.equal(r.grace_kind, "straddle");
+    assert.equal(r.grace_started_at, S.getTrackedPosition(P).straddled_at, "the straddle grace starts at straddled_at");
+  } finally { done(P); }
+  P = mk();
+  try {
+    const t1 = tick(P, -21, mgmt("enforce"), { flow_pending: true });
+    assert.deepEqual([t1.exit?.action, t1.reg.fire], ["GRACE_BACKSTOP_STOP", false]);
+    const t2 = tick(P, -21.4, mgmt("enforce"), { flow_pending: true });
+    assert.deepEqual([t2.exit?.action, t2.reg.fire], ["GRACE_BACKSTOP_STOP", true]);
+  } finally { done(P); }
+});
+
+test("one record per grace: a reading in a new grace starts a fresh record and logs again", () => {
+  const P = botPos();
+  const m = mgmt("shadow");
+  try {
+    const pos = S.getTrackedPosition(P);
+    pos.deployed_at = minsAgo(120);
+    pos.straddled_at = minsAgo(10);
+    pos.profit_grace_until = new Date(Date.now() + 50 * 60_000).toISOString();
+    let lines = captureLogs(() => { tick(P, -21, m); tick(P, -23, m); });
+    assert.equal(lines.filter((l) => l.includes("[GRACE_BACKSTOP_SHADOW]")).length, 1);
+    const first = { ...S.getTrackedPosition(P).grace_backstop };
+    assert.equal(first.worst_pnl_pct, -23);
+    // a second straddle: a new grace window
+    const p2 = S.getTrackedPosition(P);
+    p2.straddled_at = minsAgo(1);
+    p2.profit_grace_until = new Date(Date.now() + 59 * 60_000).toISOString();
+    lines = captureLogs(() => tick(P, -20.5, m));
+    assert.equal(lines.filter((l) => l.includes("[GRACE_BACKSTOP_SHADOW]")).length, 1, "the new grace logs again");
+    const r = S.getTrackedPosition(P).grace_backstop;
+    assert.deepEqual([r.pnl_pct, r.worst_pnl_pct, r.would_fire_count, r.grace_started_at], [-20.5, -20.5, 1, p2.straddled_at]);
+    assert.notEqual(r.grace_started_at, first.grace_started_at);
+    // adoptOrphanPosition clears it (a reopened row starts a new grace)
+    const st = fs.readFileSync(new URL("../state.js", import.meta.url), "utf8");
+    const ao = st.slice(st.indexOf("export function adoptOrphanPosition"), st.indexOf("export function adoptOrphanPosition") + 6000);
+    assert.match(ao, /if \(existing\.grace_backstop != null\) existing\.grace_backstop = null;/);
+  } finally { done(P); }
 });
 
 // ── whole base tree vs this tree: mode off is byte-identical; shadow changes no exit ─────────────

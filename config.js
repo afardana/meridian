@@ -631,8 +631,9 @@ export const config = {
     profitGraceStopLossMode: modeFor("profitGraceStopLossMode", u.profitGraceStopLossMode),
     // Grace backstop stop (grace-backstop.js, 2026-12-18): while the grace pauses the stops, a
     // reading at or under graceBackstopStopPct (−20; −60 … −5, invalid → −20 + one warning) still
-    // counts. off | shadow (default; logs a would-close + `grace_backstop`) | enforce (closes;
-    // operator only — update_config takes off | shadow). Absent / unknown mode → shadow.
+    // counts (never tighter than stopLossPct: min of the two). off | shadow (default; logs a
+    // would-close + `grace_backstop`) | enforce (closes; operator only — update_config takes
+    // off | shadow). The pct is operator-only (no update_config key). Absent / unknown mode → shadow.
     graceBackstopStopMode:   graceBackstopConfig(u).mode,
     graceBackstopStopPct:    graceBackstopConfig(u).pct,
     // First-entry probation (first-entry-probation.js, 2026-10-17, SHADOW): a pool's first entry
