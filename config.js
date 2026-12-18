@@ -6,6 +6,7 @@ import { normalizeReauditSince } from "./close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "./first-entry-probation.js";
 import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js";
 import { modeFor } from "./rule-mode.js";
+import { canonicalShape } from "./bin-shape.js";
 import { holdTakeProfitConfig } from "./hold-take-profit.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
@@ -25,6 +26,15 @@ export { REPO_ROOT, repoPath };
 const USER_CONFIG_PATH = dataPath("user-config.json");
 /** One-line config warning (invalid stored values); logging never breaks the config load. */
 function warnConfig(msg) { try { log("config_warn", msg); } catch { /* ignore */ } }
+// Bin-distribution shape keys through the shared normaliser (bin-shape.js, 2026-12-18): canonical
+// spot | curve | bid_ask; an unknown word is warned once at load / reload and reads as `fallback`.
+function shapeSetting(key, raw, fallback = "spot") {
+  if (raw == null) return fallback;
+  const shape = canonicalShape(raw);
+  if (shape) return shape;
+  warnConfig(`${key} '${String(raw).slice(0, 40)}' is not a bin shape (spot | curve | bid_ask) — using ${fallback}`);
+  return fallback;
+}
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
@@ -607,8 +617,8 @@ export const config = {
     // pool still trending up, swap `ratio` of the proceeds to base and open a symmetric
     // ±bins range (spot|curve) instead of cashing out. "shadow" logs [STRADDLE_SHADOW].
     harvestStraddleMode:          u.harvestStraddleMode          ?? "shadow",
-    harvestStraddleShape:         u.harvestStraddleShape         ?? "spot",
-    harvestStraddleBins:          u.harvestStraddleBins          ?? 34,
+    harvestStraddleShape:         shapeSetting("harvestStraddleShape", u.harvestStraddleShape), // spot | curve | bid_ask (balanced builder supports all three)
+    harvestStraddleBins:          u.harvestStraddleBins          ?? 34,    // ±bins of the CLOSE-AND-REOPEN variant only (harvestStraddleInPlace=false); in place keeps the account's width
     harvestStraddleRatio:         u.harvestStraddleRatio         ?? 0.5,
     harvestStraddleTrendCandles:  u.harvestStraddleTrendCandles  ?? 3,
     harvestStraddleTrendTimeframe:u.harvestStraddleTrendTimeframe?? "5m",
@@ -818,14 +828,14 @@ export const config = {
     defaultBinsBelow: strategyDefaultBinsBelow,
     dynamicVolatilityThreshold: u.dynamicVolatilityThreshold ?? 2.5,
     targetDownsidePct: u.targetDownsidePct ?? null,
-    // Bin-distribution SHAPE fallback when the SCREENER opts into shape selection
-    // but names no shape. "spot" = uniform (today's behavior). Only consulted when
-    // a `shape` is being resolved — an omitted shape arg leaves the existing
-    // strategy→StrategyType resolution untouched, so the default deploy path is
-    // byte-identical regardless of this value. Not tied to playstyle: playstyle
+    // Bin-distribution SHAPE fallback (2026-12-18, resolveDeployShape in bin-shape.js): used for
+    // a deploy that names neither `shape` nor `strategy`, and only when it is a NON-spot shape —
+    // "spot" (the default, prod unset) keeps the legacy strategy→StrategyType resolution
+    // byte-identical (an explicit spot would override a configured strategy such as bid_ask or
+    // dynamic). Before 2026-12-18 it was read only when a shape was already given, i.e. never. Not tied to playstyle: playstyle
     // governs range WIDTH (bins), shape governs the intra-range liquidity CURVE —
     // orthogonal axes, so no shapeByPlaystyle mapping (would conflate the two).
-    defaultShape: u.defaultShape ?? "spot",
+    defaultShape: shapeSetting("defaultShape", u.defaultShape),
   },
 
   // ─── Scheduling ─────────────────────────
@@ -1141,6 +1151,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.tvlDrainEnabled !== undefined) s.tvlDrainEnabled = fresh.tvlDrainEnabled;
     if (fresh.strategy != null) config.strategy.strategy = fresh.strategy;
     if (fresh.playstyle != null) config.strategy.playstyle = fresh.playstyle;
+    if (fresh.defaultShape != null) config.strategy.defaultShape = shapeSetting("defaultShape", fresh.defaultShape);
     if (fresh.dynamicVolatilityThreshold != null) {
       config.strategy.dynamicVolatilityThreshold = Number(fresh.dynamicVolatilityThreshold);
     }
@@ -1232,7 +1243,8 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.tvlRelativeExitMinMinutes != null) config.management.tvlRelativeExitMinMinutes = tvlRelativeExitConfig(fresh).minMinutes;
     if (fresh.burnMaxUsd != null) config.management.burnMaxUsd = Number(fresh.burnMaxUsd);
     if (fresh.autoSwapRateLimitExtraAttempts != null) config.management.autoSwapRateLimitExtraAttempts = Number(fresh.autoSwapRateLimitExtraAttempts);
-    for (const k of ["harvestStraddleMode", "harvestStraddleShape", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    for (const k of ["harvestStraddleMode", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    if (fresh.harvestStraddleShape != null) config.management.harvestStraddleShape = shapeSetting("harvestStraddleShape", fresh.harvestStraddleShape);
     for (const k of ["harvestStraddleMaxTrendNetPct", "harvestStraddleBins", "harvestStraddleRatio", "harvestStraddleTrendCandles", "harvestStraddleMinProceedsSol", "harvestStraddleMaxImpactPct", "harvestStraddleGraceMinutes", "harvestStraddleHeadroomBps"]) if (fresh[k] != null) config.management[k] = Number(fresh[k]);
     if (fresh.harvestStraddleInPlace != null) config.management.harvestStraddleInPlace = fresh.harvestStraddleInPlace !== false;
     if (fresh.outOfRangeBinsToCloseUnfilled !== undefined) {

@@ -100,6 +100,7 @@ import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./repo
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
+import { parseShape } from "./bin-shape.js";
 import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
@@ -8249,7 +8250,14 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
       const target = await resolveTelegramPositionByIndex(rebalanceMatch[1]);
       if (!target) return;
       const pos = target.pos;
-      const targetStrategy = rebalanceMatch[2]?.toLowerCase() || "curve";
+      // Shared shape normaliser (bin-shape.js, 2026-12-18): bidask / bid_ask / curve / spot (any
+      // case); an unknown word is refused instead of silently becoming curve.
+      const shapeArg = parseShape(rebalanceMatch[2], { fallback: "curve", what: "shape" });
+      if (!shapeArg.ok) {
+        await sendHTML(`❌ <b>Rebalance not started:</b> ${escapeHTML(shapeArg.error)}`);
+        return;
+      }
+      const targetStrategy = shapeArg.shape;
       await sendHTML(`🔄 <b>Rebalancing</b> <code>${escapeHTML(pos.pair)}</code> (${escapeHTML(targetStrategy)}, ≤70 bins)...`);
       const result = await executeTool("rebalance_position", {
         position_address: pos.position,

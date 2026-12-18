@@ -22,6 +22,7 @@ import { countPositionsTowardCap } from "../position-cap.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
 import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor-distress.js";
+import { canonicalShape } from "../bin-shape.js";
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
 import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES } from "../state.js";
@@ -1198,6 +1199,13 @@ const toolMap = {
         if (!isValidExitFeeFloor(val)) { unknown.push(key); continue; }
         normalizedVal = Math.round(Number(val));
       }
+      // Bin-distribution shapes through the shared normaliser (bin-shape.js, 2026-12-18): an unknown
+      // word is refused, an alias (bidask, any case) is stored canonical (spot | curve | bid_ask).
+      if (match[0] === "defaultShape" || match[0] === "harvestStraddleShape") {
+        const shape = canonicalShape(val);
+        if (!shape) { unknown.push(key); continue; }
+        normalizedVal = shape;
+      }
       if (match[0] === "profitGraceStopLossMode" && !PROFIT_GRACE_STOP_LOSS_MODES.includes(val)) { unknown.push(key); continue; }
       // off | shadow only: enforce (a close inside the profit grace, 2026-12-18) is set by the operator in
       // user-config.json, never by a model — like trailRereadShadowMode.
@@ -2308,7 +2316,9 @@ async function runSafetyChecks(name, args) {
       if (topHint) {
         if (args.bins_below == null && args.downside_pct == null) args.bins_below = topHint.bins_below ?? 69;
         if (args.bins_above == null && args.upside_pct == null) args.bins_above = topHint.bins_above ?? 0;
-        if (args.shape == null) args.shape = topHint.shape ?? "spot";
+        // An explicit strategy is the caller's shape choice (shape beats strategy in deployPosition),
+        // so the hint's shape is not added on top of it (2026-12-18).
+        if (args.shape == null && (args.strategy == null || String(args.strategy).trim() === "")) args.shape = topHint.shape ?? "spot";
         args.lane = "top_performer";
         log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} shape=${args.shape}`);
       }

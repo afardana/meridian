@@ -257,13 +257,13 @@ export const SETTINGS_HELP = Object.freeze({
   rebalanceBinsBelow: {
     label: "Rebal bins below", page: "strategy", kind: "number", unit: "bins", digits: 0,
     check: { integer: true },
-    help: "Inert: nothing reads this key. /rebalance always uses 35 bins below and 34 above, and the harvest straddle uses harvestStraddleBins; the /config snapshot still prints it as Target Bins.",
+    help: "Inert: nothing reads this key. /rebalance always uses 35 bins below and 34 above, and harvestStraddleBins sets the width of the close-and-reopen straddle only (the in-place straddle keeps the account's width); the /config snapshot still prints it as Target Bins.",
     accepts: "a whole number (values outside 1–69 are clamped to it; no effect)",
   },
   rebalanceBinsAbove: {
     label: "Rebal bins above", page: "strategy", kind: "number", unit: "bins", digits: 0,
     check: { integer: true },
-    help: "Inert: nothing reads this key. /rebalance always uses 35 bins below and 34 above, and the harvest straddle uses harvestStraddleBins; the /config snapshot still prints it as Target Bins.",
+    help: "Inert: nothing reads this key. /rebalance always uses 35 bins below and 34 above, and harvestStraddleBins sets the width of the close-and-reopen straddle only (the in-place straddle keeps the account's width); the /config snapshot still prints it as Target Bins.",
     accepts: "a whole number (values outside 1–69 are clamped to it; no effect)",
   },
 

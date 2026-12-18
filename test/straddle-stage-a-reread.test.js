@@ -129,7 +129,8 @@ assert.match(handler, /classifyStageAOutcome\(\{\s*before: beforeA, after: after
 assert.match(handler, /amountYDeposited[\s\S]*?amountXDeposited/);
 // Exactly one flow booking in the handler, and exactly one on the path that did not throw.
 assert.equal(handler.split("noteFlow(").length - 1, 1);
-assert.match(body.slice(iThrow, iB), /^throw sendErr;\s*\}\s*noteFlow\(respA, solPerBaseA, "withdraw"\);/);
+// (the send sits in the funding-retry loop since 2026-12-18: two closing braces)
+assert.match(body.slice(iThrow, iB), /^throw sendErr;\s*\}\s*\}\s*noteFlow\(respA, solPerBaseA, "withdraw"\);/);
 // Ours landed → flagged changed and the flow booked as on the successful path.
 assert.match(handler, /verdict\.outcome === "stage_a"\) \{[\s\S]*?rerangeLanded = true;\s*noteFlow\(respA, solPerBaseA, "withdraw"\);/);
 // External → no flow of ours, no `changed`; only the fees it claimed go to the ledger.
@@ -138,7 +139,7 @@ assert.doesNotMatch(ext, /rerangeLanded = true|noteFlow\(/);
 assert.match(ext, /verdict\.fees_claimed && claimedFeesSol > 0[\s\S]*?recordClaim\(position_address/);
 assert.match(body, /changed: rerangeLanded, stage, aborted[^\n]*external_change: stageAOutcome === "external"/);
 // B and C failures are handled as before (unwind after C, range sync for every stage).
-assert.match(body, /if \(stage === "C" && boughtX > 0 && baseMint\)/);
+assert.match(body, /if \(stage === "C" && straddleX > 0 && baseMint\)/);
 assert.match(body, /if \(stage !== "init"\) \{/);
 
 // state.js: the failure note moves the recorded range / bumps the counter only when the

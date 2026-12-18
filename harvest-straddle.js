@@ -12,6 +12,7 @@
 // ladder below the new price (buying nothing, earning nothing on the way down).
 import { log as defaultLog } from "./logger.js";
 import { modeFor } from "./rule-mode.js";
+import { canonicalShape } from "./bin-shape.js";
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -38,13 +39,31 @@ export function evaluateHarvestStraddle({ tracked, cfg = {}, trend = null }) {
   }
   const bins = Math.round(clamp(Number(cfg.harvestStraddleBins ?? 34), 10, 34));
   const params = {
-    shape: String(cfg.harvestStraddleShape ?? "spot").toLowerCase() === "curve" ? "curve" : "spot",
+    // spot | curve | bid_ask through the shared normaliser (bin-shape.js, 2026-12-18; the SDK's
+    // balanced builder supports all three). An unknown word reads as spot (config load warns).
+    shape: canonicalShape(cfg.harvestStraddleShape) || "spot",
     bins,
     ratio: clamp(Number(cfg.harvestStraddleRatio ?? 0.5), 0.2, 0.8),
     maxImpactPct: Math.max(0.1, Number(cfg.harvestStraddleMaxImpactPct ?? 3)),
     inPlace: cfg.harvestStraddleInPlace !== false,
   };
   return { mode, eligible: true, enforce: mode === "enforce", reason: trend.reason, params, ceiling };
+}
+
+/**
+ * The width a straddle will really have (2026-12-18). In place (the default) the SDK's balanced
+ * builder keeps the account's own width and only re-centres it, so `harvestStraddleBins` has no
+ * effect there — the old log line's "±34 bins" was false. It applies only to the close-and-reopen
+ * variant (harvestStraddleInPlace=false). Pure.
+ */
+export function straddleWidthText(params, p = null, tracked = null) {
+  if (params?.inPlace !== false) {
+    const lo = Number(p?.lower_bin ?? tracked?.bin_range?.min);
+    const hi = Number(p?.upper_bin ?? tracked?.bin_range?.max);
+    const w = Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo ? hi - lo + 1 : null;
+    return w ? `of the account's own ${w} bins, re-centred in place` : "of the account's own width, re-centred in place";
+  }
+  return `±${params?.bins} bins (new account)`;
 }
 
 /**
@@ -114,9 +133,9 @@ export async function decideHarvestStraddle({ p, tracked, cfg = {}, log = defaul
   if (!d.eligible) {
     log("straddle", `[STRADDLE] ${pair}: harvest closes to cash — ${d.reason}`);
   } else if (d.enforce) {
-    log("straddle", `[STRADDLE] ${pair}: trend up (${d.reason}) → converting the harvest into a ${Math.round(d.params.ratio * 100)}/${Math.round((1 - d.params.ratio) * 100)} ${d.params.shape} range ±${d.params.bins} bins instead of cashing out`);
+    log("straddle", `[STRADDLE] ${pair}: trend up (${d.reason}) → converting the harvest into a ${Math.round(d.params.ratio * 100)}/${Math.round((1 - d.params.ratio) * 100)} ${d.params.shape} range ${straddleWidthText(d.params, p, tracked)} instead of cashing out`);
   } else {
-    log("straddle", `[STRADDLE_SHADOW] would straddle ${pair} after the harvest: trend up (${d.reason}); ${d.params.shape} ±${d.params.bins} bins, ${Math.round(d.params.ratio * 100)}% to base — harvestStraddleMode=shadow, closing to cash`);
+    log("straddle", `[STRADDLE_SHADOW] would straddle ${pair} after the harvest: trend up (${d.reason}); ${d.params.shape} ${straddleWidthText(d.params, p, tracked)}, ${Math.round(d.params.ratio * 100)}% to base — harvestStraddleMode=shadow, closing to cash`);
   }
   return d;
 }
@@ -143,6 +162,35 @@ export function straddleTopUpRaw(boughtHuman, decimals, headroomBps, feeBps = 0)
   const keepBps = Math.max(0, 10000 - Math.max(0, headroomBps) - Math.max(0, feeBps));
   const raw = Math.floor(Number(boughtHuman) * Math.pow(10, decimals));
   return Number.isFinite(raw) && raw > 0 ? Math.floor((raw * keepBps) / 10000) : 0;
+}
+
+/**
+ * X withdraw bps for stage A (2026-12-18): the headroom plus the mint's transfer fee, so the
+ * position's own base flows slightly back to the wallet instead of needing wallet tokens
+ * (TWO-SOL / QEPE-SOL 2026-12-10: stage A re-deposited 100 % of the base, insufficient funds).
+ */
+export function stageAXWithdrawBps(headroomBps, feeBps = 0) {
+  const h = Math.max(0, Number(headroomBps) || 0);
+  const f = Math.max(0, Number(feeBps) || 0);
+  return Math.min(10000, Math.round(h + f));
+}
+
+/**
+ * The wallet's base after stage B, split (2026-12-18). Stage A's X headroom hands some of the
+ * position's base back to the wallet; it is not bought base (the entry cost is SOL paid − bought
+ * × price) and must be re-deposited at stage C with the bought base. Whole tokens. Pure.
+ *   returnedA   — midX − preX (0 when the read after A failed: midX null)
+ *   bought      — postX − midX (postX − preX when midX is unknown — the pre-2026-12-18 figure)
+ *   depositable — postX − preX: everything this straddle put in the wallet, what C tops up
+ */
+export function straddleBaseSplit({ preX, midX = null, postX }) {
+  const pre = Number(preX) || 0;
+  const post = Number(postX) || 0;
+  const midKnown = midX != null && Number.isFinite(Number(midX));
+  const returnedA = midKnown ? Math.max(0, Number(midX) - pre) : 0;
+  const depositable = Math.max(0, post - pre);
+  const bought = Math.max(0, depositable - returnedA);
+  return { returnedA, bought, depositable };
 }
 
 /** A stage-C send refused for funding (retry once with more headroom), not anything else. */
