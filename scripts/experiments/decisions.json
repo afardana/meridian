@@ -113,5 +113,11 @@
     "at": "2026-12-18T02:31:00Z",
     "summary": "Enforced by the operator 2026-12-18 09:31 WIB after met at 55 usable episodes (0 disagreements, Σ Δ +◎0.278).",
     "note": "Met 2026-12-14 at 37 episodes; enforce built 2026-12-17 (operator-only key). At promotion: 55 usable episodes, 55 agree, Σ Δ +◎0.278 (+◎0.162 without the largest). trailRereadShadowMode=enforce in prod user-config.json (backup user-config.json.20261218-093100.trail-reread-enforce), restart 09:31 WIB. Revert check per the doc's amended revert rule: run grade.js with --promoted trailing-reread-confirm=2026-12-18T02:31:00Z."
+  },
+  "yunus-flip-own-exits": {
+    "decision": "closed_not_met",
+    "at": "2026-12-18",
+    "summary": "Not met: V1 (flip 15 + TP 10 % + bounce stop + 48 h) sum +4.97 SOL vs live over 352, but fee-halved -1.55, 26.7 % at <= -10 % vs 7.1 %, and the flip adds nothing over the same exits (-0.05).",
+    "note": "Replay of 352 bot positions (09-26 -> 12-16) carried past the live close on the pool path (internal ticks 28 %, GeckoTerminal 5-min candles 72 % of minutes). V1 vs V4: sum +4.9715 SOL (CI +2.54 .. +7.40), 259 / 80, halves +2.857 / +2.115; checks 6 (fee-halved -1.5463), 7 (disasters 26.7 % vs 7.1 %) and 8 (V1 - V3 -0.0488) fail; V3 also fails 6 and 7. Gain = modelled post-close fee income (16.70 vs 5.35 recorded) against -5.9 SOL more inventory loss. His universe n 29: -0.29. Not built; a new look needs a new registration."
   }
 }

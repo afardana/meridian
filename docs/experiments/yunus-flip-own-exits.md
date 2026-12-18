@@ -1,7 +1,7 @@
 ---
 id: yunus-flip-own-exits
 config_key: null
-status: registered
+status: not_met
 mode: none
 registered_at: 2026-12-18
 enforce_built: false
@@ -157,3 +157,80 @@ n/a (replay only; nothing is built).
 ### 2026-12-18 — registered
 Written and committed before any record, tick or candle for this replay was exported. Code:
 `scripts/replay/yunus_flip_replay.js` (to be written after this commit).
+
+### 2026-12-18 — **not_met** (checks 6, 7 and 8 fail)
+Order: registration committed (9f54a5e) → records exported (488 bot records since 09-26, export
+time 2026-12-18T10:20:37Z) → own ticks (`bidask_flip_export.sql`) → pool ticks (103 pools,
+103,893 bin changes from `price_ticks` + `post_close_ticks`) → GeckoTerminal 5-min candles (376
+positions, one request per pool window, reused across positions of the same pool) → replay.
+Nothing was changed after the result. Run: `node scripts/replay/yunus_flip_replay.js replay --dir D`
+(session scratchpad `yunusflip/`: `report.json`, `result.json`).
+
+**Population:** 488 bot records → 376 before the path check (excluded: straddled 56, re-ranged 40,
+first tick > 10 bins under the top 11, missing geometry 3, held 2) → **352 included** (excluded
+further: no candles 2, candles not calibrated 14, model error > 1 pp 8). Every included position
+had a usable extension (none closed at or after deploy + 48 h). Closes 2026-09-26 → 2026-12-16,
+half of them before 2026-10-07 14:04Z (the halves split there). Capital ◎202.5; recorded fees
+◎5.35. Model: median |err| 0.014 pp, p90 0.059 → valid. Two positions without an in-range
+crossing (fees pro rata). Post-close path minutes: internal pool ticks 28 %, candles 72 %;
+calibration MAD median 1.39 bins. Live hold median 2.0 h (p90 8.7 h).
+
+**Δ = variant − our live result (◎, Σ over 352):**
+
+| variant | Σ Δ | 90 % CI | Σ w/o 2 largest | better / worse | halves | fee-halved | ≤ −10 % (vs live 7.1 %) | exits TP / stop / 48 h | hold h p10 / p50 / p90 |
+|---|---|---|---|---|---|---|---|---|---|
+| **V1 flip 15 + TP 10 / bounce stop / 48 h** | **+4.972** | +2.54 … +7.40 | +4.313 | 259 / 80 | +2.857 / +2.115 | **−1.546** | **26.7 %** | 197 / 94 / 61 | 2.2 / 10.7 / 48 |
+| V2 flip 10 | +4.588 | +2.20 … +6.96 | +3.923 | 253 / 86 | +2.412 / +2.176 | −1.919 | 28.1 % | 192 / 99 / 61 | 2.2 / 10.2 / 48 |
+| V3 no flip, same exits | +5.020 | +2.54 … +7.44 | +4.360 | 252 / 78 | +2.764 / +2.256 | −2.520 | 25.9 % | 196 / 91 / 65 | 2.5 / 11.6 / 48 |
+| V1, bounce 10 % (B2) | +5.185 | +2.48 … +7.79 | +4.511 | 265 / 74 | +3.381 / +1.805 | −1.538 | 23.6 % | 206 / 83 / 63 | 2.4 / 10.9 / 48 |
+| V3, bounce 10 % (B2) | +5.468 | +2.85 … +8.02 | +4.808 | 256 / 74 | +2.803 / +2.665 | −2.299 | 23.3 % | 205 / 82 / 65 | 2.6 / 11.9 / 48 |
+
+**Checks (V1 vs V4):** 1 n ≥ 60 PASS (352); 2 Σ Δ > 0 PASS (+4.972); 3 without the two largest
+PASS (+4.313; largest TWO-SOL GMNqVnmR +0.348, BEAT-SOL +0.311); 4 better ≥ worse PASS (259 / 80);
+5 halves PASS (+2.857 / +2.115); **6 fee-halved FAIL (−1.546)**; **7 disaster share FAIL (26.7 %
+vs 7.1 %, +19.6 pp > 3)**; **8 flip itself FAIL: Σ (V1 − V3) −0.049 (CI −1.07 … +0.94),
+127 better / 138 worse, without the two largest −0.519**. V3 vs V4 fails 6 and 7 too, so the
+verdict is `not_met`, not `exit_policy_not_flip`.
+
+**Where the +◎5 comes from (V1):** modelled fee income ◎16.70 against ◎5.35 recorded (+◎11.35;
+◎13.04 of V1's fees are on crossings after our live close or on re-shaped bins); capital before the
+exit swap ◎−10.78 against ◎−4.92 live (holding 5× longer costs ◎−5.9 of inventory value); gas
+◎−0.07; exit swap ◎−0.45. The whole gain is fee income extrapolated past our close at the
+position's own in-hold fee per crossing; halving it turns the sign. 94 of 352 positions end at
+≤ −10 % (live: 25).
+
+**Reported, deciding nothing:**
+- Secondary shape (bid-ask 69 bins "as he deploys", same fee constant): V1 Σ Δ +6.917 (CI +4.56
+  … +9.36), 248 / 95, fee-halved +0.666, ≤ −10 % 20.7 %; V3 +4.474, fee-halved −3.850, 19.6 %;
+  V2 +7.192; V1 B2 +7.591. On his own shape the flip adds ◎+2.44 over the same exits (exploratory:
+  check 8 is defined on the primary shape only) and the disaster share still fails.
+- V2 − V3 (flip every 10 bins): −0.432 (CI −1.46 … +0.63), 143 / 136.
+- By our live exit family (V1 Σ Δ): harvest 87 +2.172, rug 10 +0.611, low yield 30 +0.598, manual
+  27 +0.594, unfilled-above 67 +0.423, trailing TP 105 +0.355, stop loss 22 +0.134, young stop 3
+  +0.053. Worst single positions are repeated BROK-SOL deploys (−0.40, −0.33, −0.32) and TWO-SOL
+  FG3vrSfS (−0.27): a stop after a bounce, 3–4 flips deep.
+- His stated universe (token 48–72 h at deploy and entry mcap > $300k): n = 29. V1 Σ Δ −0.289
+  (CI −0.85 … +0.23), 18 / 11, halves +0.144 / −0.433, ≤ −10 % 41 % vs 10 %; V3 −0.103; V1 − V3
+  −0.186. Descriptive only (n is small).
+- V1 hold time: mean 18.3 h, median 10.7 h (his stated average: 16 h); 340 of 352 exits come after
+  our live close.
+
+**Reading.** Holding to +10 % with a stop that waits for a bounce turns our 2-hour positions into
+~11-hour ones. The ladder loses more inventory value (◎−5.9 more), and more positions go deep
+(27 % at ≤ −10 % against 7 %); what pays for it is fee income on the extended path, and that is the
+least certain number in the model — it assumes the pool keeps paying the same fee per bin crossed
+after we would have left, while many of our closes (low yield, unfilled, trailing at a top) happen
+because the pool's activity was fading. The flip itself adds nothing on the deployed (mostly spot)
+shapes: V1 − V3 is −◎0.05. Even granting the fee extrapolation, the method roughly quadruples the
+disaster rate, which the pass rule does not accept.
+
+**Coverage and limits:** 352 of 376 eligible positions had an extended path (24 excluded: 16
+without usable candles, 8 model error); 72 % of post-close minutes are 5-min candles (4 points per
+candle: crossings and wicks inside a candle are invisible; a TP or stop inside a candle triggers
+only at its high / low point); survivorship: 2 pools without candles; no exit latency; fees after
+the close are the model's extrapolation (the deciding uncertainty); flips modelled as free of
+deposit-accounting side effects; the pool path after our close includes our own exit swap's move.
+
+**Decision:** not built, no proposal. Added to the rejected list. The secondary-shape result (flip
+on a 69-bin bid-ask ladder) is exploratory and does not rescue it: the disaster check fails there
+too.
