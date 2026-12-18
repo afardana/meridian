@@ -21,6 +21,7 @@ import { advanceTvlFloorLiquidity, tvlFloorLiquidityConfig } from "./tvl-floor-l
 import { handsOffActive, handsOffRefusal, validateHandsOffUntil, handsOffUntilLabel } from "./hands-off.js";
 import { advanceHoldThinLimitDual, holdThinLimitConfig, thinPoolEntry, shouldWarnThinPoolAdoption, holdThinLimitPnl, avgCostBasisEnabled, youngTokenStatus, holdThinYoungTokenHours, advanceYoungTokenRecord, tokenCreatedFromPoolRow, validTokenCreatedMs } from "./hold-thin-limit.js";
 import { mergeEntryCost } from "./net-cost.js";
+import { mergeStraddleLeftover } from "./straddle-flow.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
 import { evaluateMaxHold, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
 import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
@@ -189,7 +190,7 @@ export function noteStraddleGate(position_address, gate) {
   return true;
 }
 
-export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null } = {}) {
+export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null, leftover = null } = {}) {
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos) return null;
@@ -210,6 +211,12 @@ export function recordInPlaceStraddle(position_address, { bin_range, strategy, a
   // Display only (net-cost.js): what stage B's purchase cost above the active-bin price.
   if (buy_premium_sol != null && Number.isFinite(Number(buy_premium_sol))) {
     Object.assign(pos, mergeEntryCost(pos, { kind: "straddle", cost_sol: Number(buy_premium_sol), events: 1, at: pos.straddled_at }));
+  }
+  // Base tokens stage C left in the wallet (straddle-flow.js, 2026-12-18): outside the position's
+  // books, summed over straddles; record + modelled net only, no rule reads it.
+  if (leftover && Number(leftover.tokens) > 0) {
+    const merged = mergeStraddleLeftover(pos.straddle_leftover, { tokens: leftover.tokens, solPerBase: leftover.sol_per_base, source: leftover.source, at: pos.straddled_at });
+    if (merged) pos.straddle_leftover = merged;
   }
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(`Straddled in place #${pos.straddle_count}: ${strategy || pos.strategy} ${pos.bin_range?.min}..${pos.bin_range?.max}, ◎${Number(swapped_sol).toFixed(4)} → ${amount_x} base (${reason})`);

@@ -81,6 +81,7 @@ import { expectedCloseBaseTokens } from "../exit-swap-wait.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
+import { straddleStageFlow, stageCLeftover } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
 
 // HTTP deadlines (2026-12-01, efficiency review T1). Reads on the close path and the position
 // read (pool name, exit market row, closed record, portfolio fallback) — 4–5 s; the LLM's pool
@@ -417,18 +418,27 @@ async function prependPriorityFee(tx, urgency = "normal", overrideMicroLamports 
  * confirmation. Falls back to the 5000-lamport base fee only if every attempt
  * misses (so accounting degrades to a floor rather than throwing).
  */
-export async function fetchTxFeeLamports(conn, txHash, { attempts = 4, delayMs = 800 } = {}) {
+export async function fetchTxFeeLamports(conn, txHash, opts = {}) {
+  return (await fetchTxFeeAndTx(conn, txHash, opts)).fee;
+}
+
+/**
+ * The same reads as fetchTxFeeLamports, also handing back the transaction they found
+ * ({ fee, tx }; tx null when every attempt missed). No extra request: the straddle reads its
+ * landed amounts from it (straddle-flow.js, 2026-12-18).
+ */
+export async function fetchTxFeeAndTx(conn, txHash, { attempts = 4, delayMs = 800 } = {}) {
   for (let i = 0; i < attempts; i++) {
     try {
       const txMeta = await conn.getTransaction(txHash, {
         commitment: "confirmed",
         maxSupportedTransactionVersion: 0,
       });
-      if (txMeta?.meta?.fee) return txMeta.meta.fee;
+      if (txMeta?.meta?.fee) return { fee: txMeta.meta.fee, tx: txMeta };
     } catch (_) { /* not indexed yet — retry */ }
     if (i < attempts - 1) await new Promise((r) => setTimeout(r, delayMs));
   }
-  return 5000;
+  return { fee: 5000, tx: null };
 }
 
 // Label prefixes that are exit-intent (closes). Deploys and standalone fee claims
@@ -456,7 +466,14 @@ async function sendAndConfirmWithRetry(conn, tx, signers, label, maxRetries, opt
  * feePromise, slot }. `feePromise` never rejects. Without it: { txHash, fee, slot } as before
  * (`slot` is new: the confirmation slot when the send path knows it, else null).
  */
-async function settledSend(conn, txHash, label, { deferFee = false, slot = null } = {}) {
+async function settledSend(conn, txHash, label, { deferFee = false, slot = null, keepTx = false } = {}) {
+  if (keepTx && !deferFee) {
+    // `keepTx` (straddle stages, 2026-12-18): the same fee read, also returning the transaction
+    // it found (null when every attempt missed) — no extra request.
+    const { fee, tx } = await fetchTxFeeAndTx(conn, txHash);
+    if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
+    return { txHash, fee, slot, tx };
+  }
   const read = fetchTxFeeLamports(conn, txHash).then((fee) => {
     if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
     return fee;
@@ -484,8 +501,8 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
             const st = value?.[0];
             if (st && !st.err && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
               log("tx_retry", `${label}: prior tx ${lastSig} already landed (${st.confirmationStatus}); not resubmitting`);
-              const fee = await fetchTxFeeLamports(conn, lastSig);
-              return { txHash: lastSig, fee, slot: Number.isFinite(Number(st.slot)) && Number(st.slot) > 0 ? Number(st.slot) : null };
+              const { fee, tx: landedTx } = await fetchTxFeeAndTx(conn, lastSig);
+              return { txHash: lastSig, fee, slot: Number.isFinite(Number(st.slot)) && Number(st.slot) > 0 ? Number(st.slot) : null, ...(opts?.keepTx === true ? { tx: landedTx } : {}) };
             }
           } catch (statusErr) {
             log("tx_retry", `${label}: could not verify prior tx status (${statusErr?.message || statusErr}); resubmitting`);
@@ -556,7 +573,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         txHash = await sendAndConfirmTransaction(conn, tx, signers);
       }
       // Look up the actual fee paid (includes priority fee), with retries.
-      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot });
+      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot, keepTx: opts?.keepTx === true });
     } catch (e) {
       // Capture the broadcast signature so the next attempt's guard can check
       // whether it landed before resubmitting. Expiry/timeout errors carry it on
@@ -4122,13 +4139,17 @@ export async function straddlePositionInPlace({
     const preX = Number(pre.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);
     const mintInfoX = await getConnection().getParsedAccountInfo(new PublicKey(baseMint));
     const decX = mintInfoX.value?.data?.parsed?.info?.decimals ?? 9;
+    // The confirmed transaction of each stage, from the fee read (no extra request): the flow
+    // is booked from what landed (straddle-flow.js, 2026-12-18), keyed by the simulation sent.
+    const landedTxFor = new Map();
     const sendRebalance = async (resp, lbl) => {
       const { initBinArrayInstructions, rebalancePositionInstruction } = await pool.rebalancePosition(resp, new BN(3), wallet.publicKey, 100);
       const tx = new Transaction().add(...initBinArrayInstructions, ...rebalancePositionInstruction);
       tx.feePayer = wallet.publicKey;
-      const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl);
+      const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl, undefined, { keepTx: true });
       txHashes.push(txHash);
       gasLamports += fee;
+      if (landedTx) landedTxFor.set(resp, landedTx);
       return txHash;
     };
 
@@ -4157,7 +4178,22 @@ export async function straddlePositionInPlace({
     };
     const noteFlow = (resp, solPerBase, what) => {
       if (!Number.isFinite(netSol)) return;
-      const out = principalOutSol(netOutSol(resp, solPerBase), claimedFeesSol);
+      // What the confirmed transaction moved through the pool's reserves; the SDK simulation
+      // only when that cannot be read (straddle-flow.js, 2026-12-18 — BROK-SOL 63RxugjK: the
+      // simulation booked ◎0.030 more than stage C took, pnl read 1.5 pp low until the close).
+      let flow;
+      try {
+        flow = straddleStageFlow({ tx: landedTxFor.get(resp), resp, lbPair: poolAddress, mintX: baseMint, mintY: quoteMint, decX, solPerBase });
+      } catch (e) {
+        flow = { out: netOutSol(resp, solPerBase), source: "simulation", reason: `read error: ${e?.message || e}` };
+      }
+      if (flow.source === "landed") {
+        const d = flow.out - flow.simulated_out;
+        log("rebalance", `[STRADDLE_FLOW] ${label}: ${what} booked from the landed transaction — net ${flow.out >= 0 ? "out" : "in"} ◎${Math.abs(flow.out).toFixed(4)} (simulated ◎${Math.abs(flow.simulated_out).toFixed(4)}, Δ ${d >= 0 ? "+" : "−"}◎${Math.abs(d).toFixed(4)})`);
+      } else {
+        log("rebalance_warn", `[STRADDLE_FLOW] ${label}: landed amounts unavailable (${flow.reason}) — booked from the simulation`);
+      }
+      const out = principalOutSol(flow.out, claimedFeesSol);
       // The fees the rebalance claimed go into the claim ledger at once: Meteora's indexer
       // shows them minutes later, and until then they were in neither the basis nor the
       // claimed fees — pnl read low by exactly the fees (Aiden-SOL 2026-10-04: 4.87 % →
@@ -4340,6 +4376,16 @@ export async function straddlePositionInPlace({
     const activeNow = (await pool.getActiveBin())?.binId ?? pool.lbPair.activeId;
     const gas_cost_sol = gasLamports / 1e9;
 
+    // Base tokens stage C left in the wallet (headroom, transfer fee, a price move): outside the
+    // position's books, recorded for the record and the modelled net (straddle-flow.js).
+    let leftover = null;
+    try {
+      const lo = stageCLeftover({ tx: landedTxFor.get(respC), resp: respC, wallet: wallet.publicKey.toString(), mintX: baseMint, decX, boughtX });
+      if (lo.tokens > 0 && solPerBase > 0) {
+        leftover = { tokens: lo.tokens, sol_per_base: solPerBase, source: lo.source };
+        log("rebalance", `[STRADDLE_FLOW] ${label}: C left ${lo.tokens.toFixed(6)} of ${boughtX} base in the wallet (≈ ◎${(lo.tokens * solPerBase).toFixed(4)} at the stage-B price, ${lo.source}${lo.reason ? `: ${lo.reason}` : ""}) — outside the position, sold with the next auto-swap of this mint`);
+      }
+    } catch (e) { log("rebalance_warn", `[STRADDLE_FLOW] ${label}: leftover not recorded (${e.message})`); }
     const { recordInPlaceStraddle } = await import("../state.js");
     const { straddleEntryCost } = await import("../net-cost.js");
     const rec = recordInPlaceStraddle(position_address, {
@@ -4351,6 +4397,7 @@ export async function straddlePositionInPlace({
       reason,
       // display only (net-cost.js): SOL paid − tokens bought × the active-bin price at the buy
       buy_premium_sol: straddleEntryCost({ swapSol, boughtTokens: boughtX, solPerBase }),
+      leftover,
     });
     appendDecision({
       type: "straddle", actor: "MANAGER", pool: poolAddress, pool_name: label, position: position_address,
