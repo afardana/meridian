@@ -2320,7 +2320,7 @@ async function runSafetyChecks(name, args) {
         // so the hint's shape is not added on top of it (2026-12-18).
         if (args.shape == null && (args.strategy == null || String(args.strategy).trim() === "")) args.shape = topHint.shape ?? "spot";
         args.lane = "top_performer";
-        log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} shape=${args.shape}`);
+        log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} ${args.shape != null ? `shape=${args.shape}` : `strategy=${args.strategy} kept (no hint shape)`}`);
       }
       if (args.bins_below != null && Number(args.bins_below) > MAX_SAFE_BINS_BELOW) {
         log("executor", `Clamping args.bins_below from ${args.bins_below} to ${MAX_SAFE_BINS_BELOW} to preserve single position account (<= 70 total bins)`);
