@@ -40,6 +40,7 @@ import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
 import { config } from "./config.js";
 import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
+import { graceBackstopRecordField, graceBackstopConfig } from "./grace-backstop.js";
 
 /**
  * `hold_take_profit` (hold-take-profit.js, 2026-12-06): the take profit on HOLD summary — { level_pct,
@@ -52,6 +53,17 @@ export function holdTakeProfitRecordFields(tracked) {
   try { field = holdTakeProfitRecordField(tracked); } catch { field = null; }
   if (field == null && holdTakeProfitConfig(config.management).mode === "off") return {};
   return { hold_take_profit: field };
+}
+
+/**
+ * `grace_backstop` (grace-backstop.js, 2026-12-18): the record, or null in shadow / enforce with
+ * nothing recorded; absent while graceBackstopStopMode=off and nothing was recorded.
+ */
+export function graceBackstopRecordFields(tracked) {
+  let field = null;
+  try { field = graceBackstopRecordField(tracked); } catch { field = null; }
+  if (field == null && graceBackstopConfig(config.management).mode === "off") return {};
+  return { grace_backstop: field };
 }
 
 /**
@@ -215,6 +227,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     flow_guard: flowGuardRecordField(tracked), // flow-guard.js: operator-armed flow stop (params, references, fire details) or null
     flow_guard_shadow: tracked.flow_guard_shadow ?? null, // flow-guard.js shadow: first would-fire of the default thresholds — log only
     grace_stop_paused: tracked.grace_stop_paused ?? null, // a stop that a profit grace held back (profitGraceStopLossMode=paused)
+    ...graceBackstopRecordFields(tracked), // grace-backstop.js: −20 % inside the paused grace (would-fire / fire); absent in mode off with none
     adoption_pnl_shadow: tracked.adoption_pnl_shadow ?? null,
     max_hold_shadow: tracked.max_hold_shadow ?? null, // max-hold.js: first would-fire at the cap (shadow), or the enforced close's
     low_yield_unverified: tracked.low_yield_unverified ?? null, // low-yield-guard.js: a persisted low reading that verification did not confirm

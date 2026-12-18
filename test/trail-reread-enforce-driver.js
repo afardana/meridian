@@ -18,6 +18,8 @@ const imp = (f) => import(pathToFileURL(path.join(root, f)).href);
 const S = await imp("state.js");
 const T = await imp("trail-reread-shadow.js");
 const { buildPerfRecord } = await imp("perf-record.js");
+const { config } = await imp("config.js");
+config.management.graceBackstopStopMode = "off"; // grace backstop (2026-12-18) postdates both trees: off = byte-identical records
 await S.ensureStateInitialized();
 
 const realNow = Date.now;
@@ -27,7 +29,7 @@ Date.now = () => clock;
 const mgmt = (mode) => ({
   trailingTakeProfit: true, trailingTriggerPct: 2, trailingDropPct: 1.5, trailingMinPnlPct: null, trailingOvershootPct: 0.5,
   stopLossPct: -15, twapGuardEnabled: false, adoptedProfitGraceMinutes: 60, harvestStraddleGraceMinutes: 60,
-  graceShadowEnabled: true, graceLockShadowMode: "shadow", readingGuardMode: "shadow", trailRereadShadowMode: mode,
+  graceShadowEnabled: true, graceLockShadowMode: "shadow", readingGuardMode: "shadow", trailRereadShadowMode: mode, graceBackstopStopMode: "off",
 });
 const row = (pnl, bin) => ({ pnl_pct: pnl, effective_pnl_pct: pnl, in_range: true, active_bin: bin, lower_bin: -700, upper_bin: -400, bin_step: 100, pnl_basis: "sol", pnl_management_ready: true, pnl_quality: "valid", pair: "TRD-SOL" });
 const REREADS = {
