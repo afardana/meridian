@@ -185,7 +185,7 @@ test("item 1: stage A keeps headroom + the transfer fee of the base out of its r
   const body = dlmm.slice(dlmm.indexOf("export async function straddlePositionInPlace"), dlmm.indexOf("// ─── Helpers ───"));
   assert.match(body, /simulateRebalancePositionWithBalancedStrategy\(posPk, pd, strategyType, new BN\(0\), new BN\(0\), new BN\(hs\.stageAXWithdrawBps\(headroomA, feeBpsX\)\), new BN\(Math\.round\(ratio \* 10000\)\)\)/);
   // One retry, only on a funding refusal of OUR provably failed transaction with the account unchanged.
-  assert.match(body, /if \(attemptA < 2 && verdict\.outcome === "unchanged" && ourTx === "failed" && hs\.isStraddleFundingError\(sendErr\?\.message\)\) \{/);
+  assert.match(body, /const gate = verdict\.outcome === "unchanged" && ourTx === "failed"\s*\? await stageAFundingRetryAllowed\(\{ attempt: attemptA, sendErr, conn: getConnection\(\), positionPubKey: posPk, rawBefore: rawBeforeA \}\)/);
   assert.match(body, /headroomA = Math\.min\(500, headroomA \* 2 \|\| 100\);[\s\S]*?respA = await simulateA\(\);\s*noteClaimableFees\(pd, solPerBaseA\);\s*beforeA = snapA\(pd\);/);
 });
 

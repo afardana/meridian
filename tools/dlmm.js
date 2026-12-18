@@ -489,6 +489,11 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
   const urgency = urgencyForLabel(label);
   let prevFee = await prependPriorityFee(tx, urgency) ?? 0; // fee set on the previous attempt (exit enforce: a retry never bids less)
   let lastSig = null; // signature broadcast by the most recent attempt, if the error surfaced it
+  // Every attempt's signature (2026-12-18): a caller that wants to send AGAIN after a failure
+  // (the straddle stage-A funding retry) must check them all — an earlier attempt can land late.
+  // `attemptSignaturesComplete` is false when an attempt's signature could not be read.
+  const attemptSigs = [];
+  let attemptSigsComplete = true;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       if (attempt > 0) {
@@ -585,6 +590,12 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         const sm = /signature\s+([1-9A-HJ-NP-Za-km-z]{43,88})/i.exec(String(e?.message || ""));
         if (sm) lastSig = sm[1];
       }
+      {
+        let sig = typeof e?.signature === "string" && e.signature ? e.signature : null;
+        if (!sig) { try { sig = tx?.signature ? bs58.encode(tx.signature) : null; } catch { sig = null; } }
+        if (!sig) sig = lastSig;
+        if (sig) { if (!attemptSigs.includes(sig)) attemptSigs.push(sig); } else attemptSigsComplete = false;
+      }
       // An unknown outcome (tx-resend.js) is never retried with a new signature, whatever its
       // message says.
       const retryable = e.name !== "TransactionOutcomeUnknownError" && (
@@ -601,6 +612,9 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         // can surface after the transaction landed; callers can seed cache
         // invalidation with this signature instead of querying history.
         e.confirmedSignature = lastSig;
+      }
+      if (typeof e === "object" && e) {
+        try { e.attemptSignatures = [...attemptSigs]; e.attemptSignaturesComplete = attemptSigsComplete && attemptSigs.length > 0; } catch { /* frozen error */ }
       }
       const { recordError } = await import("../error-telemetry.js");
       recordError("tx_failed", `${label} failed: ${e.message}`);
@@ -3998,6 +4012,60 @@ export async function rebalancePosition({
 
 class StraddleAbort extends Error {}
 
+/**
+ * May a failed stage-A send be sent once more (2026-12-18, review of e70e873)? A second landing
+ * would withdraw the SOL ratio twice, so every doubt answers no (the failure path, as before):
+ *   - only on the first failure (`attempt` 1);
+ *   - a REAL funding refusal: insufficient funds / custom 0x1 in the error, its logs or a
+ *     landed status — not the broad "resulted in an error" the stage-C retry accepts;
+ *   - EVERY signature the send produced (all attempts of sendAndConfirmWithRetry) is known and
+ *     looked up with searchTransactionHistory; none is confirmed/finalized without an error,
+ *     and none is merely processed;
+ *   - the position account, read at a slot ≥ the failed transactions' (or, with none landed,
+ *     the current confirmed slot), is byte-identical to the read taken before the send
+ *     (`rawBefore`); a minContextSlot refusal or any read error is a no.
+ * @returns {Promise<{ retry:boolean, reason:string }>}
+ */
+export async function stageAFundingRetryAllowed({ attempt, sendErr, conn, positionPubKey, rawBefore }) {
+  const no = (reason) => ({ retry: false, reason });
+  try {
+    if (attempt !== 1) return no(`attempt ${attempt} — one retry only`);
+    if (!rawBefore) return no("no account snapshot before the send");
+    const sigs = Array.isArray(sendErr?.attemptSignatures) ? sendErr.attemptSignatures : [];
+    if (sendErr?.attemptSignaturesComplete !== true || sigs.length === 0) return no("not every attempt's signature is known");
+    const res = await conn.getSignatureStatuses(sigs, { searchTransactionHistory: true });
+    const statuses = res?.value;
+    if (!Array.isArray(statuses) || statuses.length !== sigs.length) return no("signature statuses unreadable");
+    let minSlot = 0;
+    const errTexts = [];
+    for (let i = 0; i < sigs.length; i++) {
+      const st = statuses[i];
+      if (st == null) continue; // never landed (or not found): the slot read below covers a late landing
+      if (!st.err) return no(`attempt signature ${sigs[i].slice(0, 8)} is ${st.confirmationStatus || "seen"} without an error`);
+      errTexts.push(JSON.stringify(st.err));
+      if (Number.isFinite(Number(st.slot))) minSlot = Math.max(minSlot, Number(st.slot));
+    }
+    const logs = sendErr?.logs ?? sendErr?.transactionLogs ?? [];
+    const text = [String(sendErr?.message || ""), ...(Array.isArray(logs) ? logs : []), ...errTexts].join("\n");
+    if (!isRealFundingError(text)) return no("not a funding refusal (insufficient funds / custom 0x1)");
+    if (!(minSlot > 0)) {
+      minSlot = Number(await conn.getSlot("confirmed"));
+      if (!(minSlot > 0)) return no("current slot unreadable");
+    }
+    const acct = await conn.getAccountInfo(positionPubKey, { commitment: "confirmed", minContextSlot: minSlot });
+    const after = acct?.data;
+    if (!after || !Buffer.from(after).equals(Buffer.from(rawBefore))) return no(`position account changed or unreadable at slot ≥ ${minSlot}`);
+    return { retry: true, reason: `funding refusal; ${sigs.length} signature(s) not landed; account unchanged at slot ≥ ${minSlot}` };
+  } catch (e) {
+    return no(`check failed: ${String(e?.message || e).slice(0, 120)}`);
+  }
+}
+
+/** Insufficient funds / custom program error 0x1 (SPL token) in an error text, its logs or a status err. */
+export function isRealFundingError(text) {
+  return /insufficient (funds|lamports)|custom program error: 0x1\b|"Custom":\s*1\b/i.test(String(text || ""));
+}
+
 /** Bins below / above the active bin of a range as deployed. Pure (exported for tests). */
 export function rebalanceDeployedSides({ minBinId, maxBinId, activeBinId }) {
   return { bins_below: Math.max(0, activeBinId - minBinId), bins_above: Math.max(0, maxBinId - activeBinId) };
@@ -4264,6 +4332,9 @@ export async function straddlePositionInPlace({
         return { success: false, rebalanced: false, in_place: true, position_intact: true, changed: false, pre_check: true, stage: "pre", aborted: true, error: pre.reason, txs: [] };
       }
     }
+    // Raw position account before the send: the funding retry needs it byte-identical afterwards.
+    const rawPositionNow = async () => (await getConnection().getAccountInfo(posPk, "confirmed").catch(() => null))?.data ?? null;
+    let rawBeforeA = await rawPositionNow();
     stage = "A";
     noteClaimableFees(pd, solPerBaseA);
     // Liquidity snapshot (fees apart), base valued in SOL at the active bin.
@@ -4335,9 +4406,15 @@ export async function straddlePositionInPlace({
         log("rebalance", `[STRADDLE] ${label}: stage A did not land — account ${verdict.outcome === "unchanged" ? "unchanged" : "could not be re-read"} (${seen})`);
         // One retry on a funding refusal, only when OUR transaction provably did not execute and
         // the account is as it was (a second landing would withdraw the ratio twice).
-        if (attemptA < 2 && verdict.outcome === "unchanged" && ourTx === "failed" && hs.isStraddleFundingError(sendErr?.message)) {
+        const gate = verdict.outcome === "unchanged" && ourTx === "failed"
+          ? await stageAFundingRetryAllowed({ attempt: attemptA, sendErr, conn: getConnection(), positionPubKey: posPk, rawBefore: rawBeforeA })
+          : { retry: false, reason: `outcome ${verdict.outcome}, our transaction ${ourTx}` };
+        if (!gate.retry && attemptA < 2) log("rebalance", `[STRADDLE] ${label}: A not retried — ${gate.reason}`);
+        if (gate.retry) {
           const pdRetry = (await pool.getPosition(posPk).catch(() => null))?.positionData;
-          if (pdRetry) {
+          const rawRetry = pdRetry ? await rawPositionNow() : null;
+          if (pdRetry && rawRetry) {
+            rawBeforeA = rawRetry;
             headroomA = Math.min(500, headroomA * 2 || 100);
             pd = pdRetry;
             const abRetry = await pool.getActiveBin().catch(() => null);
@@ -4347,7 +4424,7 @@ export async function straddlePositionInPlace({
             noteClaimableFees(pd, solPerBaseA);
             beforeA = snapA(pd);
             stageAOutcome = null;
-            log("rebalance", `[STRADDLE] ${label}: A funding refused (${String(sendErr?.message || "").slice(0, 120)}) — retrying with ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base kept out (re-simulated at active ${pool.lbPair.activeId})`);
+            log("rebalance", `[STRADDLE] ${label}: A funding refused (${String(sendErr?.message || "").slice(0, 120)}; ${gate.reason}) — retrying with ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base kept out (re-simulated at active bin ${abRetry?.binId ?? "?"}, target ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId})`);
             continue;
           }
         }
