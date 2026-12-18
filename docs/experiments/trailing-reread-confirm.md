@@ -250,3 +250,10 @@ Robust re-run without MOONCAT passes every check. Per the rule: `met` → a prop
 enforce mode, never automatic. Caveat from the design: the re-read shares the first reading's Meteora deposit record
 and SOL price, so independence is partial — 0 disagreements in 37 is consistent with that as much as with a
 quiet market; the prize is ≈ ◎0.003 per episode.
+
+### 2026-12-18 09:31 WIB — **enforced by the operator**
+On the operator's instruction ("Yes please switch the trailing enforcement"). Status at the switch: 55 usable episodes,
+55 agree (0 disagreements), Σ Δ +◎0.278, +◎0.162 without the largest. `trailRereadShadowMode=enforce` in prod
+`user-config.json` (backup `user-config.json.20261218-093100.trail-reread-enforce`), bot restarted idle 09:31 WIB,
+mode verified enforce, poller writing. Revert check from now on: `grade.js --promoted trailing-reread-confirm=2026-12-18T02:31:00Z`
+(the amended revert rule). Rollback: set the key to `shadow` (hot-reloaded) or `update_config trailRereadShadowMode=shadow`.

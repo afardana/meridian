@@ -107,5 +107,11 @@
     "decision": "kept",
     "summary": "Report at 18 / 10 held-back records: Σ Δ +◎3.45 (+◎1.81 without the largest), 13 better / 3 worse, none ended ≤ −30 %. Operator 2026-12-17: keep the distress gate as it is.",
     "note": "No config change (tvlFloorExitDistressMode stays enforce). Records keep being written; a change to the gate needs a new registration."
+  },
+  "trailing-reread-confirm": {
+    "decision": "promoted",
+    "at": "2026-12-18T02:31:00Z",
+    "summary": "Enforced by the operator 2026-12-18 09:31 WIB after met at 55 usable episodes (0 disagreements, Σ Δ +◎0.278).",
+    "note": "Met 2026-12-14 at 37 episodes; enforce built 2026-12-17 (operator-only key). At promotion: 55 usable episodes, 55 agree, Σ Δ +◎0.278 (+◎0.162 without the largest). trailRereadShadowMode=enforce in prod user-config.json (backup user-config.json.20261218-093100.trail-reread-enforce), restart 09:31 WIB. Revert check per the doc's amended revert rule: run grade.js with --promoted trailing-reread-confirm=2026-12-18T02:31:00Z."
   }
 }
