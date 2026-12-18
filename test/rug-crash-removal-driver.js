@@ -44,6 +44,8 @@ if (cfg.base) {
   Object.assign(mgmt, { crashFastPathEnabled: false, inRangeRugEnabled: false, crashRegimeMode: "off", crashRegimeBelowMode: "off" });
 }
 Object.assign(mgmt, { trailingTakeProfit: true, trailingTriggerPct: 2, trailingDropPct: 1.0, stopLossPct: -15, youngStopEnabled: true, firstEntryProbationMode: "enforce", adoptedProfitGraceMinutes: 60 });
+// The grace backstop (grace-backstop.js, 2026-12-18) postdates both trees compared here: off = byte-identical.
+mgmt.graceBackstopStopMode = "off";
 
 const json = (v) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
 function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }

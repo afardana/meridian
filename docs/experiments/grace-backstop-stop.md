@@ -1,10 +1,10 @@
 ---
 id: grace-backstop-stop
-config_key: null
+config_key: graceBackstopStopMode
 status: insufficient
-mode: none (graded from the existing `grace_stop_paused` capture)
+mode: shadow since 2026-12-18 (`grace_backstop` capture; graded until then from `grace_stop_paused`)
 registered_at: 2026-11-24
-enforce_built: false
+enforce_built: true (operator-only, user-config.json; 2026-12-18)
 ---
 
 # Backstop stop inside the grace (a deeper stop while the −15 % stop is paused)
@@ -64,7 +64,8 @@ Not covered: closes by the crash / rug / calm-regime rules inside the grace (the
 paused); the profit side (see `grace-profit-lock.md`).
 
 ## Revert rule
-None — no enforce path exists.
+None registered. An enforce path exists since 2026-12-18 (`graceBackstopStopMode=enforce`, operator-only in
+user-config.json); switching it on or back is the operator's decision, never automatic.
 
 ## Grading log
 
@@ -178,3 +179,20 @@ Caveats carried from 12-10: TWO BjQh is 82 % of check 2 and is graded on its rea
 an artefact); the "two valuations ≤ −B" sensitivity fails check 4 (−◎0.543 then; +◎0.013 added now — still fails).
 Tick-based sensitivity counting TA 7KamAJ's −20.23 as a fire: check 2 +◎1.184, check 3 +◎0.177, check 4 +◎0.267,
 recoveries 1 of 8 — still met. The decision rests on very few positions, most of them operator positions.
+
+### 2026-12-18 — built (shadow)
+Operator: "build the -20% stop inside the profit grace" (log only first). `grace-backstop.js` + evaluator step 2b
+(state.js): while the grace pauses the stops (`profitGraceStopLossMode=paused`), a trusted SOL-basis reading of the
+stop loss's own figure (`effective_pnl_pct` ?? `pnl_pct`, not suspect, no capital re-base pending; a straddle's pending
+flow does not block it) at or under the threshold in force — `graceBackstopStopPct` (−20), never tighter than
+`stopLossPct` — logs `[GRACE_BACKSTOP_SHADOW] would-close …` once per grace and records `grace_backstop` { mode,
+threshold_pct, first_at, pnl_pct, worst_pnl_pct, would_fire_count (crossings), last_signal_at, grace_kind,
+grace_started_at, grace_remaining_min } (one record per grace; a position straddled twice keeps the last) on the perf
+record. `graceBackstopStopMode` off | **shadow** | enforce;
+enforce (exit `GRACE_BACKSTOP_STOP`, family `grace_backstop`, urgent, two distinct valuations on the poller like the
+stop loss) is operator-only in user-config.json — `update_config` takes off | shadow; `graceBackstopStopPct` is
+operator-only too. The forward records are graded
+against this doc's policies: the record's `pnl_pct` at the first qualifying reading is the backstop's would-fire level
+(the registered −B − 2 pp allowance stays the comparison); `would_fire_count` > 1 marks a crossing that recovered and
+came back. Note for the grading: the shadow takes ONE qualifying reading; the enforce path needs two distinct
+valuations on the poller — the "two valuations ≤ −B" sensitivity is the closer model of what enforce would do.

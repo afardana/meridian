@@ -11,6 +11,7 @@ import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
 import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
+import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { log } from "./logger.js";
@@ -26,6 +27,7 @@ const USER_CONFIG_PATH = dataPath("user-config.json");
 function warnConfig(msg) { try { log("config_warn", msg); } catch { /* ignore */ } }
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
+setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
 const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
@@ -627,6 +629,13 @@ export const config = {
     // thin-pool hold limit are unaffected.
     // paused (default) | active (the stop runs inside the grace — the behaviour before 10-17).
     profitGraceStopLossMode: modeFor("profitGraceStopLossMode", u.profitGraceStopLossMode),
+    // Grace backstop stop (grace-backstop.js, 2026-12-18): while the grace pauses the stops, a
+    // reading at or under graceBackstopStopPct (−20; −60 … −5, invalid → −20 + one warning) still
+    // counts (never tighter than stopLossPct: min of the two). off | shadow (default; logs a
+    // would-close + `grace_backstop`) | enforce (closes; operator only — update_config takes
+    // off | shadow). The pct is operator-only (no update_config key). Absent / unknown mode → shadow.
+    graceBackstopStopMode:   graceBackstopConfig(u).mode,
+    graceBackstopStopPct:    graceBackstopConfig(u).pct,
     // First-entry probation (first-entry-probation.js, 2026-10-17, SHADOW): a pool's first entry
     // (no bot close there in the prior 12 h) closes at firstEntryProbationPct within
     // firstEntryProbationMin of the deploy. off | shadow | enforce; pct must be < 0; min ≥ 10.
@@ -1141,6 +1150,12 @@ export function reloadScreeningThresholds(overrides = null) {
     // Explicit null = disabled (see the management block comment); absent = untouched.
     if (fresh.adoptedProfitGraceMinutes != null) config.management.adoptedProfitGraceMinutes = Number(fresh.adoptedProfitGraceMinutes);
     if (["paused", "active"].includes(fresh.profitGraceStopLossMode)) config.management.profitGraceStopLossMode = fresh.profitGraceStopLossMode;
+    // Same reader as the startup load (absent / unknown mode → shadow; invalid pct → −20 + one warning).
+    {
+      const gb = graceBackstopConfig(fresh);
+      if (overrides == null || fresh.graceBackstopStopMode !== undefined) config.management.graceBackstopStopMode = gb.mode;
+      if (overrides == null || fresh.graceBackstopStopPct !== undefined) config.management.graceBackstopStopPct = gb.pct;
+    }
     if (FIRST_ENTRY_PROBATION_MODES.includes(fresh.firstEntryProbationMode)) config.management.firstEntryProbationMode = fresh.firstEntryProbationMode;
     if (fresh.firstEntryProbationPct != null && Number(fresh.firstEntryProbationPct) < 0) config.management.firstEntryProbationPct = Number(fresh.firstEntryProbationPct);
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;

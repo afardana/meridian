@@ -33,6 +33,7 @@ import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasO
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
+import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
@@ -105,8 +106,9 @@ export const EXIT_FAMILY_BY_ACTION = Object.freeze({
   HOLD_TAKE_PROFIT: "take_profit", // built in the hold branches (hold-take-profit.js): the fixed take-profit on a held position; NOT urgent
   FLOW_GUARD: "flow_guard", // flow-guard.js: operator-armed per-position flow stop, built in the management cycle (also on HOLD / hands-off)
   MAX_HOLD: "max_hold", // max-hold.js: a bot position held maxHoldMinutes (shadow by default; not urgent)
+  GRACE_BACKSTOP_STOP: "grace_backstop", // grace-backstop.js: graceBackstopStopPct (−20) inside a paused profit grace (enforce only)
 });
-export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
+export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "GRACE_BACKSTOP_STOP", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
 export function finalizeExit(exit) {
   if (!exit || typeof exit !== "object") return exit;
   if (!exit.family) exit.family = EXIT_FAMILY_BY_ACTION[exit.action] || "other";
@@ -1848,6 +1850,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
     if (existing.hold_take_profit != null) existing.hold_take_profit = null; // take profit on HOLD: streak, stamp and record start over
+    if (existing.grace_backstop != null) existing.grace_backstop = null; // grace backstop: the reopened row starts a new grace (new adopted_at), so a later record carries only its own
     // Same-range re-deposit (redeposit-basis.js): the counted re-deposits are a fact about this
     // account (kept, like rebalance_count); only an open split half is dropped, and the basis-switch
     // flag so the first reading after the reopen re-judges it.
@@ -5728,6 +5731,42 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   } else if (pos.stop_loss_violated_since) {
     pos.stop_loss_violated_since = null;
     save(state);
+  }
+
+  // ── 2b. Grace backstop stop (grace-backstop.js, 2026-12-18) ───────────
+  // Only while the profit grace holds the stops back (stopPaused: grace active AND
+  // profitGraceStopLossMode=paused). Reads the stop loss's own figure (effectivePnlPct, not
+  // suspect) and, in addition, needs no pending capital re-base (a straddle's pending_flow does
+  // NOT block it — the plain stop has no such condition either). At or under the threshold in
+  // force (graceBackstopStopPct −20, never tighter than stopLossPct): enforce →
+  // GRACE_BACKSTOP_STOP through gateExit (TWAP guard), urgent, confirm_ticks null (the poller's
+  // distinct-valuation streak confirms, as for the stop loss); shadow → one would-close line per
+  // grace + `grace_backstop` (one record per grace); off → nothing.
+  if (stopPaused) {
+    const gb = graceBackstopConfig(mgmtConfig);
+    const gbPct = effectiveGraceBackstopPct(gb.pct, mgmtConfig.stopLossPct);
+    const gbReady = gb.mode !== "off" && !pnlSuspect && effectivePnlPct != null && Number.isFinite(Number(effectivePnlPct)) &&
+      !pos.capital_rebase_pending;
+    if (gbReady && Number(effectivePnlPct) <= gbPct) {
+      const v = Number(effectivePnlPct);
+      const win = graceWindow(pos, mgmtConfig, nowMs);
+      const graceStartedAt = win && Number.isFinite(win.start_ms) ? new Date(win.start_ms).toISOString() : null;
+      const hit = noteGraceBackstopHit(pos.grace_backstop, { pnlPct: v, pct: gbPct, mode: gb.mode, graceKind: win?.kind ?? null, graceStartedAt, remainingMin: profitGraceMin, nowIso: new Date(nowMs).toISOString() });
+      if (hit.first) pos.grace_backstop = hit.rec;
+      if (hit.changed) save(state);
+      if (gb.mode === "shadow") {
+        if (hit.first) log("grace_backstop_shadow", graceBackstopShadowLine(pos.pool_name || position_address, v, gbPct, profitGraceMin));
+      } else {
+        const exit = gateExit({ action: "GRACE_BACKSTOP_STOP", rule: "grace_backstop", reason: graceBackstopReason(v, gbPct, profitGraceMin) });
+        if (exit) {
+          pos.grace_backstop.last_signal_at = new Date(nowMs).toISOString(); // the last reading the evaluator returned the exit on (confirmed or not)
+          save(state);
+          return exit;
+        }
+      }
+    } else if (gbReady && noteGraceBackstopAbove(pos.grace_backstop)) {
+      save(state);
+    }
   }
 
   // ── 3. Trailing TP ────────────────────────────────────────────────────

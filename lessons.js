@@ -1502,7 +1502,7 @@ export function classifyOutcome(perf) {
     : 0;
   const fam = exitFamilyOf(perf);
   const isFeeDeath = fam === "low_yield";
-  const isStopLoss = fam === "stop_loss" || fam === "young_stop" || fam === "hold_limit" || fam === "probation_stop"; // hold_limit = the -25 % limit on a held thin-pool position; probation_stop = the first-entry probation
+  const isStopLoss = fam === "stop_loss" || fam === "young_stop" || fam === "hold_limit" || fam === "probation_stop" || fam === "grace_backstop"; // hold_limit = the -25 % limit on a held thin-pool position; probation_stop = the first-entry probation
   const isOorCollapse = (fam === "oor_below" || fam === "oor_other" || fam === "crash" || fam === "rug") && pnl < 0;
   // TVL-floor exit: the pool died under the position. A loss there is a failure; a close at or
   // above zero is noise — never a success / PREFER lesson for a pool that drained below $10k.

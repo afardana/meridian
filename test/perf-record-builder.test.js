@@ -73,7 +73,8 @@ const DRIFT = {
 //   trail_reread_shadow (trail-reread-shadow.js, 2026-12-01)
 //   redeposit_basis (redeposit-basis.js, 2026-12-06; absent while redepositBasisMode=off and nothing was counted —
 //   test/redeposit-basis.test.js; this file runs with the default mode, shadow)
-const ADDED_SINCE = ["max_hold_shadow", "post_stop_block_until", "post_stop_gate_would_skip", "grace_lock_shadow", "reading_guard_shadow", "avg_cost_basis", "low_yield_unverified", "tvl_relative_exit", "tvl_floor_shadow_compare", "flow_guard", "flow_guard_shadow", "hold_thin_limit_young", "base_token_created_at", "tvl_floor_distress", "tvl_floor_liquidity", "tvl_floor_liquidity_ref", "hold_limit_bounce_shadow", "trail_reread_shadow", "redeposit_basis"];
+//   grace_backstop (grace-backstop.js, 2026-12-18; absent while graceBackstopStopMode=off and nothing was recorded)
+const ADDED_SINCE = ["max_hold_shadow", "post_stop_block_until", "post_stop_gate_would_skip", "grace_lock_shadow", "reading_guard_shadow", "avg_cost_basis", "low_yield_unverified", "tvl_relative_exit", "tvl_floor_shadow_compare", "flow_guard", "flow_guard_shadow", "hold_thin_limit_young", "base_token_created_at", "tvl_floor_distress", "tvl_floor_liquidity", "tvl_floor_liquidity_ref", "hold_limit_bounce_shadow", "trail_reread_shadow", "redeposit_basis", "grace_backstop"];
 // Fields the builder no longer writes (2026-12-06, the crash / rug exit rules were removed): rug_latch
 // (in the characterization), grace_rug_paused (2026-11-24) and rug_binstep_held (2026-12-02). Stored
 // records keep them; new records simply do not carry them.
