@@ -53,3 +53,16 @@ early_exit > good_exit → revert. (Separately, max-hold.js's own evolver revert
 At the cap T = 360: Σ Δ◎ −◎0.310 (−◎0.020 without the largest, TWO-SOL 12-14 −◎0.290), better 10 / worse 13,
 halves +◎0.215 / −◎0.526 — every one of the five checks fails today. Unless the next five days reverse it, the
 12-19 verdict will be not_met (no promotion).
+
+### 2026-12-19 08:55 WIB (daily run, 1,820-record export) — **not_met at the time arm** (28 / 30 affected closes, day 42)
+The 6-week arm of the registered rule is reached. At the cap T = 360 (132 records with a counterfactual, closes
+2026-10-28 … 12-19; 21 `max_hold_shadow` would-fires):
+- Σ Δ◎ −◎0.1864 (need > 0) → FAIL; 90 % CI −◎0.844 … +◎0.397.
+- without the largest |Δ| (TWO-SOL 9uDW4wSU, 12-14, −◎0.2902): +◎0.1039 → pass.
+- better / worse 12 / 14 → FAIL.
+- worst truncation −◎0.2902 (limit −◎0.0932) → FAIL.
+- halves +◎0.2416 / −◎0.4280 → FAIL.
+Verdict as registered: **not met** — no promotion; `maxHoldMode` stays `shadow` (capture only) and the evolver stays
+in shadow. Recorded in decisions.json. Context only, decides nothing: 240 min Σ +◎0.037 (16 / 21), 480 min Σ +◎0.239
+(10 / 9, n 20, halves +0.214 / +0.024), 720 min Σ +◎0.152 (n 7). A different cap is a new hypothesis and needs its own
+registration before any data is cut.
