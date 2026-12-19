@@ -81,7 +81,7 @@ none, the date its count is put in front of the operator (`report_by`).
 
 | id | by | next decision |
 |---|---|---|
-| max-hold | grader, daily | 30 affected closes or 2026-12-19 (time arm → automatic promotion if every check and the robust re-run pass) |
+| max-hold | grader, daily | closed 2026-12-19: not met at the time arm (28 / 30) |
 | trail-straddle-trigger | grader, daily | 30 straddled trailing closes; count reported 2026-12-31 |
 | grace-profit-lock | grader, daily | 15 forward fires; count reported 2027-01-31 |
 | reading-guard | closed 2026-11-29 (not met at the sample threshold) | — |
@@ -143,7 +143,7 @@ every other mode key below is absent → code default.
 | [reentry-gate](reentry-gate.md) | shadow | 21 / 20 or 21 d | ≤ −10 %: 1/21 (4.8 %) vs 36/326 (11.0 %), ×0.43; Σ net ◎+1.6356 | drop | drop |
 | [fee-edge](fee-edge.md) | shadow | 114 / 30 | ≤ −10 %: 14/114 (12.3 %) vs 19/182 (10.4 %), ×1.18; Σ net ◎−0.3084 | not_met | none |
 | [first-entry-probation](first-entry-probation.md) | shadow | 3 / 15 or 21 d | Σ net ◎−0.0111 on ◎1.35 = −0.82 %; winners 2/3 | not_met | none |
-| [max-hold](max-hold.md) | shadow | 19 / 30 or 42 d | T=360: Σ Δ ◎+0.2968, w/o largest ◎+0.2285, 10/7, all five checks pass | insufficient (until 2026-12-19) | wait |
+| [max-hold](max-hold.md) | shadow | 28 / 30, 42 d (time arm 2026-12-19) | T=360: Σ Δ −◎0.186, w/o largest +◎0.104, 12/14, halves +0.242 / −0.428; four of five checks fail | **not met** (2026-12-19) | closed — never enforce on this registration |
 | [trail-straddle-trigger](trail-straddle-trigger.md) | shadow (3 %) | 10 / ~30 | would_hold 2, same 8; probe + 1/2; "the gain" not computable | insufficient | wait |
 | [pump-gate](pump-gate.md) | shadow | 72 / 20 (drop at 40) | ≤ −10 %: 9/72 (12.5 %) vs 29/289 (10.0 %), ×1.25; Σ net ◎+2.6494 | drop | drop |
 | [grace-shadow](grace-shadow.md) | shadow | — | straddle: 17 fires, Σ (pnl − no-grace fire) −54.44 pp; adoption: 2 fires, −27.08 pp | report_only | none |

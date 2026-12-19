@@ -119,5 +119,11 @@
     "at": "2026-12-18",
     "summary": "Not met: V1 (flip 15 + TP 10 % + bounce stop + 48 h) sum +4.97 SOL vs live over 352, but fee-halved -1.55, 26.7 % at <= -10 % vs 7.1 %, and the flip adds nothing over the same exits (-0.05).",
     "note": "Replay of 352 bot positions (09-26 -> 12-16) carried past the live close on the pool path (internal ticks 28 %, GeckoTerminal 5-min candles 72 % of minutes). V1 vs V4: sum +4.9715 SOL (CI +2.54 .. +7.40), 259 / 80, halves +2.857 / +2.115; checks 6 (fee-halved -1.5463), 7 (disasters 26.7 % vs 7.1 %) and 8 (V1 - V3 -0.0488) fail; V3 also fails 6 and 7. Gain = modelled post-close fee income (16.70 vs 5.35 recorded) against -5.9 SOL more inventory loss. His universe n 29: -0.29. Not built; a new look needs a new registration."
+  },
+  "max-hold": {
+    "decision": "closed_not_met",
+    "at": "2026-12-19",
+    "summary": "Not met at the 6-week time arm: 28 affected closes at the 360-min cap, sum -0.186 SOL, 12 better / 14 worse, halves +0.242 / -0.428; four of five checks fail.",
+    "note": "Time arm 2026-12-19 (42.1 days, 28 of 30 affected closes; 132 records with a counterfactual, 21 max_hold_shadow would-fires). T=360: sum -0.186386 SOL (90 % CI -0.844 .. +0.397), without the largest (TWO-SOL 9uDW4wSU, -0.290243) +0.103857 (pass), better/worse 12/14 (fail), worst -0.290243 vs limit -0.093 (fail), halves +0.241638 / -0.428024 (fail). Other caps (context): 240 +0.037 (16/21), 480 +0.239 (10/9, n 20), 720 +0.152 (n 7). Do not enforce; maxHoldMode stays shadow (capture only). A new look (e.g. a 480-min cap) needs a new registration."
   }
 }
