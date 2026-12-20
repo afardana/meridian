@@ -186,3 +186,27 @@ old-closed ≤ −30 % case as "unknown" and the grader holds `insufficient` whi
 Capture continues (90-day arm 2027-02-25). Since 2026-11-28/29 the distress and liquidity gates hold the old rule back on
 most thin-pool readings, so a future collapse is more likely to reach the new rule before the old one closes it — that is
 the only way check 2 can resolve.
+
+### 2026-12-20 — hand reconstruction of check 2's three unknown cases (operator request; decides nothing by itself)
+Read-only replay of the shadow rule on pool-level readings taken AFTER each close (3-min cycles, other liquidity =
+pool TVL, the record's stored `ref_usd`; position PnL scaled by the active bin from the close, all three were entirely
+below their range; on-chain agreement assumed from the API figure). Working files: session scratchpad `tvlrel/`.
+- **Fortnite2-SOL 3gXtmFW3** (old-ready 02:09:02Z at −33.95 %; ref $15,813 → 50 % = $7,907; no streak at the close):
+  `lane_paper_ticks` of the same pool (~45 s, 01:50–07:30Z): TVL under $7,907 from 02:11:47 and never back above;
+  would-fire ≈ 02:42–02:46Z at bins −581…−583 (close bin −612) → estimated PnL −10 … −15 %. **Caught** (≈ 20 pp better).
+- **BUFFETT-SOL GBucwDoQ** (TVL exit, not the hold limit; old-ready 03:33:01Z at −40.25 %; ref $37,075; streak 5 readings
+  since 03:27:00 at 21.6 % of ref → earliest fire ≈ 03:57Z): no TVL reading after the close; bin known to 03:48:44Z,
+  mcap −18 % / −27 % at +30 / +60 min. Bound only (no deposits, no ≥ 24 % spike in 03:48–03:57): TVL ≤ ~$8.9k API /
+  ~$9.7k on-chain, under the $10k bar; PnL ≈ −38 % (band −31 … −43 %), at worst 2.9 pp under old-ready. **Likely caught —
+  not measured.**
+- **EET-SOL FM34tCS1** (bar $5,000; old-ready 00:54:00Z at −29.24 % on the live basis; ref $18,786; streak 6 readings
+  since 00:45:00 at 11 % of ref → earliest fire ≈ 01:15Z): `lane_paper_ticks` 00:30–05:14Z then `post_close_ticks`:
+  TVL $1,270–2,190 throughout; would-fire ≈ 01:15Z at bins −745…−742 → −29.5 … −28.9 % live (−56.8 … −55.5 % on
+  capital). **Caught** (within ≈ 0.3 pp). Note: on the live basis EET is not a ≤ −30 % case; it enters check 2 through the
+  record's capital-basis −55.95 % (the same-range re-deposit basis issue of 2026-12-06).
+**Reading under the registered wording:** the Confound section admits an old-closed case only with "ticks from another
+position in the same pool". Strict: lane ticks are pool-level readings, not another position's ticks → 3 unknown, as
+before. Admitting pool-level lane data: 2 caught, 1 unknown (BUFFETT). Accepting the bound too: 3 caught. No reading
+gives a failed case. Weaknesses: the post-close path includes our own exit swap and the operator's later re-opens
+(Fortnite2); cycle phase and on-chain agreement are assumed; PnL is a bin scaling that ignores fees; BUFFETT is
+unobserved 03:48–03:57Z. **Verdict unchanged (insufficient) until the operator rules on which reading applies.**
