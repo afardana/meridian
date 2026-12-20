@@ -36,11 +36,12 @@ assert.equal(modeFor("closeAuditGroupMode", "bogus", { fallback: "off" }), "off"
 const KEYS = {
   //                                allowed                              missing      unknown     case-insensitive
   profitGraceStopLossMode:         [["paused", "active"],                "paused",    "paused",   false],
-  profitGraceRugMode:              [["active", "operator", "all"],       "operator",  "operator", false],
   graceEarlyReleaseMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   graceLockShadowMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   readingGuardMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   holdLimitBounceMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
+  trailRereadShadowMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
+  graceBackstopStopMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   freshLaneMode:                   [["off", "shadow"],                   "shadow",    "shadow",   false],
   tvlRelativeExitMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   closeAuditGroupMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -48,7 +49,6 @@ const KEYS = {
   flowGuardMode:                   [["armed", "off"],                    "armed",     "off",      false],
   intelYieldWindowMode:            [["legacy", "log"],                   "legacy",    "legacy",   true],
   hiveMindPullMode:                [["auto", "manual"],                  "auto",      "auto",     false],
-  rugPersistMode:                  [["off", "enforce"],                  "enforce",   "enforce",  false],
   firstEntryProbationMode:         [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   maxHoldMode:                     [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   maxHoldEvolveMode:               [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -56,17 +56,19 @@ const KEYS = {
   holdThinPoolLimitMode:           [["off", "shadow", "enforce"],        "enforce",   "shadow",   false],
   tvlFloorExitDistressMode:        [["off", "shadow", "enforce"],        "enforce",   "enforce",  false],
   tvlFloorExitLiquidityMode:       [["off", "shadow", "enforce"],        "enforce",   "enforce",  false],
+  holdTakeProfitMode:              [["off", "shadow", "enforce"],        "off",       "shadow",   false],
   pumpGateMode:                    [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   reentryGateMode:                 [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   postStopCooldownMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   feeEdgeGateMode:                 [["off", "shadow"],                   "shadow",    "shadow",   false],
-  crashSocketMode:                 [["off", "shadow"],                   "shadow",    "shadow",   false],
-  crashRegimeMode:                 [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
-  crashRegimeBelowMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   harvestStraddleMode:             [["off", "shadow", "enforce"],        "shadow",    "shadow",   true],
   harvestStraddleTrendCeilingMode: [["off", "shadow", "enforce"],        "shadow",    "shadow",   true],
   holdDownsideMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
   adoptionPnlShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
+  exitPriorityFeeFloorMode:        [["off", "shadow", "enforce"],        "off",       "shadow",   false],
+  redepositBasisMode:              [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
+  jupiterBuildShadowMode:          [["off", "shadow"],                   "off",       "off",      false],
+  screeningPollerMode:             [["off", "shadow", "enforce"],        "off",       "off",      false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
   criFilterMode:                   [["off", "log_only", "enforce"],      "log_only",  "log_only", true],
 };
@@ -94,8 +96,6 @@ function sanitizeText(text, maxLen = 400) { // hivemind.js, verbatim
 }
 const LEGACY = {
   profitGraceStopLossMode: (x) => (x === "active" ? "active" : "paused"),
-  // added 2026-11-24 (grace-rug-pause.js): no earlier parse; the spec IS the definition
-  profitGraceRugMode: (x) => (["active", "operator", "all"].includes(x) ? x : "operator"),
   graceEarlyReleaseMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-24 (grace-lock-shadow.js): no earlier parse; the spec IS the definition
   graceLockShadowMode: (x) => (x === "off" ? "off" : "shadow"),
@@ -103,6 +103,11 @@ const LEGACY = {
   readingGuardMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-29 (hold-limit-bounce-shadow.js): no earlier parse; the spec IS the definition
   holdLimitBounceMode: (x) => (x === "off" ? "off" : "shadow"),
+  // added 2026-12-01 (trail-reread-shadow.js): no earlier parse; the spec IS the definition
+  // enforce built 2026-12-17 (trail-reread-enforce.js)
+  trailRereadShadowMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
+  // added 2026-12-18 (grace-backstop.js): no earlier parse; absent and unknown → shadow
+  graceBackstopStopMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-11-27 (fresh-lane.js): no earlier parse; the spec IS the definition
   freshLaneMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-27 (flow-guard.js): no earlier parse; the spec IS the definition
@@ -112,7 +117,6 @@ const LEGACY = {
   closeAuditGroupMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   intelYieldWindowMode: (x) => { const m = String(x ?? "legacy").toLowerCase(); return m === "log" ? "log" : "legacy"; },
   hiveMindPullMode: (x) => { const m = sanitizeText(x || "auto", 20) || "auto"; return m === "manual" ? "manual" : "auto"; },
-  rugPersistMode: (x) => (["off", "enforce"].includes(x) ? x : "enforce"),
   firstEntryProbationMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   tvlFloorExitMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "enforce" : "shadow")),
   holdThinPoolLimitMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "enforce" : "shadow")),
@@ -120,12 +124,19 @@ const LEGACY = {
   tvlFloorExitDistressMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "enforce"),
   // added 2026-11-29 (tvl-floor-liquidity.js): no earlier parse; absent and unknown → enforce
   tvlFloorExitLiquidityMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "enforce"),
+  // added 2026-12-01 (exit-fee-floor.js): no earlier parse; absent → off, unknown → shadow
+  exitPriorityFeeFloorMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
+  // added 2026-12-06 (redeposit-basis.js): no earlier parse; absent and unknown → shadow
+  redepositBasisMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
+  // added 2026-12-01 (jupiter-build-shadow.js): no earlier parse; anything but "shadow" → off
+  jupiterBuildShadowMode: (x) => (x === "shadow" ? "shadow" : "off"),
+  // added 2026-12-01 (screening-poller.js, efficiency review Q1): no earlier parse; anything outside the set → off
+  screeningPollerMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "off"),
+  // added 2026-12-06 (hold-take-profit.js): no earlier parse; absent → off, any other unknown → shadow
+  holdTakeProfitMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
   pumpGateMode: (x) => effOSE(String(x ?? "shadow")),
   reentryGateMode: (x) => effOSE(String(x ?? "shadow")),
   feeEdgeGateMode: (x) => effOS(String(x ?? "shadow")),
-  crashSocketMode: (x) => effOS(String(x ?? "shadow")),
-  crashRegimeMode: (x) => effOSE(String(x ?? "shadow")),
-  crashRegimeBelowMode: (x) => effOSE(String(x ?? "shadow")),
   harvestStraddleMode: (x) => effOSE(String(x ?? "shadow").toLowerCase()),
   harvestStraddleTrendCeilingMode: (x) => effOSE(String(x ?? "shadow").toLowerCase()),
   holdDownsideMode: (x) => effOS(String(x ?? "shadow")),
@@ -150,7 +161,6 @@ const { profitGraceStopLossMode } = await import("../state.js");
 const { graceEarlyReleaseMode } = await import("../grace-release-shadow.js");
 const { normalizeGroupMode } = await import("../close-audit-group.js");
 const { resolveYieldWindowMode } = await import("../intel-score.js");
-const { rugPersistConfig } = await import("../rug-latch.js");
 const { firstEntryProbationConfig } = await import("../first-entry-probation.js");
 const { tvlFloorExitConfig } = await import("../tvl-floor-exit.js");
 const { holdThinLimitConfig } = await import("../hold-thin-limit.js");
@@ -160,19 +170,26 @@ const { evaluateTrendCeiling } = await import("../harvest-straddle.js");
 const { graceLockShadowConfig } = await import("../grace-lock-shadow.js");
 const { readingGuardMode } = await import("../reading-guard-shadow.js");
 const { holdLimitBounceConfig } = await import("../hold-limit-bounce-shadow.js");
+const { trailRereadConfig } = await import("../trail-reread-shadow.js");
 const { freshLaneConfig } = await import("../fresh-lane.js");
 const { tvlFloorDistressConfig } = await import("../tvl-floor-distress.js");
 const { tvlFloorLiquidityConfig } = await import("../tvl-floor-liquidity.js");
+const { exitFeeFloorSettings } = await import("../exit-fee-floor.js");
+const { jupiterBuildShadowMode } = await import("../jupiter-build-shadow.js");
+const { screeningPollerMode } = await import("../screening-poller.js");
 for (const x of RAW) {
+  assert.equal(screeningPollerMode({ screeningPollerMode: x }), LEGACY.screeningPollerMode(x));
+  assert.equal(jupiterBuildShadowMode({ jupiterBuildShadowMode: x }), LEGACY.jupiterBuildShadowMode(x));
   assert.equal(readingGuardMode({ readingGuardMode: x }), LEGACY.readingGuardMode(x));
+  assert.equal(exitFeeFloorSettings({ exitPriorityFeeFloorMode: x }).mode, LEGACY.exitPriorityFeeFloorMode(x));
   assert.equal(holdLimitBounceConfig({ holdLimitBounceMode: x }).mode, LEGACY.holdLimitBounceMode(x));
+  assert.equal(trailRereadConfig({ trailRereadShadowMode: x }).mode, LEGACY.trailRereadShadowMode(x));
   assert.equal(freshLaneConfig({ freshLaneMode: x }).mode, LEGACY.freshLaneMode(x));
   assert.equal(profitGraceStopLossMode({ profitGraceStopLossMode: x }), LEGACY.profitGraceStopLossMode(x));
   assert.equal(graceEarlyReleaseMode({ graceEarlyReleaseMode: x }), LEGACY.graceEarlyReleaseMode(x));
   assert.equal(graceLockShadowConfig({ graceLockShadowMode: x }).mode, LEGACY.graceLockShadowMode(x));
   assert.equal(normalizeGroupMode(x), LEGACY.closeAuditGroupMode(x));
   assert.equal(normalizeGroupMode(x, "off"), ["off", "shadow", "enforce"].includes(x) ? x : "off");
-  assert.equal(rugPersistConfig({ rugPersistMode: x }).mode, LEGACY.rugPersistMode(x));
   assert.equal(firstEntryProbationConfig({ firstEntryProbationMode: x }).mode, LEGACY.firstEntryProbationMode(x));
   assert.equal(tvlFloorExitConfig({ tvlFloorExitMode: x }).mode, LEGACY.tvlFloorExitMode(x));
   assert.equal(holdThinLimitConfig({ holdThinPoolLimitMode: x }).mode, LEGACY.holdThinPoolLimitMode(x));

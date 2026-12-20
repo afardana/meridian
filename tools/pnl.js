@@ -2,11 +2,15 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { unpackMint } from "@solana/spl-token";
 import { config } from "../config.js";
 import { log } from "../logger.js";
+import { guardClient } from "../ws-call-guard.js";
 import { holdThinLimitCardFields, avgCostBasisCardFields, youngTokenCardFields } from "../hold-thin-limit.js";
 import { handsOffCardFields } from "../hands-off.js";
+import { holdTakeProfitCardFields } from "../hold-take-profit.js";
 import { flowGuardCardFields } from "../flow-guard.js";
 import { netCostCardFields } from "../net-cost.js";
+import { marketPnlFields, marketPnlDisplayEnabled, nullMarketPnlFields } from "../market-pnl.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
+import { fetchWithDeadline } from "../http-deadline.js";
 import {
   getTrackedPosition,
   getTrackedPositions,
@@ -19,15 +23,21 @@ import {
   recordPositionValuationState,
   reconcileAdoptedPositionStrategy,
   syncClaimedFeesFloor,
+  noteMeteoraFlowTotals,
+  noteRedepositReading,
 } from "../state.js";
+import { pctBasisSol, redepositBasisMode, meteoraFlowTotals } from "../redeposit-basis.js";
 import {
   callRpc,
   callRpcMethod,
+  callRpcWithConnection,
   discoverHeliusEndpoints,
+  isHeliusRpcUrl,
   maskUrl,
   registerRpcConnection,
   RPC_CONNECTION_OPTIONS,
 } from "./rpc.js";
+import { noteValuationRead, validSlot } from "../valuation-slot.js";
 
 // ─── Public-infra PnL engine ───────────────────────────────────
 // Live position value (current liquidity + claimable fees) is read ON-CHAIN
@@ -43,7 +53,11 @@ const METEORA_PNL = "https://dlmm.datapi.meteora.ag/positions";
 // Lazy SDK load — mirrors tools/dlmm.js (CJS dir-imports break in ESM at import time).
 let _DLMM = null;
 let _DLMMModule = null;
+// Test seam for the known-position read (efficiency review R1): { callRpc, dlmm, connection }.
+// null in production; set only by setPositionReadDepsForTests.
+let _positionReadTestDeps = null;
 async function loadDlmmModule() {
+  if (_positionReadTestDeps?.dlmm) return _positionReadTestDeps.dlmm;
   if (!_DLMMModule) _DLMMModule = await import("@meteora-ag/dlmm");
   return _DLMMModule;
 }
@@ -64,6 +78,7 @@ function getPnlRpcUrls() {
 function getConnectionForUrl(url) {
   if (!_pnlConnections.has(url)) {
     const connection = new Connection(url, RPC_CONNECTION_OPTIONS);
+    guardClient(connection._rpcWebSocket); // WebSocket call guard (ws-call-guard.js): the socket monitor subscribes here
     registerRpcConnection(connection, { pool: "standard", url, source: "pnl" });
     _pnlConnections.set(url, connection);
   }
@@ -156,14 +171,23 @@ function unique(arr) {
 // ─── Meteora /pnl per pool (deposit history) ────────────────────
 // Exported because tools/dlmm.js (getPositionPnl + the Meteora fallback path)
 // also reads it.
-export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
+// Deadline (2026-12-01, efficiency review T1): the request had none, and the valuation read
+// awaits it inside the PnL poller and the management cycle. 4 s — a healthy answer takes well
+// under a second; a timeout is handled exactly like any other failed request.
+export const DLMM_PNL_TIMEOUT_MS = 4000;
+
+/**
+ * One request for the wallet's open-position records in a pool. Never throws.
+ * @returns {Promise<{ ok: boolean, byAddress: Record<string, object> }>}
+ */
+export async function fetchDlmmPnlForPoolResult(poolAddress, walletAddress) {
   const url = `${METEORA_PNL}/${poolAddress}/pnl?user=${walletAddress}&status=open&pageSize=100&page=1`;
   try {
-    const res = await fetch(url);
+    const res = await fetchWithDeadline(url, {}, { timeoutMs: DLMM_PNL_TIMEOUT_MS, label: "Meteora pnl" });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       log("pnl_api", `HTTP ${res.status} for pool ${poolAddress.slice(0, 8)}: ${body.slice(0, 120)}`);
-      return {};
+      return { ok: false, byAddress: {} };
     }
     const data = await res.json();
     const positions = data.positions || data.data || [];
@@ -172,14 +196,19 @@ export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
       const addr = p.positionAddress || p.address || p.position;
       if (addr) byAddress[addr] = p;
     }
-    return byAddress;
+    return { ok: true, byAddress };
   } catch (e) {
     log("pnl_api", `Fetch error for pool ${poolAddress.slice(0, 8)}: ${e.message}`);
-    return {};
+    return { ok: false, byAddress: {} };
   }
 }
 
-// ─── Jupiter prices (never cached) ──────────────────────────────
+/** Same request; `{}` on any failure (HTTP error, network error, timeout), as before. */
+export async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
+  return (await fetchDlmmPnlForPoolResult(poolAddress, walletAddress)).byAddress;
+}
+
+// ─── Jupiter prices ─────────────────────────────────────────────
 // Symbols, however, are stable — cache them so positions whose tracked
 // pool_name is missing still resolve a real ticker instead of "?".
 const _symbolByMint = new Map();
@@ -187,23 +216,227 @@ export function getCachedSymbol(mint) {
   return mint ? _symbolByMint.get(String(mint).trim()) ?? null : null;
 }
 
-export async function getJupiterPrices(mints) {
-  const list = unique(mints.filter((m) => m != null).map((m) => String(m).trim()));
-  if (!list.length) return {};
+// Price feed resilience (2026-12-01, efficiency review C1). The request used to have no
+// timeout and no memory: one failed or stalled call returned {} → solUsd null → every position
+// of that read "missing_price" → pnl_management_ready false → the poller cleared pending exit
+// confirmations (index.js registerExitSignal(null)); a stalled call kept the price request (and
+// with it the read and the poller's busy flag) pending for as long as Node's fetch allows.
+//   - every call has a deadline (timeoutMs, clamped to 250 ms … 10 s). The caller stops waiting
+//     there; the request is aborted at 10 s, and an answer that arrives in between still
+//     refreshes the remembered prices;
+//   - the last good price per mint is kept in memory, stamped with the START time of the request
+//     that returned it;
+//   - a caller that passes fallbackMaxAgeMs gets the remembered price when the request fails or
+//     omits a mint, for at most that long (hard ceiling PRICE_FALLBACK_HARD_MAX_MS) and only for
+//     the mints in fallbackMints when given. A map that contains a remembered price says so
+//     through priceFallbackInfo().
+// A request that answers in time with every asked price behaves exactly as before: one request
+// per call, nothing served from memory.
+// Callers that pass no options keep the old contract ({} on failure), plus the deadline.
+export const PRICE_DEFAULT_TIMEOUT_MS = 10_000;
+export const PRICE_TIMEOUT_MIN_MS = 250;
+export const PRICE_TIMEOUT_MAX_MS = 10_000;
+/** No remembered price is ever served past this age, whatever the caller or the config asks. */
+export const PRICE_FALLBACK_HARD_MAX_MS = 120_000;
+const PRICE_FAILURE_LOG_INTERVAL_MS = 30_000;
+const LAST_GOOD_PRICE_MAX = 2048;
+const _lastGoodPrice = new Map(); // mint -> { price, at }
+const _priceFeed = { lastSuccessAt: 0, lastFailureAt: 0, consecutiveFailures: 0, fallbackServed: 0, requests: 0, lastFailureLogAt: 0, suppressedFailureLogs: 0 };
+const _priceMapFallback = new WeakMap(); // returned price map -> { mints: string[], oldestAgeMs }
+// Returned price map -> { [mint]: ms of the asset record's `updatedAt` } for the prices the REQUEST
+// answered (never for a remembered one). Read by the display-only market-price PnL (market-pnl.js).
+const _priceMapUpdatedAt = new WeakMap();
+let _priceNow = () => Date.now();
+
+/** Counters of the Jupiter price feed (used by the tests). */
+export function getPriceFeedSnapshot() {
+  return { ..._priceFeed, knownMints: _lastGoodPrice.size };
+}
+
+/** Test hooks: forget every remembered price and counter; replace the clock. */
+export function resetPriceFeedForTests() {
+  _lastGoodPrice.clear();
+  _priceNow = () => Date.now();
+  for (const k of Object.keys(_priceFeed)) _priceFeed[k] = 0;
+}
+export function setPriceClockForTests(fn) {
+  _priceNow = typeof fn === "function" ? fn : () => Date.now();
+}
+
+/**
+ * Which prices of a map returned by getJupiterPrices are remembered ones (the request failed or
+ * omitted them): { mints, oldestAgeMs }, or null when every price came from the request.
+ */
+export function priceFallbackInfo(prices) {
+  return (prices && typeof prices === "object" && _priceMapFallback.get(prices)) || null;
+}
+
+/** ms of Jupiter's `updatedAt` for `mint` in a map returned by getJupiterPrices, or null when unknown. */
+export function priceUpdatedAtMs(prices, mint) {
+  const m = prices && typeof prices === "object" ? _priceMapUpdatedAt.get(prices) : null;
+  const v = m && mint != null ? m[String(mint)] : null;
+  return Number.isFinite(v) ? v : null;
+}
+
+export function clampPriceTimeoutMs(value, fallback = PRICE_DEFAULT_TIMEOUT_MS) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.max(n, PRICE_TIMEOUT_MIN_MS), PRICE_TIMEOUT_MAX_MS);
+}
+
+function clampFallbackAgeMs(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, PRICE_FALLBACK_HARD_MAX_MS) : 0;
+}
+
+function rememberPrice(mint, price, at) {
+  if (!(price > 0)) return;
+  const known = _lastGoodPrice.get(mint);
+  if (known && known.at > at) return; // a slower, older request must not replace a newer price
+  _lastGoodPrice.delete(mint); // re-insert: newest last, so eviction drops the oldest
+  _lastGoodPrice.set(mint, { price, at });
+  while (_lastGoodPrice.size > LAST_GOOD_PRICE_MAX) _lastGoodPrice.delete(_lastGoodPrice.keys().next().value);
+}
+
+function logPriceFailure(message, fallbackNote) {
   try {
-    const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" } });
+    const now = _priceNow();
+    // A served fallback is always worth a line; plain repeats are throttled.
+    if (!fallbackNote && now - _priceFeed.lastFailureLogAt < PRICE_FAILURE_LOG_INTERVAL_MS) {
+      _priceFeed.suppressedFailureLogs++;
+      return;
+    }
+    const suppressed = _priceFeed.suppressedFailureLogs;
+    _priceFeed.lastFailureLogAt = now;
+    _priceFeed.suppressedFailureLogs = 0;
+    log("pnl_price", `Jupiter price fetch failed: ${message}${fallbackNote}${suppressed ? ` (${suppressed} more failure(s) since the last line)` : ""}`);
+  } catch { /* logging must never break a price read */ }
+}
+
+/**
+ * One request with a deadline. Resolves { ok, prices, error }; never throws.
+ * The caller stops waiting at `timeoutMs`, but the request itself is only aborted at
+ * PRICE_TIMEOUT_MAX_MS: an answer that arrives late still refreshes the remembered prices, so a
+ * feed that is merely slow (every answer later than the deadline) keeps the bridge fresh instead
+ * of running it dry.
+ */
+async function requestJupiterPrices(list, timeoutMs) {
+  _priceFeed.requests++;
+  const ms = clampPriceTimeoutMs(timeoutMs);
+  const startedAt = _priceNow();
+  const controller = new AbortController();
+  let deadlineTimer = null;
+  const abortTimer = setTimeout(() => controller.abort(), PRICE_TIMEOUT_MAX_MS);
+  if (typeof abortTimer?.unref === "function") abortTimer.unref();
+  const request = (async () => {
+    const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" }, signal: controller.signal });
     if (!res.ok) throw new Error(`Jupiter ${res.status}`);
     const assets = await res.json();
-    const out = {};
+    if (!Array.isArray(assets)) throw new Error("unexpected response shape");
+    const prices = {};
+    const updatedAt = {};
     for (const a of assets) {
-      out[a.id] = maybeNum(a.usdPrice);
+      if (!a || a.id == null) continue;
+      prices[a.id] = maybeNum(a.usdPrice);
+      const upd = typeof a.updatedAt === "string" ? Date.parse(a.updatedAt) : NaN;
+      if (Number.isFinite(upd)) updatedAt[a.id] = upd;
       if (a.symbol) _symbolByMint.set(a.id, a.symbol);
+      rememberPrice(String(a.id), Number(prices[a.id]), startedAt);
     }
-    return out;
+    _priceFeed.lastSuccessAt = _priceNow();
+    _priceFeed.consecutiveFailures = 0; // also when the answer arrives after the caller's deadline
+    _priceMapUpdatedAt.set(prices, updatedAt);
+    return prices;
+  })();
+  request.catch(() => {}).finally(() => clearTimeout(abortTimer)); // also covers an answer after the deadline
+  try {
+    // The race bounds the wait even when the transport ignores the abort signal (a stalled TLS
+    // read, a test double).
+    const deadline = new Promise((_, reject) => {
+      deadlineTimer = setTimeout(() => reject(new Error(`timeout after ${ms} ms`)), ms);
+    });
+    const prices = await Promise.race([request, deadline]);
+    _priceFeed.consecutiveFailures = 0;
+    return { ok: true, prices, error: null };
   } catch (e) {
-    log("pnl_price", `Jupiter price fetch failed: ${e.message}`);
-    return {};
+    _priceFeed.lastFailureAt = _priceNow();
+    _priceFeed.consecutiveFailures++;
+    return { ok: false, prices: {}, error: e?.message || String(e) };
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
   }
+}
+
+/**
+ * USD prices for `mints` from Jupiter: one request per call. See the block comment above.
+ * @param {string[]} mints
+ * @param {{ timeoutMs?: number, fallbackMaxAgeMs?: number, fallbackMints?: string[]|null }} [opts]
+ *   fallbackMaxAgeMs: 0 (default) = no fallback. fallbackMints: only these mints may be served
+ *   from memory (default: any requested mint).
+ * @returns {Promise<Record<string, number|null>>}
+ */
+export async function getJupiterPrices(mints, { timeoutMs = PRICE_DEFAULT_TIMEOUT_MS, fallbackMaxAgeMs = 0, fallbackMints = null } = {}) {
+  const list = unique(mints.filter((m) => m != null).map((m) => String(m).trim()));
+  if (!list.length) return {};
+  const result = await requestJupiterPrices(list, timeoutMs);
+  const out = { ...result.prices };
+  const upd = _priceMapUpdatedAt.get(result.prices);
+  if (upd) _priceMapUpdatedAt.set(out, upd);
+  const maxAge = clampFallbackAgeMs(fallbackMaxAgeMs);
+  const served = [];
+  let oldestAgeMs = 0;
+  if (maxAge > 0) {
+    const allowed = Array.isArray(fallbackMints) ? new Set(fallbackMints.filter((m) => m != null).map((m) => String(m).trim())) : null;
+    const now = _priceNow();
+    for (const mint of list) {
+      if (Number(out[mint]) > 0) continue;
+      if (allowed && !allowed.has(mint)) continue;
+      const hit = _lastGoodPrice.get(mint);
+      if (!hit || now - hit.at > maxAge) continue;
+      out[mint] = hit.price;
+      served.push(mint);
+      oldestAgeMs = Math.max(oldestAgeMs, now - hit.at);
+    }
+    if (served.length) {
+      _priceFeed.fallbackServed++;
+      _priceMapFallback.set(out, { mints: served, oldestAgeMs });
+    }
+  }
+  if (!result.ok) {
+    logPriceFailure(result.error, served.length ? ` — using the last good price for ${served.length} of ${list.length} mint(s), oldest ${Math.round(oldestAgeMs / 1000)} s` : "");
+  }
+  return out;
+}
+
+/** Stamp price_feed_stale_sec on rows built from a price map that holds a remembered price. */
+export function markPriceFallbackRows(positions, prices) {
+  const info = priceFallbackInfo(prices);
+  if (!info) return positions;
+  const staleSec = Math.max(1, Math.ceil(info.oldestAgeMs / 1000));
+  for (const p of positions || []) if (p && typeof p === "object") p.price_feed_stale_sec = staleSec;
+  return positions;
+}
+
+/** The configured bridge age in ms (0 = off); getJupiterPrices applies the hard ceiling. */
+export function configuredPriceFallbackMs() {
+  const sec = Number(config.pnl?.priceFallbackMaxAgeSec ?? 60);
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
+}
+
+/**
+ * Prices for one valuation read: asks Jupiter, as before. When the request fails, is slower than
+ * the deadline or omits them, the SOL price and the USDC price — the quote tokens; not the
+ * market price of a pool's base token — are bridged from memory for at most
+ * pnlPriceFallbackMaxAgeSec (default 60 s, ceiling 120 s; 0 = never, the old behaviour), so a
+ * short price failure no longer makes every position "missing_price". The caller marks the rows
+ * built from such a map (price_feed_stale_sec).
+ */
+export async function getValuationPrices(mints) {
+  return getJupiterPrices(mints, {
+    timeoutMs: clampPriceTimeoutMs(config.pnl?.priceTimeoutMs, 2500),
+    fallbackMaxAgeMs: configuredPriceFallbackMs(),
+    fallbackMints: [config.tokens.SOL, config.tokens.USDC].filter(Boolean),
+  });
 }
 
 // ─── Deposit-history cache (sig-invalidated + TTL) ──────────────
@@ -219,26 +452,91 @@ export function meteoraFetchedAt(meteora) {
   return meteora && typeof meteora === "object" ? (_meteoraFetchedAt.get(meteora) ?? null) : null;
 }
 let _pollCount = 0;
+// C3 (efficiency review, 2026-12-01): after a failed /pnl refresh the next try waits this long,
+// and the last good records are served while their signatures still match, up to this age.
+export const METEORA_PNL_RETRY_MS = 60_000;
+export const METEORA_PNL_LAST_GOOD_MAX_MS = 30 * 60_000;
 
-const _poolDiscoveryCache = new Map(); // pool -> { at, detail }
+// Fields of a Meteora /pnl position record, by what they are (review M1, 2026-12-01):
+//  - BASIS — totals of the position ACCOUNT that change only with a transaction on it, which the
+//    signature check catches (deposits, withdrawals, claimed fees), plus identity that never
+//    changes (address, pool, owner, token symbols, creation time). Still right while the
+//    signatures match, whatever the record's age.
+//  - LIVE — market readings that move with the price and the pool with no transaction of ours:
+//    pnlSolPctChange / pnlUsdPctChange / pnl* (Meteora's own PnL — compared with ours by the
+//    extreme_divergence check), feePerTvl24h (low-yield exit), isOutOfRange, dynamic_fee_pct,
+//    unclaimed fees, balances, prices… Everything not listed as BASIS counts as LIVE.
+// A record served from memory after a failed or timed-out refresh, older than the normal cache
+// lifetime (depositCacheTtlSec, 300 s), is a COPY holding only the BASIS fields. A stale LIVE
+// figure would be read as current: e.g. Meteora's PnL from before a 60 pp move makes our own,
+// correct reading "extreme_divergence", which pauses every exit rule for that position.
+export const METEORA_BASIS_FIELDS = Object.freeze([
+  "positionAddress", "address", "position", "poolAddress", "pool", "owner",
+  "allTimeDeposits", "allTimeWithdrawals", "allTimeFees",
+  "createdAt", "tokenX", "tokenY",
+]);
+// basis-only copy -> fetch time (ms) of the record it was copied from. A copy is NOT in
+// _meteoraFetchedAt: it is no new fetch for the low-yield guard (and carries no feePerTvl24h).
+const _meteoraBasisCopyOf = new WeakMap();
+export function meteoraBasisOnlyCopy(record, fetchedAt) {
+  if (!record || typeof record !== "object") return record ?? null;
+  const copy = {};
+  for (const k of METEORA_BASIS_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(record, k)) copy[k] = record[k];
+  }
+  _meteoraBasisCopyOf.set(copy, Number(fetchedAt) || 0);
+  return copy;
+}
+/** Fetch time (ms) behind a basis-only copy, or null for a record served whole. */
+export function meteoraBasisCopyFetchedAt(meteora) {
+  return meteora && typeof meteora === "object" ? (_meteoraBasisCopyOf.get(meteora) ?? null) : null;
+}
+function meteoraFallbackRecords(entry, sigsMatch, ttlMs) {
+  if (!entry || !(entry.at > 0) || !sigsMatch) return {};
+  const age = Date.now() - entry.at;
+  if (age > METEORA_PNL_LAST_GOOD_MAX_MS) return {};
+  const records = entry.byPosition || {};
+  if (age < ttlMs) return records; // still inside the normal cache lifetime: served whole, as a cache hit
+  const out = {};
+  for (const [addr, rec] of Object.entries(records)) out[addr] = meteoraBasisOnlyCopy(rec, entry.at);
+  return out;
+}
+
+// Poller pool-detail cache (feeds only the scan row's dynamic_fee_pct). Review S3 (2026-12-01):
+// a failed refresh used to be retried on EVERY tick (5 s), each waiting up to the 5 s deadline;
+// now the next try waits POOL_DISCOVERY_RETRY_MS. dynamic_fee_pct is a LIVE reading (surge-decay
+// rule, peak_dynamic_fee_pct), so a detail older than the cache lifetime is not used for it: the
+// row gets null, as when no detail exists.
+const _poolDiscoveryCache = new Map(); // pool -> { at, detail, retryAt }
 const POOL_DISCOVERY_CACHE_TTL_MS = 60_000;
+export const POOL_DISCOVERY_RETRY_MS = 60_000;
 
+/** @returns {Promise<{ detail: object|null, fresh: boolean }>} — never throws. */
 async function getCachedPoolDiscoveryDetail(poolAddress) {
-  if (!poolAddress) return null;
+  if (!poolAddress) return { detail: null, fresh: false };
   const cached = _poolDiscoveryCache.get(poolAddress);
-  if (cached && Date.now() - cached.at < POOL_DISCOVERY_CACHE_TTL_MS) {
-    return cached.detail;
+  const now = Date.now();
+  if (cached && cached.at > 0 && now - cached.at < POOL_DISCOVERY_CACHE_TTL_MS) {
+    return { detail: cached.detail, fresh: true };
+  }
+  if (cached && now < (cached.retryAt || 0)) {
+    return { detail: cached.detail ?? null, fresh: false };
   }
   try {
     const { fetchPoolDiscoveryDetail } = await import("./screening.js");
     const detail = await fetchPoolDiscoveryDetail({ poolAddress, timeframe: config.screening?.timeframe || "5m" });
-    _poolDiscoveryCache.set(poolAddress, { at: Date.now(), detail });
-    return detail;
-  } catch (err) {
-    if (cached) return cached.detail;
-    return null;
+    _poolDiscoveryCache.set(poolAddress, { at: Date.now(), detail, retryAt: 0 });
+    return { detail, fresh: true };
+  } catch {
+    // Keep the previous detail (if any) and its fetch time; retry after POOL_DISCOVERY_RETRY_MS.
+    const keep = cached && cached.at > 0 ? cached : { at: 0, detail: null };
+    _poolDiscoveryCache.set(poolAddress, { ...keep, retryAt: Date.now() + POOL_DISCOVERY_RETRY_MS });
+    return { detail: keep.detail ?? null, fresh: false };
   }
 }
+/** Test hooks for the poller pool-detail cache (review S3). */
+export const getCachedPoolDiscoveryDetailForTests = (pool) => getCachedPoolDiscoveryDetail(pool);
+export function resetPoolDiscoveryCacheForTests() { _poolDiscoveryCache.clear(); }
 
 // Mint decimals and Token-2022 transfer-fee metadata are stable/slow-moving
 // inputs to processPosition. Cache the decoded metadata across fast ticks, but
@@ -249,8 +547,12 @@ const MINT_METADATA_CACHE_MAX = 1024;
 
 // Bin-array addresses are deterministic from a position's pool and range. The
 // account contents remain live and are always fetched; only this derivation is
-// cached so a changed range naturally gets a new dependency set.
-const _binCoverageCache = new Map(); // position -> { rangeKey, keys }
+// cached so a changed range naturally gets a new dependency set. `pool` (the
+// position's lbPair, also the first part of rangeKey) lets the next read fetch
+// the pool and bin arrays in the same getMultipleAccounts as the position
+// accounts (efficiency review R1); the keys actually used are still chosen by
+// getBinArrayKeysForPosition from the freshly read position account.
+const _binCoverageCache = new Map(); // position -> { rangeKey, keys, pool }
 const BIN_COVERAGE_CACHE_MAX = 512;
 
 // Fast PnL reads use the position addresses already known to Meridian. A full
@@ -316,6 +618,10 @@ export function getPositionDiscoverySnapshot() {
 let _lastSignatureCheckAt = 0;
 const _latestSignatureByPosition = new Map();
 const _signatureInvalidated = new Set();
+// Positions whose MOST RECENT signature read failed (getLatestSig returned undefined): the stored
+// signature is then only the last one we knew, so "no transaction since" cannot be confirmed.
+// Cleared by the next successful read or by a signature the bot itself confirmed.
+const _signatureReadFailed = new Set();
 const _directSignatureAt = new Map();
 
 /**
@@ -340,6 +646,7 @@ export function invalidatePositionPnlCache(positionAddress, {
     // can use this signature directly. This is the common Meridian-originated
     // mutation path and avoids a fan-out getSignaturesForAddress lookup.
     _latestSignatureByPosition.set(address, latestConfirmedSignature);
+    _signatureReadFailed.delete(address);
     _signatureInvalidated.delete(address);
     _directSignatureAt.set(address, Date.now());
   } else {
@@ -389,22 +696,122 @@ function publicKeyMap(keys) {
   return out;
 }
 
-async function fetchMultipleAccountInfos(keys, { method = "getMultipleAccounts" } = {}) {
+async function fetchMultipleAccountInfos(keys, { method = "getMultipleAccounts", slots = null } = {}) {
   const uniqueKeys = [...publicKeyMap(keys).values()];
   if (uniqueKeys.length === 0) return [];
+  if (slots) return fetchMultipleAccountInfosWithSlot(uniqueKeys, method, slots);
 
   const infos = [];
   // Sequential chunks keep a large position book from creating another burst
   // while still using getMultipleAccounts for the normal six-position case.
   for (let i = 0; i < uniqueKeys.length; i += RPC_ACCOUNT_BATCH_SIZE) {
     const chunk = uniqueKeys.slice(i, i + RPC_ACCOUNT_BATCH_SIZE);
-    const result = await callRpc(
+    const result = await (_positionReadTestDeps?.callRpc ?? callRpc)(
       (connection) => connection.getMultipleAccountsInfo(chunk, "confirmed"),
       { method, itemCount: chunk.length },
     );
+    if (!Array.isArray(result) || result.length !== chunk.length) {
+      throw new Error(`${method}: answer has ${Array.isArray(result) ? result.length : "no"} entries for ${chunk.length} keys requested`);
+    }
     infos.push(...result);
   }
   return infos;
+}
+
+// ─── Slot of a valuation read (efficiency review C4, 2026-12-01) ─────────────────────────────
+// The valuation read's position and dependency calls keep the context slot of their answer:
+// web3.js getMultipleAccountsInfo(keys, "confirmed") is getMultipleAccountsInfoAndContext(keys,
+// "confirmed") without the context, so calling the …AndContext method with the same arguments
+// sends the SAME request (same JSON-RPC method and params, no minContextSlot) through the SAME pool
+// call (callRpcWithConnection = what callRpc wraps): rotation, failover, backoff, error accounting
+// and request count are the parent's. Only the answer's context.slot is kept, in `slots`.
+async function fetchMultipleAccountInfosWithSlot(uniqueKeys, method, slots) {
+  const infos = [];
+  for (let i = 0; i < uniqueKeys.length; i += RPC_ACCOUNT_BATCH_SIZE) {
+    const chunk = uniqueKeys.slice(i, i + RPC_ACCOUNT_BATCH_SIZE);
+    const op = async (connection) => {
+      if (typeof connection.getMultipleAccountsInfoAndContext !== "function") {
+        // A connection without the …AndContext method (only the test fakes): no slot is known.
+        return { context: null, value: await connection.getMultipleAccountsInfo(chunk, "confirmed") };
+      }
+      return connection.getMultipleAccountsInfoAndContext(chunk, "confirmed");
+    };
+    const meta = { method, itemCount: chunk.length };
+    let answer;
+    let url = null;
+    if (_positionReadTestDeps?.callRpc) answer = await _positionReadTestDeps.callRpc(op, meta);
+    else ({ result: answer, url } = await callRpcWithConnection(op, meta));
+    const result = answer?.value;
+    if (!Array.isArray(result) || result.length !== chunk.length) {
+      throw new Error(`${method}: answer has ${Array.isArray(result) ? result.length : "no"} entries for ${chunk.length} keys requested`);
+    }
+    slots.push({ slot: validSlot(answer?.context?.slot), url });
+    infos.push(...result);
+  }
+  return infos;
+}
+
+/**
+ * A KEYLESS label for the endpoint that answered (telemetry only): `helius#k` = the k-th discovered
+ * Helius key endpoint, `other#k` = the k-th non-Helius standard endpoint, in the order tools/rpc.js
+ * builds its standard pool from the same sources (derived here without touching tools/rpc.js);
+ * `unknown` otherwise. Never a URL, never key characters.
+ */
+const _endpointLabels = new Map();
+function endpointLabel(url) {
+  if (!url) return null;
+  if (_endpointLabels.has(url)) return _endpointLabels.get(url);
+  let label = "unknown";
+  try {
+    const helius = discoverHeliusEndpoints().indexOf(url);
+    if (helius >= 0) label = `helius#${helius}`;
+    else {
+      const others = [process.env.RPC_URL, process.env.RPC_URL_FALLBACK_1, process.env.RPC_URL_FALLBACK_2, "https://api.mainnet-beta.solana.com"]
+        .filter(Boolean).filter((u) => !isHeliusRpcUrl(u));
+      const other = [...new Set(others)].indexOf(url);
+      if (other >= 0) label = `other#${other}`;
+    }
+  } catch { /* telemetry only */ }
+  if (_endpointLabels.size < 64) _endpointLabels.set(url, label);
+  return label;
+}
+
+/**
+ * The slot facts of a completed read: `snapshot_slot` = lowest slot its calls were answered at,
+ * `snapshot_slot_max` = highest, `slot_mixed` = a later call answered at a LOWER slot than the
+ * first (recorded only — the parent read does the same on many multi-call reads), `slot_endpoint`
+ * = keyless label of the first call's endpoint (telemetry only). Null slots when no call carried one.
+ */
+function readSlotFacts(slots, { countRead = true } = {}) {
+  const known = slots.filter((s) => s.slot != null).map((s) => s.slot);
+  const first = slots[0]?.slot ?? null;
+  const facts = {
+    snapshot_slot: known.length ? Math.min(...known) : null,
+    snapshot_slot_max: known.length ? Math.max(...known) : null,
+    slot_mixed: first != null && known.some((s) => s < first),
+    slot_endpoint: endpointLabel(slots[0]?.url),
+  };
+  // The trailing re-read shadow (readPositionValuationIsolated) is not a valuation read: it is
+  // kept out of the [SLOT_STATS] counters (countRead false) and counted by its own module.
+  if (countRead) noteValuationRead(facts);
+  return facts;
+}
+
+/** The slot fields a result carries — NON-enumerable (C4). */
+export const SLOT_FIELDS = Object.freeze(["snapshot_slot", "snapshot_slot_max", "slot_mixed", "slot_endpoint"]);
+/**
+ * Put the read's slot fields on `target` as NON-enumerable properties: the poller gate reads
+ * `result.snapshot_slot`, while JSON.stringify, Object.keys, object spread and deep comparison see
+ * exactly the parent's shape — nothing new reaches a model prompt, a tool result or a stored
+ * document. Copies from `source` (a result or a map's readSlot); a source without a slot copies
+ * nothing (the read then passes the gate like any slot-less read). Returns `target`.
+ */
+export function attachSlotFields(target, source) {
+  if (!target || typeof target !== "object" || source?.snapshot_slot == null) return target;
+  for (const key of SLOT_FIELDS) {
+    Object.defineProperty(target, key, { value: source[key] ?? null, enumerable: false, configurable: true, writable: true });
+  }
+  return target;
 }
 
 /**
@@ -490,11 +897,42 @@ function getBinArrayKeysForPosition(address, wrapper, programId) {
   if (cached?.rangeKey === rangeKey) return cached.keys;
 
   const keys = wrapper.getBinArrayKeysCoverage(programId);
-  _binCoverageCache.set(key, { rangeKey, keys });
+  _binCoverageCache.set(key, { rangeKey, keys, pool: wrapper.lbPair() });
   while (_binCoverageCache.size > BIN_COVERAGE_CACHE_MAX) {
     _binCoverageCache.delete(_binCoverageCache.keys().next().value);
   }
   return keys;
+}
+
+const accountChunkCount = (n) => Math.ceil(n / RPC_ACCOUNT_BATCH_SIZE);
+
+/**
+ * The pool and bin-array keys the previous read derived for these positions, or null when the
+ * read must stay in two calls: any position without a remembered key set (first read after a
+ * start, a new or adopted position, an invalidated one), or a union that would not save a
+ * chunk — the single read is used only when ceil(union / 100) ≤ ceil(positions / 100), so with
+ * any fallback (⊆ the keys the old second call would read) the total never exceeds today's.
+ */
+function rememberedDependencyKeys(addresses) {
+  const keys = [];
+  for (const address of addresses) {
+    const cached = _binCoverageCache.get(address.toBase58());
+    if (!cached?.pool || !Array.isArray(cached.keys)) return null;
+    keys.push(cached.pool, ...cached.keys);
+  }
+  const union = publicKeyMap([...addresses, SYSVAR_CLOCK_PUBKEY, ...keys]);
+  if (accountChunkCount(union.size) > accountChunkCount(addresses.length)) return null;
+  return [SYSVAR_CLOCK_PUBKEY, ...keys];
+}
+
+/** Test hooks for the known-position read: fake RPC / SDK, and cache resets. */
+export function setPositionReadDepsForTests(deps) {
+  _positionReadTestDeps = deps || null;
+  _DLMM = null;
+}
+export function resetPositionReadCachesForTests() {
+  _binCoverageCache.clear();
+  _mintMetadataCache.clear();
 }
 
 function extractProgramAccountsV2Page(result) {
@@ -574,9 +1012,22 @@ async function discoverPositionAddresses(walletAddress) {
   };
 }
 
-async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = null, requireOwnerFor = null } = {}) {
+/**
+ * Read the given position accounts and everything a valuation needs (clock, pools, bin arrays,
+ * mints) into the map buildPositionsFromMap values. `singleRead: false` is the pre-2026-12-01
+ * two-call read, kept for the equivalence tests.
+ */
+export async function buildPositionMapFromAccounts(positionAddresses, opts = {}) {
   const addresses = [...publicKeyMap(positionAddresses).values()];
   if (addresses.length === 0) return new Map();
+  const slots = [];
+  const map = await readPositionMap(addresses, opts, slots);
+  // The slots of the read (C4) — not an enumerable property, so the map compares as before.
+  Object.defineProperty(map, "readSlot", { value: readSlotFacts(slots, { countRead: opts?.countRead !== false }), enumerable: false, configurable: true });
+  return map;
+}
+
+async function readPositionMap(addresses, { requireOwner = null, requireOwnerFor = null, singleRead = true } = {}, slots) {
 
   const mod = await loadDlmmModule();
   if (!_DLMM) _DLMM = mod.default;
@@ -586,13 +1037,28 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
     decodeAccount,
     wrapPosition,
   } = mod;
-  const decodeConnection = getPnlConnection();
+  const decodeConnection = _positionReadTestDeps?.connection ?? getPnlConnection();
   const program = createProgram(decodeConnection);
 
   // 1) Read only the known position accounts. This replaces the expensive
   // owner-wide getProgramAccounts call in the fast PnL path.
-  const positionInfos = await fetchMultipleAccountInfos(addresses);
-  const positionInfoByAddress = accountInfoMap(addresses, positionInfos);
+  // Efficiency review R1 (2026-12-01): when every position has a remembered pool + bin-array
+  // key set, those keys and the clock go into the SAME getMultipleAccounts (one slot, one
+  // endpoint per chunk). Step 2 still derives the keys from the accounts just read; if the
+  // remembered set did not cover them all, the whole dependency set is read again (see step 2).
+  const prefetchKeys = singleRead ? rememberedDependencyKeys(addresses) : null;
+  let positionInfoByAddress;
+  let prefetched = null; // { requested: Set<base58>, infoByKey: Map<base58, AccountInfo> }
+  if (prefetchKeys) {
+    const unionKeys = [...addresses, ...prefetchKeys];
+    const unionInfos = await fetchMultipleAccountInfos(unionKeys, { slots });
+    const infoByKey = accountInfoMap(unionKeys, unionInfos);
+    prefetched = { requested: new Set(publicKeyMap(unionKeys).keys()), infoByKey };
+    positionInfoByAddress = infoByKey;
+  } else {
+    const positionInfos = await fetchMultipleAccountInfos(addresses, { slots });
+    positionInfoByAddress = accountInfoMap(addresses, positionInfos);
+  }
   const wrappers = [];
   for (const address of addresses) {
     const accountInfo = positionInfoByAddress.get(address.toBase58());
@@ -612,7 +1078,8 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
   if (wrappers.length === 0) return new Map();
 
   // 2) Derive the pool and bin-array dependencies now that position wrappers
-  // are decoded. Both sets are read together below. Bin-array addresses depend
+  // are decoded. Both sets are read together below (or were already read with
+  // the position accounts — R1 above). Bin-array addresses depend
   // on the position range, but not on the live lbPair account contents, so
   // there is no correctness reason to put them in a separate RPC round trip.
   const poolKeys = [...publicKeyMap(wrappers.map(({ wrapper }) => wrapper.lbPair())).values()];
@@ -625,8 +1092,29 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
   }
   const uniqueBinKeys = [...publicKeyMap(binKeys).values()];
   const poolAndBinReadKeys = [SYSVAR_CLOCK_PUBKEY, ...poolKeys, ...uniqueBinKeys];
-  const poolAndBinInfos = await fetchMultipleAccountInfos(poolAndBinReadKeys);
-  const poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, poolAndBinInfos);
+  let poolAndBinInfoByKey;
+  if (prefetched) {
+    // Every derived dependency key (clock, pools, bin arrays) was requested by the first read
+    // -> use its answer. Any key it did not request (a re-ranged or new position's bin arrays)
+    // -> re-read the WHOLE dependency set in one fallback call, exactly what the old second call
+    // read, so on that tick a pool's active bin and its bin arrays come from the same call (one
+    // slot, one endpoint per chunk), never from a mix of two calls. A key the answer returned as
+    // missing counts as read: the position account itself comes from the first call, so an array
+    // created after it can only hold liquidity that account has no share in.
+    const needsFallback = poolAndBinReadKeys.some((key) => !prefetched.requested.has(key.toBase58()));
+    if (needsFallback) {
+      poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, await fetchMultipleAccountInfos(poolAndBinReadKeys, { slots }));
+    } else {
+      poolAndBinInfoByKey = new Map();
+      for (const key of publicKeyMap(poolAndBinReadKeys).keys()) {
+        const info = prefetched.infoByKey.get(key);
+        if (info) poolAndBinInfoByKey.set(key, info);
+      }
+    }
+  } else {
+    const poolAndBinInfos = await fetchMultipleAccountInfos(poolAndBinReadKeys, { slots });
+    poolAndBinInfoByKey = accountInfoMap(poolAndBinReadKeys, poolAndBinInfos);
+  }
   const clockInfo = poolAndBinInfoByKey.get(SYSVAR_CLOCK_PUBKEY.toBase58());
   if (!clockInfo) throw new Error("Clock account unavailable while reading known positions");
   const clock = ClockLayout.decode(clockInfo.data);
@@ -698,7 +1186,10 @@ async function buildPositionMapFromAccounts(positionAddresses, { requireOwner = 
   return map;
 }
 
+let _latestSigReaderForTests = null; // test seam: (addr) => signature | null | undefined (undefined = read failed)
+export function setLatestSigReaderForTests(fn) { _latestSigReaderForTests = typeof fn === "function" ? fn : null; }
 async function getLatestSig(addr) {
+  if (_latestSigReaderForTests) return _latestSigReaderForTests(addr);
   try {
     const sigs = await callRpc(
       (conn) => conn.getSignaturesForAddress(new PublicKey(addr), { limit: 1 }),
@@ -732,6 +1223,9 @@ async function getMeteoraData(walletAddress, flat) {
   for (const address of _directSignatureAt.keys()) {
     if (!activePositions.has(address)) _directSignatureAt.delete(address);
   }
+  for (const address of _signatureReadFailed) {
+    if (!activePositions.has(address)) _signatureReadFailed.delete(address);
+  }
   const signatureIntervalMs = Math.max(1, Number(config.pnl.signatureCheckIntervalSec ?? 300)) * 1000;
   const periodicRefreshDue = Date.now() - _lastSignatureCheckAt >= signatureIntervalMs;
   const periodicRefreshBaseline = _lastSignatureCheckAt;
@@ -744,6 +1238,8 @@ async function getMeteoraData(walletAddress, flat) {
   if (addressesNeedingRefresh.length > 0) {
     const signatures = await Promise.all(addressesNeedingRefresh.map(async (address) => [address, await getLatestSig(address)]));
     for (const [address, signature] of signatures) {
+      if (signature === undefined) _signatureReadFailed.add(address);
+      else _signatureReadFailed.delete(address);
       if (signature !== undefined || !_latestSignatureByPosition.has(address)) {
         _latestSignatureByPosition.set(address, signature ?? null);
       }
@@ -768,21 +1264,51 @@ async function getMeteoraData(walletAddress, flat) {
 
     const ageOk = cached && Date.now() - cached.at < ttlMs;
     const sigsMatch = cached && positionAddrs.every((a) => cached.sigByPosition?.[a] === sigByPosition[a]);
+    // The signatures match only because a failed read kept the old one: unconfirmed, so a stale
+    // record must not be served (the whole-record cache hit above is unchanged).
+    const sigsConfirmed = !positionAddrs.some((a) => _signatureReadFailed.has(a));
 
     let data;
     if (ageOk && sigsMatch) {
       data = cached.byPosition;
+    } else if (cached && Date.now() < (cached.retryAt || 0)) {
+      // A failed refresh is retried after METEORA_PNL_RETRY_MS, not on every 5 s tick.
+      data = meteoraFallbackRecords(cached, sigsMatch && sigsConfirmed, ttlMs);
     } else {
-      data = await fetchDlmmPnlForPool(pool, walletAddress);
-      const at = Date.now();
-      _meteoraCache.set(pool, { at, byPosition: data, sigByPosition });
-      for (const obj of Object.values(data || {})) if (obj && typeof obj === "object") _meteoraFetchedAt.set(obj, at);
+      const got = await fetchDlmmPnlForPoolResult(pool, walletAddress);
+      if (got.ok) {
+        data = got.byAddress;
+        const at = Date.now();
+        _meteoraCache.set(pool, { at, byPosition: data, sigByPosition });
+        for (const obj of Object.values(data || {})) if (obj && typeof obj === "object") _meteoraFetchedAt.set(obj, at);
+      } else {
+        // C3 (2026-12-01): a failed or timed-out refresh used to be cached as an EMPTY answer for
+        // the whole TTL (300 s), so the deposit basis fell back for five minutes. Now the last
+        // good entry is kept (its fetch time and signatures unchanged) and served while the
+        // positions' signatures still match it — no transaction since, so its deposits,
+        // withdrawals and claimed fees are still right — for at most METEORA_PNL_LAST_GOOD_MAX_MS.
+        // A position whose latest signature read FAILED counts as unconfirmed: no copy, {} (the
+        // external top-up / flow could otherwise sit on a basis up to 30 min old).
+        // Past the normal cache lifetime only the BASIS fields are served (review M1: a stale
+        // Meteora PnL would make our own reading "extreme_divergence" and pause the exits; a
+        // stale feePerTvl24h would feed the low-yield exit). Otherwise the read gets {} exactly
+        // as before. Retried after METEORA_PNL_RETRY_MS.
+        const keep = cached && cached.at > 0 ? cached : { at: 0, byPosition: {}, sigByPosition: {} };
+        const entry = { ...keep, retryAt: Date.now() + METEORA_PNL_RETRY_MS };
+        _meteoraCache.set(pool, entry);
+        data = meteoraFallbackRecords(entry, cached && cached.at > 0 ? (sigsMatch && sigsConfirmed) : false, ttlMs);
+      }
     }
     for (const addr of positionAddrs) byPosition[addr] = data[addr] || null;
   }));
 
   return byPosition;
 }
+
+/** Test hooks for the deposit-history cache (efficiency review C3). */
+export const getMeteoraDataForTests = (walletAddress, flat) => getMeteoraData(walletAddress, flat);
+export function resetMeteoraCacheForTests() { _meteoraCache.clear(); _signatureReadFailed.clear(); }
+export const buildPositionsFromMapForTests = (walletAddress, map) => buildPositionsFromMap(walletAddress, map);
 
 function mapEntries(map) {
   return map instanceof Map ? [...map.entries()] : Object.entries(map || {});
@@ -804,19 +1330,19 @@ function mapEntries(map) {
  * the capital (amount_sol — kept on net deposits by the capital-change reconciler, which
  * a rebalance does not move); everything else keeps Meteora's deposits.
  */
-export function pnlPctBasisSol(tracked, depositsSol) {
-  const capital = Number(tracked?.amount_sol);
-  const dep = Number(depositsSol);
-  const reRanged = Number(tracked?.straddle_count) > 0 || Number(tracked?.rebalance_count) > 0 || Number(tracked?.in_place_rerange_count) > 0;
-  if (reRanged && capital > 0 && dep > capital) return capital;
-  return dep;
+//
+// 2026-12-06 (redeposit-basis.js): a Meteora-UI Rebalance that keeps the SAME bin range doubles the
+// deposits too but moves no re-range counter; it is counted as `redeposit_count`, which joins the
+// re-ranged test only while redepositBasisMode=enforce (`mode`, default the live config).
+export function pnlPctBasisSol(tracked, depositsSol, mode = redepositBasisMode(config.management)) {
+  return pctBasisSol(tracked, depositsSol, mode);
 }
 
 /** Re-express a percent measured on Meteora's deposits as a percent of the capital. */
-export function rescalePctToCapital(pct, tracked, depositsSol) {
+export function rescalePctToCapital(pct, tracked, depositsSol, mode = redepositBasisMode(config.management)) {
   if (pct == null || !Number.isFinite(Number(pct))) return pct;
   const dep = Number(depositsSol);
-  const base = pnlPctBasisSol(tracked, dep);
+  const base = pnlPctBasisSol(tracked, dep, mode);
   return base > 0 && dep > 0 && base !== dep ? (Number(pct) * dep) / base : Number(pct);
 }
 
@@ -834,7 +1360,13 @@ export function poolPriceUsdOfBase(f, { decX, decY, priceY } = {}) {
   return Number.isFinite(perBase) && perBase > 0 ? perBase * Number(priceY) : null;
 }
 
-export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null, solMode = false, tracked = null) {
+/**
+ * Mints, decimals and the two candidate USD prices of the base token for one valuation: the
+ * market feed's (`marketPriceX`, 0 when unknown) and the pool's active-bin price (`poolPriceX`,
+ * null when unknown). Pure; the head of calculateAssetAwareValue, shared with the display-only
+ * market-price valuation (marketPriceValuation).
+ */
+export function resolveBasePrices(f, prices = {}, solUsd, tracked = null) {
   const profile = tracked?.asset_profile || {};
   const tokenXMint = f.tokenXMint || f.baseMint || profile.token_x_mint || null;
   const tokenYMint = f.tokenYMint || profile.token_y_mint || null;
@@ -845,6 +1377,17 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
 
   const decX = Number.isFinite(Number(f.decX)) ? Number(f.decX) : (profile.token_x_decimals ?? 9);
   const decY = Number.isFinite(Number(f.decY)) ? Number(f.decY) : (profile.token_y_decimals ?? 9);
+  const poolPriceX = poolPriceUsdOfBase(f, { decX, decY, priceY, tokenYMint });
+  return { tokenXMint, tokenYMint, marketPriceX, priceY, decX, decY, poolPriceX };
+}
+
+/**
+ * `opts.basePriceUsd` (display only, market-pnl.js): value the base token at this USD price
+ * instead of the pool / market choice below. Everything else — amounts, deposits, withdrawals,
+ * claimed-fee floor, pending-flow and flow-basis offset, capital basis — is the same math.
+ */
+export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null, solMode = false, tracked = null, opts = {}) {
+  const { tokenXMint, tokenYMint, marketPriceX, priceY, decX, decY, poolPriceX } = resolveBasePrices(f, prices, solUsd, tracked);
   // The base token is valued at the POOL's active-bin price, read in the same RPC scan as the
   // position's token amounts — not at Jupiter's market-wide USD price. That feed lags and
   // jitters against the pool (measured 2026-10-04: swordcat −4.7 % → +1.9 % in 12 s, JEANPHIL
@@ -852,9 +1395,11 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
   // price dumped (new token amounts × the old price: knightcat +5 % then −5.8 %, SPLICE) and
   // (b) ±1.5 pp noise at an unchanged bin — CLAUDIA-SOL trailing fired at "0.49 %" and
   // settled at 1.91 %. Meteora's own figures use the pool price, so live and settled now agree.
-  const poolPriceX = poolPriceUsdOfBase(f, { decX, decY, priceY, tokenYMint });
   const usePool = String(config.management?.valuationPriceSource ?? "pool") !== "market" && poolPriceX != null;
-  const priceX = usePool ? poolPriceX : marketPriceX;
+  const override = Number(opts?.basePriceUsd);
+  const priceX = opts?.basePriceUsd != null && Number.isFinite(override) && override > 0
+    ? override
+    : (usePool ? poolPriceX : marketPriceX);
   const xHuman = safeNum(f.xRaw) / 10 ** decX;
   const yHuman = safeNum(f.yRaw) / 10 ** decY;
   const balancesUsd = xHuman * priceX + yHuman * priceY;
@@ -1038,6 +1583,47 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
   };
 }
 
+/**
+ * DISPLAY ONLY (market-pnl.js): the same position valued with the base token at Jupiter's market
+ * USD price taken from THIS read's price map (getValuationPrices already asks for every position's
+ * token X and token Y on every read — no extra request). Pure: calculateAssetAwareValue with
+ * `basePriceUsd`, nothing else swapped. `marketValue` is null without a market price.
+ */
+export function marketPriceValuation(f, prices = {}, solUsd, meteora = null, solMode = false, tracked = null) {
+  const base = resolveBasePrices(f, prices, solUsd, tracked);
+  const poolPriceInUse = String(config.management?.valuationPriceSource ?? "pool") !== "market" && base.poolPriceX != null;
+  const mkt = Number(base.marketPriceX);
+  const marketValue = Number.isFinite(mkt) && mkt > 0
+    ? calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked, { basePriceUsd: mkt })
+    : null;
+  return { ...base, poolPriceInUse, marketValue };
+}
+
+/**
+ * The scan row's market-price display fields (market-pnl.js marketPnlFields). Never throws: any
+ * problem gives the all-null set, so the display can never break a valuation read.
+ */
+export function marketPnlRowFields(m, { prices, quality, ready, nowMs = Date.now() } = {}) {
+  try {
+    if (!m) return nullMarketPnlFields();
+    const updMs = priceUpdatedAtMs(prices, m.tokenXMint);
+    return marketPnlFields({
+      enabled: marketPnlDisplayEnabled(config.management),
+      solQuoted: !!m.tokenYMint && m.tokenYMint === config.tokens.SOL,
+      poolPriceInUse: m.poolPriceInUse,
+      poolPriceUsd: m.poolPriceX,
+      marketPriceUsd: m.marketPriceX,
+      priceBridged: priceFallbackInfo(prices) != null,
+      quality,
+      ready,
+      priceAgeSec: updMs != null ? Math.max(0, (nowMs - updMs) / 1000) : null,
+      marketValue: m.marketValue,
+    });
+  } catch {
+    return nullMarketPnlFields();
+  }
+}
+
 function normalizedPositionBins(f, priceOfBin) {
   if (!Array.isArray(f.binData) || f.binData.length === 0) return [];
   const withValue = f.binData.map(({ b, x, y }) => ({
@@ -1057,7 +1643,42 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     syncClaimedFeesFloor(f.position, { sol: meteoraSol, usd: meteoraUsd });
   }
   const tracked = getTrackedPosition(f.position);
+  // Same-range re-deposit (redeposit-basis.js): judged on Meteora's totals BEFORE the basis of
+  // this valuation is chosen, so a re-deposit counted on this refresh (enforce) is measured on the
+  // capital from this very reading — the percent never steps. Off: nothing runs.
+  const rdMode = redepositBasisMode(config.management);
+  let rdNote = null;
+  const rdTotals = meteoraFlowTotals(meteora); // null: no usable record (failed /pnl, `{}`, garbage)
+  if (tracked && !tracked.closed) {
+    try {
+      const totals = rdMode !== "off" ? rdTotals : null;
+      const rangeChanged = f.lower != null && f.upper != null && tracked.bin_range
+        && tracked.bin_range.min != null && tracked.bin_range.max != null
+        && (Number(tracked.bin_range.min) !== Number(f.lower) || Number(tracked.bin_range.max) !== Number(f.upper));
+      if (totals) rdNote = noteMeteoraFlowTotals(f.position, totals, { mode: rdMode, rangeChanged: !!rangeChanged });
+    } catch (e) {
+      log("pnl_warn", `[REDEPOSIT_BASIS] ${f.position.slice(0, 8)}: ${e.message}`);
+    }
+  }
   const value = calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked);
+  if (tracked && !tracked.closed) {
+    try {
+      noteRedepositReading(f.position, {
+        mode: rdMode, counted: rdNote?.counted ?? null, totalsKnown: rdTotals != null,
+        pnlSol: value.pnlSol, depositsSol: value.depositsSol,
+        usable: value.quality === "valid" && !value.pnlPctSuspicious,
+        pctNow: round(value.ourPct, 2), // the row's pnl_pct (the held high takes row values)
+      });
+    } catch (e) {
+      log("pnl_warn", `[REDEPOSIT_BASIS] ${f.position.slice(0, 8)}: ${e.message}`);
+    }
+  }
+  // Display only (market-pnl.js): the same amounts at Jupiter's market price, computed here —
+  // before settlePendingFlow below can touch the tracked row — so both valuations share one basis.
+  let marketInputs = null;
+  if (marketPnlDisplayEnabled(config.management)) {
+    try { marketInputs = marketPriceValuation(f, prices, solUsd, meteora, solMode, tracked); } catch { marketInputs = null; }
+  }
   const {
     tokenXMint, tokenYMint, decX, decY, priceX, priceY,
     xHuman, yHuman, feeXHuman, feeYHuman,
@@ -1211,6 +1832,12 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     net_deposit_usd:    depositsUsd > 0 ? round(Math.max(0, depositsUsd - (withdrawUsd || 0)), 2) : null,
     fee_per_tvl_24h:    meteora ? parseFeePerTvl24h(meteora.feePerTvl24h) : null, // missing → null, never 0
     fee_per_tvl_24h_fetched_at: meteora ? meteoraFetchedAt(meteora) : null, // ms of the Meteora fetch behind it
+    // Seconds since the Meteora record behind the basis was fetched, when only its BASIS fields
+    // were served after a failed refresh (review M1); null for a record served whole. Display only.
+    meteora_basis_stale_sec: (() => {
+      const at = meteoraBasisCopyFetchedAt(meteora);
+      return at ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
+    })(),
     dynamic_fee_pct:    poolDetail?.dynamic_fee_pct != null
       ? round(Number(poolDetail.dynamic_fee_pct), 4)
       : (meteora?.dynamic_fee_pct != null ? round(Number(meteora.dynamic_fee_pct), 4) : null),
@@ -1246,6 +1873,8 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     ...handsOffCardFields(tracked),
     // flow_guard summary (armed, params, streak count, last reading; flow-guard.js) or null. Display only.
     ...flowGuardCardFields(tracked),
+    // hold_take_profit_pct: the take-profit level in force for a HELD position while holdTakeProfitMode=enforce, else null (hold-take-profit.js). Display only.
+    ...holdTakeProfitCardFields(tracked, config.management),
     // hold_thin_limit_pnl_pct (the figure the limit reads now) + avg_cost_basis_sol. Display only.
     ...avgCostBasisCardFields(resolvedTracked, { pnl_pct: round(ourPct, 2), pnl_sol_rule: round(pnlSol, 6) }, config.management),
     // Net-of-cost estimate (net-cost.js): two_sided, entry_cost_sol / _pct / _source,
@@ -1256,6 +1885,10 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
       liq_x_amount: xHuman, fee_x_amount: feeXHuman,
       price_active: priceOfBin(f.active), token_y_mint: tokenYMint,
     }, config.management),
+    // Market-price PnL (market-pnl.js): pnl_market_pct / _pct_usd / _sol / _true_usd,
+    // value_market_sol, market_price_sol, market_vs_pool_pct, market_price_age_sec.
+    // DISPLAY ONLY — every rule keeps reading the pool-priced pnl_pct above.
+    ...marketPnlRowFields(marketInputs, { prices, quality, ready: !!pnlManagementReady }),
     trailing_active: !rangeHarvest && !!resolvedTracked?.trailing_active,
     stop_pct: config.management?.stopLossPct ?? null,
     trailing_floor_pct: (!rangeHarvest && resolvedTracked?.trailing_active && resolvedTracked?.peak_pnl_pct != null
@@ -1302,15 +1935,12 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
 }
 
 // ─── Shape a position result from decoded on-chain accounts ────
-async function buildPositionsFromMap(walletAddress, map, { countTick = false } = {}) {
-  const solMode = !!config.management?.solMode;
-  const SOL_MINT = config.tokens.SOL;
-  if (countTick) {
-    _pollCount++;
-    const n = [...mapEntries(map)].reduce((s, [, i]) => s + (i?.lbPairPositionsData?.length ?? 0), 0);
-    if (_pollCount % 20 === 1) log("pnl_tick", `poller alive — ${n} position(s) tracked (tick #${_pollCount})`);
-  }
-
+/**
+ * One flat valuation item per position in a buildPositionMapFromAccounts map (amounts, fees, bin
+ * data, active bin, mints, decimals). Pure: no cache, no state. Shared by the live read
+ * (buildPositionsFromMap) and the trailing re-read shadow (readPositionValuationIsolated).
+ */
+export function flattenPositionMap(map) {
   const flat = [];
   for (const [lbPairKey, info] of mapEntries(map)) {
     const decX = info?.tokenX?.mint?.decimals ?? 9;
@@ -1355,34 +1985,58 @@ async function buildPositionsFromMap(walletAddress, map, { countTick = false } =
       });
     }
   }
+  return flat;
+}
+
+async function buildPositionsFromMap(walletAddress, map, { countTick = false } = {}) {
+  const solMode = !!config.management?.solMode;
+  const SOL_MINT = config.tokens.SOL;
+  if (countTick) {
+    _pollCount++;
+    const n = [...mapEntries(map)].reduce((s, [, i]) => s + (i?.lbPairPositionsData?.length ?? 0), 0);
+    if (_pollCount % 20 === 1) log("pnl_tick", `poller alive — ${n} position(s) tracked (tick #${_pollCount})`);
+  }
+
+  // C4: the slot the account data came from, attached NON-enumerably below (attachSlotFields).
+  const slotFacts = map?.readSlot ?? null;
+  const flat = flattenPositionMap(map);
 
   if (flat.length === 0) {
-    return {
+    return attachSlotFields({
       wallet: walletAddress,
       total_positions: 0,
       positions: [],
       source: "rpc",
       snapshot_at: new Date().toISOString(),
-    };
+    }, slotFacts);
   }
 
   const uniquePools = [...new Set(flat.map((f) => f.pool).filter(Boolean))];
   const [prices, meteoraByPosition, poolDetailsByPool] = await Promise.all([
-    getJupiterPrices([SOL_MINT, ...flat.flatMap((f) => [f.tokenXMint, f.tokenYMint])]),
+    getValuationPrices([SOL_MINT, ...flat.flatMap((f) => [f.tokenXMint, f.tokenYMint])]),
     getMeteoraData(walletAddress, flat),
-    Promise.all(uniquePools.map(async (pool) => [pool, await getCachedPoolDiscoveryDetail(pool)])).then(Object.fromEntries),
+    // Only a FRESH pool detail feeds the row's dynamic_fee_pct (a LIVE reading, review S3).
+    Promise.all(uniquePools.map(async (pool) => {
+      const got = await getCachedPoolDiscoveryDetail(pool);
+      return [pool, got.fresh ? got.detail : null];
+    })).then(Object.fromEntries),
   ]);
   const solUsd = prices[SOL_MINT] ?? null;
 
   const positions = flat.map((f) => buildPosition(f, prices, solUsd, meteoraByPosition[f.position], solMode, poolDetailsByPool[f.pool]));
+  // A remembered SOL / stablecoin price bridged a failed request (C1): say so on every row.
+  // SOL-basis figures of a SOL-quoted position do not depend on it; USD figures do, and the
+  // guards that subtract a position's own USD value from a fresh pool reading refuse such a row
+  // (flow-guard-cycle.js ownValueOf, tvl-relative-exit.js ownValueForTvl).
+  markPriceFallbackRows(positions, prices);
 
-  return {
+  return attachSlotFields({
     wallet: walletAddress,
     total_positions: positions.length,
     positions,
     source: "rpc",
     snapshot_at: new Date().toISOString(),
-  };
+  }, slotFacts);
 }
 
 // ─── Main entry: compute positions from public infra ────────────
@@ -1397,8 +2051,13 @@ export async function computePositions(walletAddress, { discovery = false } = {}
       || !_positionDiscovery.lastResult;
 
     if (!shouldRebuild && _positionDiscovery.lastResult) {
+      // Nothing changed: no position account is read. The result is the LAST REBUILD's, up to
+      // FULL_POSITION_DISCOVERY_INTERVAL_MS old — fine for the owner scan's callers (address
+      // set, adoption), never a valuation for the fast path: `discovery_reused` tells the read
+      // coordinator not to hand it to a known caller (efficiency review C2).
       return {
         ..._positionDiscovery.lastResult,
+        discovery_reused: true,
         discovery_changed: scan.changed,
         discovery_added: scan.added,
         discovery_removed: scan.removed,
@@ -1425,12 +2084,12 @@ export async function computePositions(walletAddress, { discovery = false } = {}
     }
     const result = await buildPositionsFromMap(walletAddress, map);
     _positionDiscovery.lastResult = result;
-    return {
+    return attachSlotFields({
       ...result,
       discovery_changed: scan.changed,
       discovery_added: scan.added,
       discovery_removed: scan.removed,
-    };
+    }, result);
   }
 
   const tracked = getTrackedPositions(true)
@@ -1448,4 +2107,112 @@ export async function computePositions(walletAddress, { discovery = false } = {}
 
   const map = await buildPositionMapFromAccounts(tracked);
   return buildPositionsFromMap(walletAddress, map, { countTick: true });
+}
+
+// ─── Trailing re-read shadow: an isolated valuation read (efficiency E4, 2026-12-01) ────────────
+// trail-reread-shadow.js / docs/experiments/trailing-reread-confirm.md. LOG ONLY.
+//
+// One valuation of ONE position, built from the low-level pieces so its result reaches nothing
+// but the caller. It is a PLAIN read: buildPositionMapFromAccounts' own account call(s) through
+// the pool (no minContextSlot, no endpoint steering, no retry of its own beyond the pool's) — one
+// getMultipleAccounts when the position's dependency keys are remembered (always, right after the
+// poller read it). Not called: getMyPositions (so no read coordinator, no `_positionsCache`, nothing
+// a poller tick could share), buildPosition (it writes state: claimed-fee floor, pending-flow
+// settle, in/out-of-range marks, the valuation-state / management-armed counters), Jupiter (the
+// remembered SOL price is PEEKED, never refreshed), getMeteoraData (the deposit record is PEEKED
+// from the cache, synchronously at the first breach — see peekDepositRecordForReread: only when the
+// poller was served that very record; after a failed refresh the poller is served a fallback, and
+// the re-read is then skipped — its signature checks, cache and clocks are untouched), the pool
+// discovery fetch, attachSlotFields, and valuation-slot.js's counters (countRead: false) or gate.
+// What the read CAN touch (shared with any read, none of it a valuation the rules see):
+//   - tools/rpc.js failover pool: the round-robin counter, per-endpoint call / latency counters,
+//     and — only if the call FAILS for a real reason — an endpoint error / rate-limit / circuit-
+//     breaker step, plus the RPC telemetry counters (one pooled call per re-read);
+//   - `_binCoverageCache` (the position's derived bin-array keys — the same keys the next poller
+//     read derives) and `_mintMetadataCache` (static mint data, only on a miss);
+//   - C4's `_endpointLabels` memo (a URL → keyless label map, ≤ 64 entries);
+//   - `_DLMM` / the PnL connection map (lazy module load / connection object, no network).
+
+/**
+ * The deposit record the poller's valuation of `position` was served, read-only (no fetch, no
+ * signature read, no cache write). Right after a poller read, the cache entry of the pool tells:
+ *   - no `retryAt` on the entry → the last refresh succeeded (or the entry was a cache hit), and the
+ *     poller was served `byPosition[position]` WHOLE → { status: "ok", record } (null = no record);
+ *   - `retryAt` set → the last refresh FAILED and the poller was served meteoraFallbackRecords(…)
+ *     (the record whole within the cache lifetime, a BASIS-only copy past it, or {} when a
+ *     signature read failed / the record is too old) → { status: "fallback" }: the re-read does not
+ *     reproduce that selection and is skipped (`skipped:deposit_record_fallback`);
+ *   - no entry, or the position absent from it → { status: "none" }.
+ */
+export function peekDepositRecordForReread(pool, position) {
+  const entry = pool ? _meteoraCache.get(pool) : null;
+  if (!entry) return { status: "none" };
+  if (Number(entry.retryAt) > 0) return { status: "fallback" };
+  if (!entry.byPosition || !Object.prototype.hasOwnProperty.call(entry.byPosition, position)) return { status: "none" };
+  return { status: "ok", record: entry.byPosition[position] ?? null };
+}
+
+/** Test seam: put a deposit record / SOL price where the live read leaves them. Never called in production. */
+export function seedValuationCachesForTests({ pool = null, byPosition = null, solPrice = null, at = Date.now() } = {}) {
+  if (pool && byPosition) _meteoraCache.set(pool, { at, byPosition, sigByPosition: {} });
+  if (solPrice != null) rememberPrice(config.tokens.SOL, solPrice, at);
+}
+
+/** The remembered last good Jupiter price of `mint` ({ price, at }) or null. Read-only (no request). */
+export function peekLastGoodPrice(mint) {
+  const known = _lastGoodPrice.get(mint);
+  return known && known.price > 0 ? { price: known.price, at: known.at } : null;
+}
+
+/**
+ * Pure: the SOL-basis valuation of one flat item, exactly as buildPosition computes pnl_pct
+ * (calculateAssetAwareValue, rounded to 2 decimals), with the given deposit record and SOL price.
+ * For a SOL-quoted pool valued at the pool price the SOL price cancels out of the SOL figures.
+ */
+export function isolatedValuation(flat, { meteora, solUsd, tracked, solMode = !!config.management?.solMode }) {
+  const SOL_MINT = config.tokens.SOL;
+  const prices = { [SOL_MINT]: solUsd };
+  const value = calculateAssetAwareValue(flat, prices, solUsd, meteora, solMode, tracked);
+  return {
+    pnl_pct: round(value.ourPct, 2),
+    quality: value.quality,
+    quality_reason: value.qualityReason ?? null,
+    active_bin: flat.active ?? null,
+    value_sol: round(value.balancesSol, 6),
+  };
+}
+
+/**
+ * Re-read ONE position's valuation (a plain pooled read). `tracked` = a COPY of the tracked row
+ * (read only). Never throws: { status: "ok" | "failed" | "unusable" | "skipped", reason, pnl_pct,
+ * quality, active_bin, slot (lowest slot of the read's calls), slot_max, endpoint (C4's keyless
+ * label of the first call's endpoint, or null) }.
+ */
+export async function readPositionValuationIsolated(positionAddress, { tracked = null, pool = null, deposit = null } = {}) {
+  const out = (status, reason, extra = {}) => ({ status, reason, pnl_pct: null, quality: null, active_bin: null, slot: null, slot_max: null, endpoint: null, ...extra });
+  try {
+    if (String(config.management?.valuationPriceSource ?? "pool") === "market") return out("skipped", "valuationPriceSource is market");
+    // `deposit` = peekDepositRecordForReread taken synchronously at the first breach (index.js), so
+    // it is the state the first reading was valued on; a fallback is skipped BEFORE any request.
+    if (deposit?.status === "fallback") return out("skipped", "deposit_record_fallback");
+    const map = await buildPositionMapFromAccounts([positionAddress], { countRead: false });
+    const facts = map?.readSlot ?? null;
+    const meta = { slot: facts?.snapshot_slot ?? null, slot_max: facts?.snapshot_slot_max ?? null, endpoint: facts?.slot_endpoint ?? null };
+    const flat = flattenPositionMap(map).find((f) => f.position === String(positionAddress));
+    if (!flat) return out("failed", "position account not read back", meta);
+    if (flat.tokenYMint !== config.tokens.SOL) return out("skipped", "pool is not SOL-quoted", meta);
+    if (pool && flat.pool !== pool) return out("skipped", "pool changed", meta);
+    const dep = deposit ?? peekDepositRecordForReread(flat.pool, flat.position);
+    if (dep.status === "fallback") return out("skipped", "deposit_record_fallback", meta);
+    if (dep.status !== "ok") return out("skipped", "no cached deposit record", meta);
+    const meteora = dep.record;
+    const sol = peekLastGoodPrice(config.tokens.SOL);
+    if (!sol) return out("skipped", "no remembered SOL price", meta);
+    const v = isolatedValuation(flat, { meteora, solUsd: sol.price, tracked });
+    if (v.quality !== "valid") return out("unusable", `valuation ${v.quality}`, { ...meta, ...v });
+    return { status: "ok", reason: null, ...meta, ...v };
+  } catch (error) {
+    // Stored on the position and logged: never a URL (a URL can carry an RPC key).
+    return out("failed", String(error?.message || error).replace(/https?:\/\/\S+/g, "<url>").slice(0, 160));
+  }
 }

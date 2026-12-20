@@ -252,6 +252,52 @@ this tool's file set.)
 
 ---
 
+## Reading `price_ticks` / `position_liquidity_ticks` since 2026-12-01 (poller rows are deduped)
+
+From the deploy of efficiency-review change P5 (2026-12-01) the poller no longer writes a row on every
+poll. **The stored series is a step function:** a value holds from its row until the next row of that
+position. Each RUN (consecutive readings with equal values and no observation gap — two consecutive
+readings more than 3 poll intervals apart — 15 s in production, where `pnlPollIntervalSec` is 5; 9 s at
+the code default of 3 s) is stored as its **first reading, heartbeats at most 60 s apart, and its last
+two readings**, each with its own timestamp; the last two
+are written when the run ends (change, poller pause, restart, close / stale position, lost batch). Rows
+before the deploy are the full per-poll series. Rules that follow (db/tick-dedupe.js; tested in
+`test/tick-store-dedupe.test.js`):
+
+- "Value at t" = the last row at or before t. Do **not** read "the first row at or after t" as the value at
+  t when the next row may be minutes later — on a deduped series that is the next change or heartbeat.
+  (The max-hold counterfactual's "median of the first 3 rows at/after T" is an exception that stays exact,
+  because each run ends in two written readings.)
+- A gap of more than 3 min between two rows of a position is still a real recording gap (rows of a run
+  are at most 60 s + the gap apart: 75 s in production; the argument assumes a poll interval ≤ 10 s, so
+  heartbeat + gap ≤ 90 s). A pause shorter than that is visible as the run's last two readings
+  followed by the next run's first reading.
+- Anything that **counts** readings, or needs a reading every few seconds (e.g. "an unchanged valuation
+  counts again after 30 s", "the first reading ≥ 30 s after X"), must rebuild the readings first:
+  `fillSteadyGaps(rows, { cadenceMs: 5000 })` (production: 5 s polls, gap 15 s; the code default is
+  `cadenceMs: 3000`) from `db/tick-dedupe.js` (rows `{ t: ms, …values }`, one
+  position at a time). It inserts held-value readings every `cadenceMs` inside runs; the count follows
+  the cadence, not the poller's real jitter. Its one blind spot: a gap that follows a run of ONE reading
+  and whose first reading repeats that value, with the two at most heartbeat + gap (75 s in production) apart, is stored row for row
+  like a run of two readings and is filled as one.
+  **The stored rows do not record which gap the writer used**; the startup log line "PnL every Ns" is
+  the only trace. A reader that fills with the wrong cadence (3 s on data written at 5 s, or the
+  reverse) can insert readings inside a real poller pause.
+- `count(*)` of recent rows counts changes and heartbeats, not polls (`scripts/watch/position_snapshot.sh`).
+  During a steady run the newest row can be up to ≈ 60 s + the gap old (≈ 75 s in production): a live
+  watcher must not read that as "the poller stopped".
+- **After a hard kill** (SIGKILL, power loss, or a graceful shutdown whose 5 s tick flush times out) up
+  to ≈ 60 s of "value held until" per open run is lost (the old writer lost ≈ 30 s, one unflushed
+  buffer), and the max-hold counterfactual can read a wrong value for targets within ≈ 2 heartbeat
+  intervals (≈ 2 min) before the kill. ledger-truth is not affected (the latest heartbeat carries the
+  true value).
+- A failed batch insert loses its own rows as before; in addition, readings skipped while that batch was
+  in flight are kept only as the run's last two (before P5 they would have landed in the next batch) —
+  the extra loss is bounded by the in-flight time.
+- `scripts/replay/grace_lock_replay.js`: its 3-min gap rule and distinct-reading list are unchanged on
+  deduped rows; its 30 s reconfirm sensitivity and latency check need `fillSteadyGaps` first (noted in the
+  script, not changed).
+
 ## Note on units
 
 `pnl_pct` here is unit-agnostic (a percentage); `*_usd` fields may be

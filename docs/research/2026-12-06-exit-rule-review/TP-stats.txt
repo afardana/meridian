@@ -1,0 +1,117 @@
+## primary: hold window, grace respected, cost×1
+  operator T=20  D: n 3 Σ -0.262 b/w/t 1/2/0 largest SIB-SOL 2bqz5Kti -0.278 w/o +0.016 LOPO-min -0.317 (-SNDK-SOL) halves +0.055/-0.317
+  operator T=20  H: n 13 Σ +1.136 b/w/t 4/9/0 largest Fortnite2-SOL wFZJ52bo +1.573 w/o -0.437 LOPO-min -0.166 (-Fortnite2-SOL) halves +0.621/+0.516
+  operator T=30  D: n 1 Σ -0.131 b/w/t 0/1/0 largest SIB-SOL 2bqz5Kti -0.131 w/o +0.000 LOPO-min +0.000 (-SIB-SOL) halves +0.000/-0.131
+  operator T=30  H: n 8 Σ +2.844 b/w/t 3/5/0 largest Fortnite2-SOL wFZJ52bo +1.963 w/o +0.881 LOPO-min +1.010 (-Fortnite2-SOL) halves +1.419/+1.425
+  operator T=45  D: n 0
+  operator T=45  H: n 2 Σ -0.071 b/w/t 0/2/0 largest WLFI-SOL 45aCNFig -0.051 w/o -0.020 LOPO-min -0.051 (-Jesus-SOL) halves -0.051/-0.020
+  operator T=60  D: n 0
+  operator T=60  H: n 0
+  operator T=80  D: n 0
+  operator T=80  H: n 0
+  bot      T=20  D: n 1 Σ -1.313 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -1.313 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-1.313
+  bot      T=20  H: n 0
+  bot      T=30  D: n 1 Σ -0.971 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.971 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.971
+  bot      T=30  H: n 0
+  bot      T=45  D: n 1 Σ -0.579 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.579 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.579
+  bot      T=45  H: n 0
+  bot      T=60  D: n 1 Σ -0.175 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.175 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.175
+  bot      T=60  H: n 0
+  bot      T=80  D: n 0
+  bot      T=80  H: n 0
+## cost ×3
+  operator T=20  D: n 3 Σ -0.360 b/w/t 1/2/0 largest SIB-SOL 2bqz5Kti -0.287 w/o -0.073 LOPO-min -0.408 (-SNDK-SOL) halves +0.048/-0.408
+  operator T=20  H: n 13 Σ +0.918 b/w/t 4/9/0 largest Fortnite2-SOL wFZJ52bo +1.497 w/o -0.579 LOPO-min -0.301 (-Fortnite2-SOL) halves +0.504/+0.414
+  operator T=30  D: n 1 Σ -0.137 b/w/t 0/1/0 largest SIB-SOL 2bqz5Kti -0.137 w/o +0.000 LOPO-min +0.000 (-SIB-SOL) halves +0.000/-0.137
+  operator T=30  H: n 8 Σ +2.676 b/w/t 3/5/0 largest Fortnite2-SOL wFZJ52bo +1.939 w/o +0.737 LOPO-min +0.870 (-Fortnite2-SOL) halves +1.303/+1.373
+  operator T=45  D: n 0
+  operator T=45  H: n 2 Σ -0.108 b/w/t 0/2/0 largest WLFI-SOL 45aCNFig -0.087 w/o -0.021 LOPO-min -0.087 (-Jesus-SOL) halves -0.087/-0.021
+  operator T=60  D: n 0
+  operator T=60  H: n 0
+  operator T=80  D: n 0
+  operator T=80  H: n 0
+  bot      T=20  D: n 1 Σ -1.321 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -1.321 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-1.321
+  bot      T=20  H: n 0
+  bot      T=30  D: n 1 Σ -0.984 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.984 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.984
+  bot      T=30  H: n 0
+  bot      T=45  D: n 1 Σ -0.591 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.591 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.591
+  bot      T=45  H: n 0
+  bot      T=60  D: n 1 Σ -0.181 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.181 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.181
+  bot      T=60  H: n 0
+  bot      T=80  D: n 0
+  bot      T=80  H: n 0
+## grace ignored
+  operator T=20  D: n 3 Σ -0.262 b/w/t 1/2/0 largest SIB-SOL 2bqz5Kti -0.278 w/o +0.016 LOPO-min -0.317 (-SNDK-SOL) halves +0.055/-0.317
+  operator T=20  H: n 14 Σ +0.995 b/w/t 4/10/0 largest Fortnite2-SOL wFZJ52bo +1.573 w/o -0.578 LOPO-min -0.307 (-Fortnite2-SOL) halves +0.548/+0.446
+  operator T=30  D: n 1 Σ -0.131 b/w/t 0/1/0 largest SIB-SOL 2bqz5Kti -0.131 w/o +0.000 LOPO-min +0.000 (-SIB-SOL) halves +0.000/-0.131
+  operator T=30  H: n 8 Σ +2.844 b/w/t 3/5/0 largest Fortnite2-SOL wFZJ52bo +1.963 w/o +0.881 LOPO-min +1.010 (-Fortnite2-SOL) halves +1.419/+1.425
+  operator T=45  D: n 0
+  operator T=45  H: n 2 Σ -0.071 b/w/t 0/2/0 largest WLFI-SOL 45aCNFig -0.051 w/o -0.020 LOPO-min -0.051 (-Jesus-SOL) halves -0.051/-0.020
+  operator T=60  D: n 0
+  operator T=60  H: n 0
+  operator T=80  D: n 0
+  operator T=80  H: n 0
+  bot      T=20  D: n 1 Σ -1.313 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -1.313 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-1.313
+  bot      T=20  H: n 0
+  bot      T=30  D: n 1 Σ -0.971 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.971 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.971
+  bot      T=30  H: n 0
+  bot      T=45  D: n 1 Σ -0.579 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.579 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.579
+  bot      T=45  H: n 0
+  bot      T=60  D: n 1 Σ -0.175 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.175 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.175
+  bot      T=60  H: n 0
+  bot      T=80  D: n 0
+  bot      T=80  H: n 0
+## window from adoption (held)
+  operator T=20  D: n 3 Σ -0.262 b/w/t 1/2/0 largest SIB-SOL 2bqz5Kti -0.278 w/o +0.016 LOPO-min -0.317 (-SNDK-SOL) halves +0.055/-0.317
+  operator T=20  H: n 13 Σ +1.136 b/w/t 4/9/0 largest Fortnite2-SOL wFZJ52bo +1.573 w/o -0.437 LOPO-min -0.166 (-Fortnite2-SOL) halves +0.621/+0.516
+  operator T=30  D: n 1 Σ -0.131 b/w/t 0/1/0 largest SIB-SOL 2bqz5Kti -0.131 w/o +0.000 LOPO-min +0.000 (-SIB-SOL) halves +0.000/-0.131
+  operator T=30  H: n 8 Σ +2.844 b/w/t 3/5/0 largest Fortnite2-SOL wFZJ52bo +1.963 w/o +0.881 LOPO-min +1.010 (-Fortnite2-SOL) halves +1.419/+1.425
+  operator T=45  D: n 0
+  operator T=45  H: n 2 Σ -0.071 b/w/t 0/2/0 largest WLFI-SOL 45aCNFig -0.051 w/o -0.020 LOPO-min -0.051 (-Jesus-SOL) halves -0.051/-0.020
+  operator T=60  D: n 0
+  operator T=60  H: n 0
+  operator T=80  D: n 0
+  operator T=80  H: n 0
+  bot      T=20  D: n 1 Σ -1.313 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -1.313 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-1.313
+  bot      T=20  H: n 0
+  bot      T=30  D: n 1 Σ -0.971 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.971 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.971
+  bot      T=30  H: n 0
+  bot      T=45  D: n 1 Σ -0.579 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.579 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.579
+  bot      T=45  H: n 0
+  bot      T=60  D: n 1 Σ -0.175 b/w/t 0/1/0 largest CRAWL-SOL 69F2FsPS -0.175 w/o +0.000 LOPO-min +0.000 (-CRAWL-SOL) halves +0.000/-0.175
+  bot      T=60  H: n 0
+  bot      T=80  D: n 0
+  bot      T=80  H: n 0
+## released positions, whole life
+  operator T=20  D: n 0
+  operator T=20  H: n 3 Σ -0.156 b/w/t 0/3/0 largest Fortnite2-SOL 9jwRof7U -0.121 w/o -0.034 LOPO-min -0.151 (-Warren-SOL) halves -0.030/-0.126
+  operator T=30  D: n 0
+  operator T=30  H: n 2 Σ +0.049 b/w/t 2/0/0 largest JIMMY-SOL CYCbgJBm +0.031 w/o +0.018 LOPO-min +0.018 (-JIMMY-SOL) halves +0.031/+0.018
+  operator T=45  D: n 0
+  operator T=45  H: n 0
+  operator T=60  D: n 0
+  operator T=60  H: n 0
+  operator T=80  D: n 0
+  operator T=80  H: n 0
+  bot      T=20  D: n 0
+  bot      T=20  H: n 0
+  bot      T=30  D: n 0
+  bot      T=30  H: n 0
+  bot      T=45  D: n 0
+  bot      T=45  H: n 0
+  bot      T=60  D: n 0
+  bot      T=60  H: n 0
+  bot      T=80  D: n 0
+  bot      T=80  H: n 0
+
+## T=45 fires (primary)
+CRAWL-SOL 69F2FsPS bot 10-09 09:31 fire 46.3 later 66.6 final 66.4 cap 2.840 close in 959 m manual rs in bsh 0.50 d -0.5788 d×3 -0.5914
+WLFI-SOL 45aCNFig operator 11-28 08:23 fire 45.1 later 47.4 final 47.4 cap 1.497 close in 3 m manual rs in bsh 0.28 d -0.0509 d×3 -0.0871
+Jesus-SOL 4d8rbvBQ operator 12-04 21:28 fire 45.0 later 45.8 final 45.8 cap 2.486 close in 11 m manual rs in bsh 0.02 d -0.0202 d×3 -0.0207
+
+## fires on rescaled/diluted-basis positions (would not fire on the live, diluted reading):
+20 [('SNDK-SOL', 'FNdbkic2', 21.2, 0.055), ('darwin-SOL', 'DsLQcv6k', 29.1, -0.038), ('JIMMY-SOL', '9gH8jqU9', 20.0, -0.01), ('Snowball-SOL', '6f27z4B8', 20.3, -0.192)]
+30 []
+45 []
+60 []
+80 []

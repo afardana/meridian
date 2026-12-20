@@ -22,6 +22,8 @@
  * Pure: mutates only the position object it is given; persistence and logging are the caller's.
  */
 
+import { reRangedForPctBasis } from "./redeposit-basis.js";
+
 const round = (v, dp) => {
   const m = 10 ** dp;
   return Math.round(Number(v) * m) / m;
@@ -295,11 +297,13 @@ const num = (v) => (v != null && typeof v !== "boolean" && v !== "" && Number.is
  * on `amount_sol`, everything else on the deposits. Fallback: pnl_sol_rule / pnl_pct × 100, else
  * the tracked capital.
  */
-export function rowPctBaseSol(row, amountSol, tracked = null) {
+export function rowPctBaseSol(row, amountSol, tracked = null, redepositMode = "shadow") {
   const dep = num(row?.deposit_sol) ?? num(row?.lifetime_deposits_sol);
   const cap = num(amountSol);
   if (dep != null && dep > 0) {
-    const reRanged = Number(tracked?.straddle_count) > 0 || Number(tracked?.rebalance_count) > 0 || Number(tracked?.in_place_rerange_count) > 0;
+    // One re-ranged test with tools/pnl.js pnlPctBasisSol (redeposit-basis.js; a counted same-range
+    // re-deposit joins it only in enforce — the caller passes the live mode).
+    const reRanged = reRangedForPctBasis(tracked, redepositMode);
     return reRanged && cap != null && cap > 0 && dep > cap ? cap : dep;
   }
   const L = num(row?.pnl_sol_rule), pct = num(row?.pnl_pct);
@@ -334,14 +338,14 @@ export function avgCostBasisReadingUsable(pos, row, { suspect = false, flowPendi
  * AVG_COST_BASIS_MAX_DIFF_FRAC of the larger capital (marker from_sol vs the tracked capital;
  * with no marker both are the tracked capital). A null diff is not clean.
  */
-export function avgCostBasisReadingClean(pos, row, { suspect = false, flowPending = false } = {}) {
+export function avgCostBasisReadingClean(pos, row, { suspect = false, flowPending = false, redepositMode = "shadow" } = {}) {
   const diff = num(row?.pnl_pct_diff);
   const u = avgCostBasisReadingUsable(pos, row, { suspect, flowPending });
   const amount = num(pos?.amount_sol);
   const fromSol = num(pos?.avg_cost_basis_pending?.from_sol) ?? amount;
   const capMax = Math.max(fromSol ?? 0, amount ?? 0);
   const boundSol = capMax > 0 ? AVG_COST_BASIS_MAX_DIFF_FRAC * capMax : null;
-  const base = rowPctBaseSol(row, amount, pos);
+  const base = rowPctBaseSol(row, amount, pos, redepositMode);
   const diffSol = diff != null && base != null ? (Math.abs(diff) / 100) * base : null;
   const no = (reason) => ({ clean: false, reason, diff, diff_sol: diffSol, bound_sol: boundSol });
   if (!u.ok) return no(u.reason);
@@ -359,10 +363,10 @@ export function avgCostBasisReadingClean(pos, row, { suspect = false, flowPendin
  *   { verdict: "wait", reason, … }   — not this reading
  *   { verdict: "none" }              — no marker
  */
-export function avgCostBasisPendingVerdict(pos, row, { nowMs = Date.now(), suspect = false, flowPending = false } = {}) {
+export function avgCostBasisPendingVerdict(pos, row, { nowMs = Date.now(), suspect = false, flowPending = false, redepositMode = "shadow" } = {}) {
   const pend = pos?.avg_cost_basis_pending;
   if (!pend) return { verdict: "none" };
-  const c = avgCostBasisReadingClean(pos, row, { suspect, flowPending });
+  const c = avgCostBasisReadingClean(pos, row, { suspect, flowPending, redepositMode });
   if (c.clean) return { verdict: "clean", ...c };
   const last = Date.parse(pend.last_change_at);
   const timedOut = !Number.isFinite(last) || nowMs - last >= AVG_COST_BASIS_PENDING_MAX_MS;

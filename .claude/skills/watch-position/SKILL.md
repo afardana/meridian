@@ -78,7 +78,8 @@ C. X narrative (Chrome, the operator's logged-in session, READ-ONLY):
 D. Score the cycle:
    CRITICAL (return immediately with the report):
      - active_bin fell >= 12 bins within any 1 minute, or >= 10 bins within 5 minutes while pnl <= -3
-       (the bot's crash / in-range-rug thresholds)
+       (the thresholds of the bot's former crash / in-range-rug exits, removed 2026-12-06 — the bot
+       no longer closes on them, so this watcher is now the only fast-dump alarm)
      - pnl_pct <= -10, or pnl fell >= 5 pp from the confirmed peak within 10 minutes
      - GMGN: 5m <= -20%, or a DEV-tagged sell, or LP Remove rows totalling >= 20% of pool liquidity,
        or tax changed, or holders fell >= 5% in one cycle
@@ -102,14 +103,16 @@ END
   a report with: severity, the evidence lines, the position state at start vs end (pnl, peak, bin,
   range), the narrative summary (tone trajectory, notable authors, warning posts quoted <= 15 words
   each), and what the bot's own exit stack is expected to do next (stop loss -15, trailing 2/1.5
-  after the profit grace, OOR-below 60 min, crash/rug fast paths, harvest -> straddle on an up-trend).
+  after the profit grace, OOR-below 60 min, harvest -> straddle on an up-trend; the crash / rug fast
+  paths were removed 2026-12-06).
 - The report is for the operator. Do not recommend trades. Do not include secrets.
 ```
 
 ## Notes for the parent
 
-- Thresholds mirror `config.js` (crashBinsPerMin 12, rugMinBinsDropped 10 / rugMaxPnlPct −3,
-  stopLossPct −15, trailing 2/1.5, pnlJumpSuspectPp 15). Update the template if those move.
+- The 12 b/min and 10 bins / −3 % alarms are the former crash / in-range-rug thresholds (rules
+  removed 2026-12-06); the others mirror `config.js` (stopLossPct −15, trailing 2/1.5,
+  pnlJumpSuspectPp 15). Update the template if those move.
 - One watcher per position. Two watchers on one X search will just duplicate page loads.
 - If Chrome is not connected, run the watcher without leg C and say so; do not log X in from the
   built-in browser.

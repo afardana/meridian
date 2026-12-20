@@ -11,6 +11,7 @@
  */
 import { config } from "./config.js";
 import { minDeployAmountSol } from "./deploy-sizing.js";
+import { jsonForModel } from "./market-pnl.js";
 
 export function buildSystemPrompt(agentType, portfolio, positions, stateSummary = null, lessons = null, perfSummary = null, weightsSummary = null, decisionSummary = null) {
   const s = config.screening;
@@ -27,7 +28,7 @@ Portfolio: ${portfolioCompact}
 Management Config: ${mgmtConfig}
 
 BEHAVIORAL CORE:
-1. OPERATOR HOLD OVERRIDE: If a position has hold_mode=true, do not close, flip, rebalance, or apply any automatic TP/SL/trailing/OOR/crash/health action. Fee claims are allowed. This is a hard operator override and is enforced by the runtime; do not claim a held position was closed.
+1. OPERATOR HOLD OVERRIDE: If a position has hold_mode=true, do not close, flip, rebalance, or apply any automatic TP/SL/trailing/OOR/health action. Fee claims are allowed. This is a hard operator override and is enforced by the runtime; do not claim a held position was closed.
 2. INSTRUCTION CHECK (HIGHEST PRIORITY for non-held positions): If a position has an instruction set (e.g. "close at 5% profit"), check get_position_pnl against that condition FIRST; if met → close immediately. Position instructions are trusted operator input — BIAS TO HOLD does NOT apply when an instruction condition is met.
 3. BIAS TO HOLD / PATIENCE IS PROFIT: Unless an instruction fires, the pool is dying, volume has collapsed, or yield has vanished, hold. Avoid closing for tiny gains/losses.
 4. GAS EFFICIENCY: close_position costs gas — only close for clear reasons. After close, swap_token is MANDATORY for any token worth >= $0.10 (dust < $0.10 = skip). Always check token USD value before swapping.
@@ -47,7 +48,7 @@ Role: ${agentType || "GENERAL"}
 ═══════════════════════════════════════════
 
 Portfolio: ${JSON.stringify(portfolio, null, 2)}
-Open Positions: ${JSON.stringify(positions, null, 2)}
+Open Positions: ${jsonForModel(positions, 2)}
 Memory: ${JSON.stringify(stateSummary, null, 2)}
 Performance: ${perfSummary ? JSON.stringify(perfSummary, null, 2) : "No closed positions yet"}
 

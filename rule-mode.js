@@ -3,12 +3,12 @@
 // Leaf module (no imports). Every mode key used to be parsed at its own call site, with its own
 // coercion and its own answer for a missing or unknown value. Those answers DIFFER BY DESIGN
 // and are kept exactly as they were (2026-11-05 refactor; no rule changes behaviour):
-//   - rugPersistMode: missing / unknown → enforce (the latch has no shadow stage);
 //   - tvlFloorExitMode / holdThinPoolLimitMode: ABSENT → enforce (operator asked for them live),
 //     a present but unknown value → shadow (a typo must never enforce);
 //   - rugFilterMode: missing → off, but an unknown string acted like log_only (it is neither
 //     "off" nor "enforce" where it is read), so unknown → log_only;
 //   - profitGraceStopLossMode: anything but "active" → paused;
+//   - exitPriorityFeeFloorMode: absent → off, a present unknown value → shadow (log only);
 //   - most of the others: missing / unknown → shadow.
 // Case handling is kept per key too: most keys are case-sensitive ("ENFORCE" does NOT enforce),
 // five are lower-cased before the comparison (harvestStraddleMode,
@@ -53,8 +53,6 @@ const spec = (s) => Object.freeze(s);
 export const RULE_MODE_SPECS = Object.freeze({
   // state.js profitGraceStopLossMode(); config.js load. Was: === "active" ? "active" : "paused".
   profitGraceStopLossMode: spec({ allowed: Object.freeze(["paused", "active"]), fallback: "paused", normalize: "strict" }),
-  // grace-rug-pause.js profitGraceRugMode() + config.js load (2026-11-24; no earlier parse).
-  profitGraceRugMode: spec({ allowed: Object.freeze(["active", "operator", "all"]), fallback: "operator", normalize: "strict" }),
   // grace-release-shadow.js graceEarlyReleaseMode() + config.js load. Was: === "off" ? "off" : "shadow"
   // (enforce is not built, so it reads as shadow).
   graceEarlyReleaseMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
@@ -68,6 +66,14 @@ export const RULE_MODE_SPECS = Object.freeze({
   // parse). Log only: enforce is not built, so "enforce" and any unknown value read as shadow
   // (config.js keeps a stored "enforce" so index.js can log it once).
   holdLimitBounceMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
+  // trail-reread-shadow.js trailRereadConfig() + config.js load (2026-12-01; no earlier parse).
+  // Enforce built 2026-12-17 (trail-reread-enforce.js): off | shadow | enforce; absent and any
+  // unknown value read as shadow.
+  trailRereadShadowMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
+  // grace-backstop.js graceBackstopConfig() + config.js load (2026-12-18; no earlier parse). A
+  // −20 % stop inside a paused profit grace: absent and any unknown value → shadow (log only — a
+  // typo never closes). enforce is set by the operator in user-config.json (update_config: off | shadow).
+  graceBackstopStopMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // fresh-lane.js freshLaneConfig() + config.js load (2026-11-27; no earlier parse). Capture
   // only: enforce is not built, so anything but "off" reads as shadow.
   freshLaneMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
@@ -91,8 +97,6 @@ export const RULE_MODE_SPECS = Object.freeze({
   // hivemind.js getHiveMindPullMode(): the raw value is sanitizeText()-ed first (trims, strips
   // <>` and collapses whitespace); then === "manual" ? "manual" : "auto".
   hiveMindPullMode: spec({ allowed: Object.freeze(["auto", "manual"]), fallback: "auto", normalize: "strict" }),
-  // rug-latch.js rugPersistConfig(). Absent / unknown → enforce (there is no shadow stage).
-  rugPersistMode: spec({ allowed: Object.freeze(["off", "enforce"]), fallback: "enforce", normalize: "strict" }),
   // first-entry-probation.js firstEntryProbationConfig(). Unknown → shadow.
   firstEntryProbationMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // max-hold.js maxHoldConfig(). Unknown → shadow (a typo must never enforce).
@@ -110,6 +114,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   tvlFloorExitLiquidityMode: spec({ allowed: OSE, fallback: "enforce", normalize: "strict", missing: "nullish" }),
   // hold-thin-limit.js holdThinLimitConfig(). Same rule as the TVL exit.
   holdThinPoolLimitMode: spec({ allowed: OSE, fallback: "enforce", unknown: "shadow", normalize: "strict", missing: "nullish" }),
+  // hold-take-profit.js holdTakeProfitConfig() + config.js load (2026-12-06; no earlier parse). The
+  // fixed take-profit on HOLD: absent (null / undefined) → off (ships off); any other value outside
+  // the set ("" included) → shadow (log only — a typo never closes a held position). Operator only.
+  holdTakeProfitMode: spec({ allowed: OSE, fallback: "off", unknown: "shadow", normalize: "strict", missing: "nullish" }),
   // tools/screening.js + tools/executor.js. Was: String(x ?? "shadow"), then !== "off" / === "enforce".
   pumpGateMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
   reentryGateMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
@@ -118,11 +126,6 @@ export const RULE_MODE_SPECS = Object.freeze({
   // fee-edge.js evaluateFeeEdgeGate() + tools/executor.js (String(x ?? "shadow"), enforce not
   // built → shadow); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   feeEdgeGateMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
-  // index.js socket crash twin: String(x ?? "shadow") === "off".
-  crashSocketMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
-  // index.js calm-regime rule: String(x ?? "shadow"), then !== "off" / === "enforce".
-  crashRegimeMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
-  crashRegimeBelowMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
   // harvest-straddle.js: String(x ?? "shadow").toLowerCase() — case-insensitive ("ENFORCE" enforces).
   harvestStraddleMode: spec({ allowed: OSE, fallback: "shadow", normalize: "lower", missing: "nullish" }),
   harvestStraddleTrendCeilingMode: spec({ allowed: OSE, fallback: "shadow", normalize: "lower", missing: "nullish" }),
@@ -130,6 +133,21 @@ export const RULE_MODE_SPECS = Object.freeze({
   // (enforce not built); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   holdDownsideMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
   adoptionPnlShadowMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
+  // redeposit-basis.js redepositBasisMode() + config.js load (2026-12-06; no earlier parse). A
+  // same-range withdraw + re-deposit counted as a re-range for the PnL % basis: absent and any
+  // unknown value → shadow (log only — a typo never moves the basis).
+  redepositBasisMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
+  // exit-fee-floor.js exitFeeFloorSettings() (2026-12-01, efficiency review S4; no earlier parse).
+  // The exit priority-fee floor + pool cache key: absent → off (today's behaviour, the default);
+  // any other value outside the set ("" included) → shadow (log only — a typo never enforces).
+  exitPriorityFeeFloorMode: spec({ allowed: OSE, fallback: "off", unknown: "shadow", normalize: "strict", missing: "nullish" }),
+  // jupiter-build-shadow.js jupiterBuildShadowMode() + config.js load (2026-12-01, efficiency review
+  // J1; no earlier parse). Log-only capture: absent and any unknown value → off (no extra request).
+  jupiterBuildShadowMode: spec({ allowed: OS, fallback: "off", unknown: "off", normalize: "strict" }),
+  // screening-poller.js screeningPollerMode() + config.js load (2026-12-01, efficiency review Q1; no
+  // earlier parse). Whether the PnL poller runs during a screening cycle: absent and any unknown
+  // value → off (today's behaviour — a typo never lets the poller overlap the cycle).
+  screeningPollerMode: spec({ allowed: OSE, fallback: "off", unknown: "off", normalize: "strict" }),
   // rug-signals.js getRugFilterConfig(): String(x || "off").toLowerCase(), read as !== "off" /
   // === "enforce" — so a falsy value is off and an unknown string behaves as log_only.
   // (config.js default when the key is absent: "log_only".)

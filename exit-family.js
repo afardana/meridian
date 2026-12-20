@@ -12,6 +12,7 @@
  * `low_yield` ("yield"), and ratchet/young-stop/rug/manual closes as `other`.
  */
 const EXIT_FAMILY_RULES = [
+  ["grace backstop", "grace_backstop"], // grace-backstop.js — −20 % inside a paused profit grace; its reason also says "stop loss paused", so it is matched first
   ["flow guard:", "flow_guard"], // flow-guard.js — operator-armed per-position flow stop; overrides HOLD and hands-off
   ["max hold:", "max_hold"], // max-hold.js — a bot position held maxHoldMinutes (shadow by default)
   ["tvl exit:", "tvl_floor"], // TVL-floor exit (tvl-floor-exit.js) — overrides HOLD

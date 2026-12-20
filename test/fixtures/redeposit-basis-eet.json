@@ -1,0 +1,88 @@
+{
+  "_about": "EET-SOL FM34tCS1 (operator, ◎3.0, range -653..-584 unchanged): a Meteora-UI Rebalance that withdrew and re-deposited the same position in one slot (2026-12-05 23:31:23Z). Values marked 'real' are from the chain / Meteora's closed record; 'derived' values are computed from real ones as noted. The on-chain amounts at 23:35 are not in the data: the readings use the zap's deposited amounts at the zap's bin, so the readings' percents are close to, not equal to, the logged ticks (-3.42 % at 23:35:13, -1.27 % at 23:35:19).",
+  "position": "FM34tCS1GiEQ1gwxSRSfiRzK2AMbPv76dBfjwfr8C62c",
+  "pool": "367LMqSdnrdr2PETeXb5m31Cr3SFNu89ro2xQdQCXtg9",
+  "wallet": "HMBFSUujee6zrvBmSKVDh6LqnYfjzUzHqCeU4YzhDRgp",
+  "token_x_mint": "7KJsCRb37c3KagUw9tvRydXcKTXKpkQvPYgZEG51pump",
+  "pair": "EET-SOL",
+  "capital_sol": 3.0,
+  "adopted_at": "2026-12-05T23:14:03Z",
+  "range": {
+    "lower": -653,
+    "upper": -584,
+    "_src": "real (Meteora closed record lowerBinId / upperBinId)"
+  },
+  "bin_step": 100,
+  "_bin_step_src": "derived: maxPrice 2.9944544e-6 at bin -584, 6 vs 9 decimals",
+  "transactions": {
+    "open": {
+      "signature": "KBURXw8p4Nh14V5KmTRWmDLwxbpHE74orzjcZiNaUYqxKXWdebQVeb1VqAySduYS9eiZw3zor4jDz5FVd1Dhoek",
+      "at": "2026-12-05T23:13:48Z",
+      "ix": [
+        "InitializePosition",
+        "AddLiquidityByStrategy2"
+      ],
+      "sol_in": 3.0
+    },
+    "rebalance_out": {
+      "signature": "2qcNYGEE5hubHYFtZYRd3fiH3DPNEpHhkxwooH6pozqV1SaBtaDnBbMJjc2HR9GthasLi5BeA43PM52aVLmqWxM3",
+      "at": "2026-12-05T23:31:23Z",
+      "ix": [
+        "RebalanceLiquidity"
+      ],
+      "sol_out": 1.518817,
+      "x_out": 591443.094748
+    },
+    "zap_in": {
+      "signature": "3hhGTqk1JBVwHERetsje7YEAmcX5RvJ3Ci76zcDTBbXFY4sq5wLgPpYqWbmzUfjgwCKmQKUz5KrifJo1QYqVd2Un",
+      "at": "2026-12-05T23:31:23Z",
+      "ix": [
+        "ZapInDlmmForInitializedPosition",
+        "RebalanceLiquidity"
+      ],
+      "sol_in": 1.360452,
+      "x_in": 660225.343806
+    },
+    "claim_1": {
+      "signature": "L7RgYaPT9cmDYhimYGjMdBMFBMgWvFmYvEJ1nNMTmHAfMJGffhZKCpR4y7ZkA44S5Gx7L5VWA9ViPyJovjRgwQX",
+      "at": "2026-12-05T23:30:14Z",
+      "sol": 0.121427
+    }
+  },
+  "on_chain_after_zap": {
+    "active_bin": -618,
+    "x": 660225.343806,
+    "y": 1.360452,
+    "_src": "real amounts of the zap; active bin -618 derived from Meteora's deposit valuation of the zap (1.4095588 SOL for 660225.34 X = 2.13497e-6 SOL/X = 1.01^-618 x 1e-3)"
+  },
+  "meteora_before": {
+    "at": "2026-12-05T23:35:13Z",
+    "deposits_sol": 3.0,
+    "withdrawals_sol": 0,
+    "fees_sol": 0.121427,
+    "_src": "deposits real (open), withdrawals 0, fees = the 23:30:14 claim (real)"
+  },
+  "meteora_after": {
+    "at": "2026-12-05T23:35:19Z",
+    "deposits_sol": 5.770010428547224,
+    "withdrawals_sol": 2.773273,
+    "fees_sol": 0.129691,
+    "_src": "deposits real (Meteora's final allTimeDeposits; no later deposit); withdrawals derived = 1.510553 Y (Meteora's final tokenY withdrawals; the close removed no Y liquidity) + 591443.09 X x 2.13497e-6 (the zap's price) = 2.773273; fees derived = 0.121427 + 0.008264 (1.518817 out on chain - 1.510553 booked as withdrawal: the fee the RebalanceLiquidity claimed)"
+  },
+  "final": {
+    "pnl_sol": -1.6784807577775531,
+    "pnl_pct_meteora": -29.0897352537396,
+    "booked_pct": -55.95,
+    "_src": "real (Meteora closed record; perf record)"
+  },
+  "ticks_logged": [
+    {
+      "at": "2026-12-05T23:35:13Z",
+      "pnl_pct": -3.42
+    },
+    {
+      "at": "2026-12-05T23:35:19Z",
+      "pnl_pct": -1.27
+    }
+  ]
+}

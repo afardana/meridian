@@ -165,6 +165,26 @@ function joinSnapshots(perf, getPoolSnapshots) {
  * Pre-migration DBs (table missing, error 42P01) and any other error degrade to
  * an empty map — tick data is purely additive here, never fatal.
  */
+/**
+ * Archived pool snapshots of the given pools, grouped by pool address (pg only; empty under
+ * json). Only the pools the perf records name are read, so the archive is never loaded whole.
+ */
+async function loadArchivedSnapshotsByPool(usePg, pools) {
+  const byPool = new Map();
+  if (!usePg()) return byPool;
+  try {
+    const { readHistoryArchive } = await import("../../db/history-archive.js");
+    for (const row of await readHistoryArchive("pool-snapshots", { keys: pools })) {
+      if (!row.key || !row.item) continue;
+      if (!byPool.has(row.key)) byPool.set(row.key, []);
+      byPool.get(row.key).push(row.item);
+    }
+  } catch (e) {
+    console.error("history_archive read failed (archived snapshots not included):", e.message);
+  }
+  return byPool;
+}
+
 async function loadTicksByPool(usePg) {
   if (!usePg()) return { byPool: new Map(), available: false };
   try {
@@ -393,7 +413,7 @@ async function main() {
   const backend = usePg() ? "pg" : "json";
 
   const { getAllPerformance } = await import("../../lessons.js");
-  const { getPoolSnapshots } = await import("../../pool-memory.js");
+  const { getPoolSnapshots, mergeSnapshotSources } = await import("../../pool-memory.js");
 
   let perfRecords = [];
   try {
@@ -403,8 +423,15 @@ async function main() {
     perfRecords = [];
   }
 
+  // Snapshots of closed positions live in history_archive (store "pool-snapshots") once the
+  // caps trimmed them or, since the efficiency review P1 step 2, once the position closed; the
+  // live document keeps open positions and a short tail. Read both and merge.
+  const perfPools = [...new Set(perfRecords.map((r) => r && (r.pool || r.pool_address)).filter((x) => typeof x === "string" && x))];
+  const archivedByPool = await loadArchivedSnapshotsByPool(usePg, perfPools);
+  const getSnapshots = (pool) => mergeSnapshotSources(archivedByPool.get(pool) || [], getPoolSnapshots(pool) || []);
+
   const { byPool: ticksByPool } = await loadTicksByPool(usePg);
-  const positions = buildDataset(perfRecords, getPoolSnapshots, ticksByPool);
+  const positions = buildDataset(perfRecords, getSnapshots, ticksByPool);
   const summary = summarize(positions, backend);
 
   const dataset = {

@@ -93,9 +93,10 @@ import { config, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL, FALLBACK_LLM_MODEL, no
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
+import { jsonForModel } from "./market-pnl.js";
 import {
   isClaudeCliModel,
-  runClaudeCli,
+  runClaudeCliDetailed,
   buildClaudeSystemPrompt,
   buildTranscript,
   parseClaudeAction,
@@ -108,6 +109,8 @@ import {
   recordClaudeFailure,
   recordProviderSuccess,
   recordProviderFailure,
+  recordLlmUsage,
+  normalizeOpenAiUsage,
 } from "./llm-status.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
@@ -175,6 +178,20 @@ function isThinkingModeToolChoiceError(error) {
   return /thinking mode does not support/i.test(message) && /tool_choice/i.test(message);
 }
 
+// Character length of what is sent as messages (content strings + tool-call argument
+// strings, system message included; excludes the tool schemas. Cheap: no serialisation
+// of large objects. prompt_chars is comparable within one provider, not across
+// providers (the claude-cli figure is system prompt + transcript text as sent).
+function messagesChars(messages) {
+  let n = 0;
+  for (const m of messages || []) {
+    if (typeof m?.content === "string") n += m.content.length;
+    else if (Array.isArray(m?.content)) for (const p of m.content) n += typeof p === "string" ? p.length : (typeof p?.text === "string" ? p.text.length : 0);
+    if (Array.isArray(m?.tool_calls)) for (const tc of m.tool_calls) n += tc?.function?.arguments?.length || 0;
+  }
+  return n;
+}
+
 /**
  * Claude Code CLI completion — the drop-in for `client.chat.completions.create`
  * when a role's model is prefixed `claude-cli/`. Builds a role-filtered JSON-action
@@ -194,13 +211,36 @@ async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
   const transcript = buildTranscript(messages);
   const effort = CLAUDE_EFFORT_BY_ROLE[agentType] || "medium";
   const timeoutMs = config.llm?.claudeCliTimeoutMs ?? 240000;
-  const raw = await runClaudeCli(
-    model,
-    `CONVERSATION TRANSCRIPT:\n${transcript}\n\nRespond now with a single raw JSON action object.`,
-    { systemPrompt, effort, timeoutMs },
-  );
+  const userPrompt = `CONVERSATION TRANSCRIPT:\n${transcript}\n\nRespond now with a single raw JSON action object.`;
+  const { text: raw, usage } = await runClaudeCliDetailed(model, userPrompt, { systemPrompt, effort, timeoutMs });
   if (!raw) throw new Error("Empty response from Claude CLI");
-  return actionToMessage(parseClaudeAction(raw), cliId);
+  return {
+    message: actionToMessage(parseClaudeAction(raw), cliId),
+    usage,
+    // claude-cli prompt_chars: system prompt + user/transcript text, exactly as sent.
+    // Comparable within one provider, not across providers (see messagesChars).
+    promptChars: systemPrompt.length + userPrompt.length,
+  };
+}
+
+/**
+ * Whether the system prompt for this role reads the wallet snapshot and the open positions.
+ * The SCREENER branch of buildSystemPrompt (prompt.js) returns before it uses them (the
+ * screening cycle's goal carries the position count and the SOL balance from the cycle's own
+ * pre-check), the CLI backend builds its prompt from the role and tool list only, and nothing
+ * else in agentLoop reads them — so for SCREENER the two reads (a wallet snapshot with a forced
+ * position recompute inside getWalletBalances, plus getMyPositions) were done for nothing
+ * (efficiency review L1, 2026-12-01). Tools the model calls still do their own reads;
+ * deploy_position's safety check reads positions (force) and the balance itself.
+ */
+export function promptReadsPortfolio(agentType) {
+  return agentType !== "SCREENER";
+}
+
+/** [portfolio, positions] for buildSystemPrompt: read for MANAGER / GENERAL, null for SCREENER. */
+export async function loadPromptPortfolio(agentType, readers = { getWalletBalances, getMyPositions }) {
+  if (!promptReadsPortfolio(agentType)) return [null, null];
+  return Promise.all([readers.getWalletBalances(), readers.getMyPositions()]);
 }
 
 /**
@@ -211,10 +251,14 @@ async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
  * @returns {string} - The agent's final text response
  */
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null, options = {}) {
-  const { interactive = false, onToolStart = null, onToolFinish = null } = options;
+  // toolGate(name, run): optional wrapper around each executeTool call (efficiency review Q1: the
+  // screening cycle passes one only with screeningPollerMode=enforce, to run transaction tools in
+  // its exclusive section). Absent → executeTool is called directly, exactly as before.
+  const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   const resolvedModel = normalizeLlmModel(model) || DEFAULT_MODEL;
-  // Build dynamic system prompt with current portfolio state
-  const [portfolio, positions] = await Promise.all([getWalletBalances(), getMyPositions()]);
+  // Build dynamic system prompt with the current wallet and position state (not read for
+  // SCREENER — see loadPromptPortfolio)
+  const [portfolio, positions] = await loadPromptPortfolio(agentType);
   const stateSummary = getStateSummary();
   const lessons = getLessonsForPrompt({ agentType });
   const perfSummary = getPerformanceSummary();
@@ -285,9 +329,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           // claude-cli/ model is configured (isClaudeCliModel === false).
           if (isClaudeCliModel(usedModel)) {
             try {
-              const cliMsg = await createClaudeCliMessage(messages, usedModel, agentType, goal, ++cliCallCounter);
-              response = { choices: [{ message: cliMsg }] };
+              const t0 = Date.now();
+              const cli = await createClaudeCliMessage(messages, usedModel, agentType, goal, ++cliCallCounter);
+              response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel });
+              recordLlmUsage({ role: agentType, step, provider: "claude-cli", model: usedModel, usage: cli.usage, wallMs: Date.now() - t0, promptChars: () => cli.promptChars });
             } catch (cliErr) {
               // The fallback MUST be a non-CLI model, else we'd loop the CLI path
               // and never obtain a response. Ignore a misconfigured claude-cli/ fallback.
@@ -308,9 +354,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             max_tokens: maxOutputTokens ?? config.llm.maxTokens,
           };
           if (!omitToolChoice) reqParams.tool_choice = toolChoice;
+          const t0 = Date.now();
           response = await client.chat.completions.create(reqParams);
           if (response?.choices?.length) {
             recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: usedModel !== activeModel });
+            recordLlmUsage({ role: agentType, step, provider: "openai-compatible", model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
           }
           }
         } catch (error) {
@@ -488,7 +536,9 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
         await onToolStart?.({ name: functionName, args: functionArgs, step });
 
-        const result = await executeTool(functionName, functionArgs);
+        const result = typeof toolGate === "function"
+          ? await toolGate(functionName, () => executeTool(functionName, functionArgs))
+          : await executeTool(functionName, functionArgs);
         await onToolFinish?.({
           name: functionName,
           args: functionArgs,
@@ -505,7 +555,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         return {
           role: "tool",
           tool_call_id: toolCall.id,
-          content: JSON.stringify(result),
+          // jsonForModel: the display-only market-price fields (market-pnl.js) never reach a model.
+          content: jsonForModel(result),
         };
       }));
 

@@ -158,7 +158,7 @@ test("wiring: the config key, and no per-record Telegram alert on a backfill re-
   assert.match(cfg, /if \(fresh\.closeAuditReauditSince !== undefined\) config\.management\.closeAuditReauditSince = normalizeReauditSince\(/);
 
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  const fn = idx.slice(idx.indexOf("async function runCloseAudits()"), idx.indexOf("async function runPostCloseMaintenance("));
+  const fn = idx.slice(idx.indexOf("async function runCloseAudits()"), idx.indexOf("async function runPostCloseTxMaintenance("));
   // the fresh queue feeds the planner; the latch is stored on completion
   assert.match(fn, /planCloseAuditCycle\(\{\s+freshQueue: getCloseAuditQueue\(\{ minAgeMin: 10, maxAgeHours: 24, limit: 2, version: CLOSE_AUDIT_VERSION \}\),/);
   assert.match(fn, /if \(plan\.complete\) \{[\s\S]{0,200}_closeAuditBackfillDoneKey = plan\.backfillKey;/);
@@ -168,11 +168,11 @@ test("wiring: the config key, and no per-record Telegram alert on a backfill re-
   assert.ok(branch.length > 200 && /continue;\s+\}\s+$/.test(branch), "backfill branch returns before the alert");
   assert.ok(!branch.includes("sendHTML"), "no per-record alert during a backfill");
   assert.match(branch, /recordCloseAuditBackfill\(rec\.position,/);
-  assert.match(branch, /markCloseAuditBackfillChecked\(rec\.position, CLOSE_AUDIT_VERSION\)/);
+  assert.match(branch, /markCloseAuditBackfillChecked\(rec\.position, CLOSE_AUDIT_VERSION, \{ recordedAt \}\)/);
   // exactly two sends in the whole pass: the normal mismatch alert and the one backfill summary
   assert.equal((fn.match(/sendHTML\(/g) || []).length, 2);
   assert.match(fn, /if \(_closeAuditBackfillProcessed > 0\) sendHTML\(backfillSummaryText\(/);
   // an RPC failure during a backfill never overwrites the stored verdict
   const catchBlock = fn.slice(fn.indexOf("} catch (e) {"));
-  assert.match(catchBlock, /if \(isBackfill\) \{[\s\S]{0,500}continue;\s+\}\s+recordCloseAudit\(/);
+  assert.match(catchBlock, /if \(isBackfill\) \{[\s\S]{0,500}continue;\s+\}\s+if \(recordChanged\(recordCloseAudit\(rec\.position, [^\n]*\{ force: true, recordedAt \}\)\)\) continue;/);
 });

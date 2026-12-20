@@ -11,6 +11,29 @@ import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
+import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
+
+// Deadlines (2026-12-01, efficiency review T1). The per-pool detail is read by the PnL poller
+// (60 s cache), the management cycle (one per position) and the post-close probe — 5 s
+// (POOL_DETAIL_TIMEOUT_MS, shared with the deploy check and the exit-market row); the adoption
+// enricher, which holds no busy flag, uses ADOPTION_DETAIL_TIMEOUT_MS with retries. The
+// universe-wide discovery requests run only in the screening cycle — 8 s. A timeout throws like
+// any other failed request, into each caller's existing failure path.
+export { POOL_DETAIL_TIMEOUT_MS };
+export const DISCOVERY_TIMEOUT_MS = 8000;
+export const ADOPTION_DETAIL_TIMEOUT_MS = 15_000;
+export const ADOPTION_DETAIL_ATTEMPTS = 3;
+export const ADOPTION_DETAIL_RETRY_DELAY_MS = 5_000;
+
+/**
+ * Error code of a pool-detail read whose answer says the pool is not there: HTTP 404, or a
+ * successful answer with no row for that address (getPoolDetail). A timeout, a network error or
+ * any other HTTP status never carries it.
+ */
+export const POOL_NOT_FOUND_CODE = "POOL_NOT_FOUND";
+export function isPoolNotFoundError(e) {
+  return !!e && e.code === POOL_NOT_FOUND_CODE;
+}
 
 // Rejected/accepted-candidate capture caps (offline replay/backtest data feed).
 // Hardcoded — not config-tunable by design (see CLAUDE.md task constraints).
@@ -132,16 +155,19 @@ function getVolatilityTimeframe(sourceTimeframe) {
   return sourceMinutes != null && sourceMinutes >= minMinutes ? source : MIN_VOLATILITY_TIMEFRAME;
 }
 
-export async function fetchPoolDiscoveryDetail({ poolAddress, timeframe }) {
+export async function fetchPoolDiscoveryDetail({ poolAddress, timeframe, timeoutMs = POOL_DETAIL_TIMEOUT_MS, label = "Pool detail" }) {
   const url = `${POOL_DISCOVERY_BASE}/pools?` +
     `page_size=1` +
     `&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}` +
     `&timeframe=${timeframe}`;
 
-  const res = await fetch(url);
+  const res = await fetchWithDeadline(url, {}, { timeoutMs, label });
 
   if (!res.ok) {
-    throw new Error(`Pool detail API error: ${res.status} ${res.statusText}`);
+    const err = new Error(`Pool detail API error: ${res.status} ${res.statusText}`);
+    err.status = res.status;
+    if (res.status === 404) err.code = POOL_NOT_FOUND_CODE;
+    throw err;
   }
 
   const data = await res.json();
@@ -295,7 +321,7 @@ export async function discoverPoolsBroad() {
           `&timeframe=${s.timeframe}` +
           `&category=${category}` +
           (afterKey ? `&after_key=${encodeURIComponent(afterKey)}` : "");
-        const res = await fetch(url);
+        const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Pool discovery" });
         if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
         data = await res.json();
       } catch (err) {
@@ -378,7 +404,7 @@ async function discoverSteadyEnvelope(s, byAddr) {
       `&filter_by=${encodeURIComponent(filters)}` +
       `&timeframe=24h` +
       `&category=${s.category}`;
-    const res = await fetch(url);
+    const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Steady envelope" });
     requests++;
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const data = await res.json();
@@ -434,7 +460,7 @@ async function discoverSteadyEnvelope(s, byAddr) {
  */
 export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
   const url = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=24h&filter_by=pool_type=dlmm`;
-  const res = await fetch(url);
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
   if (!res.ok) throw new Error(`Top performers API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   const rows = Array.isArray(data?.data) ? data.data : [];
@@ -578,8 +604,53 @@ export function applyRankSafetyGates(pools, { occupiedPools, occupiedMints, filt
  * audit 01 §3): broad safety-envelope fetch → safety gates → admission-score
  * ranking → enrichment on the top slice → admit the top rankAdmitCount.
  */
-export async function getTopCandidates({ limit = 10 } = {}) {
-  return getTopCandidatesRank({ limit });
+export async function getTopCandidates({ limit = 10, onOccupancy = null } = {}) {
+  return getTopCandidatesRank({ limit, onOccupancy });
+}
+
+/** The admit count a call with `limit` actually uses (getTopCandidatesRank: min(rankAdmitCount, limit)). */
+export function effectiveAdmitLimit(limit = 10) {
+  const admitCount = Math.max(1, Number(config.screening.rankAdmitCount ?? 8));
+  return Math.max(1, Number(Math.min(admitCount, limit || admitCount)));
+}
+
+/**
+ * Re-check of the time-sensitive safety gates on a candidate list that is being REUSED
+ * (candidate-share.js). Local state only — no request. Mirrors the per-pool predicates of
+ * applyRankSafetyGates that depend on the moment: SOL-quote rule, token blacklist, blocked
+ * deployer, open pool / held base token (against `occupancy` = the consuming cycle's own forced
+ * position read, L2 follow-up — the reuse key covers it too, this is the belt to its braces),
+ * pool / token cooldown, enforce-mode post-stop cooldown, and the enforce-mode re-entry gate.
+ * Returns the first problem found; the caller then fetches fresh instead of patching the list.
+ * Not re-checked (they need a request or are not admission gates): pump gate, PVP lookup,
+ * TVL drain.
+ */
+export async function recheckSharedCandidates(candidates, { occupancy = null } = {}) {
+  const openPools = new Set(occupancy?.pools || []);
+  const heldMints = new Set(occupancy?.mints || []);
+  const reentryEnforce = modeFor("reentryGateMode", config.screening.reentryGateMode) === "enforce";
+  const getReentryVerdict = reentryEnforce ? (await import("../reentry-gate.js")).getReentryVerdict : null;
+  let postStopFor = null;
+  try {
+    const { getAllPerformance, exitFamilyOf } = await import("../lessons.js");
+    const records = getAllPerformance();
+    const now = Date.now();
+    postStopFor = (pool) => postStopVerdict(records, pool, now, config.screening, { familyOf: exitFamilyOf });
+  } catch { /* same fail-open as the fetch */ }
+  for (const p of candidates || []) {
+    const name = p?.name || p?.pool || "?";
+    if (quoteTokenRejectReason(p)) return { ok: false, reason: `${name}: quote token` };
+    if (isBlacklisted(p.base?.mint)) return { ok: false, reason: `${name}: blacklisted token` };
+    if (p.dev && isDevBlocked(p.dev)) return { ok: false, reason: `${name}: blocked deployer` };
+    if (openPools.has(p.pool)) return { ok: false, reason: `${name}: open position in this pool` };
+    if (p.base?.mint && heldMints.has(p.base.mint)) return { ok: false, reason: `${name}: base token already held` };
+    if (isPoolOnCooldown(p.pool)) return { ok: false, reason: `${name}: pool cooldown` };
+    if (isBaseMintOnCooldown(p.base?.mint)) return { ok: false, reason: `${name}: token cooldown` };
+    const ps = postStopFor ? postStopFor(p.pool) : null;
+    if (ps?.wouldSkip && ps.mode === "enforce") return { ok: false, reason: `${name}: post-stop cooldown` };
+    if (getReentryVerdict && (await getReentryVerdict(p.pool, config.screening)).wouldSkip) return { ok: false, reason: `${name}: re-entry gate` };
+  }
+  return { ok: true };
 }
 
 
@@ -643,7 +714,7 @@ const _postStopShadowLogged = new Map();
  * top rankAdmitCount by admission score. Return shape: candidates /
  * total_screened / source / filtered_examples / stage_counts / all_filtered.
  */
-async function getTopCandidatesRank({ limit = 10 } = {}) {
+async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
   const s = config.screening;
   const admitCount = Math.max(1, Number(s.rankAdmitCount ?? 8));
   const momentumCfg = getOrganicMomentumConfig(s);
@@ -657,6 +728,12 @@ async function getTopCandidatesRank({ limit = 10 } = {}) {
   const { positions } = await getMyPositions();
   const occupiedPools = new Set(positions.map((p) => p.pool));
   const occupiedMints = new Set(positions.map((p) => p.base_mint).filter(Boolean));
+  // L2 follow-up: the candidate share (candidate-share.js) keys a stored list on exactly the
+  // position view that excluded occupied pools here — never on a read taken after the fetch.
+  // Only an in-process caller can pass a function (tool args are JSON).
+  if (typeof onOccupancy === "function") {
+    try { onOccupancy(positions); } catch { /* sharing is an optimisation */ }
+  }
 
   // Post-stop cooldown verdicts come from the closed-position records (lessons.js), read once
   // per call. Fail-open: no records → no verdict.
@@ -882,10 +959,45 @@ export async function getPoolDetail({ pool_address, timeframe = "5m" }) {
   const pool = await fetchPoolDiscoveryDetail({ poolAddress: pool_address, timeframe });
 
   if (!pool) {
-    throw new Error(`Pool ${pool_address} not found`);
+    const err = new Error(`Pool ${pool_address} not found`);
+    err.code = POOL_NOT_FOUND_CODE;
+    throw err;
   }
 
   return pool;
+}
+
+/**
+ * The adoption enricher's pool-detail read (review S2, 2026-12-01). It runs fire-and-forget and
+ * holds no busy flag, so it does not need a tight deadline — but a failed read left entry_tvl
+ * null for the position's whole life (and with it the thin-pool hold limit and the adoption
+ * warning). So: ADOPTION_DETAIL_TIMEOUT_MS (15 s) per attempt, up to ADOPTION_DETAIL_ATTEMPTS (3)
+ * attempts ADOPTION_DETAIL_RETRY_DELAY_MS (5 s) apart, stopping at the first answer. An answer
+ * with no row (null) is an answer — not retried. Never throws.
+ * @returns {Promise<{ detail: object|null, ok: boolean, attempts: number, error: string|null }>}
+ */
+export async function fetchAdoptionPoolDetail({
+  poolAddress, timeframe,
+  attempts = ADOPTION_DETAIL_ATTEMPTS,
+  delayMs = ADOPTION_DETAIL_RETRY_DELAY_MS,
+  timeoutMs = ADOPTION_DETAIL_TIMEOUT_MS,
+  fetchDetail = fetchPoolDiscoveryDetail,
+  sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); if (typeof t?.unref === "function") t.unref(); }),
+} = {}) {
+  let lastError = null;
+  const n = Math.max(1, Math.floor(Number(attempts) || 1));
+  for (let i = 1; i <= n; i++) {
+    try {
+      const detail = await fetchDetail({ poolAddress, timeframe, timeoutMs, label: "Pool detail (adoption)" });
+      return { detail: detail ?? null, ok: true, attempts: i, error: null };
+    } catch (e) {
+      lastError = e?.message || String(e);
+      if (i < n) {
+        try { await sleep(delayMs); } catch { /* never throws */ }
+      }
+    }
+  }
+  return { detail: null, ok: false, attempts: n, error: lastError };
 }
 
 /**

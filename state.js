@@ -21,7 +21,7 @@ import { advanceTvlFloorLiquidity, tvlFloorLiquidityConfig } from "./tvl-floor-l
 import { handsOffActive, handsOffRefusal, validateHandsOffUntil, handsOffUntilLabel } from "./hands-off.js";
 import { advanceHoldThinLimitDual, holdThinLimitConfig, thinPoolEntry, shouldWarnThinPoolAdoption, holdThinLimitPnl, avgCostBasisEnabled, youngTokenStatus, holdThinYoungTokenHours, advanceYoungTokenRecord, tokenCreatedFromPoolRow, validTokenCreatedMs } from "./hold-thin-limit.js";
 import { mergeEntryCost } from "./net-cost.js";
-import { evaluateRugLatch, rugPersistConfig, advanceRugLatchSummary } from "./rug-latch.js";
+import { mergeStraddleLeftover } from "./straddle-flow.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
 import { evaluateMaxHold, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
 import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
@@ -29,12 +29,16 @@ import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailSt
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
+import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
+import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
+import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
-import { profitGraceRugMode, graceRugPauseApplies, advanceGraceRugPaused, graceRugPausedLine } from "./grace-rug-pause.js";
+import { resolveBinStep } from "./bin-step-scale.js";
+import { holdTakeProfitConfig, classifyHoldTakeProfitReading, advanceHoldTakeProfit, advanceRefusedRun } from "./hold-take-profit.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
 const STATE_FILE = dataPath("state.json");
@@ -75,9 +79,8 @@ export function isRangeHarvestProfitExitSuppressed(profile, action) {
 // at +1% within 6–11 minutes of adoption (audit 01 §8). Since 2026-10-17 (operator: "The
 // grace is supposed to let everything happen within the timeframe") the same window also
 // pauses the stop loss, the young-token stop and the first-entry probation
-// (profitGraceStopLossMode, default "paused"; "active" = the old behaviour). The crash /
-// in-range rug / calm-regime fast paths, OOR-below, low yield, the TVL exit and the
-// thin-pool hold limit keep applying.
+// (profitGraceStopLossMode, default "paused"; "active" = the old behaviour). OOR-below, low
+// yield, the TVL exit and the thin-pool hold limit keep applying.
 const GRACE_PROFIT_ACTIONS = new Set(["TAKE_PROFIT", "TRAILING_TP", "ROUND_TRIP_HARVEST"]);
 
 // ── Exit object contract (single evaluator, audit 01 §5 Q4) ────────────────
@@ -97,15 +100,15 @@ export const EXIT_FAMILY_BY_ACTION = Object.freeze({
   LOW_YIELD: "low_yield",
   SURGE_DECAY: "surge_decay",
   TOXIC_CONVERSION: "toxic_conversion",
-  CRASH_FASTPATH: "crash",
-  RUG_FASTPATH: "rug",
   FIRST_ENTRY_PROBATION: "probation_stop", // first-entry-probation.js: −8 % within 240 min of a pool's first entry
   TVL_FLOOR: "tvl_floor", // built in the management cycle (tvl-floor-exit.js), not by the evaluator: it also runs on HOLD
   HOLD_THIN_LIMIT: "hold_limit", // built in the hold branches (hold-thin-limit.js): held thin-pool positions only
+  HOLD_TAKE_PROFIT: "take_profit", // built in the hold branches (hold-take-profit.js): the fixed take-profit on a held position; NOT urgent
   FLOW_GUARD: "flow_guard", // flow-guard.js: operator-armed per-position flow stop, built in the management cycle (also on HOLD / hands-off)
   MAX_HOLD: "max_hold", // max-hold.js: a bot position held maxHoldMinutes (shadow by default; not urgent)
+  GRACE_BACKSTOP_STOP: "grace_backstop", // grace-backstop.js: graceBackstopStopPct (−20) inside a paused profit grace (enforce only)
 });
-export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "TOXIC_CONVERSION", "CRASH_FASTPATH", "RUG_FASTPATH", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
+export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "GRACE_BACKSTOP_STOP", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
 export function finalizeExit(exit) {
   if (!exit || typeof exit !== "object") return exit;
   if (!exit.family) exit.family = EXIT_FAMILY_BY_ACTION[exit.action] || "other";
@@ -164,8 +167,7 @@ export function profitGraceStopLossMode(mgmtConfig = {}) {
 /**
  * True while a profit grace (adoption window or `profit_grace_until`, not released — the window
  * profitGraceRemainingMin measures) holds back the stop loss, the young-token stop and the
- * first-entry probation. The crash / rug / calm-regime fast paths, the TVL exit and the
- * thin-pool hold limit never ask.
+ * first-entry probation. The TVL exit and the thin-pool hold limit never ask.
  */
 export function isStopPausedByGrace(pos, mgmtConfig = {}) {
   if (profitGraceStopLossMode(mgmtConfig) !== "paused") return false;
@@ -183,16 +185,16 @@ export function isStopPausedByGrace(pos, mgmtConfig = {}) {
 export function noteStraddleGate(position_address, gate) {
   if (!position_address || !gate) return false;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
   pos.straddle_gate_events = [...(Array.isArray(pos.straddle_gate_events) ? pos.straddle_gate_events : []), gate].slice(-6);
   save(state);
   return true;
 }
 
-export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null } = {}) {
+export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null, leftover = null } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return null;
   const graceMin = Number(config.management?.harvestStraddleGraceMinutes ?? 60);
   pos.bin_range = { ...(pos.bin_range || {}), ...(bin_range || {}) };
@@ -212,6 +214,12 @@ export function recordInPlaceStraddle(position_address, { bin_range, strategy, a
   if (buy_premium_sol != null && Number.isFinite(Number(buy_premium_sol))) {
     Object.assign(pos, mergeEntryCost(pos, { kind: "straddle", cost_sol: Number(buy_premium_sol), events: 1, at: pos.straddled_at }));
   }
+  // Base tokens stage C left in the wallet (straddle-flow.js, 2026-12-18): outside the position's
+  // books, summed over straddles; record + modelled net only, no rule reads it.
+  if (leftover && Number(leftover.tokens) > 0) {
+    const merged = mergeStraddleLeftover(pos.straddle_leftover, { tokens: leftover.tokens, solPerBase: leftover.sol_per_base, source: leftover.source, at: pos.straddled_at });
+    if (merged) pos.straddle_leftover = merged;
+  }
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(`Straddled in place #${pos.straddle_count}: ${strategy || pos.strategy} ${pos.bin_range?.min}..${pos.bin_range?.max}, ◎${Number(swapped_sol).toFixed(4)} → ${amount_x} base (${reason})`);
   pushEvent(state, { action: "straddle", position: position_address, pool_name: pos.pool_name, strategy, bin_range: pos.bin_range, amount_x, swapped_sol, straddle_count: pos.straddle_count, reason });
@@ -226,7 +234,7 @@ export function recordInPlaceStraddle(position_address, { bin_range, strategy, a
  */
 export function notePositionStraddleFailure(position_address, note, { bin_range = null } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(note);
@@ -253,7 +261,7 @@ const PENDING_FLOW_MAX_MIN = 60;
 export function recordPendingFlow(position_address, { net_sol_expected, net_usd_expected = null, reason = "in-place flow" } = {}) {
   if (!Number.isFinite(Number(net_sol_expected))) return null;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return null;
   // The net deposit our own in-place flows leave behind; the external-capital reconciler
   // compares Meteora against this, not against amount_sol, so a straddle's own withdrawal
@@ -288,7 +296,7 @@ export function pendingFlowFor(pos, now = Date.now()) {
  */
 export function settlePendingFlow(position_address, { keep = false, residualSol = null, residualUsd = null, why = "indexer caught up" } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos?.pending_flow) return false;
   const expected = Number(pos.pending_flow.net_sol_expected);
   pos.pending_flow = null;
@@ -311,9 +319,169 @@ export function settlePendingFlow(position_address, { keep = false, residualSol 
   return true;
 }
 
+/**
+ * Same-range re-deposit detection (redeposit-basis.js, 2026-12-06). Called by the valuation
+ * (tools/pnl.js buildPosition) with Meteora's totals of this refresh BEFORE the reading's percent
+ * basis is chosen — on HOLD too (both hold branches read the same valuation). Writes only when
+ * the totals moved: `meteora_flow_seen` (last totals + an open split half), and on a counted
+ * round trip `redeposit_count` + `redeposit_events` (last REDEPOSIT_EVENTS_KEPT). A round trip on
+ * a position the older counters already re-range (straddle / UI re-range / in-place), or on a
+ * reading whose range differs from the tracked one (a re-range the range sync counts), is not
+ * counted. Mode off: nothing runs. Returns { action, counted } or null.
+ */
+export function noteMeteoraFlowTotals(position_address, totals, { mode, rangeChanged = false, nowMs = Date.now() } = {}) {
+  if (mode !== "shadow" && mode !== "enforce") return null;
+  const state = load();
+  const peek = rawPos(state, position_address);
+  if (!peek || peek.closed) return null;
+  const r = classifyMeteoraFlowStep(peek.meteora_flow_seen, totals, {
+    capitalSol: peek.amount_sol,
+    flowPending: !!pendingFlowFor(peek, nowMs),
+    nowMs,
+  });
+  if (!r.seen) return { action: r.action, counted: null };
+  const pos = posAt(state, position_address);
+  pos.meteora_flow_seen = r.seen;
+  let counted = null;
+  let action = r.action;
+  if (r.action === "count") {
+    if (rangeChanged || reRangedByOtherCounters(pos)) {
+      action = "covered";
+    } else {
+      const at = new Date(nowMs).toISOString();
+      counted = {
+        at,
+        d_deposits: r.counted.d_deposits,
+        d_withdrawals: r.counted.d_withdrawals,
+        deposits_before: r.counted.deposits_before,
+        deposits_after: r.counted.deposits_after,
+        capital_sol: Math.round(Number(pos.amount_sol) * 1e6) / 1e6,
+        split: !!r.counted.split,
+        live_pct_before: null, // filled by noteRedepositReading: this reading on Meteora's deposits
+        pct_on_capital: null,
+        mode,
+      };
+      pos.redeposit_count = (Number(pos.redeposit_count) || 0) + 1;
+      if (!pos.redeposit_first_at) pos.redeposit_first_at = at;
+      pos.redeposit_events = [...(Array.isArray(pos.redeposit_events) ? pos.redeposit_events : []), counted].slice(-REDEPOSIT_EVENTS_KEPT);
+    }
+  }
+  save(state);
+  return { action, counted };
+}
+
+/**
+ * After the valuation (same call site): completes a counted event with this reading's percents
+ * and logs it, and keeps `pct_basis_last` = { sol, kind, capital_sol, redeposit, at } — the
+ * percent basis this reading was actually measured on (persisted with the row, so it survives a
+ * restart). A re-base of every %-reference happens when the basis actually used moves against the
+ * stored one (decidePctBasisSwitch, redeposit-basis.js: > 2 % and > ◎0.01) AND the re-deposit term
+ * decides the basis now or decided it before AND the move is not a capital change the reconciler
+ * already re-based (basis ratio = capital ratio, ±2 %). Never on a reading whose Meteora totals are
+ * unknown (`totalsKnown` false: a failed /pnl refresh falls back to the capital and would look
+ * like a switch), and deferred while a capital re-base is pending (nothing stored, nothing re-based
+ * until it settles). The re-base is the hold-release move — no multiplication (references set
+ * before the re-deposit were on the capital): trailing disarmed, pending-peak / exit-signal
+ * streaks, stop timers and the tick ring cleared, `hold_resume_rebase` set (peak = the next trusted
+ * reading), the held high reset to this reading (or reseeded from the next one) with its give-back
+ * latch zeroed, `hold_thin_limit` dropped, `pct_basis_switch` = { at, from_sol, to_sol } stamped
+ * (index.js rescales its valuation reference by from / to; hold-observer.js skips that held tick).
+ * Mode off: runs only for a position counted earlier that carries a stored basis (enforce → off).
+ * Writes nothing in the common case.
+ */
+export function noteRedepositReading(position_address, { mode, counted = null, totalsKnown = false, pnlSol = null, depositsSol = null, usable = false, pctNow = null, nowMs = Date.now() } = {}) {
+  const state = load();
+  const peek = rawPos(state, position_address);
+  if (!peek || peek.closed) return null;
+  if (mode !== "shadow" && mode !== "enforce" && !(Number(peek.redeposit_count) > 0 && peek.pct_basis_last)) return null;
+  const nowIso = new Date(nowMs).toISOString();
+  const dep = Number(depositsSol);
+  let pos = null;
+  const touch = () => (pos ||= posAt(state, position_address));
+  if (counted) {
+    touch();
+    const pair = pos.pool_name || position_address.slice(0, 8);
+    const L = Number(pnlSol);
+    const r2 = (v) => Math.round(v * 100) / 100;
+    const ev = (Array.isArray(pos.redeposit_events) ? pos.redeposit_events : []).find((e) => e && e.at === counted.at) || null;
+    const cap = Number(counted.capital_sol);
+    const pctCap = cap > 0 && Number.isFinite(L) ? r2((L / cap) * 100) : null;
+    const pctDep = dep > 0 && Number.isFinite(L) ? r2((L / dep) * 100) : null;
+    if (ev) { ev.live_pct_before = pctDep; ev.pct_on_capital = pctCap; }
+    log("state", redepositLine({ pair, position: position_address, event: counted, mode, capitalSol: cap, pctOnCapital: pctCap, pctOnDeposits: pctDep }));
+  }
+  let switched = null;
+  // Unknown totals (the valuation fell back to the capital) or a capital re-base in progress: the
+  // stored basis is left as it is.
+  if (totalsKnown && !peek.capital_rebase_pending && Number.isFinite(dep)) {
+    const cur = currentPctBasis(peek, dep, mode);
+    const prev = peek.pct_basis_last;
+    const d = decidePctBasisSwitch(prev, cur);
+    if (d.store) {
+      touch();
+      pos.pct_basis_last = { ...cur, at: nowIso };
+      if (d.rebase) {
+        rebaseReferencesForBasisSwitch(pos, { usable, pctNow, nowIso, fromSol: prev.sol, toSol: cur.sol });
+        switched = { from: prev.sol, to: cur.sol };
+        const pair = pos.pool_name || position_address.slice(0, 8);
+        log("state", `[REDEPOSIT_BASIS] ${pair}: basis switched to ${cur.kind === "capital" ? `the capital ◎${cur.sol.toFixed(4)}` : `Meteora's deposits ◎${cur.sol.toFixed(4)}`} on an open position (was ◎${Number(prev.sol).toFixed(4)}, redepositBasisMode=${mode}) — references re-based${pos.hold_mode === true ? " (position on HOLD: held high reset)" : ""}`);
+      }
+    }
+  }
+  if (pos) save(state);
+  return pos ? { counted, switched } : null;
+}
+
+/**
+ * Perf-record field of the same-range re-deposit tracker: `redeposit_basis` (null when nothing was
+ * counted) — absent altogether while the mode is off and nothing was counted, so off records are
+ * byte-identical to before.
+ */
+export function redepositRecordFields(tracked) {
+  const field = redepositRecordField(tracked);
+  if (field == null && redepositBasisMode(config.management) === "off") return {};
+  return { redeposit_basis: field };
+}
+
+function rebaseReferencesForBasisSwitch(pos, { usable = false, pctNow = null, nowIso = new Date().toISOString(), fromSol = null, toSol = null } = {}) {
+  pos.trailing_active = false;
+  pos.pending_peak_pnl_pct = null;
+  pos.pending_peak_confirm_count = 0;
+  pos.pending_peak_started_at = null;
+  pos.pending_exit_action = null;
+  pos.pending_exit_count = 0;
+  pos.pending_exit_started_at = null;
+  pos.pending_exit_context = null;
+  pos.stop_loss_violated_since = null;
+  pos.young_stop_violated_since = null;
+  pos.twap_guard_deferrals = 0;
+  pos.pnl_tick_history = [];
+  pos.hold_thin_limit = null;
+  resetHoldTakeProfit(pos); // take profit on HOLD: the streak was on the old basis
+  // Peak re-based on the next trusted valuation by the evaluator (the hold-release move).
+  pos.hold_resume_rebase = true;
+  pos.hold_resume_rebase_reason = "redeposit_basis";
+  if (pos.hold_mode === true) {
+    const cur = Number(pctNow);
+    if (usable && pctNow != null && Number.isFinite(cur)) {
+      pos.hold_peak_pnl_pct = cur;
+      pos.hold_peak_at = nowIso;
+      delete pos.hold_peak_reseed;
+    } else {
+      pos.hold_peak_pnl_pct = null;
+      pos.hold_peak_reseed = true; // advanceHoldPeak seeds from the next reading, not the frozen peak
+    }
+    pos.hold_peak_pending = null;
+    pos.hold_giveback_alert_pp = 0;
+    pos.hold_giveback_alert_at = null;
+  }
+  // index.js rescales its valuation reference by from / to once per stamp; hold-observer.js skips that held tick.
+  pos.pct_basis_switch = { at: nowIso, from_sol: Number(fromSol), to_sol: Number(toSol) };
+}
+
 export function clearPendingFlow(position_address, why = "indexer caught up") {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos?.pending_flow) return false;
   pos.pending_flow = null;
   save(state);
@@ -323,10 +491,57 @@ export function clearPendingFlow(position_address, why = "indexer caught up") {
 
 /**
  * Infer a clearly-shaped DLMM distribution from normalized per-bin values.
- * Conservative by design: sparse/single-sided or ambiguous shapes remain
- * `manual` rather than receiving an invented strategy label.
+ * Conservative by design: sparse or ambiguous shapes remain `manual` rather than
+ * receiving an invented strategy label. Two-sided shapes and spot are judged first,
+ * exactly as before 2026-12-18; a ONE-SIDED ladder (every funded bin holds the same
+ * asset) is then judged by its trend from the active-bin end to the far end
+ * (inferOneSidedShape) — before that date one-sided curve / bid-ask read as manual.
  */
 export function inferPositionStrategyFromBins(bins) {
+  return inferSymmetricShape(bins) ?? inferOneSidedShape(bins);
+}
+
+/**
+ * One-sided curve / bid-ask (2026-12-18). The SDK's one-sided distributions (1.9.14,
+ * toAmountIntoBins): a SOL ladder below the price is highest at the active bin for Curve and
+ * at the far (lowest) bin for BidAsk; a token ladder above the price mirrors it. Only a
+ * ladder whose funded bins all hold one asset (`s` "y" = SOL side → the active end is the
+ * highest bin; "x" → the lowest; the active bin may hold both) is judged — a partly converted
+ * ladder is not guessed. Bins are ordered by bin id when `b` is given. Values are the per-bin
+ * value at the bin's own price (constant under conversion), normalized to the largest.
+ */
+function inferOneSidedShape(bins) {
+  if (!Array.isArray(bins) || bins.length < 9) return null;
+  const rows = bins.map((bin) => ({ b: Number(bin?.b), v: Number(bin?.v), s: bin?.s }));
+  if (rows.some((r) => !Number.isFinite(r.v) || r.v < 0)) return null;
+  if (rows.every((r) => Number.isFinite(r.b))) rows.sort((a, b) => a.b - b.b);
+  const funded = rows.filter((r) => r.v > 0);
+  const hasX = funded.some((r) => r.s === "x");
+  const hasY = funded.some((r) => r.s === "y");
+  if (hasX === hasY) return null; // two assets (or no side known): not a one-sided ladder
+  const values = rows.map((r) => r.v);
+  if (values.filter((v) => v > 0.02).length < Math.ceil(values.length * 0.7)) return null;
+  const fromActive = hasY ? [...values].reverse() : values; // index 0 = the active-bin end
+  const band = Math.max(2, Math.floor(fromActive.length * 0.3));
+  const avg = (xs) => xs.reduce((sum, v) => sum + v, 0) / xs.length;
+  const near = avg(fromActive.slice(0, band));
+  const far = avg(fromActive.slice(-band));
+  const dir = near >= far * 1.35 ? -1 : far >= near * 1.35 ? 1 : 0; // -1 falls away from the active end
+  if (dir === 0) return null;
+  // Mostly monotone in that direction (steps smaller than 0.5 % of the peak are flat).
+  let along = 0;
+  let steps = 0;
+  for (let i = 1; i < fromActive.length; i++) {
+    const d = fromActive[i] - fromActive[i - 1];
+    if (Math.abs(d) < 0.005) continue;
+    steps++;
+    if (Math.sign(d) === dir) along++;
+  }
+  if (steps === 0 || along / steps < 0.75) return null;
+  return dir < 0 ? "curve" : "bid_ask";
+}
+
+function inferSymmetricShape(bins) {
   if (!Array.isArray(bins) || bins.length < 9) return null;
   const values = bins
     .map((bin) => Number(bin?.v))
@@ -497,8 +712,135 @@ function persistToFile(state) {
 //                        _lastBriefingDate, recentEvents, lastUpdated.
 // The legacy single-row state_doc is retained untouched as a rollback snapshot.
 
-const _lastPersisted = new Map(); // position_address -> JSON string (change detection)
-let _pendingEvents = [];          // events queued by pushEvent for position_events
+// ─── Write efficiency (2026-12-01, efficiency review P2) ───────────────────────
+//
+// Every save() used to JSON.stringify EVERY position (≈ 1,600 rows, ≈ 7 MB, all but a
+// handful closed and never changing) to find the changed ones, and upserted all seven
+// state_meta keys whether they changed or not — about once per open position per 5 s
+// poller tick. Now:
+//   • positions: an OPEN row, a row never persisted, a row whose object was replaced, a
+//     row last persisted while open and a row MARKED within the last STATE_TOUCH_WATCH_MS
+//     are diffed exactly as before. A closed row already persisted as closed and not
+//     marked is skipped. Rows are marked by posAt() — the only way this module looks a
+//     position up by address for a caller that may write (getTrackedPosition included, so
+//     a live reference handed to another module marks its row too) — and by explicit
+//     touchPosition() where a loop mutates a row it reached by iteration.
+//     peekTrackedPosition() is the read-only lookup that does not mark (bulk readers).
+//   • verification pass (the old diff of every row): at least every
+//     STATE_FULL_VERIFY_INTERVAL_MS — from a save, and in the agent from an unref'd timer
+//     (startStatePersistVerifier, index.js boot) so it does not depend on traffic; a row it
+//     finds changed that the fast path skipped is written and logged loudly.
+//   • state_meta: a save upserts a key only when its serialised value differs from the one
+//     this process last persisted (or read at initState). lastUpdated rides along with any
+//     other write, else at most every STATE_LAST_UPDATED_PERSIST_MS.
+//   • clobber race (CLAUDE.md): the AGENT re-asserts all seven keys on every verification
+//     pass (≤ 60 s) and in its shutdown flush (flushState({ agentShutdown: true })), so an
+//     external write while it runs loses within 60 s or at the restart — as it lost to the
+//     next save before 2026-12-01. Any other process (the CLI) writes only keys it changed
+//     itself, and its flushState() only awaits the write chain: a read-only command writes
+//     nothing at exit.
+//   • a save with nothing to write sends no transaction.
+export const STATE_FULL_VERIFY_INTERVAL_MS = 60_000;
+export const STATE_LAST_UPDATED_PERSIST_MS = 30_000;
+export const STATE_TOUCH_WATCH_MS = 10 * 60_000;
+
+// Backend seam: production uses db/pool.js; tests inject a fake (__setStatePersistenceForTests).
+const _defaultDb = { usePg, query, withTransaction };
+let _db = _defaultDb;
+let _now = () => Date.now();
+let _legacyFullPersist = false; // tests only: the pre-2026-12-01 behaviour (diff every row, write every key)
+
+const _lastPersisted = new Map();   // position_address -> JSON string last handed to the DB
+const _persistedRef = new Map();    // position_address -> the object that JSON was taken from
+const _persistedClosed = new Set(); // position_address whose last persisted JSON was a closed row
+const _watch = new Map();           // position_address -> ms until which save() keeps diffing it
+const _metaPersisted = new Map();   // state_meta key -> JSON string last handed to the DB
+let _lastUpdatedPersistedAt = 0;
+let _lastFullVerifyAt = 0;
+let _pendingEvents = [];            // events queued by pushEvent for position_events
+// The agent (index.js boot) re-asserts every state_meta key on each verification pass, so an
+// external write while it runs is overwritten within STATE_FULL_VERIFY_INTERVAL_MS (clobber race).
+let _reassertMetaOnVerify = false;
+let _verifier = null;               // { handle, clear } of the running verification timer
+let _onSaveForTests = null;         // tests only: observes the cache at every pg save (reference differential)
+const _stats = newPersistStats();
+
+function newPersistStats() {
+  return {
+    saves: 0, transactions: 0, empty_saves: 0, full_passes: 0, timer_passes: 0, meta_reasserts: 0,
+    rows_serialised: 0, rows_skipped: 0, position_rows_written: 0, position_rows_deleted: 0,
+    meta_rows_written: 0, events_written: 0, missed_marks: 0,
+    last: null, // { serialised, skipped, upserts, meta_keys, full }
+  };
+}
+
+/** Counters of the pg persistence path (tests, diagnostics). */
+export function statePersistStats() {
+  return { ..._stats, last: _stats.last ? { ..._stats.last } : null, watched: _watch.size, verifier_running: _verifier != null };
+}
+
+/** Look a position up WITHOUT marking it (iteration / read-only lineage walks only). */
+function rawPos(state, address) {
+  return state.positions[address];
+}
+
+/**
+ * Keep save() diffing this row for the next STATE_TOUCH_WATCH_MS. Only the pg backend reads
+ * the marks (the json backend writes the whole file), so nothing is recorded there.
+ */
+function touchPosition(address, nowMs = _now()) {
+  if (address == null || !_db.usePg()) return;
+  _watch.set(String(address), nowMs + STATE_TOUCH_WATCH_MS);
+}
+
+/** THE lookup of a position by address: marks the row so its changes are persisted. */
+function posAt(state, address) {
+  const pos = state.positions[address];
+  if (pos) touchPosition(address);
+  return pos;
+}
+
+function forgetPersisted(address) {
+  _lastPersisted.delete(address);
+  _persistedRef.delete(address);
+  _persistedClosed.delete(address);
+}
+
+function notePersisted(address, obj, json) {
+  _lastPersisted.set(address, json);
+  _persistedRef.set(address, obj);
+  if (obj?.closed === true) _persistedClosed.add(address);
+  else _persistedClosed.delete(address);
+}
+
+function resetPersistBookkeeping(nowMs = _now()) {
+  _lastPersisted.clear();
+  _persistedRef.clear();
+  _persistedClosed.clear();
+  _watch.clear();
+  _metaPersisted.clear();
+  _pendingEvents = [];
+  _lastUpdatedPersistedAt = nowMs;
+  _lastFullVerifyAt = nowMs;
+}
+
+/**
+ * Tests only: inject the backend ({ usePg, query, withTransaction }), a clock, the legacy
+ * (pre-2026-12-01) write mode and an observer of every pg save. Resets the cache, all
+ * bookkeeping, the verification timer and the agent's re-assertion mode.
+ */
+export function __setStatePersistenceForTests({ db = null, now = null, legacy = false, onSave = null } = {}) {
+  stopStatePersistVerifier();
+  _reassertMetaOnVerify = false;
+  _onSaveForTests = typeof onSave === "function" ? onSave : null;
+  _db = db ? { ..._defaultDb, ...db } : _defaultDb;
+  _now = typeof now === "function" ? now : () => Date.now();
+  _legacyFullPersist = !!legacy;
+  _cache = null;
+  _writeChain = Promise.resolve();
+  resetPersistBookkeeping(0);
+  Object.assign(_stats, newPersistStats());
+}
 
 const META_KEYS = ["baseline", "cumulative_gas_sol", "_lastBriefingDate", "recentEvents", "lastUpdated", "_screeningStarvation", "_deferredExitSwaps"];
 
@@ -519,13 +861,13 @@ export function positionColumns(obj) {
   };
 }
 
-async function hydrateFromPg() {
-  const posRes = await query("SELECT data FROM positions");
+async function hydrateFromPg(metaRead = null) {
+  const posRes = await _db.query("SELECT data FROM positions");
   if (posRes.rows.length === 0) {
     // One-time fallback: positions table empty but the pre-normalization
     // state_doc may still hold data. Hydrate from it so nothing is lost; the
     // next save() projects it into the normalized tables.
-    const docRes = await query("SELECT doc FROM state_doc WHERE id = 1");
+    const docRes = await _db.query("SELECT doc FROM state_doc WHERE id = 1");
     const doc = docRes.rows[0]?.doc;
     if (doc && doc.positions && Object.keys(doc.positions).length) {
       log("state", "Normalized tables empty — hydrating cache from legacy state_doc (one-time)");
@@ -537,9 +879,11 @@ async function hydrateFromPg() {
     const obj = row.data;
     if (obj && obj.position) positions[obj.position] = obj;
   }
-  const metaRes = await query("SELECT key, value FROM state_meta WHERE key = ANY($1)", [META_KEYS]);
+  const metaRes = await _db.query("SELECT key, value FROM state_meta WHERE key = ANY($1)", [META_KEYS]);
   const meta = {};
   for (const row of metaRes.rows) meta[row.key] = row.value;
+  // What the table holds now = what was last persisted (save() writes a key only when it differs).
+  if (metaRead) for (const row of metaRes.rows) metaRead.set(row.key, JSON.stringify(row.value ?? null));
   return {
     positions,
     recentEvents: Array.isArray(meta.recentEvents) ? meta.recentEvents : [],
@@ -551,8 +895,8 @@ async function hydrateFromPg() {
     // ⚠️ A state_meta singleton must be listed in THREE places or it silently
     // round-trips to null: (1) META_KEYS, (2) this initState reconstruction —
     // an explicit whitelist, so an unlisted key is read into `meta` and then
-    // dropped from the cache — and (3) the `meta` object built in save() (see
-    // ~line 231), which is what persistNormalized actually writes. Missing (2)
+    // dropped from the cache — and (3) the `metaValues` object built in
+    // enqueuePgPersist() (called by save()), which is what persistNormalized writes. Missing (2)
     // or (3) writes null on the very next save. Verified the hard way on
     // _deferredExitSwaps (2026-07-27): a value seeded with the agent stopped
     // flushed OK and read back null after start, twice.
@@ -567,13 +911,14 @@ async function hydrateFromPg() {
  * lazily reads the file — but calling it everywhere keeps startup uniform.
  */
 export async function initState() {
-  if (usePg()) {
-    _cache = await hydrateFromPg();
-    _lastPersisted.clear();
+  if (_db.usePg()) {
+    const metaRead = new Map();
+    _cache = await hydrateFromPg(metaRead);
+    resetPersistBookkeeping(_now());
     for (const [addr, obj] of Object.entries(_cache.positions)) {
-      _lastPersisted.set(addr, JSON.stringify(obj));
+      notePersisted(addr, obj, JSON.stringify(obj));
     }
-    _pendingEvents = [];
+    for (const [key, json] of metaRead) _metaPersisted.set(key, json);
   } else {
     _cache = loadFromFile();
   }
@@ -589,7 +934,7 @@ export async function ensureStateInitialized() {
 /** Synchronous accessor used by every exported function. Returns the live cache. */
 function load() {
   if (_cache) return _cache;
-  if (usePg()) {
+  if (_db.usePg()) {
     throw new Error(
       "state cache not initialised — call `await initState()` at startup before using state (pg backend)."
     );
@@ -599,45 +944,70 @@ function load() {
   return _cache;
 }
 
+// Open-pool listener (2026-12-01): tools/socket-monitor.js registers one callback that is invoked
+// (synchronously, schedule-only, never throws into save) when the SET of pools with an open tracked
+// position may have changed. A callback rather than an import keeps state.js free of the monitor.
+//
+// Cost: O(1) on a save that changed no row's existence or `closed` flag. Every place in this module
+// that creates a row (trackPosition) or writes `closed` calls markOpenPoolsDirty() (a structural
+// test keeps it that way); a replaced cache object (initState, a lazy json load) is noticed by
+// reference in save(). Only a save after such a mark computes the open-pool set (one pass over the
+// rows, a few times a day) and calls the listener when the set changed, with { gained } = a pool
+// that was not open before. A mutation that bypasses these points (none exist; a test could) is
+// still caught by the monitor's 60 s backstop.
+let _openPoolsListener = null;
+let _openPoolsDirty = true;
+let _openPoolsCacheRef = null;
+let _openPoolsLast = null; // Set of open pools at the last computation (null = unknown)
+const _openPoolsStats = { saves: 0, passes: 0, notified: 0 };
+
+export function setOpenPoolsListener(fn) {
+  _openPoolsListener = typeof fn === "function" ? fn : null;
+  _openPoolsLast = null; // the first save after registering reports once; the listener is idempotent
+  _openPoolsDirty = true;
+}
+
+/** A row was created or its `closed` flag written: the next save recomputes the open-pool set. */
+function markOpenPoolsDirty() {
+  _openPoolsDirty = true;
+}
+
+/** Counters of the save() hook (tests: a pnl-only save does no per-row work). */
+export function openPoolsHookStats() {
+  return { ..._openPoolsStats, dirty: _openPoolsDirty };
+}
+
+function noteOpenPoolsChanged(state) {
+  try {
+    _openPoolsStats.saves++;
+    if (state !== _openPoolsCacheRef) { _openPoolsCacheRef = state; _openPoolsDirty = true; }
+    if (!_openPoolsListener || !_openPoolsDirty) return;
+    _openPoolsDirty = false;
+    _openPoolsStats.passes++;
+    const pools = new Set();
+    for (const p of getTrackedPositions(true)) { // _cache is already the new state (read, no persistence mark)
+      if (p && typeof p.pool === "string" && p.pool) pools.add(p.pool);
+    }
+    const prev = _openPoolsLast;
+    _openPoolsLast = pools;
+    let gained = false;
+    let changed = prev == null || prev.size !== pools.size;
+    for (const pool of pools) if (!prev || !prev.has(pool)) { gained = true; changed = true; }
+    if (!changed) return;
+    _openPoolsStats.notified++;
+    _openPoolsListener({ gained });
+  } catch { /* a listener fault never breaks a state write */ }
+}
+
 /** Enqueue an ordered persist of the current cache. Never overlaps a prior write. */
 function save(state) {
-  state.lastUpdated = new Date().toISOString();
+  const nowMs = _now();
+  state.lastUpdated = new Date(nowMs).toISOString();
   _cache = state;
-  if (usePg()) {
-    // Diff positions synchronously so the enqueued write captures this instant.
-    const upserts = [];
-    const seen = new Set();
-    for (const [addr, obj] of Object.entries(state.positions)) {
-      seen.add(addr);
-      const j = JSON.stringify(obj);
-      if (_lastPersisted.get(addr) !== j) {
-        upserts.push({ addr, obj, j, cols: positionColumns(obj) });
-      }
-    }
-    const removed = [...(_lastPersisted.keys())].filter((a) => !seen.has(a));
-    const events = _pendingEvents;
-    _pendingEvents = [];
-    const meta = {
-      baseline: state.baseline ?? null,
-      cumulative_gas_sol: state.cumulative_gas_sol ?? null,
-      _lastBriefingDate: state._lastBriefingDate ?? null,
-      recentEvents: state.recentEvents ?? [],
-      lastUpdated: state.lastUpdated,
-      _screeningStarvation: state._screeningStarvation ?? null,
-      _deferredExitSwaps: state._deferredExitSwaps ?? null,
-    };
-    // Optimistically advance change-tracking; on failure, roll back so the next
-    // mutation retries the affected rows.
-    for (const u of upserts) _lastPersisted.set(u.addr, u.j);
-    for (const a of removed) _lastPersisted.delete(a);
-
-    _writeChain = _writeChain
-      .then(() => persistNormalized({ upserts, removed, events, meta }))
-      .catch((err) => {
-        for (const u of upserts) _lastPersisted.delete(u.addr); // force retry next time
-        log("state_error", `Failed to persist state to Postgres: ${err.message}`);
-        recordError("state_corruption", `Failed to persist state to Postgres: ${err.message}`);
-      });
+  noteOpenPoolsChanged(state);
+  if (_db.usePg()) {
+    if (_onSaveForTests) _onSaveForTests(state);
+    enqueuePgPersist(state, { nowMs });
   } else {
     // json backend stays fully synchronous (identical to legacy behaviour).
     try {
@@ -649,8 +1019,109 @@ function save(state) {
   }
 }
 
+/**
+ * Diff the cache against what was last handed to Postgres and chain one transaction with the
+ * difference (none when nothing changed). Synchronous up to the enqueue, so the write captures
+ * this instant. See "Write efficiency" above for which rows are diffed.
+ */
+function enqueuePgPersist(state, { nowMs = _now(), forceFull = false, forceMeta = false, fromSave = true } = {}) {
+  if (fromSave) _stats.saves++;
+  const full = _legacyFullPersist || forceFull || nowMs - _lastFullVerifyAt >= STATE_FULL_VERIFY_INTERVAL_MS;
+  // Every key is written: the agent's verification pass / shutdown flush, or the legacy mode.
+  const reassertMeta = _legacyFullPersist || forceMeta || (full && _reassertMetaOnVerify);
+  if (reassertMeta && !_legacyFullPersist) _stats.meta_reasserts++;
+  for (const [addr, until] of _watch) if (until <= nowMs) _watch.delete(addr);
+
+  const positions = state.positions;
+  const upserts = [];
+  const missed = [];
+  let serialised = 0;
+  let skipped = 0;
+  for (const addr of Object.keys(positions)) {
+    const obj = positions[addr];
+    const fastSkip = _persistedClosed.has(addr) && obj?.closed === true
+      && _persistedRef.get(addr) === obj && !_watch.has(addr);
+    if (fastSkip && !full) { skipped++; continue; }
+    const j = JSON.stringify(obj);
+    serialised++;
+    if (_lastPersisted.get(addr) !== j) {
+      upserts.push({ addr, obj, j, cols: positionColumns(obj) });
+      if (fastSkip) missed.push(addr);
+    } else if (_persistedRef.get(addr) !== obj) {
+      notePersisted(addr, obj, j); // the table already holds exactly this content
+    }
+  }
+  const removed = [..._lastPersisted.keys()].filter((a) => !Object.prototype.hasOwnProperty.call(positions, a));
+  if (full) {
+    _lastFullVerifyAt = nowMs;
+    _stats.full_passes++;
+    if (missed.length && !_legacyFullPersist) {
+      _stats.missed_marks += missed.length;
+      const names = missed.slice(0, 5).map((a) => `${positions[a]?.pool_name || "?"} ${a.slice(0, 8)}`).join(", ");
+      log("state_error", `[STATE_PERSIST] verification pass found ${missed.length} closed position row(s) changed without being marked (posAt / touchPosition) — written now: ${names}${missed.length > 5 ? ", …" : ""}`);
+      recordError("state_persist_unmarked", `${missed.length} unmarked closed-row change(s): ${names}`);
+    }
+  }
+
+  const events = _pendingEvents;
+  _pendingEvents = [];
+  const metaValues = {
+    baseline: state.baseline ?? null,
+    cumulative_gas_sol: state.cumulative_gas_sol ?? null,
+    _lastBriefingDate: state._lastBriefingDate ?? null,
+    recentEvents: state.recentEvents ?? [],
+    lastUpdated: state.lastUpdated,
+    _screeningStarvation: state._screeningStarvation ?? null,
+    _deferredExitSwaps: state._deferredExitSwaps ?? null,
+  };
+  const meta = {}; // key -> JSON string to upsert
+  for (const key of META_KEYS) {
+    if (key === "lastUpdated") continue;
+    const json = JSON.stringify(metaValues[key] ?? null);
+    if (reassertMeta || _metaPersisted.get(key) !== json) meta[key] = json;
+  }
+  const other = upserts.length + removed.length + events.length + Object.keys(meta).length;
+  const lastUpdatedJson = JSON.stringify(metaValues.lastUpdated ?? null);
+  if (reassertMeta || other > 0
+      || (nowMs - _lastUpdatedPersistedAt >= STATE_LAST_UPDATED_PERSIST_MS
+          && _metaPersisted.get("lastUpdated") !== lastUpdatedJson)) {
+    meta.lastUpdated = lastUpdatedJson;
+  }
+  const metaKeys = Object.keys(meta);
+  _stats.rows_serialised += serialised;
+  _stats.rows_skipped += skipped;
+  _stats.last = { serialised, skipped, upserts: upserts.length, meta_keys: metaKeys, full };
+  if (!_legacyFullPersist && other === 0 && metaKeys.length === 0) {
+    _stats.empty_saves++;
+    return;
+  }
+
+  // Optimistically advance change-tracking; on failure, roll back so the next
+  // mutation retries the affected rows and keys.
+  for (const u of upserts) notePersisted(u.addr, u.obj, u.j);
+  for (const a of removed) forgetPersisted(a);
+  for (const key of metaKeys) _metaPersisted.set(key, meta[key]);
+  const wroteLastUpdated = metaKeys.includes("lastUpdated");
+  if (wroteLastUpdated) _lastUpdatedPersistedAt = nowMs;
+  _stats.transactions++;
+  _stats.position_rows_written += upserts.length;
+  _stats.position_rows_deleted += removed.length;
+  _stats.meta_rows_written += metaKeys.length;
+  _stats.events_written += events.length;
+
+  _writeChain = _writeChain
+    .then(() => persistNormalized({ upserts, removed, events, meta }))
+    .catch((err) => {
+      for (const u of upserts) forgetPersisted(u.addr); // force retry next time
+      for (const key of metaKeys) _metaPersisted.delete(key);
+      if (wroteLastUpdated) _lastUpdatedPersistedAt = 0;
+      log("state_error", `Failed to persist state to Postgres: ${err.message}`);
+      recordError("state_corruption", `Failed to persist state to Postgres: ${err.message}`);
+    });
+}
+
 async function persistNormalized({ upserts, removed, events, meta }) {
-  await withTransaction(async (client) => {
+  await _db.withTransaction(async (client) => {
     for (const u of upserts) {
       const c = u.cols;
       await client.query(
@@ -679,10 +1150,11 @@ async function persistNormalized({ upserts, removed, events, meta }) {
       );
     }
     for (const key of META_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(meta, key)) continue; // unchanged since the last write
       await client.query(
         "INSERT INTO state_meta (key, value, updated_at) VALUES ($1,$2::jsonb,now()) " +
           "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
-        [key, JSON.stringify(meta[key] ?? null)]
+        [key, meta[key]]
       );
     }
   });
@@ -694,9 +1166,9 @@ async function persistNormalized({ upserts, removed, events, meta }) {
  * file. pg-only and write-once-ish (static value); no-op under the json backend.
  */
 export async function persistWalletAddress(address) {
-  if (!usePg() || !address) return;
+  if (!_db.usePg() || !address) return;
   try {
-    await query(
+    await _db.query(
       "INSERT INTO state_meta (key, value, updated_at) VALUES ('walletAddress', $1::jsonb, now()) " +
         "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
       [JSON.stringify(address)]
@@ -706,9 +1178,70 @@ export async function persistWalletAddress(address) {
   }
 }
 
-/** Await all pending async persists. Call before process exit. */
-export async function flushState() {
+/**
+ * Await all pending async persists. Call before process exit.
+ *
+ * Default (CLI, scripts, live callers such as the skim persist and the adopted-strategy
+ * hydration): ONLY awaits the ordered write chain — what this process saved is durable once it
+ * resolves, and a process that never mutated state issues no statement at all (as before
+ * 2026-12-01). It never re-asserts state_meta from this process's possibly stale snapshot.
+ *
+ * `{ agentShutdown: true }` — from shutdown() in index.js, and honoured ONLY in the agent process
+ * (the one that started the verifier; in any other process, e.g. an interrupted `cli.js manage`, it
+ * behaves exactly like flushState(); json backend unchanged): first queues a full
+ * verification pass (any changed row the fast path skipped) that upserts every state_meta key
+ * from the cache, current lastUpdated included. That keeps the agent-side clobber race as it was
+ * before 2026-12-01 (an external write made while the agent ran does not survive its restart).
+ */
+export async function flushState({ agentShutdown = false } = {}) {
+  // Honoured only in the process that started the verifier (the agent): index.js registers its
+  // SIGINT/SIGTERM handler in every process that imports it (cli.js screen / manage / start), and
+  // such a process must not re-assert its start-up copy over the live agent's values. The flag
+  // outlives stopStatePersistVerifier(), which shutdown() calls just before this flush.
+  if (agentShutdown && _reassertMetaOnVerify && _cache && _db.usePg()) {
+    enqueuePgPersist(_cache, { forceFull: true, forceMeta: true, fromSave: false });
+  }
   await _writeChain;
+}
+
+/**
+ * One verification pass outside save() (the timer's tick): full row diff + the agent's re-assertion
+ * of every state_meta key, through the same ordered write chain. Never throws.
+ */
+function runStatePersistVerification() {
+  try {
+    if (!_cache || !_db.usePg()) return false;
+    _stats.timer_passes++;
+    enqueuePgPersist(_cache, { forceFull: true, fromSave: false });
+    return true;
+  } catch (err) {
+    try { log("state_error", `[STATE_PERSIST] verification pass failed: ${err.message}`); } catch { /* never throw */ }
+    return false;
+  }
+}
+
+/**
+ * The agent's verification timer (index.js boot, pg backend only): every
+ * STATE_FULL_VERIFY_INTERVAL_MS a full pass runs whether or not anything saved — an unmarked change
+ * is persisted (and logged) within the interval, and every state_meta key is re-asserted, so an
+ * external write is healed within the interval. The timer is unref'd. Not started under the json
+ * backend, nor by the CLI. Tests inject `setIntervalFn` / `clearIntervalFn`.
+ */
+export function startStatePersistVerifier({ intervalMs = STATE_FULL_VERIFY_INTERVAL_MS, setIntervalFn = setInterval, clearIntervalFn = clearInterval } = {}) {
+  if (!_db.usePg()) return false;
+  stopStatePersistVerifier();
+  _reassertMetaOnVerify = true;
+  const handle = setIntervalFn(() => { runStatePersistVerification(); }, intervalMs);
+  try { handle?.unref?.(); } catch { /* fake timers */ }
+  _verifier = { handle, clear: clearIntervalFn };
+  return true;
+}
+
+/** Stop the verification timer (shutdown, tests). The re-assertion mode stays as it was. */
+export function stopStatePersistVerifier() {
+  if (!_verifier) return;
+  try { _verifier.clear(_verifier.handle); } catch { /* never throw */ }
+  _verifier = null;
 }
 
 // ─── Position Registry ─────────────────────────────────────────
@@ -837,6 +1370,8 @@ export function trackPosition({
   const deployedAtIso = deployed_at || new Date().toISOString();
   const storedStrategy = normalizePositionStrategy(strategy) || strategy || null;
   const storedStrategySource = strategy_source || (adopted ? "manual_adoption" : "bot_deploy");
+  markOpenPoolsDirty(); // a new / replaced row may open a pool (socket subscriptions)
+  touchPosition(position); // new or replaced row object (also detected by reference in save)
   state.positions[position] = {
     position,
     pool,
@@ -1017,7 +1552,7 @@ export function resolveRootInitialBasis(pos) {
 
   while (curr?.parent_position && !visited.has(curr.parent_position)) {
     visited.add(curr.parent_position);
-    const parent = state.positions?.[curr.parent_position];
+    const parent = rawPos(state, curr.parent_position);
     if (!parent) break;
     root = parent;
     curr = parent;
@@ -1057,14 +1592,14 @@ export function rebalancePositionState({
   lane = null,
 }) {
   const state = load();
-  const oldPos = state.positions[old_position_address];
+  const oldPos = posAt(state, old_position_address);
   const oldRebalanceCount = Number(oldPos?.rebalance_count ?? 0);
   const oldFeesSol = Number(oldPos?.total_fees_claimed_sol ?? 0);
   const oldFeesTrueUsd = Number(oldPos?.total_fees_claimed_true_usd ?? 0);
   const oldFeesUsd = Number(oldPos?.total_fees_claimed_usd ?? 0);
 
   if (oldPos) {
-    oldPos.closed = true;
+    oldPos.closed = true; markOpenPoolsDirty();
     clearAvgCostBasis(oldPos); // the cost basis ends with the position (summary kept for the record)
     clearHandsOff(oldPos); // the operator's hands-off ends with the position
     clearFlowGuard(oldPos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -1126,14 +1661,14 @@ export function rebalancePositionState({
     initial_note: `Rebalanced from parent position ${old_position_address} (${reason})`,
   });
 
-  if (state.positions[new_position_address]) {
-    state.positions[new_position_address].total_fees_claimed_usd = 0;
-    state.positions[new_position_address].cumulative_fees_claimed_usd = cumulativeFeesUsd;
+  if (posAt(state, new_position_address)) {
+    posAt(state, new_position_address).total_fees_claimed_usd = 0;
+    posAt(state, new_position_address).cumulative_fees_claimed_usd = cumulativeFeesUsd;
   }
 
   save(state);
   log("state", `Rebalanced state: ${old_position_address} -> ${new_position_address} (rebalance #${oldRebalanceCount + 1})`);
-  return state.positions[new_position_address];
+  return posAt(state, new_position_address);
 }
 
 /**
@@ -1173,6 +1708,7 @@ export function normalizeAdoptedStrategies() {
     const source = String(pos.strategy_source || "").toLowerCase();
     const hasBotProvenance = source.startsWith("bot_") || !!eventHint;
     if (pos.adopted && pos.strategy === "spot" && !(pos.gas_cost_sol > 0) && !hasBotProvenance) {
+      touchPosition(pos.position); // may be a CLOSED row: mark it, the iteration does not (posAt)
       pos.strategy = "manual";
       pos.strategy_source = "manual_adoption";
       changed++;
@@ -1261,7 +1797,9 @@ export function applyAdoptionBasis(tracked, lifetime) {
   // whole position, which is not new capital: count post-adoption deposits as top-ups only
   // for accounts that were never re-ranged (2026-10-03: 74 rebalanced positions carried
   // 2–5× deposits, so their pnl % was a fraction of the real one).
-  const reRanged = n(tracked.rebalance_count) > 0 || n(tracked.straddle_count) > 0 || n(tracked.in_place_rerange_count) > 0;
+  // One re-ranged test with the percent basis (redeposit-basis.js): a counted same-range re-deposit
+  // joins it while redepositBasisMode=enforce.
+  const reRanged = reRangedForPctBasis(tracked, redepositBasisMode(config.management));
   const postDeposits = reRanged ? 0 : Math.max(0, n(lifetime.deposit_sol_true) - n(b.deposits_sol));
   const capitalAtAdoption = capitalAtAdoptionSol(tracked);
   // Identity (2026-10-11). C0 = inventory taken over, (D0, W0, F0) = basis, (D, W, F) = lifetime
@@ -1318,7 +1856,7 @@ export function applyAdoptionBasis(tracked, lifetime) {
 export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} } = {}) {
   if (!p || !p.position) return false;
   const state = load();
-  const existing = state.positions[p.position];
+  const existing = posAt(state, p.position);
   const eventHint = recentDeploymentStrategy(state, p.position);
   const explicitStrategy = normalizePositionStrategy(extra.strategy);
   const isBotRecovery = /post-failure deploy verification/i.test(String(reason))
@@ -1343,7 +1881,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
   // preserving its history rather than clobbering the record.
   if (existing) {
     if (!existing.closed) return false; // already tracked & open — nothing to do
-    existing.closed = false;
+    existing.closed = false; markOpenPoolsDirty();
     existing.closed_at = null;
     // The cost basis (avg_cost_basis) is a fact about this account's capital: a row wrongly
     // marked closed gets it back, and the close summary goes (a later perf record must only
@@ -1358,6 +1896,15 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.tvl_floor_exit = null; existing.tvl_floor_distress = null; // TVL streak + distress gate / record start over (tvl-floor-distress.js)
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
+    if (existing.hold_take_profit != null) existing.hold_take_profit = null; // take profit on HOLD: streak, stamp and record start over
+    if (existing.grace_backstop != null) existing.grace_backstop = null; // grace backstop: the reopened row starts a new grace (new adopted_at), so a later record carries only its own
+    // Same-range re-deposit (redeposit-basis.js): the counted re-deposits are a fact about this
+    // account (kept, like rebalance_count); only an open split half is dropped, and the basis-switch
+    // flag so the first reading after the reopen re-judges it.
+    if (existing.meteora_flow_seen && typeof existing.meteora_flow_seen === "object" && existing.meteora_flow_seen.open_half) {
+      const { open_half: _drop, ...seenRest } = existing.meteora_flow_seen;
+      existing.meteora_flow_seen = seenRest;
+    }
     existing.adopted = true;
     existing.adopted_at = new Date().toISOString(); // anchor the post-adoption exit grace
     existing.valuation_valid_ticks = 0;
@@ -1498,7 +2045,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
   // event. Under PostgreSQL, retry the durable event lookup after the adopt
   // write has flushed and repair only a still-manual row with matching bot
   // evidence. Genuine wallet-created manual positions remain untouched.
-  if (!recoveredStrategy && usePg()) {
+  if (!recoveredStrategy && _db.usePg()) {
     void hydrateAdoptedStrategyFromEvent(p.position);
   }
   return true;
@@ -1517,6 +2064,7 @@ export function syncConfiguredManagementProfiles() {
     if (!pos || pos.closed) continue;
     const desired = configuredManagementProfile(pos.pool);
     if (desired && pos.management_profile !== desired) {
+      touchPosition(pos.position);
       pos.management_profile = desired;
       pos.management_profile_source = "config_pool";
       // A profile applied to an already-running position must immediately
@@ -1528,6 +2076,7 @@ export function syncConfiguredManagementProfiles() {
       continue;
     }
     if (!desired && pos.management_profile_source === "config_pool" && pos.management_profile) {
+      touchPosition(pos.position);
       pos.management_profile = null;
       pos.management_profile_source = null;
       pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
@@ -1548,6 +2097,17 @@ export function syncConfiguredManagementProfiles() {
  * deployment provenance. Returns the resolved strategy or null when ambiguous.
  */
 export function reconcileAdoptedPositionStrategy(positionAddress, bins) {
+  // Write-once per range (2026-12-18): this runs on every scan, and the shape a ladder reads as
+  // can drift (fees, a partly converted ladder whose bins now hold both assets), which flipped a
+  // stored spot to curve / bid_ask and back. Once inferred for a range the label stays until the
+  // range changes (a re-range: the account's lower / upper bin moved).
+  const rangeKey = binsRangeKey(bins);
+  const peek = peekTrackedPosition(positionAddress);
+  if (peek?.adopted && peek.strategy_source === "onchain_shape" && peek.strategy && peek.strategy !== "manual"
+      && rangeKey && (peek.strategy_inferred_range == null || peek.strategy_inferred_range === rangeKey)) {
+    if (peek.strategy_inferred_range == null) noteStrategyInferredRange(positionAddress, rangeKey);
+    return peek.strategy;
+  }
   const inferred = inferPositionStrategyFromBins(bins);
   if (!inferred) return null;
   const pos = getTrackedPosition(positionAddress);
@@ -1559,10 +2119,29 @@ export function reconcileAdoptedPositionStrategy(positionAddress, bins) {
   if (pos.strategy !== inferred || source !== "onchain_shape") {
     repairPositionStrategy(positionAddress, inferred, {
       source: "onchain_shape",
-      reason: "inferred from normalized on-chain bin distribution",
+      reason: rangeKey && pos.strategy_inferred_range && pos.strategy_inferred_range !== rangeKey
+        ? `re-inferred after a re-range (${pos.strategy_inferred_range} → ${rangeKey})`
+        : "inferred from normalized on-chain bin distribution",
     });
   }
+  if (rangeKey) noteStrategyInferredRange(positionAddress, rangeKey);
   return inferred;
+}
+
+/** "lo:hi" bin ids of a normalized bin list (null without bin ids). */
+function binsRangeKey(bins) {
+  if (!Array.isArray(bins) || !bins.length) return null;
+  const ids = bins.map((bin) => Number(bin?.b));
+  if (!ids.every(Number.isFinite)) return null;
+  return `${Math.min(...ids)}:${Math.max(...ids)}`;
+}
+
+function noteStrategyInferredRange(positionAddress, rangeKey) {
+  const state = load();
+  const pos = posAt(state, positionAddress);
+  if (!pos || pos.strategy_inferred_range === rangeKey) return;
+  pos.strategy_inferred_range = rangeKey;
+  save(state);
 }
 
 /**
@@ -1574,9 +2153,9 @@ export async function getPositionDeploymentHint(positionAddress) {
   const state = load();
   const inline = recentDeploymentStrategy(state, positionAddress);
   if (inline) return inline;
-  if (!usePg()) return null;
+  if (!_db.usePg()) return null;
   try {
-    const { rows } = await query(
+    const { rows } = await _db.query(
       "SELECT payload, created_at FROM position_events WHERE position_address = $1 AND kind = 'deploy' AND payload->>'strategy' IS NOT NULL ORDER BY created_at DESC LIMIT 1",
       [positionAddress],
     );
@@ -1595,7 +2174,7 @@ export function repairPositionStrategy(positionAddress, strategy, { source = "bo
   const nextStrategy = normalizePositionStrategy(strategy);
   if (!positionAddress || !nextStrategy || nextStrategy === "manual") return false;
   const state = load();
-  const pos = state.positions[positionAddress];
+  const pos = posAt(state, positionAddress);
   if (!pos || (pos.strategy === nextStrategy && pos.strategy_source === source)) return false;
   const previousStrategy = pos.strategy || null;
   pos.strategy = nextStrategy;
@@ -1649,7 +2228,7 @@ export function setAdoptionEnricher(fn) {
 export function attachEntryMetrics(positionAddress, metrics = {}) {
   if (!positionAddress) return [];
   const state = load();
-  const pos = state.positions[positionAddress];
+  const pos = posAt(state, positionAddress);
   if (!pos) return [];
   const numeric = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   const written = [];
@@ -1685,7 +2264,7 @@ export function attachAssetProfile(positionAddress, profile, { pairName = null }
   const normalized = normalizeAssetProfile(profile);
   if (!normalized) return false;
   const state = load();
-  const pos = state.positions[positionAddress];
+  const pos = posAt(state, positionAddress);
   if (!pos) return false;
   const sameIdentity = JSON.stringify(comparableAssetProfile(pos.asset_profile || null)) === JSON.stringify(comparableAssetProfile(normalized));
   let changed = !sameIdentity || pos.asset_profile?.source !== normalized.source;
@@ -1716,7 +2295,7 @@ export function recordPositionValuationState(positionAddress, {
 } = {}) {
   if (!positionAddress) return { management_armed: false, valid_ticks: 0 };
   const state = load();
-  const pos = state.positions[positionAddress];
+  const pos = posAt(state, positionAddress);
   if (!pos || pos.closed) {
     return { management_armed: false, valid_ticks: 0 };
   }
@@ -1784,7 +2363,7 @@ export function recordPositionValuationState(positionAddress, {
  */
 export function addGasToPosition(positionAddress, gasSol) {
   const state = load();
-  const pos = state.positions[positionAddress];
+  const pos = posAt(state, positionAddress);
   if (pos) {
     pos.total_gas_sol = (pos.total_gas_sol ?? 0) + gasSol;
   }
@@ -1797,7 +2376,7 @@ export function addGasToPosition(positionAddress, gasSol) {
  */
 export function markOutOfRange(position_address) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return;
   if (!pos.out_of_range_since) {
     pos.out_of_range_since = new Date().toISOString();
@@ -1869,7 +2448,7 @@ export function buildRebalanceEvent(pos, { previousMin, previousMax, lower_bin, 
  */
 export function markInRange(position_address) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return;
   if (pos.out_of_range_since) {
     noteOorSpellEnded(pos);
@@ -1884,7 +2463,7 @@ export function markInRange(position_address) {
  */
 export function setPositionLazy(position_address, lazyValue) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return null;
   pos.lazy = !!lazyValue;
   save(state);
@@ -1898,7 +2477,7 @@ export function setPositionLazy(position_address, lazyValue) {
  */
 export function minutesOutOfRange(position_address) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || !pos.out_of_range_since) return 0;
   const ms = Date.now() - new Date(pos.out_of_range_since).getTime();
   return Math.floor(ms / 60000);
@@ -1937,7 +2516,7 @@ function addToClaimLedger(pos, sol, usd) {
  */
 export function recordClaim(position_address, { sol = 0, usd = 0 } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return;
   pos.last_claim_at = new Date().toISOString();
   // A claim ends any low-yield streak; the claim quiet period (low-yield-guard.js) starts now.
@@ -1960,7 +2539,7 @@ export function syncClaimedFeesFloor(position_address, { sol = 0, usd = 0 } = {}
   if (solNum <= 0 && usdNum <= 0) return false;
 
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
 
   const currentSol = Number(pos.total_fees_claimed_sol) || 0;
@@ -2012,9 +2591,9 @@ function pushEvent(state, event) {
  */
 export function recordClose(position_address, reason) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return;
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -2022,8 +2601,8 @@ export function recordClose(position_address, reason) {
   pos.close_reason = reason;
   pos.tvl_floor_exit = null; // streak / HOLD-override stamp end with the position
   pos.hold_thin_limit = null;
-  clearRugLatchFields(pos); // an armed in-range rug latch ends with the position (summary kept for the record)
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
+  resetHoldTakeProfit(pos); // streak + HOLD-override stamp end with the position (summary kept for the record)
   pos.notes.push(`Closed at ${pos.closed_at}: ${reason}`);
   pushEvent(state, { action: "close", position: position_address, pool_name: pos.pool_name || pos.pool, reason });
   save(state);
@@ -2036,7 +2615,7 @@ export function recordClose(position_address, reason) {
  */
 export function setPositionInstruction(position_address, instruction) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
   pos.instruction = sanitizeStoredText(instruction);
   save(state);
@@ -2088,7 +2667,11 @@ export function advanceHoldPeak(pos, currentPnlPct, nowMs = Date.now()) {
   }
   let changed = false, seeded = false;
   if (pos.hold_peak_pnl_pct == null || !Number.isFinite(Number(pos.hold_peak_pnl_pct))) {
-    const confirmed = pos.peak_pnl_pct != null ? Number(pos.peak_pnl_pct) : NaN;
+    // After a percent-basis switch (redeposit-basis.js) the frozen confirmed peak is on the old
+    // basis: seed from this reading instead.
+    const reseed = pos.hold_peak_reseed === true;
+    if (pos.hold_peak_reseed != null) delete pos.hold_peak_reseed;
+    const confirmed = !reseed && pos.peak_pnl_pct != null ? Number(pos.peak_pnl_pct) : NaN;
     pos.hold_peak_pnl_pct = Number.isFinite(confirmed) ? confirmed : cur;
     pos.hold_peak_at = new Date(nowMs).toISOString();
     pos.hold_peak_pending = null;
@@ -2152,7 +2735,7 @@ export function noteHoldPathReading(position_address, positionData) {
   if (!p || p.pnl_management_ready === false || p.pnl_pct_suspicious === true) return false;
   if (p.pnl_basis != null && p.pnl_basis !== "sol") return false;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.hold_mode !== true) return false;
   const changed = advancePathExtremes(pos, p);
   if (changed) save(state);
@@ -2177,7 +2760,7 @@ export function holdRecordFields(pos) {
  */
 export function noteGraceShadowReading(position_address, pnlPct, { confirmTicks = 2, nowMs = Date.now() } = {}, mgmtConfig = config.management) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return { changed: false, event: null };
   // A capital re-base is pending (capital-rebase.js): this reading may be on the old capital — the
   // simulation was reset at the change and is re-seeded from the first reading after it settles.
@@ -2195,7 +2778,7 @@ export function noteGraceShadowReading(position_address, pnlPct, { confirmTicks 
  */
 export function noteGraceLockShadowReading(position_address, pnlPct, { activeBin = null, nowMs = Date.now() } = {}, mgmtConfig = config.management) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return { changed: false, event: null };
   if (pos.capital_rebase_pending) return { changed: false, event: null, skipped: "capital_rebase_pending" }; // see noteGraceShadowReading
   const r = advanceGraceLockShadow(pos, { pnlPct, activeBin, nowMs, mgmt: mgmtConfig });
@@ -2213,7 +2796,7 @@ export function noteGraceLockShadowReading(position_address, pnlPct, { activeBin
  */
 export function noteReadingGuardReading(position_address, row, { before = null, suspect = false, exit = null, registration = null, source = "poller", nowMs = Date.now() } = {}, mgmtConfig = config.management) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return { changed: false, lines: [] };
   const r = advanceReadingGuardShadow(pos, position_address, { row, before, suspect, exit, registration, source, mgmt: mgmtConfig, nowMs });
   if (r.changed) save(state);
@@ -2230,7 +2813,7 @@ export function noteReadingGuardReading(position_address, row, { before = null, 
 export function startHoldLimitBounceShadow(position_address, fire = {}, nowMs = Date.now()) {
   try {
     const state = load();
-    const pos = state.positions[position_address];
+    const pos = posAt(state, position_address);
     if (!pos || pos.closed || pos.hold_limit_bounce_shadow != null) return null;
     const st = startBounceShadow({ ...fire, at: nowMs });
     if (!st) return null;
@@ -2250,7 +2833,7 @@ export function startHoldLimitBounceShadow(position_address, fire = {}, nowMs = 
 export function noteHoldLimitBounceReading(position_address, reading, nowMs = Date.now()) {
   try {
     const state = load();
-    const pos = state.positions[position_address];
+    const pos = posAt(state, position_address);
     if (!pos || pos.closed) return null;
     const cur = pos.hold_limit_bounce_shadow;
     if (!isBounceShadowOpen(cur)) return null;
@@ -2276,10 +2859,126 @@ function endOpenBounceShadow(pos, position_address, endedBy, reason, nowMs = Dat
   } catch { return false; /* log only */ }
 }
 
+/**
+ * Trailing re-read confirmation, LOG ONLY (trail-reread-shadow.js, 2026-12-01, efficiency E4): feed
+ * one observation of the live path (poller / management reading, not-ready reading) AFTER it acted.
+ * Writes `trail_reread_shadow` only, saves only when an episode starts or ends; logs one
+ * `[TRAIL_REREAD_SHADOW]` line per start and end. Returns { launch } when a re-read must be started
+ * (its in-flight slot is reserved), else null. Never throws; the cheap pre-check touches nothing.
+ */
+export function noteTrailRereadReading(position_address, obs, mgmtConfig = config.management, nowMs = Date.now()) {
+  let r = null;
+  let pos = null;
+  try {
+    if (!trailRereadWants(peekTrackedPosition(position_address), obs, mgmtConfig)) return null;
+    const state = load();
+    pos = posAt(state, position_address);
+    r = advanceTrailRereadShadow(pos, position_address, obs, mgmtConfig, nowMs);
+    if (r.changed) save(state);
+    for (const line of r.lines) log("trail_reread_shadow", line);
+    return r;
+  } catch {
+    if (r?.launch) {
+      releaseTrailReread(); // the re-read will not be started: free its reserved slot
+      // …and never leave a "pending" behind for a later successful save to persist.
+      try { markTrailRereadSaveFailed(pos, r.launch.first_at); } catch { /* log only */ }
+    }
+    return null; /* log only */
+  }
+}
+
+/**
+ * Trailing re-read, LOG ONLY: the isolated re-read of the episode started at `firstAt` answered
+ * (or timed out). Writes the episode's re-read fields only. Never throws.
+ */
+export function noteTrailRereadResult(position_address, firstAt, result) {
+  try {
+    const state = load();
+    const peek = rawPos(state, position_address);
+    if (!peek) return null;
+    // A result for a position that has closed is dropped: the record already says
+    // unresolved:closed_before_result, and a closed row is never written for it.
+    if (peek.closed) { noteTrailRereadDroppedAfterClose(); return null; }
+    const r = applyTrailRereadToPos(peek, firstAt, result, { dryRun: true });
+    if (!r.changed) return r;
+    const out = applyTrailRereadToPos(posAt(state, position_address), firstAt, result);
+    save(state);
+    return out;
+  } catch { return null; /* log only */ }
+}
+
+/**
+ * Trailing re-read ENFORCE (2026-12-17, trail-reread-enforce.js): the state side of a close on an
+ * agreeing re-read. `consume` false: check only — null = the state allows the close, else why not
+ * (trailRereadEnforceBlocker). `consume` true: the same check and, when clean, in ONE synchronous
+ * step clear the live trailing streak exactly as registerExitSignal does when it fires, and mark
+ * the open episode `enforced` / `fired_by_reread`; returns null then. Never throws (a throw reads
+ * as a refusal).
+ */
+export function claimTrailRereadEnforce(position_address, { firstAt, startedAt, consume = false, mgmtConfig = config.management, nowMs = Date.now() } = {}) {
+  try {
+    const mode = trailRereadConfig(mgmtConfig).mode;
+    const ctxFor = (pos) => (pos ? {
+      firstAt, startedAt, mode,
+      graceRemainingMin: profitGraceRemainingMin(pos, mgmtConfig),
+      profitSuppressed: isProfitExitSuppressed(pos, "TRAILING_TP", mgmtConfig),
+      handsOff: handsOffActive(pos, nowMs),
+      pendingFlow: pendingFlowFor(pos, nowMs) != null,
+    } : { firstAt, startedAt, mode });
+    const peek = peekTrackedPosition(position_address);
+    const why = trailRereadEnforceBlocker(peek, ctxFor(peek));
+    if (why || !consume) return why;
+    const state = load();
+    const pos = posAt(state, position_address);
+    const again = trailRereadEnforceBlocker(pos, ctxFor(pos));
+    if (again) return again;
+    pos.pending_exit_action = null;
+    pos.pending_exit_count = 0;
+    pos.pending_exit_started_at = null;
+    pos.pending_exit_context = null;
+    if (!markTrailRereadEnforceFire(pos, firstAt, nowMs)) return "the episode is no longer open (the live rule ended it)";
+    save(state);
+    log("state", `Position ${position_address} exit signal "TRAILING_TP" confirmed (independent re-read)`);
+    return null;
+  } catch (e) {
+    return `state check failed: ${e?.message || e}`;
+  }
+}
+
+/**
+ * Trailing re-read ENFORCE bookkeeping on the episode `firstAt` (a decline reason, a failed close).
+ * Never writes a closed row. Never throws.
+ */
+export function noteTrailRereadEnforce(position_address, firstAt, fields = {}) {
+  try {
+    const peek = peekTrackedPosition(position_address);
+    if (!peek || peek.closed) return false;
+    const state = load();
+    const pos = posAt(state, position_address);
+    if (!setTrailRereadEnforceFields(pos, firstAt, fields)) return false;
+    save(state);
+    return true;
+  } catch { return false; }
+}
+
+/** Trailing re-read, LOG ONLY: an episode still open when the position closed ends `superseded`. */
+export function noteTrailRereadClosed(position_address, nowMs = Date.now()) {
+  try {
+    const peek = peekTrackedPosition(position_address);
+    if (!peek?.closed || !trailRereadNeedsCloseFinalise(peek)) return null; // the close may have failed: keep it
+    const state = load();
+    const pos = posAt(state, position_address);
+    const r = advanceTrailRereadShadow(pos, position_address, { kind: "closed" }, config.management, nowMs);
+    if (r.changed) save(state);
+    for (const line of r.lines) log("trail_reread_shadow", line);
+    return r;
+  } catch { return null; /* log only */ }
+}
+
 /** Reading guard, LOG ONLY: an episode still open when the position closed ends `closed`. */
 export function noteReadingGuardClosed(position_address, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos?.closed) return { changed: false, line: null }; // the close may have failed: keep the episode
   const r = endReadingGuardShadow(pos, position_address, "closed", nowMs);
   if (r.changed) save(state);
@@ -2293,7 +2992,7 @@ export function noteReadingGuardClosed(position_address, nowMs = Date.now()) {
  */
 export function noteTrailStraddleShadowFire(position_address, pnlPct, mgmtConfig = config.management) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return null;
   const r = stampTrailStraddleShadowFire(pos, { pnlPct, mgmt: mgmtConfig });
   if (!r) return null;
@@ -2313,7 +3012,7 @@ export function profitShadowRecordFields(pos) {
 /** Feed one trusted reading of a held position into its hold high (both hold branches). */
 export function noteHoldPeakReading(position_address, currentPnlPct, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return { changed: false, seeded: false, raised: false, peak: null };
   const r = advanceHoldPeak(pos, currentPnlPct, nowMs);
   if (r.changed) save(state);
@@ -2348,7 +3047,7 @@ export function evaluateHoldGiveBack(pos, currentPnlPct, mgmtConfig = {}) {
 
 export function noteHoldGiveBackAlert(position_address, levelPp) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
   pos.hold_giveback_alert_pp = Number(levelPp) || 0;
   pos.hold_giveback_alert_at = pos.hold_giveback_alert_pp > 0 ? new Date().toISOString() : null;
@@ -2389,7 +3088,7 @@ export function evaluateHoldDownside(pos, currentPnlPct, mgmtConfig = {}) {
  */
 export function noteHoldDownsideShadow(position_address, verdict, currentPnlPct) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
   const cur = Number(currentPnlPct);
   const rec = pos.hold_downside_shadow;
@@ -2491,7 +3190,7 @@ export const ADOPTION_PNL_SHADOW_LOG_INTERVAL_MS = 10 * 60_000;
 export function noteAdoptionPnlShadow(position_address, verdict, nowMs = Date.now()) {
   if (!verdict) return { log: false, first_divergence: false };
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return { log: false, first_divergence: false };
   const rec = pos.adoption_pnl_shadow || null;
   const firstDivergence = verdict.diverges && !rec?.first_divergence_at;
@@ -2529,7 +3228,7 @@ export function adoptionPnlShadowLine(pair, verdict) {
  */
 export function noteTvlFloorReading(position_address, reading, mgmtConfig = {}, nowMs = Date.now(), distress = undefined) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return null;
   const cfg = tvlFloorExitConfig(mgmtConfig);
   if (cfg.mode === "off") {
@@ -2582,7 +3281,7 @@ function noteTvlFloorDistressRecordReading(pos, distress) {
  */
 export function noteTvlFloorDistressHeldBack(position_address, { current = null, poolTvlUsd = null, chainTvlUsd = null, nowMs = Date.now() } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.tvl_floor_exit) return null;
   const nowIso = new Date(nowMs).toISOString();
   const streak = pos.tvl_floor_exit;
@@ -2630,7 +3329,7 @@ export function noteTvlFloorDistressHeldBack(position_address, { current = null,
  */
 export function noteTvlFloorDistressFired(position_address, { current = null, wouldHoldBack = false, mode = null, nowMs = Date.now() } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
   if (pos.tvl_floor_exit?.distress?.held_back) pos.tvl_floor_exit = { ...pos.tvl_floor_exit, distress: { ...pos.tvl_floor_exit.distress, held_back: false } };
   const rec = pos.tvl_floor_distress && typeof pos.tvl_floor_distress === "object" ? pos.tvl_floor_distress : {};
@@ -2657,7 +3356,7 @@ export function noteTvlFloorDistressFired(position_address, { current = null, wo
  */
 export function noteTvlLiquidityRef(position_address, ref) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !ref || typeof ref !== "object") return false;
   if (pos.tvl_floor_liquidity_ref && typeof pos.tvl_floor_liquidity_ref === "object") return false;
   pos.tvl_floor_liquidity_ref = { ...ref };
@@ -2672,7 +3371,7 @@ export function noteTvlLiquidityRef(position_address, ref) {
  */
 export function noteTvlLiquidityRefReplace(position_address, expectedAt, next) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !next || typeof next !== "object") return false;
   const cur = pos.tvl_floor_liquidity_ref;
   if (!cur || typeof cur !== "object" || (cur.at ?? null) !== expectedAt) return false;
@@ -2692,7 +3391,7 @@ export function noteTvlLiquidityRefReplace(position_address, expectedAt, next) {
  */
 export function noteTvlFloorLiquidityReading(position_address, verdict, event, nowMs = Date.now(), { mgmtConfig = {}, pnlPct = null, record = false } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.tvl_floor_exit || typeof pos.tvl_floor_exit !== "object") return null;
   if (tvlFloorLiquidityConfig(mgmtConfig, { warn: null }).mode === "off") return null;
   const fresh = event === "started" || event === "restarted";
@@ -2719,7 +3418,7 @@ export function noteTvlFloorLiquidityReading(position_address, verdict, event, n
  */
 export function noteTvlFloorLiquidityHeldBack(position_address, { current = null, pnlPct = null, poolTvlUsd = null, chainTvlUsd = null, nowMs = Date.now() } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.tvl_floor_exit) return null;
   const nowIso = new Date(nowMs).toISOString();
   const streak = pos.tvl_floor_exit;
@@ -2759,7 +3458,7 @@ export function noteTvlFloorLiquidityHeldBack(position_address, { current = null
  */
 export function noteTvlFloorLiquidityFired(position_address, { current = null, wouldHoldBack = false, mode = null, nowMs = Date.now() } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
   if (pos.tvl_floor_exit?.liquidity?.held_back) pos.tvl_floor_exit = { ...pos.tvl_floor_exit, liquidity: { ...pos.tvl_floor_exit.liquidity, held_back: false } };
   const rec = pos.tvl_floor_liquidity && typeof pos.tvl_floor_liquidity === "object" ? pos.tvl_floor_liquidity : {};
@@ -2783,7 +3482,7 @@ export function noteTvlFloorLiquidityFired(position_address, { current = null, w
  */
 export function noteTvlFloorCrossCheck(position_address, verdict, chainTvlUsd = null, patch = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.tvl_floor_exit) return false;
   if (verdict === "disagree") {
     pos.tvl_floor_exit = null;
@@ -2805,7 +3504,7 @@ export function noteTvlFloorCrossCheck(position_address, verdict, chainTvlUsd = 
  */
 export function updateTvlRelativeShadow(position_address, fn) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return null;
   const relative = pos.tvl_relative_exit ?? null, compare = pos.tvl_floor_shadow_compare ?? null;
   const out = fn({ relative, compare, entry_tvl: pos.entry_tvl ?? null });
@@ -2826,7 +3525,7 @@ export function updateTvlRelativeShadow(position_address, fn) {
  */
 export function noteHoldThinLimitReading(position_address, reading, mgmtConfig = {}, { binStep = null, nowMs = Date.now() } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return null;
   const cfg = holdThinLimitConfig(mgmtConfig);
   const entry = thinPoolEntry(pos, cfg);
@@ -2927,7 +3626,7 @@ export function noteHoldThinLimitReading(position_address, reading, mgmtConfig =
  */
 export function attachBaseTokenCreatedAt(position_address, row, source, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.base_token_created_at != null) return false;
   const iso = tokenCreatedFromPoolRow(row, { pool: pos.pool ?? null, baseMint: pos.base_mint ?? null, nowMs });
   if (!iso) return false;
@@ -2945,7 +3644,7 @@ export function attachBaseTokenCreatedAt(position_address, row, source, nowMs = 
  */
 export function noteHoldThinLimitMark(position_address, patch = {}, { confirm = false } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.hold_mode !== true || !pos.hold_thin_limit) return false;
   if (confirm) {
     if (!pos.hold_thin_limit.streak) return false;
@@ -2960,73 +3659,70 @@ export function noteHoldThinLimitMark(position_address, patch = {}, { confirm = 
 }
 
 /**
- * In-range rug detection is paused inside a profit grace (grace-rug-pause.js, 2026-11-24):
- * true while this position's grace holds back the rug latch and the calm-pair rule's in-range
- * half (profitGraceRugMode: operator positions by default, "all" = every position, "active" =
- * never). The crash fast path below the range and the TVL exit never ask.
+ * Take profit on HOLD (hold-take-profit.js, 2026-12-06): feed one reading of a HELD position.
+ * `ctx` = { guard (hold-observer.js heldReadingVerdict), chain (index.js, in memory, with the
+ * anchor), binStep, nowMs }. The state lives on the position (`hold_take_profit` = { streak, summary }); with the mode
+ * off nothing is read or written. Returns { cfg, obs, ...advance result } or null.
  */
-export function isRugPausedByGrace(posOrAddress, mgmtConfig = {}) {
-  const pos = typeof posOrAddress === "string" ? load().positions[posOrAddress] : posOrAddress;
-  if (!pos || pos.closed) return false;
-  return graceRugPauseApplies(pos, mgmtConfig, profitGraceRemainingMin(pos, mgmtConfig));
-}
-
-/**
- * A rug hit the grace held back: drop any armed latch (it must not fire on a later reading
- * inside the grace), keep `grace_rug_paused` for the perf record and log once per position.
- * Returns { first } or null when untracked / closed.
- */
-export function noteGraceRugPaused(position_address, { rule = "rug_latch", pnl = null, bin = null, reason = null } = {}, mgmtConfig = {}, nowMs = Date.now()) {
+const HOLD_TP_COUNTER_SAVE_MS = 60_000;
+const _holdTpSavedAt = new Map(); // position → last write of hold_take_profit (memory; bounded)
+export function noteHoldTakeProfitReading(position_address, p, mgmtConfig = {}, ctx = {}) {
+  const cfg = holdTakeProfitConfig(mgmtConfig);
+  if (cfg.mode === "off") return null;
+  const nowMs = ctx.nowMs ?? Date.now();
   const state = load();
-  const pos = state.positions[position_address];
-  if (!pos || pos.closed) return null;
-  const mode = profitGraceRugMode(mgmtConfig);
-  const res = advanceGraceRugPaused(pos.grace_rug_paused ?? null, { rule, pnl, bin, reason, remainingMin: profitGraceRemainingMin(pos, mgmtConfig), mode }, nowMs);
-  pos.grace_rug_paused = res.rec;
-  clearRugLatchFields(pos);
-  save(state);
-  if (res.first) log("state", graceRugPausedLine(pos.pool_name || position_address, res.rec, mode));
-  return { first: res.first };
-}
-
-/**
- * In-range rug latch (rug-latch.js, 2026-10-17): feed one poller reading of a NON-held position
- * into its latch (`rug_latch` = { armed_at, low_bin, fire_pnl_pct, valuations, reason }, plus
- * `rug_latch_last_low` — the low of the last cancelled / expired latch, below which alone the
- * detector may re-arm). The latch lives on the position so it survives a restart; it is dropped
- * on close, on hold and while the detector or the latch is off. `rug_latch_summary` (armed /
- * cancelled / expired counts, last arm) stays for the perf record (rugLatchRecordFields).
- * Returns the pure verdict ({ action, state, … }) or null when untracked / closed / held.
- */
-export function noteRugLatchReading(position_address, reading, mgmtConfig = {}, nowMs = Date.now()) {
-  const state = load();
-  const pos = state.positions[position_address];
-  if (!pos || pos.closed || pos.hold_mode === true) return null;
-  const res = evaluateRugLatch({ latch: pos.rug_latch ?? null, last_low: pos.rug_latch_last_low ?? null }, reading, rugPersistConfig(mgmtConfig), nowMs);
-  // rugPersistMode=off fires without a latch: nothing to summarise.
-  const summaryChanged = !res.immediate && ["arm", "cancel", "expire", "fire"].includes(res.action);
-  if (res.changed || summaryChanged) {
-    pos.rug_latch = res.state.latch;
-    pos.rug_latch_last_low = res.state.last_low;
-    if (summaryChanged) pos.rug_latch_summary = advanceRugLatchSummary(pos.rug_latch_summary, res.action, res.state.latch, nowMs);
-    save(state);
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed || pos.hold_mode !== true) return null;
+  const handsOff = pos.hands_off_until != null && handsOffActive(pos, nowMs);
+  const graceActive = profitGraceRemainingMin(pos, mgmtConfig) > 0;
+  const rangeHarvest = isRangeHarvestProfitExitSuppressed(pos.management_profile, "TAKE_PROFIT");
+  const obs = classifyHoldTakeProfitReading(p, pos, cfg, { guard: ctx.guard ?? null, chain: ctx.chain ?? null, binStep: ctx.binStep ?? pos.bin_step ?? null, graceActive, handsOff, rangeHarvest, nowMs });
+  const res = advanceHoldTakeProfit(pos.hold_take_profit ?? null, obs, cfg, nowMs);
+  // Starved take-profit (alert only): the run of refused readings at/over the level.
+  let run = { alert_due: false, run_ms: 0 };
+  try {
+    run = advanceRefusedRun(res.changed ? res.state : (pos.hold_take_profit ?? null), obs, nowMs);
+    if (run.changed) { res.state = run.state; res.changed = true; res.material = true; }
+  } catch { /* alert bookkeeping only */ }
+  if (res.changed) {
+    pos.hold_take_profit = res.state;
+    // A counters-only change (another rejected reading of a known cause) is kept in memory and
+    // written at most once a minute; anything else is written at once.
+    const last = _holdTpSavedAt.get(position_address) ?? 0;
+    if (res.material || !(nowMs - last < HOLD_TP_COUNTER_SAVE_MS)) {
+      _holdTpSavedAt.set(position_address, nowMs);
+      if (_holdTpSavedAt.size > 512) _holdTpSavedAt.delete(_holdTpSavedAt.keys().next().value);
+      save(state);
+    }
   }
-  return res;
+  return { ...res, cfg, obs, refused_alert_due: run.alert_due === true, refused_run_ms: run.run_ms ?? 0, streak: pos.hold_take_profit?.streak ?? null, summary: pos.hold_take_profit?.summary ?? null };
 }
 
-/** Drop an armed rug latch and its re-arm low (detector / latch switched off). Summary kept. */
-export function clearRugLatch(position_address) {
+/**
+ * Take profit on HOLD: latches on the streak / summary, and (confirm) the HOLD-override stamp
+ * `hold_take_profit.streak.confirmed_at` — the only thing that lets this rule's close through the
+ * HOLD guards (hold-override.js), for HOLD_OVERRIDE_TTL_MS. `summaryPatch` goes on the summary.
+ */
+export function noteHoldTakeProfitMark(position_address, { streakPatch = {}, summaryPatch = {}, topPatch = {}, confirm = false } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
-  if (!pos || (pos.rug_latch == null && pos.rug_latch_last_low == null)) return false;
-  clearRugLatchFields(pos);
+  const pos = posAt(state, position_address);
+  const h = pos?.hold_take_profit;
+  if (!pos || pos.closed || pos.hold_mode !== true || !h) return false;
+  if (confirm && !h.streak) return false;
+  const streak = h.streak ? { ...h.streak, ...streakPatch, ...(confirm ? { confirmed_at: new Date().toISOString() } : {}) } : null;
+  const summary = h.summary ? { ...h.summary, ...summaryPatch } : null;
+  pos.hold_take_profit = { ...h, streak, summary, ...topPatch };
   save(state);
   return true;
 }
 
-function clearRugLatchFields(pos) {
-  pos.rug_latch = null;
-  pos.rug_latch_last_low = null;
+/** Fill a missing tracked bin_step from a scan row's (write-once). Returns true when it wrote. Pure on `pos`. */
+export function backfillTrackedBinStep(pos, rowBinStep) {
+  if (!pos || resolveBinStep(pos.bin_step) != null) return false;
+  const bs = resolveBinStep(rowBinStep);
+  if (bs == null) return false;
+  pos.bin_step = bs;
+  return true;
 }
 
 /**
@@ -3039,7 +3735,7 @@ function clearRugLatchFields(pos) {
  */
 export function setHoldThinLimitExempt(position_address, exempt) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
   const on = exempt === true;
   pos.hold_thin_limit_exempt = on;
@@ -3059,7 +3755,7 @@ export function setHoldThinLimitExempt(position_address, exempt) {
  */
 export function setFlowGuard(position_address, spec, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   const disarming = spec == null;
   const refusal = flowGuardRefusal(pos, { disarming });
   if (refusal) return { ok: false, ...refusal };
@@ -3086,7 +3782,7 @@ export function setFlowGuard(position_address, spec, nowMs = Date.now()) {
  */
 export function noteFlowGuardReading(position_address, input, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.flow_guard?.armed_at) return null;
   const res = advanceFlowGuard(pos.flow_guard, input, nowMs);
   pos.flow_guard = res.guard;
@@ -3097,7 +3793,7 @@ export function noteFlowGuardReading(position_address, input, nowMs = Date.now()
 /** Latch fields on the armed guard (start_alerted_at) or its streak (fire_alerted_at, unconfirmed_logged_at). */
 export function noteFlowGuardMark(position_address, patch = {}, { onStreak = false } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.flow_guard?.armed_at) return false;
   if (onStreak) {
     if (!pos.flow_guard.streak) return false;
@@ -3116,7 +3812,7 @@ export function noteFlowGuardMark(position_address, patch = {}, { onStreak = fal
  */
 export function noteFlowGuardShadowReading(position_address, input, ctx = {}, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.flow_guard?.armed_at) return null;
   const res = advanceFlowGuardShadow(pos.flow_guard_shadow_state, pos.flow_guard_shadow, input, ctx, nowMs);
   pos.flow_guard_shadow_state = res.state;
@@ -3146,7 +3842,7 @@ function clearFlowGuard(pos) {
  */
 export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now()) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   const clearing = untilIso == null;
   const refusal = handsOffRefusal(pos, { clearing });
   if (refusal) return { ok: false, ...refusal };
@@ -3166,12 +3862,28 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
   pos.hands_off_set_at = new Date(nowMs).toISOString();
   pos.hands_off_thin_logged_at = null;
   pos.hold_thin_limit = null; // no streak, no HOLD-override stamp of the thin-pool limit
+  resetHoldTakeProfit(pos); // no take-profit streak / stamp under hands-off
   if (pos.tvl_floor_exit && typeof pos.tvl_floor_exit === "object") {
     pos.tvl_floor_exit = { ...pos.tvl_floor_exit, confirmed_at: null, hands_off_logged_at: null }; // streak kept, stamp dropped
   }
   save(state);
   log("hands_off", `[HANDS_OFF] ${pair}: set until ${handsOffUntilLabel(iso)} by the operator`);
   return { ok: true, hands_off_until: iso, pair };
+}
+
+/**
+ * Take profit on HOLD (hold-take-profit.js): drop the streak and its HOLD-override stamp, keep the
+ * record summary. Writes nothing when the position never had the field (mode off stays byte-identical).
+ * Returns true when it changed the position.
+ */
+function resetHoldTakeProfit(pos) {
+  const h = pos?.hold_take_profit;
+  if (h == null) return false;
+  // The summary and the last waiting alert (its 6-h bound) survive; the refused run does not.
+  const next = h.summary || h.refused_alerted_at ? { streak: null, summary: h.summary ?? null, ...(h.refused_alerted_at ? { refused_alerted_at: h.refused_alerted_at } : {}) } : null;
+  if (JSON.stringify(next) === JSON.stringify(h)) return false;
+  pos.hold_take_profit = next;
+  return true;
 }
 
 function clearHandsOff(pos) {
@@ -3194,7 +3906,7 @@ function clearHoldThinLimitExempt(pos) {
  */
 export function noteThinPoolAdoptWarned(position_address, mgmtConfig = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!shouldWarnThinPoolAdoption(pos, mgmtConfig)) return false;
   pos.thin_pool_adopt_warned_at = new Date().toISOString();
   save(state);
@@ -3203,7 +3915,7 @@ export function noteThinPoolAdoptWarned(position_address, mgmtConfig = {}) {
 
 export function setPositionHold(position_address, enabled = true, reason = null) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
 
   const hold = !!enabled;
@@ -3212,7 +3924,6 @@ export function setPositionHold(position_address, enabled = true, reason = null)
   pos.hold_set_at = hold ? new Date().toISOString() : null;
   if (hold) pos.ever_held = true; // sticky: marks the perf record (`was_held`) even after a release
   if (hold) pos.hold_downside_shadow = null; // a fresh hold is graded on its own
-  if (hold) clearRugLatchFields(pos); // no exit rule runs on a held position: an armed rug latch is dropped
   // Grace profit lock, LOG ONLY (grace-lock-shadow.js): a hold inside a grace ends that grace's
   // simulation as `interrupted: "hold"` (the grader excludes it); nothing live reads it.
   if (hold) { try { interruptGraceLockShadow(pos, { mgmt: config.management }); } catch { /* log only */ } }
@@ -3223,11 +3934,19 @@ export function setPositionHold(position_address, enabled = true, reason = null)
       const rg = endReadingGuardShadow(pos, position_address, "hold");
       if (rg.line) log("reading_guard", rg.line);
     } catch { /* log only */ }
+    // Trailing re-read, LOG ONLY (trail-reread-shadow.js): an open episode ends `superseded` (HOLD).
+    try {
+      if (hasOpenTrailReread(pos)) {
+        const tr = advanceTrailRereadShadow(pos, position_address, { kind: "hold" }, config.management);
+        for (const line of tr.lines) log("trail_reread_shadow", line);
+      }
+    } catch { /* log only */ }
   }
   // Thin-pool hold limit (hold-thin-limit.js): reference + streak belong to ONE hold. A
   // repeated hold on an already-held position (new reason) keeps them.
   if (!(hold && wasHeld)) {
     pos.hold_thin_limit = null;
+    resetHoldTakeProfit(pos); // take profit on HOLD: the streak belongs to one hold
     // The operator's exemption from the limit belongs to one hold too: a release clears it
     // and a later hold starts un-exempt.
     if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
@@ -3244,6 +3963,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     pos.hold_peak_pending = null;
     pos.hold_giveback_alert_pp = 0; // the step latch is relative to that reference
     pos.hold_giveback_alert_at = null;
+    if (pos.hold_peak_reseed != null) delete pos.hold_peak_reseed; // redeposit-basis reseed belongs to the hold it was set in
   }
   pos.hold_reason = hold ? sanitizeStoredText(reason) : null;
 
@@ -3269,6 +3989,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     pos.pending_peak_pnl_pct = null;
     pos.pending_peak_confirm_count = 0;
     pos.hold_resume_rebase = true;
+    if (pos.hold_resume_rebase_reason != null) delete pos.hold_resume_rebase_reason; // a release re-base is the hold's own
     pos.pending_exit_action = null;
     pos.pending_exit_count = 0;
     pos.pending_exit_started_at = null;
@@ -3300,7 +4021,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
  */
 export function noteGraceReleaseCheck(position_address, check) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || !check) return false;
   pos.grace_release_shadow_check = { start: check.start, mark: check.mark, at: check.at };
   save(state);
@@ -3309,7 +4030,7 @@ export function noteGraceReleaseCheck(position_address, check) {
 
 export function noteGraceReleaseShadow(position_address, record) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.grace_release_shadow || !record) return false;
   pos.grace_release_shadow = record;
   save(state);
@@ -3326,11 +4047,10 @@ export function noteGraceReleaseShadow(position_address, record) {
  */
 export function releasePositionProfitGrace(position_address, mgmtConfig = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return { ok: false, was_active: false, remaining_min: 0 };
   const remaining = profitGraceRemainingMin(pos, mgmtConfig);
   if (!(remaining > 0)) return { ok: true, was_active: false, remaining_min: 0 };
-  const rugPausedBeforeRelease = isRugPausedByGrace(pos, mgmtConfig); // read while the grace is still on
   // Grace counterfactual, LOG ONLY (grace-shadow.js): close the record of THIS grace (a record
   // left from an earlier grace is not this release's) before the window is cleared.
   let graceShadowText = null;
@@ -3362,7 +4082,7 @@ export function releasePositionProfitGrace(position_address, mgmtConfig = {}) {
     reason: `operator ended the profit grace with ${Math.ceil(remaining)}m left`,
   });
   save(state);
-  log("state", `[GRACE_RELEASE] ${pos.pool_name || position_address}: operator ended the profit grace with ${Math.ceil(remaining)}m left — ${graceReleaseClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused", rugPaused: rugPausedBeforeRelease })}`);
+  log("state", `[GRACE_RELEASE] ${pos.pool_name || position_address}: operator ended the profit grace with ${Math.ceil(remaining)}m left — ${graceReleaseClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused" })}`);
   if (graceShadowText) log("grace_shadow", graceShadowText);
   return { ok: true, was_active: true, remaining_min: remaining };
 }
@@ -3377,7 +4097,7 @@ export function releasePositionProfitGrace(position_address, mgmtConfig = {}) {
 export function confirmPeak(position_address, candidatePnlPct, confirmTicks = 2) {
   if (candidatePnlPct == null) return false;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
 
   // A capital change is being re-based (capital-rebase.js): the next trusted valuation sets the
@@ -3437,7 +4157,7 @@ export function confirmPeak(position_address, candidatePnlPct, confirmTicks = 2)
  */
 export function registerExitSignal(position_address, signal, confirmTicks = 2, metadata = null, { fresh = true } = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return { fire: false, action: null, count: 0 };
 
   // A tick that repeats the previous valuation is not a confirming observation
@@ -3510,7 +4230,19 @@ export function getTrackedPositions(openOnly = false) {
  */
 export function getTrackedPosition(position_address) {
   const state = load();
-  return state.positions[position_address] || null;
+  return posAt(state, position_address) || null;
+}
+
+/**
+ * Read-only lookup of a tracked position that does NOT mark the row for persistence (P2): for
+ * bulk readers that look up many — mostly closed — rows (the lesson-owner resolver, the
+ * closed-snapshot archive resolver, closed-flag filters). The caller must not mutate the result;
+ * use getTrackedPosition() or a state.js mutator for that. test/state-persist-efficiency.test.js
+ * checks every call site.
+ */
+export function peekTrackedPosition(position_address) {
+  if (position_address == null) return null;
+  return rawPos(load(), position_address) || null;
 }
 
 /**
@@ -3653,10 +4385,8 @@ export function evaluateTwapWickGuard(tickHistory, currentPnlPct, deferralsSoFar
  * Read-only — the caller (gateExit, in updatePnlAndCheckExits) owns mutating
  * twap_guard_deferrals and calling save().
  *
- * NEVER call this for a crash-tagged exit — crash fast-path exits are decided
- * entirely in index.js's own detectPriceCrash()/registerExitSignal path and
- * structurally never flow through this function's caller, so that exclusion
- * is enforced by composition, not by a runtime check here. See module comment.
+ * (It never applied to the crash / rug fast paths, which were decided in the
+ * poller and were removed 2026-12-06.)
  */
 function applyTwapWickGuard(pos, currentPnlPct, mgmtConfig) {
   const ticks = mgmtConfig.twapGuardTicks ?? DEFAULT_TWAP_GUARD_TICKS;
@@ -3687,8 +4417,7 @@ function applyTwapWickGuard(pos, currentPnlPct, mgmtConfig) {
 // −15 stop. −5 was REJECTED (two best winners dipped −5.8/−6.1 mid-hold → whipsaw).
 //
 // Unknown age (null) → NOT young → never tightens (fail open). Firing routes
-// through the same confirm-tick + gateExit TWAP wick guard as the plain stop, and
-// NEVER touches the crash fast-path (separate path).
+// through the same confirm-tick + gateExit TWAP wick guard as the plain stop.
 const DEFAULT_YOUNG_STOP_PCT = -10;
 const DEFAULT_YOUNG_STOP_MAX_AGE_HOURS = 12;
 const YOUNG_STOP_SHADOW_LOG_INTERVAL_MS = 60 * 60 * 1000; // rate-limit shadow would-close to 1/hr per position
@@ -4015,7 +4744,7 @@ const CLOSE_EFF_FIELDS = new Set([
 ]);
 export function recordCloseEffTracking(position_address, patch = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
   let changed = false;
   for (const [k, v] of Object.entries(patch)) {
@@ -4048,7 +4777,7 @@ const NET_COST_FIELDS = new Set([
 ]);
 export function recordNetCostTracking(position_address, patch = {}) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
   let changed = false;
   for (const [k, v] of Object.entries(patch)) {
@@ -4312,7 +5041,7 @@ const LAST_CLEAN_PNL_PERSIST_MS = 60_000;
  */
 function noteCleanBasisReading(pos, position_address, row, { suspect = false, nowMs = Date.now() } = {}) {
   if (!pos || pos.avg_cost_basis_pending || pos.capital_rebase_pending) return false;
-  if (!avgCostBasisReadingClean(pos, row, { suspect, flowPending: !!pendingFlowFor(pos) }).clean) return false;
+  if (!avgCostBasisReadingClean(pos, row, { suspect, flowPending: !!pendingFlowFor(pos), redepositMode: redepositBasisMode(config.management) }).clean) return false;
   const v = { pnl_sol: Number(row.pnl_sol_rule), at: new Date(nowMs).toISOString() };
   _lastCleanBasisReading.set(position_address, v);
   const prev = pos.last_clean_pnl;
@@ -4380,7 +5109,7 @@ function resolveAvgCostBasisPending(pos, position_address, positionData, mgmtCon
     if (!pos?.avg_cost_basis_pending) return out;
     const pair = pos.pool_name || position_address;
     const pend = pos.avg_cost_basis_pending;
-    const v = avgCostBasisPendingVerdict(pos, positionData, { nowMs, suspect, flowPending: !!pendingFlowFor(pos) });
+    const v = avgCostBasisPendingVerdict(pos, positionData, { nowMs, suspect, flowPending: !!pendingFlowFor(pos), redepositMode: redepositBasisMode(config.management) });
     out.verdict = v.verdict;
     if (v.verdict === "wait" && positionData) {
       const st = _basisPendingStats.get(position_address) || { min_diff: null, min_diff_sol: null, no_diff: 0, readings: 0 };
@@ -4474,7 +5203,7 @@ export function noteHoldCapitalReading(position_address, positionData, mgmtConfi
   if (!p || p.pnl_management_ready === false) return none;
   if (p.pnl_basis != null && p.pnl_basis !== "sol") return none;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.hold_mode !== true) return none;
   const suspect = p.pnl_pct_suspicious === true;
   const sync = reconcileExternalCapital(state, pos, position_address, p, mgmtConfig, { suspect, nowMs });
@@ -4482,6 +5211,7 @@ export function noteHoldCapitalReading(position_address, positionData, mgmtConfi
   let settled = false;
   if (sync.capitalChanged) {
     if (pos.hold_thin_limit != null) pos.hold_thin_limit = null;
+    resetHoldTakeProfit(pos); // the streak was on the old capital
     endOpenBounceShadow(pos, position_address, "unresolved", "capital change on HOLD", nowMs); // log only
     const step = Number(mgmtConfig.holdGiveBackAlertPp ?? 10);
     const latch = Number(pos.hold_giveback_alert_pp ?? 0);
@@ -4555,6 +5285,9 @@ function syncExternalRange(state, pos, position_address, { lower_bin, upper_bin,
       log("state_warn", `[REBALANCE_EVENT] ${position_address}: ${e.message}`);
     }
     const countBefore = pos.rebalance_count || 0;
+    // The ONE re-ranged test of the percent basis (redeposit-basis.js): a counted same-range
+    // re-deposit already put the basis on the capital while redepositBasisMode=enforce.
+    const basisWasCapital = reRangedForPctBasis(pos, redepositBasisMode(config.management));
     pos.rebalance_count = countBefore + 1;
     pos.last_rebalanced_at = new Date().toISOString();
     if (!held) {
@@ -4580,7 +5313,8 @@ function syncExternalRange(state, pos, position_address, { lower_bin, upper_bin,
     changed = true;
     if (held) {
       log("state", `External rebalance detected for ${position_address}: ${previousMin}..${previousMax} → ${lower_bin}..${upper_bin} — position on HOLD (re-range count ${pos.rebalance_count})`);
-      if (countBefore === 0 && !(Number(pos.straddle_count) > 0) && !(Number(pos.in_place_rerange_count) > 0)) {
+      resetHoldTakeProfit(pos); // take profit on HOLD: a re-range restarts the proof
+      if (countBefore === 0 && !basisWasCapital) {
         // pnlPctBasisSol (tools/pnl.js) now measures this position on the tracked capital, not on
         // Meteora's deposits: the thin-limit reference reading and streak were on the old basis.
         pos.hold_thin_limit = null;
@@ -4609,7 +5343,7 @@ export function noteHoldRangeReading(position_address, positionData, mgmtConfig 
   const upper = p.upper_bin;
   if (lower == null || upper == null || !Number.isFinite(Number(lower)) || !Number.isFinite(Number(upper))) return none;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed || pos.hold_mode !== true) return none;
   const sync = syncExternalRange(state, pos, position_address, {
     lower_bin: lower,
@@ -4639,7 +5373,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   let pnl_pct_suspicious = !!reportedPnlSuspicious;
   const effectivePnlPct = positionData.effective_pnl_pct != null ? Number(positionData.effective_pnl_pct) : currentPnlPct;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return null;
   if (pos.hold_mode === true) return null;
   if (positionData.pnl_management_ready === false) return null;
@@ -4651,6 +5385,11 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   }
 
   let changed = false;
+  // Bin step backfill, write-once (2026-12-02): a position adopted from a Meteora-fallback scan
+  // row is tracked with bin_step null; the readers that fall back to the tracked bin step (held-
+  // reading guard, thin-limit crossing check, TVL-exit distress price leg, net-cost …) get it from
+  // the first row that carries it.
+  if (backfillTrackedBinStep(pos, positionData.bin_step)) changed = true;
   // ── External capital change (operator top-up / partial withdrawal) — evaluated FIRST ──
   // Order (2026-10-17): before the grace-end / hold-resume re-bases and the external-rebalance
   // peak reset, because all three re-base the peak to THIS tick's reading, and on the tick the
@@ -4692,7 +5431,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     // Two sources share this window: the adoption grace (operator positions) and the
     // explicit window an in-place straddle sets (profit_grace_until) on any position.
     // Text only: each rule's status read through its own mode parser (grace-rule-status.js).
-    const downside = graceDownsideClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused", rugPaused: isRugPausedByGrace(pos, mgmtConfig) });
+    const downside = graceDownsideClause(mgmtConfig, { stopPaused: profitGraceStopLossMode(mgmtConfig) === "paused" });
     if (adoptedProfitGraceRemainingMin(pos, mgmtConfig) > 0) {
       log("state", `[ADOPT_GRACE] ${pos.pool_name || position_address}: operator position — profit-taking rules (trailing TP, take-profit, harvest) and the above-range caps suppressed for ${Math.ceil(profitGraceMin)}m after adoption; ${downside}`);
     } else {
@@ -4751,7 +5490,12 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     pos.trailing_active = false;
     pos.hold_resume_rebase = false;
     changed = true;
-    log("state", `[HOLD_RESUME] ${pos.pool_name || position_address}: operator hold released — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak from before or during the hold is not actionable)`);
+    if (pos.hold_resume_rebase_reason === "redeposit_basis") {
+      delete pos.hold_resume_rebase_reason;
+      log("state", `[REDEPOSIT_BASIS] ${pos.pool_name || position_address}: trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% on the new PnL % basis`);
+    } else {
+      log("state", `[HOLD_RESUME] ${pos.pool_name || position_address}: operator hold released — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak from before or during the hold is not actionable)`);
+    }
   }
 
   // Update bin range if changed on-chain (aligns with actual deployed positions)
@@ -4855,10 +5599,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   if (pos.lazy) return null; // Lazy LP mode: bypass all exits
 
   // Gate a proposed mechanical exit through the TWAP wick guard (shadow-mode
-  // default). Returns the exit unchanged, or null if deferred this tick. NEVER
-  // called for crash exits — those are decided entirely in index.js's own
-  // detectPriceCrash()/registerExitSignal path and never construct an `exit`
-  // object via this function, so the exclusion holds by construction.
+  // default). Returns the exit unchanged, or null if deferred this tick.
   const gateExit = (exitResult) => {
     if (!exitResult) return exitResult;
     const decision = applyTwapWickGuard(pos, currentPnlPct, mgmtConfig);
@@ -4908,8 +5649,8 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // Every mechanical exit is decided here, in this order, and returns ONE object
   // carrying action / rule / reason / family / urgent / confirm_ticks. The former
   // index.js getDeterministicCloseRule (stop backstop, take profit, pumped-above,
-  // unfilled cap, OOR wait, low yield) is folded in; the crash / in-range-rug fast
-  // paths stay in the poller (they need its bin trails) and build the same shape.
+  // unfilled cap, OOR wait, low yield) is folded in (the crash / in-range-rug fast paths
+  // that built the same shape in the poller were removed 2026-12-06).
   //   1 young stop · 1b first-entry probation · 2 stop loss · 3 trailing TP · 4 take profit · 5 round-trip
   //   harvest · 6 pumped far above · 7 unfilled ladder cap · 8 OOR below · 9 OOR
   //   above (price-stable) · 10 low yield · 10b max hold (shadow) · 11 surge decay (OFF) · 12 toxic (OFF)
@@ -4958,7 +5699,6 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // confirm-tick timer + gateExit TWAP wrapper as the plain stop, its own
   // young_stop_violated_since field so it can't collide with the −50 stop.
   // Unknown age → not young → never fires.
-  // NEVER touches the crash fast-path (separate code path in index.js).
   if (!pnl_pct_suspicious && currentPnlPct != null && Number.isFinite(currentPnlPct)) {
     const youngStopPct = mgmtConfig.youngStopPct ?? DEFAULT_YOUNG_STOP_PCT;
     const youngStopMaxAgeHours = mgmtConfig.youngStopMaxAgeHours ?? DEFAULT_YOUNG_STOP_MAX_AGE_HOURS;
@@ -5068,6 +5808,42 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   } else if (pos.stop_loss_violated_since) {
     pos.stop_loss_violated_since = null;
     save(state);
+  }
+
+  // ── 2b. Grace backstop stop (grace-backstop.js, 2026-12-18) ───────────
+  // Only while the profit grace holds the stops back (stopPaused: grace active AND
+  // profitGraceStopLossMode=paused). Reads the stop loss's own figure (effectivePnlPct, not
+  // suspect) and, in addition, needs no pending capital re-base (a straddle's pending_flow does
+  // NOT block it — the plain stop has no such condition either). At or under the threshold in
+  // force (graceBackstopStopPct −20, never tighter than stopLossPct): enforce →
+  // GRACE_BACKSTOP_STOP through gateExit (TWAP guard), urgent, confirm_ticks null (the poller's
+  // distinct-valuation streak confirms, as for the stop loss); shadow → one would-close line per
+  // grace + `grace_backstop` (one record per grace); off → nothing.
+  if (stopPaused) {
+    const gb = graceBackstopConfig(mgmtConfig);
+    const gbPct = effectiveGraceBackstopPct(gb.pct, mgmtConfig.stopLossPct);
+    const gbReady = gb.mode !== "off" && !pnlSuspect && effectivePnlPct != null && Number.isFinite(Number(effectivePnlPct)) &&
+      !pos.capital_rebase_pending;
+    if (gbReady && Number(effectivePnlPct) <= gbPct) {
+      const v = Number(effectivePnlPct);
+      const win = graceWindow(pos, mgmtConfig, nowMs);
+      const graceStartedAt = win && Number.isFinite(win.start_ms) ? new Date(win.start_ms).toISOString() : null;
+      const hit = noteGraceBackstopHit(pos.grace_backstop, { pnlPct: v, pct: gbPct, mode: gb.mode, graceKind: win?.kind ?? null, graceStartedAt, remainingMin: profitGraceMin, nowIso: new Date(nowMs).toISOString() });
+      if (hit.first) pos.grace_backstop = hit.rec;
+      if (hit.changed) save(state);
+      if (gb.mode === "shadow") {
+        if (hit.first) log("grace_backstop_shadow", graceBackstopShadowLine(pos.pool_name || position_address, v, gbPct, profitGraceMin));
+      } else {
+        const exit = gateExit({ action: "GRACE_BACKSTOP_STOP", rule: "grace_backstop", reason: graceBackstopReason(v, gbPct, profitGraceMin) });
+        if (exit) {
+          pos.grace_backstop.last_signal_at = new Date(nowMs).toISOString(); // the last reading the evaluator returned the exit on (confirmed or not)
+          save(state);
+          return exit;
+        }
+      }
+    } else if (gbReady && noteGraceBackstopAbove(pos.grace_backstop)) {
+      save(state);
+    }
   }
 
   // ── 3. Trailing TP ────────────────────────────────────────────────────
@@ -5446,8 +6222,10 @@ export function syncOpenPositions(active_addresses, { authoritative = false } = 
   let changed = false;
 
   for (const posId in state.positions) {
-    const pos = state.positions[posId];
+    // Raw read: iterating every row must not mark the closed ones for persistence (posAt).
+    const pos = rawPos(state, posId);
     if (pos.closed || activeSet.has(posId)) continue;
+    touchPosition(posId); // an open row (always diffed); marked anyway
 
     // Grace period: newly deployed positions may not be indexed yet
     const deployedAt = pos.deployed_at ? new Date(pos.deployed_at).getTime() : 0;
@@ -5456,7 +6234,7 @@ export function syncOpenPositions(active_addresses, { authoritative = false } = 
       continue;
     }
 
-    pos.closed = true;
+    pos.closed = true; markOpenPoolsDirty();
     clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5486,9 +6264,9 @@ export function syncOpenPositions(active_addresses, { authoritative = false } = 
 export function markPositionClosedAfterFailedRebalance(position_address, reason = "rebalance aborted after close") {
   if (!position_address) return false;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5496,7 +6274,7 @@ export function markPositionClosedAfterFailedRebalance(position_address, reason 
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
-  clearRugLatchFields(pos);
+  resetHoldTakeProfit(pos); // streak + HOLD-override stamp end with the position (summary kept for the record)
   pos.close_reason = reason;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(reason);
@@ -5513,13 +6291,13 @@ export function markPositionClosedByReconciliation(position_address, {
 } = {}) {
   if (!position_address) return false;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos || pos.closed) return false;
   const deployedAt = pos.deployed_at ? new Date(pos.deployed_at).getTime() : 0;
   if (Number.isFinite(deployedAt) && Date.now() - deployedAt < Math.max(0, Number(minAgeMinutes)) * 60_000) {
     return false;
   }
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5527,7 +6305,7 @@ export function markPositionClosedByReconciliation(position_address, {
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
   if (pos.hold_thin_limit_exempt != null) clearHoldThinLimitExempt(pos);
-  clearRugLatchFields(pos);
+  resetHoldTakeProfit(pos); // streak + HOLD-override stamp end with the position (summary kept for the record)
   pos.close_reason = note;
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(note);
@@ -5555,11 +6333,11 @@ export function recordReconciledClose(position_address, {
 } = {}) {
   if (!position_address) return false;
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return false;
 
   const closedAtMs = closedAt ? new Date(closedAt).getTime() : NaN;
-  pos.closed = true;
+  pos.closed = true; markOpenPoolsDirty();
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5582,7 +6360,7 @@ export function recordReconciledClose(position_address, {
 
 export function updateClosedPositionPnL(position_address, exit_pnl_pct, exit_pnl_usd, fees_earned_usd, exit_pnl_sol = null, exit_pnl_true_usd = null) {
   const state = load();
-  const pos = state.positions[position_address];
+  const pos = posAt(state, position_address);
   if (!pos) return;
   pos.exit_pnl_pct = Number(exit_pnl_pct);
   pos.exit_pnl_usd = Number(exit_pnl_true_usd ?? exit_pnl_usd);
@@ -5679,13 +6457,14 @@ export function clearDeferredExitSwap(mint) {
  * - Auto-closes phantom positions (open in state, missing on-chain)
  * - Alerts on orphaned positions (active on-chain, untracked/closed in state)
  * - Alerts on PnL discrepancies > 5.0%
+ * `deps` (tests only) replaces { getMyPositions, isPositionAccountLive, sendTelegramMessage }.
  */
-export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
+export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null } = {}) {
   await ensureStateInitialized();
   log("state", "Starting on-chain state reconciliation check");
-  const { getMyPositions } = await import("./tools/dlmm.js");
-  const { isPositionAccountLive } = await import("./tools/pnl.js");
-  const { sendMessage: sendTelegramMessage } = await import("./telegram.js");
+  const getMyPositions = deps?.getMyPositions ?? (await import("./tools/dlmm.js")).getMyPositions;
+  const isPositionAccountLive = deps?.isPositionAccountLive ?? (await import("./tools/pnl.js")).isPositionAccountLive;
+  const sendTelegramMessage = deps?.sendTelegramMessage ?? (await import("./telegram.js")).sendMessage;
 
   // Reconciliation must use the owner-wide discovery path. The default fast
   // PnL path intentionally reads only addresses already tracked in state to
@@ -5708,11 +6487,13 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
   const onChainSet = new Set(onChainPositions.map(p => p.position));
   let changed = false;
   const now = Date.now();
+  const mutated = new Set(); // rows changed below: marked again right before the save (the loops cross awaits)
 
   // 1. Detect Phantom Positions (open in state.json but missing on-chain)
   for (const posId in state.positions) {
-    const pos = state.positions[posId];
-    if (pos.closed || onChainSet.has(posId)) continue;
+    // Raw read: iterating every row must not mark the closed ones for persistence (posAt).
+    const seen = rawPos(state, posId);
+    if (!seen || seen.closed || onChainSet.has(posId)) continue;
 
     // The discovery result may be a cached/partial owner snapshot. Confirm the
     // account directly before changing a tracked row; a live account means the
@@ -5723,6 +6504,14 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
       log("state", `[RECONCILIATION] leaving ${posId} open: discovery omitted it but direct account check is ${stillLive === true ? "live" : "unavailable"}`);
       continue;
     }
+    // Re-read through the store AFTER the await (2026-12-01): a normal close (or anything else)
+    // may have closed this row while the liveness check ran. Such a row is left exactly as that
+    // close wrote it — no second note, no external_close_pending, no new closed_at.
+    const pos = rawPos(load(), posId);
+    if (!pos || pos.closed) {
+      log("state", `[RECONCILIATION] ${posId} was closed while its account was being checked — left as the close wrote it`);
+      continue;
+    }
 
     // Grace period check (5 minutes) to avoid race conditions during deploy
     const deployedAt = pos.deployed_at ? new Date(pos.deployed_at).getTime() : 0;
@@ -5731,7 +6520,9 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
     }
 
     // Auto-heal local state
-    pos.closed = true;
+    touchPosition(posId); // at the moment of mutation
+    mutated.add(posId);
+    pos.closed = true; markOpenPoolsDirty();
     clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
@@ -5756,7 +6547,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
   //    that is mid-flight (trackPosition lands within seconds of the tx).
   for (const p of onChainPositions) {
     const posId = p.position;
-    const pos = state.positions[posId];
+    const pos = posAt(state, posId);
     if (pos && !pos.closed) continue; // already tracked & open
 
     // Grace window: a brand-new on-chain position may simply be a deploy whose
@@ -5800,11 +6591,12 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
     if (p.pnl_pct_diff != null && p.pnl_pct_diff > 5.0) {
       log("state_error", `Reconciliation: PnL discrepancy for ${p.position} (${p.pair}): diff=${p.pnl_pct_diff}% (ourPct=${p.pnl_pct}%, reported=${p.pnl_pct_reported ?? "n/a"}%)`);
 
-      const posState = state.positions[p.position];
+      const posState = posAt(state, p.position);
       const lastAlertAt = posState?.last_pnl_drift_alert_at ? new Date(posState.last_pnl_drift_alert_at).getTime() : 0;
       if (now - lastAlertAt >= 6 * 60 * 60 * 1000) {
         if (posState) {
           posState.last_pnl_drift_alert_at = new Date().toISOString();
+          mutated.add(p.position);
           changed = true;
         }
         const reportedStr = p.pnl_pct_reported != null ? `${p.pnl_pct_reported}%` : `${(p.pnl_pct - p.pnl_pct_diff).toFixed(2)}%`;
@@ -5816,6 +6608,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5 } = {}) {
   }
 
   if (changed) {
+    for (const id of mutated) touchPosition(id); // a long reconciliation can outlast the first mark
     save(state);
   }
   log("state", "State reconciliation check complete");

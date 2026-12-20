@@ -18,6 +18,14 @@
 //   tagField       the perf-record field carrying the verdict (population = records carrying it)
 //   minTagged / minDays / dropAtN / dropClause   the rule's sample/time threshold and drop clause
 //   exitFamily     exit_family of a close made BY the rule once enforced (revert check)
+//   revertCloses   optional: "trail_reread_fired" = the rule's closes share their exit_family with
+//                  the live rule they replace, so the revert check takes the records whose
+//                  trail_reread_shadow carries an episode fired_by_reread (lib.js revertCheck)
+//   revertMaxAboveThresholdPp / revertMinAboveThreshold   optional (with revertCloses): that many such
+//                  closes whose record pnl_pct is more than this many pp above the episode's threshold_pct → revert
+//   revertEarlyShareMarginPp   optional (with revertCloses): the early_exit test reverts only when the
+//                  rule's early_exit share is ≥ this many pp above the live-confirmed control's
+//   autoPromote    optional, false = a met verdict never gives "promote" (action "escalate": the operator decides)
 //   population     "bot" (default: bot deploys only) | "bot_and_operator" (bot and adopted
 //                  operator records pooled, rebalance legs excluded; reported per owner)
 //
@@ -262,6 +270,43 @@ export const EXPERIMENTS = Object.freeze([
     dropClause: false,
     minLowerShare: 2 / 3,
   },
+  {
+    id: "trailing-reread-confirm",
+    title: "Trailing re-read confirmation (one independent re-read at the first breach instead of a second changed valuation)",
+    configKey: "trailRereadShadowMode",
+    codeDefault: "shadow",
+    modeKind: "mode",
+    grader: "trail_reread",
+    enforceBuilt: true, // built 2026-12-17 on the operator's approval (trail-reread-enforce.js)
+    autoPromote: false, // the registered rule says "never automatic": met → escalate (the operator sets enforce in user-config.json)
+    kind: "exit_rule",
+    exitFamily: "trailing_tp",
+    // Revert rule (docs/experiments/trailing-reread-confirm.md, written 2026-12-17 before any enforced data,
+    // amended the same day after review): closes fired by the re-read (episode fired_by_reread, sent but
+    // unconfirmed included) since promotion; ≥ 2 of them with record pnl_pct > threshold_pct + 1 pp → back to
+    // shadow; ≥ 8 scored with early_exit > good_exit AND an early_exit share ≥ 20 pp above the live-confirmed
+    // trailing closes of the same window → back to shadow.
+    revertCloses: "trail_reread_fired",
+    revertMaxAboveThresholdPp: 1,
+    revertMinAboveThreshold: 2,
+    revertEarlyShareMarginPp: 20,
+    shadowSince: "2026-12-01",
+    registeredAt: "2026-12-01",
+    ruleSource: "docs/experiments/trailing-reread-confirm.md, Pass rule (registered 2026-12-01, before any capture)",
+    rule: "Population bot_and_operator, episodes pooled across records. Sample ≥ 30 episodes with a usable re-read (reread_status ok); 90 days (2027-03-01) under 30 → closed insufficient, never met. Δ◎ per usable episode: re-read disagrees → 0; agrees + confirmed → (reread_pnl_pct − live_signal_pnl_pct) / 100 × capital; agrees + cancelled → (reread_pnl_pct − H − record pnl_pct) / 100 × capital, H = max(0, median over the confirmed episodes of (live_signal_pnl_pct − record pnl_pct)), 0.06 pp with fewer than 5; superseded / unresolved not summed. 1. Σ Δ◎ > 0. 2. Σ Δ◎ > 0 without the single largest Δ. 3. Σ Δ◎(cancelled) ≥ −0.5 × max(0, Σ Δ◎(confirmed)). 4. the re-read disagreed in ≤ 25 % of usable episodes (re-reads contradicting the first reading by > 0.5 pp reported separately). 5. drop: at the sample threshold with Σ Δ◎ ≤ 0. met → build_enforce, a proposal to the operator, never automatic.",
+    dropRule: "at the sample threshold with Σ Δ◎ ≤ 0",
+    tagField: "trail_reread_shadow",
+    population: "bot_and_operator",
+    minTagged: 30, // usable episodes (pooled across records)
+    minDays: null,
+    closeAfterDays: 90, // 2026-12-01 + 90 d = 2027-03-01
+    dropClause: false,
+    agreePp: 0.5,
+    maxDisagreeShare: 0.25,
+    maxCancelledCostShare: 0.5,
+    haircutMinConfirmed: 5,
+    defaultHaircutPp: 0.06,
+  },
   // ── Report-only (no promotion path) ───────────────────────────────────────────────────────
   {
     id: "grace-shadow",
@@ -356,11 +401,6 @@ export const UNGRADED = Object.freeze([
     id: "swap-slippage-cap",
     configKey: "swapSlippageCapEnabled",
     note: "[SLIPPAGE_CAP_SHADOW] would cap is log only. Needs the cap that would have applied and the realized slippage (bps) of the exit swap on the record's exit_swap, so capped-and-failed vs filled can be modelled.",
-  },
-  {
-    id: "crash-regime-below",
-    configKey: "crashRegimeBelowMode",
-    note: "[CRASH_REGIME_SHADOW] … (crashRegimeBelowMode=shadow) is log only. Needs a crash_regime_below_shadow stamp (first would-close: at, pnl, bins below) on the record to compare with the realized close.",
   },
   {
     id: "adoption-pnl-shadow",

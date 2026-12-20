@@ -1,10 +1,10 @@
 ---
 id: grace-backstop-stop
-config_key: null
+config_key: graceBackstopStopMode
 status: insufficient
-mode: none (graded from the existing `grace_stop_paused` capture)
+mode: shadow since 2026-12-18 (`grace_backstop` capture; graded until then from `grace_stop_paused`)
 registered_at: 2026-11-24
-enforce_built: false
+enforce_built: true (operator-only, user-config.json; 2026-12-18)
 ---
 
 # Backstop stop inside the grace (a deeper stop while the −15 % stop is paused)
@@ -64,7 +64,8 @@ Not covered: closes by the crash / rug / calm-regime rules inside the grace (the
 paused); the profit side (see `grace-profit-lock.md`).
 
 ## Revert rule
-None — no enforce path exists.
+None registered. An enforce path exists since 2026-12-18 (`graceBackstopStopMode=enforce`, operator-only in
+user-config.json); switching it on or back is the operator's decision, never automatic.
 
 ## Grading log
 
@@ -98,3 +99,100 @@ The bot has made no deploy since 2026-11-13, so the count grows with operator po
 - `worst_pnl_pct` of the real ones, unchanged: 索拉纳 −34.11, mucron −29.10, Mimi −22.27,
   Nothing −16.73, INVERSE −15.26, JIMMY −17.08.
 - Not graded: the threshold is not reached.
+
+### 2026-12-10 09:15 WIB (1,660-record export) — **insufficient**
+11 of 12 records with a real held-back stop; 7 of 6 fires at B = 20. The scoreboard's mechanical
+counter shows 13 / 12 and 9 / 6. Tick paths read from `price_ticks` (poller rows) for the six records
+added since 11-26.
+- Not counted (valuation artefacts, same convention as Huss): Huss-SOL E96pMB2p (11-26 entry) and
+  Snowball-SOL 6f27z4B8 — `grace_stop_paused` first = worst = −39.70 % at 02:42:50 UTC 11-27, 10 s after
+  adoption, during the operator's top-ups (4 capital re-bases): −0.32 → −39.70 with the bin 5 lower,
+  back to −0.58 at 02:43:40; every reading ≤ −15 in its grace is one of these (min real ≈ −4 %). Finished
+  +24.22 %.
+- TWO-SOL BjQhMMwv: the record's −38.04 (first = worst) is an artefact (15:43:33–15:43:58 UTC 12-09,
+  −2.75 → −37.97 at an unchanged bin). It does have a real held-back stop: 16:08:18 −18.68 %, 16:08:28
+  −21.46 % (bin −614 → −618, falling), then the operator set HOLD at 16:08:32; the position ran to
+  −42.14 % on HOLD (closed by hand 16:15). Graded on the real readings: first −18.68, worst −21.46
+  (before HOLD — no grace rule runs on HOLD).
+- Two fires rest on ONE valuation under −20 (next reading back above): Snowball GoCbH3yU −20.40
+  (23:20:09 UTC 11-26) and TWO 4bLu7Fcm −20.55 (16:14:48 UTC 12-09); TWO BjQh's −21.46 is also one
+  valuation before the HOLD. Counted by the rule as written (`worst_pnl_pct` ≤ −B).
+- Fortnite2-SOL 2uK47GFD: −15.58 is one management reading on a real 15-bin wick (poller −13.3 / −13.9).
+
+| record | amt ◎ | first | worst | final | B20 fires | active-15 | Δ B20−paused | Δ B20−active |
+|---|---|---|---|---|---|---|---|---|
+| 索拉纳 5AyELqhJ 10-17 | 0.45 | −15.76 | −34.11 | −32.19 | −22 | −17.76 | +10.19 pp / +◎0.046 | −◎0.019 |
+| mucron EiEXT3Rk 10-18 | 2.3312 | −20.71 | −29.10 | −29.10 | −22 | −22.71 | +7.10 / +◎0.166 | +◎0.017 |
+| Mimi 8a5qDRWS 10-19 | 0.2516 | −15.73 | −22.27 | −27.78 | −22 | −17.73 | +5.78 / +◎0.015 | −◎0.011 |
+| Nothing 278sUFKt 10-28 | 0.4998 | −15.95 | −16.73 | −15.83 | no | −17.95 | 0 | +◎0.011 |
+| INVERSE czaHecDw 10-28 | 0.45 | −15.26 | −15.26 | +16.74 | no | −17.26 | 0 | +◎0.153 |
+| JIMMY 31ir6RAo 11-24 | 0.3092 | −15.34 | −17.08 | −16.27 | no | −17.34 | 0 | +◎0.003 |
+| Snowball GoCbH3yU 11-26 | 0.9999 | −15.67 | −20.40 | −17.97 | −22 | −17.67 | −4.03 / −◎0.040 | −◎0.043 |
+| Fortnite2 2uK47GFD 11-29 | 1.6822 | −15.58 | −15.58 | +3.20 | no | −17.58 | 0 | +◎0.350 |
+| Pinu CqJk9UYC 12-06 | 2.5628 | −19.49 | −35.78 | −28.29 | −22 | −21.49 | +6.29 / +◎0.161 | −◎0.013 |
+| TWO BjQhMMwv 12-09 | 5 | −18.68* | −21.46* | −42.14 | −22 | −20.68 | +20.14 / +◎1.007 | −◎0.066 |
+| TWO 4bLu7Fcm 12-09 | 2 | −15.50 | −20.55 | −15.35 | −22 | −17.50 | −6.65 / −◎0.133 | −◎0.090 |
+(* real readings, see above.) All operator positions except INVERSE (bot).
+
+Pass rule (provisional — check 1 fails):
+1. 11 records < 12 (fires 7 ≥ 6) → **fail → insufficient**.
+2. Σ (B20 − paused) over the 7 fires = +◎1.221 → would pass.
+3. Without the largest term (TWO BjQh +◎1.007) = +◎0.214 → would pass. TWO BjQh is 82 % of the sum.
+4. Σ (B20 − active-15) over the 11 = +◎0.291 → would pass (carried by Fortnite2 +◎0.350 and INVERSE
+   +◎0.153, both cut by the −15 % stop and finished positive).
+5. Recoveries cut: 1 of 7 (TWO 4bLu, final 6.65 pp above −22) ≤ 1 in 3 → would pass.
+6. Allowance 4 pp: Σ = +◎0.949 (+◎0.042 without TWO BjQh) → would pass.
+- Sensitivity, a fire needing two valuations ≤ −B (as for Huss): 4 fires (drops GoCb, TWO BjQh, TWO
+  4bLu), Σ (B20 − paused) +◎0.387 (+◎0.222 without mucron), but Σ (B20 − active-15) −◎0.543 → check 4
+  would FAIL (TWO BjQh: the −15 % stop confirms on 16:08:18/16:08:28 before the HOLD, the backstop does not).
+- B = 25: 4 fires, Σ +◎0.862 (+◎0.105 w/o largest), Σ vs active −◎0.068 (check 4 fails).
+  B = 30: 3 fires, Σ +◎0.413, −◎0.094 w/o largest (check 3 fails), vs active −◎0.517.
+- Σ (active-15 − paused) = +◎0.930, −◎0.143 without TWO BjQh.
+- Action: none (keep waiting; one more real held-back record reaches check 1). The direction of the
+  B = 20 result hinges on one 5-SOL position the operator put on HOLD seconds after the crossing; a
+  `met` would still lead only to a proposal (`graceBackstopStopPct`, shadow first), operator's decision.
+
+### 2026-12-12 09:00 WIB (1,720-record export) — **insufficient**, unchanged
+No record with `grace_stop_paused` closed since the 2026-12-10 grading; the counted population stays
+11 real held-back stops (of 13 mechanical) with 7 fires at B = 20. Check 1 still fails by one record.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **met as written** (operator decision)
+Three records with `grace_stop_paused` closed on 12-12, checked against `price_ticks` (poller rows):
+- TA-SOL 8xArLy9a (operator, ◎1.497): **not counted** — valuation artefact. −13.22 % → −18.74 % at an unchanged
+  bin −494 (01:26:32 → 01:26:37 UTC), then −16.24 % with the bin 3 HIGHER, then −10.68 %; real minimum −14.87 %
+  at bin −496. Finished +4.58 %.
+- TA-SOL 7KamAJ4p (operator, ◎1.5): real grind −514 → −530; first −15.92, record worst −18.87, final −19.50
+  (closed by hand after the grace). No B20 fire by the record. Note: the poller shows −20.23 % at 04:28:12–32
+  UTC (one valuation, 20 s, inside the grace) that the record's `worst_pnl_pct` does not carry.
+- BEAT-SOL EN2FSr5k (operator, ◎1.9995): real, bin −453 → −465 and back; first −15.10, worst −19.62, final
+  −15.24 (the −15 % stop after the grace). No fire.
+
+Population now 13 real held-back stops (11 + TA 7KamAJ + BEAT), fires at B = 20: 7 (unchanged).
+1. 13 ≥ 12 records, 7 ≥ 6 fires → PASS.
+2. Σ (B20 − paused) over the 7 fires = +◎1.221 → PASS (unchanged).
+3. without the largest (TWO BjQh +◎1.007) = +◎0.214 → PASS.
+4. Σ (B20 − active-15) over the 13 = +◎0.291 − ◎0.024 (TA 7KamAJ) + ◎0.037 (BEAT) = **+◎0.305** → PASS.
+5. recoveries cut 1 of 7 → PASS. 6. allowance 4 pp: +◎0.949 → PASS.
+**Verdict as registered: met** → per the pass rule, building `graceBackstopStopPct` (shadow first) is a proposal,
+and it reverses part of the operator's 2026-10-17 instruction: operator decision either way. Nothing changed.
+Caveats carried from 12-10: TWO BjQh is 82 % of check 2 and is graded on its real readings (the record's −38.04 is
+an artefact); the "two valuations ≤ −B" sensitivity fails check 4 (−◎0.543 then; +◎0.013 added now — still fails).
+Tick-based sensitivity counting TA 7KamAJ's −20.23 as a fire: check 2 +◎1.184, check 3 +◎0.177, check 4 +◎0.267,
+recoveries 1 of 8 — still met. The decision rests on very few positions, most of them operator positions.
+
+### 2026-12-18 — built (shadow)
+Operator: "build the -20% stop inside the profit grace" (log only first). `grace-backstop.js` + evaluator step 2b
+(state.js): while the grace pauses the stops (`profitGraceStopLossMode=paused`), a trusted SOL-basis reading of the
+stop loss's own figure (`effective_pnl_pct` ?? `pnl_pct`, not suspect, no capital re-base pending; a straddle's pending
+flow does not block it) at or under the threshold in force — `graceBackstopStopPct` (−20), never tighter than
+`stopLossPct` — logs `[GRACE_BACKSTOP_SHADOW] would-close …` once per grace and records `grace_backstop` { mode,
+threshold_pct, first_at, pnl_pct, worst_pnl_pct, would_fire_count (crossings), last_signal_at, grace_kind,
+grace_started_at, grace_remaining_min } (one record per grace; a position straddled twice keeps the last) on the perf
+record. `graceBackstopStopMode` off | **shadow** | enforce;
+enforce (exit `GRACE_BACKSTOP_STOP`, family `grace_backstop`, urgent, two distinct valuations on the poller like the
+stop loss) is operator-only in user-config.json — `update_config` takes off | shadow; `graceBackstopStopPct` is
+operator-only too. The forward records are graded
+against this doc's policies: the record's `pnl_pct` at the first qualifying reading is the backstop's would-fire level
+(the registered −B − 2 pp allowance stays the comparison); `would_fire_count` > 1 marks a crossing that recovered and
+came back. Note for the grading: the shadow takes ONE qualifying reading; the enforce path needs two distinct
+valuations on the poller — the "two valuations ≤ −B" sensitivity is the closer model of what enforce would do.

@@ -44,3 +44,8 @@ worse, and the worst single Δ.
 
 ## Grading log
 (none yet)
+- 2026-12-02: the operator switched the thin-pool hold limit OFF in prod at 08:50 WIB (`holdThinPoolLimitMode: off`). The exemption is in effect only while the limit enforces, so no further record can be captured while it stays off.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — recount 2 / 8 (unchanged since 11-30)
+Fortnite2 −◎0.137 (ended −33.99 %), INFINITE +◎1.310; Σ +◎1.173. The thin-pool hold limit is off in prod since
+2026-12-02, so no new would-fires can occur; count reported 2027-02-28.

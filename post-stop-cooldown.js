@@ -20,7 +20,7 @@
 
 import { modeFor } from "./rule-mode.js";
 
-export const POST_STOP_FAMILIES = Object.freeze(["stop_loss", "rug", "crash", "probation_stop", "young_stop"]);
+export const POST_STOP_FAMILIES = Object.freeze(["stop_loss", "rug", "crash", "probation_stop", "young_stop", "grace_backstop"]); // grace_backstop (2026-12-18): a −20 % stop inside a paused profit grace — a stop-class close (closes only in enforce)
 export const POST_STOP_COOLDOWN_MODES = Object.freeze(["off", "shadow", "enforce"]);
 export const POST_STOP_DEFAULT_HOURS = 24;
 export const POST_STOP_MIN_HOURS = 1;

@@ -1,7 +1,7 @@
 ---
 id: flow-guard
 config_key: flowGuardShadowMode
-status: registered
+status: closed: not met 2026-12-06
 mode: shadow (capture from the ship date)
 registered_at: 2026-11-27
 enforce_built: false
@@ -74,3 +74,18 @@ capture; frozen from here). Population `bot_and_operator` (rebalance legs out).
 None — no automatic path exists.
 
 ## Grading log
+
+### 2026-12-06 — **not_met** at the sample threshold (daily run, 1,600-record export)
+15 would-fires with figures (need 15), all operator positions, 2026-11-27 → 2026-12-06.
+- (a) closed lower than at the would-fire: 10 / 15 = 66.7 % (need ≥ 2/3) — pass, exactly at the bar.
+- (b) Σ (final − at the would-fire) × capital = −◎2.372 (need < 0; bootstrap 90 % CI −◎6.89 … +◎2.40) — pass.
+- (c) without the largest contributor (EET-SOL FM34tCS1, would-fire at +1.67 %, closed −55.95 %,
+  Δ −◎1.729): 9 / 14 = 64.3 % (< 2/3) — **fail**; Σ −◎0.643 still < 0.
+- Verdict: **not_met**. Default arming is not proposed; the guard remains a per-position operator
+  tool and the shadow stays capture-only (`flowGuardShadowMode` unchanged). Recorded in
+  `decisions.json`.
+- By condition (reported, not part of the rule, cut after the data was seen): holder exodus 7
+  fires, 7 closed lower, Σ −◎3.464 (MoonBoy, Fortnite2, JIMMY ×2, FIONA, BUFFETT, EET); liquidity
+  pull 6 fires, 3 lower, Σ +◎0.880 (Jellykit +◎1.476 and Fortnite2 6LpXANNJ +◎0.623 against
+  Fortnite2 wFZJ52bo −◎1.452); sell pressure 2 fires, 0 lower, Σ +◎0.212. A holder-exodus-only
+  claim is registered forward-only as `flow-guard-holder-exodus` (these 7 are not counted there).

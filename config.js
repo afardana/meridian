@@ -3,18 +3,22 @@ import { REPO_ROOT, repoPath, dataPath } from "./repo-root.js";
 import { RUG_FLOOR_TVL_USD, TVL_FLOOR_EXIT_MODES, TVL_FLOOR_DEFAULT_MIN_READINGS, TVL_FLOOR_DEFAULT_MIN_MINUTES } from "./tvl-floor-exit.js";
 import { holdThinLimitConfig, HOLD_THIN_LIMIT_MODES, avgCostBasisEnabled, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { normalizeReauditSince } from "./close-audit.js";
-import { rugPersistConfig, RUG_PERSIST_MODES } from "./rug-latch.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "./first-entry-probation.js";
 import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js";
 import { modeFor } from "./rule-mode.js";
+import { canonicalShape } from "./bin-shape.js";
+import { holdTakeProfitConfig } from "./hold-take-profit.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
+import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
+import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
+import { postCloseTrackConfig } from "./post-close-track-config.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -22,8 +26,18 @@ export { REPO_ROOT, repoPath };
 const USER_CONFIG_PATH = dataPath("user-config.json");
 /** One-line config warning (invalid stored values); logging never breaks the config load. */
 function warnConfig(msg) { try { log("config_warn", msg); } catch { /* ignore */ } }
+// Bin-distribution shape keys through the shared normaliser (bin-shape.js, 2026-12-18): canonical
+// spot | curve | bid_ask; an unknown word is warned once at load / reload and reads as `fallback`.
+function shapeSetting(key, raw, fallback = "spot") {
+  if (raw == null) return fallback;
+  const shape = canonicalShape(raw);
+  if (shape) return shape;
+  warnConfig(`${key} '${String(raw).slice(0, 40)}' is not a bin shape (spot | curve | bid_ask) — using ${fallback}`);
+  return fallback;
+}
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
+setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
 const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
@@ -357,6 +371,10 @@ export const config = {
     // position per cycle (the quote shares Jupiter's rate limit with real exit swaps).
     netCostEstimateEnabled:    u.netCostEstimateEnabled ?? true,
     netCostQuoteMinIntervalSec: u.netCostQuoteMinIntervalSec ?? 900,
+    // Market-price PnL on open positions (market-pnl.js, 2026-12-02) — DISPLAY ONLY, no rule reads
+    // it: the same token amounts valued at Jupiter's market price (what Meteora's own page shows)
+    // beside the pool-priced figure every rule uses. false = the fields are always null.
+    marketPnlDisplayEnabled:   u.marketPnlDisplayEnabled !== false && u.marketPnlDisplayEnabled !== "false",
     // One-off wider re-audit window (2026-10-11): while set (ISO timestamp), the close audit
     // also re-audits records closed at or after it whose stored verdict is from an older
     // CLOSE_AUDIT_VERSION — oldest first, behind fresh closes, one Telegram summary at the end.
@@ -392,6 +410,13 @@ export const config = {
     // reading that moved > 5 pp beyond what the active-bin move explains is recorded as an
     // episode on the position (perf record); nothing is changed. off | shadow (no enforce).
     readingGuardMode: modeFor("readingGuardMode", u.readingGuardMode),
+    // Same-range withdraw + re-deposit (redeposit-basis.js, 2026-12-06): a Meteora-UI "Rebalance"
+    // that keeps the bin range doubles Meteora's gross deposits without moving any re-range
+    // counter, so the PnL % halves. off | shadow (detect + record + log) | enforce (counted
+    // re-deposits join the re-ranged test of the PnL % basis: measured on the capital).
+    // OPERATOR ONLY: user-config.json by hand, read at startup (restart to change) — not an
+    // update_config key, not hot-reloaded (the jupiterBuildShadowMode precedent).
+    redepositBasisMode: modeFor("redepositBasisMode", u.redepositBasisMode),
     // Flow guard shadow, LOG ONLY (flow-guard.js, 2026-11-27): the default flow thresholds on
     // every open position the operator has NOT armed. off | shadow (arming is the live path).
     flowGuardShadowMode: modeFor("flowGuardShadowMode", u.flowGuardShadowMode),
@@ -421,6 +446,16 @@ export const config = {
     // unknown creation time is NOT young (the limit applies as before). Absent → 72; a present but
     // invalid value → 0 (off), never the default.
     holdThinPoolYoungTokenHours: holdThinYoungTokenHours(u),
+    // Take profit on HOLD (hold-take-profit.js, 2026-12-06, operator: "enable the take-profit on held
+    // positions"): the FIXED take-profit also closes a held position once its PnL is confirmed at or
+    // over the level on readings the price move explains (2 valuations, holdTakeProfitConfirmSec).
+    // off | shadow | enforce; absent → off. holdTakeProfitPct: null / absent = follow takeProfitPct;
+    // any other value must be a number > 0 or the rule is inert (never falls back). OPERATOR ONLY:
+    // user-config.json by hand, read at startup (restart to change) — not update_config keys, not
+    // hot-reloaded (the redepositBasisMode / jupiterBuildShadowMode precedent).
+    holdTakeProfitMode:          modeFor("holdTakeProfitMode", u.holdTakeProfitMode),
+    holdTakeProfitPct:           u.holdTakeProfitPct ?? null,
+    holdTakeProfitConfirmSec:    holdTakeProfitConfig(u).confirmSec,
     // One Telegram warning when an adopted operator position sits in a pool under that bar.
     adoptThinPoolWarnEnabled:    u.adoptThinPoolWarnEnabled ?? true,
     // TVL-floor exit (tvl-floor-exit.js, 2026-10-11, operator): pool TVL confirmed below the
@@ -458,6 +493,11 @@ export const config = {
     // hold limit's proof, simulate closing on the first 5 % bounce (30 min limit, −15 pp floor)
     // instead; one record on the perf record. off | shadow; "enforce" reads as shadow (logged once).
     holdLimitBounceMode:        HOLD_LIMIT_BOUNCE_STORED_MODES.includes(u.holdLimitBounceMode) ? u.holdLimitBounceMode : "shadow",
+    // Trailing re-read confirmation (trail-reread-shadow.js, 2026-12-01, efficiency E4): at a
+    // trailing TP's first breach, one isolated re-read of the position; records whether it agrees
+    // and how the live confirmation ended. off | shadow | enforce (2026-12-17, trail-reread-enforce.js:
+    // an agreeing re-read closes the position); anything else reads as shadow.
+    trailRereadShadowMode:      TRAIL_REREAD_STORED_MODES.includes(u.trailRereadShadowMode) ? u.trailRereadShadowMode : "shadow",
     // /burn Telegram menu (2026-09-26): a wallet token may be burned only when it is worth
     // at most this many USD (and is not SOL/USDC or an open position's base token).
     burnMaxUsd:            u.burnMaxUsd            ?? 1,
@@ -577,8 +617,8 @@ export const config = {
     // pool still trending up, swap `ratio` of the proceeds to base and open a symmetric
     // ±bins range (spot|curve) instead of cashing out. "shadow" logs [STRADDLE_SHADOW].
     harvestStraddleMode:          u.harvestStraddleMode          ?? "shadow",
-    harvestStraddleShape:         u.harvestStraddleShape         ?? "spot",
-    harvestStraddleBins:          u.harvestStraddleBins          ?? 34,
+    harvestStraddleShape:         shapeSetting("harvestStraddleShape", u.harvestStraddleShape), // spot | curve | bid_ask (balanced builder supports all three)
+    harvestStraddleBins:          u.harvestStraddleBins          ?? 34,    // ±bins of the CLOSE-AND-REOPEN variant only (harvestStraddleInPlace=false); in place keeps the account's width
     harvestStraddleRatio:         u.harvestStraddleRatio         ?? 0.5,
     harvestStraddleTrendCandles:  u.harvestStraddleTrendCandles  ?? 3,
     harvestStraddleTrendTimeframe:u.harvestStraddleTrendTimeframe?? "5m",
@@ -595,15 +635,17 @@ export const config = {
     adoptedProfitGraceMinutes: u.adoptedProfitGraceMinutes ?? 60,
     // A profit grace (this adoption window, or a straddle's profit_grace_until) also pauses the
     // stop loss, the young-token stop and the first-entry probation (2026-10-17, operator: "The
-    // grace is supposed to let everything happen within the timeframe"). The crash / rug /
-    // calm-regime fast paths, TVL exit and thin-pool hold limit are unaffected.
+    // grace is supposed to let everything happen within the timeframe"). The TVL exit and the
+    // thin-pool hold limit are unaffected.
     // paused (default) | active (the stop runs inside the grace — the behaviour before 10-17).
     profitGraceStopLossMode: modeFor("profitGraceStopLossMode", u.profitGraceStopLossMode),
-    // In-range rug detection is paused inside a profit grace too (grace-rug-pause.js, 2026-11-24,
-    // operator after JIMMY-SOL): the rug latch and the calm-pair rule's in-range half do not
-    // close. active (they run in a grace, as before) | operator (default: paused on positions
-    // the operator opened) | all (every position in a grace). Crash-below and the TVL exit stay.
-    profitGraceRugMode: modeFor("profitGraceRugMode", u.profitGraceRugMode),
+    // Grace backstop stop (grace-backstop.js, 2026-12-18): while the grace pauses the stops, a
+    // reading at or under graceBackstopStopPct (−20; −60 … −5, invalid → −20 + one warning) still
+    // counts (never tighter than stopLossPct: min of the two). off | shadow (default; logs a
+    // would-close + `grace_backstop`) | enforce (closes; operator only — update_config takes
+    // off | shadow). The pct is operator-only (no update_config key). Absent / unknown mode → shadow.
+    graceBackstopStopMode:   graceBackstopConfig(u).mode,
+    graceBackstopStopPct:    graceBackstopConfig(u).pct,
     // First-entry probation (first-entry-probation.js, 2026-10-17, SHADOW): a pool's first entry
     // (no bot close there in the prior 12 h) closes at firstEntryProbationPct within
     // firstEntryProbationMin of the deploy. off | shadow | enforce; pct must be < 0; min ≥ 10.
@@ -624,70 +666,18 @@ export const config = {
     poolHealthMinSnapshots:    u.poolHealthMinSnapshots    ?? 3,
     poolHealthMinAgeMinutes:   u.poolHealthMinAgeMinutes   ?? 20,
     poolHealthWindowSize:      u.poolHealthWindowSize      ?? 12,
+    // Move a closed position's snapshots out of the pool-memory document into history_archive
+    // (pool-memory.js archiveClosedPositionSnapshots; efficiency review P1 step 2). Default
+    // OFF: the dashboard and scripts/replay/extract.js must read the archive first. pg only.
+    poolMemoryArchiveClosedSnapshots: u.poolMemoryArchiveClosedSnapshots ?? false,
     poolHealthYieldDecayPct:   u.poolHealthYieldDecayPct   ?? 50,
     poolHealthTvlDilutionRisePct: u.poolHealthTvlDilutionRisePct ?? 40,
     poolHealthVolumeDeathPct:  u.poolHealthVolumeDeathPct  ?? 60,
     poolHealthFeeRatioCollapsePct: u.poolHealthFeeRatioCollapsePct ?? 60,
-    // ── Price-crash fast-path (plan #04) — default OFF. Bypasses outOfRangeWaitMinutesBelow
-    //    ONLY when price is falling through the lower edge fast enough to be a rug/crash
-    //    (velocity-gated, never fires on mere OOR duration or upside breaks). Fires via the
-    //    PnL poller's existing confirm-tick + mechanical-close path. While OFF the detector
-    //    still runs in shadow mode: would-fire events are logged as `crash_shadow` for live
-    //    threshold calibration with zero closes. See docs/plans/04-price-crash-fastpath.md.
-    crashFastPathEnabled: u.crashFastPathEnabled ?? true,
-    crashBinsPerMin:      u.crashBinsPerMin      ?? 12, // min downward bins/min (≈12%/min at bin_step 100)
-    crashMinBinDistance:  u.crashMinBinDistance  ?? 8,  // min bins below lower edge to arm (anti-flicker)
-    crashConfirmTicks:    u.crashConfirmTicks    ?? 3,  // consecutive confirming polls (~9s at 3s cadence)
-    crashWindowSec:       u.crashWindowSec       ?? 90, // velocity trailing window (s)
-    crashMinSpanSec:      u.crashMinSpanSec      ?? 9,  // min trail span before trusting a velocity (s)
-    // ── Socket-fed crash detection (Phase 1: SHADOW ONLY). Every websocket lbPair write
-    //    feeds a twin of the crash detector to measure socket-vs-poller detection lead
-    //    time on live dumps ([CRASH_SOCKET_SHADOW] armed/would-close/poller-confirmed/
-    //    recovered lines). Never closes; "enforce" is Phase 2, not implemented.
-    crashSocketMode:           u.crashSocketMode           ?? "shadow", // off | shadow
-    crashSocketConfirmSpanSec: u.crashSocketConfirmSpanSec ?? 15, // min sec from arm before Phase-2 semantics would fire
-    // ── Pair-adaptive calm regime (crash-regime.js, 2026-09-26, P(DOOM)-SOL review). On a
-    //    calm pair (entry volatility < MaxVolatility, entry TVL ≥ MinTvl, token ≥ MinTokenAgeHours,
-    //    measured noise p95 ≤ NoiseGate bins/60 s) a sensitive rule runs beside the live
-    //    detectors: peak-to-current velocity ≥ clamp(K × noise, VMin, VMax), distance below the
-    //    edge ≥ clamp(noise/2, DMin, 8), in-range needs pnl ≤ −3 and ≥ 10 bins, one streak across
-    //    the edge, Confirm distinct valuations (1 when ≥ 2× the threshold). Noisy pairs are
-    //    untouched. 31-day replay (variant H8): +0.47 SOL vs live, 8 better / 5 worse.
-    crashRegimeMode:             u.crashRegimeMode             ?? "shadow", // off | shadow | enforce
-    crashRegimeBelowMode:        u.crashRegimeBelowMode        ?? "shadow", // below-range half: log-only unless enforce (2026-09-29)
-    crashRegimeNoiseGate:        u.crashRegimeNoiseGate        ?? 3,
-    crashRegimeNoisePrior:       u.crashRegimeNoisePrior       ?? 6,  // noise assumed until 20 samples (≈ noisy)
-    crashRegimeK:                u.crashRegimeK                ?? 2.5,
-    crashRegimeVMin:             u.crashRegimeVMin             ?? 6,
-    crashRegimeVMax:             u.crashRegimeVMax             ?? 20,
-    crashRegimeDMin:             u.crashRegimeDMin             ?? 3,
-    crashRegimeConfirm:          u.crashRegimeConfirm          ?? 2,
-    crashRegimeViolentPersistSec: u.crashRegimeViolentPersistSec ?? 30, // violent move must hold this long; 0 = fire on 1 valuation (pre-2026-09-30)
-    crashRegimeMaxVolatility:    u.crashRegimeMaxVolatility    ?? 6,
-    crashRegimeMinTvl:           u.crashRegimeMinTvl           ?? 50_000,
-    crashRegimeMinTokenAgeHours: u.crashRegimeMinTokenAgeHours ?? 24,
-    // ── In-range rug detector — the crash fast-path's sibling for dumps that run INSIDE
-    //    a wide bid ladder (TrumpCoin 2026-07-14: −64% mcap inside a 117-bin range →
-    //    −18.35% stop + 48.9% exit slippage). Fires only on velocity AND pnl jointly —
-    //    the 12-position tick study showed winners dip at ≤11 b/min and flat pools spike
-    //    to 18 b/min at pnl≈0, so neither gate alone separates. Ships OFF (shadow:
-    //    [RUG_SHADOW] would-fire lines); when ON it routes through the crash close path
-    //    (crashConfirmTicks, no TWAP defer, flips suppressed).
-    inRangeRugEnabled:    u.inRangeRugEnabled    ?? true,
-    rugBinsPerMin:        u.rugBinsPerMin        ?? 12,   // min in-range descent velocity (bins/min)
-    rugMinBinsDropped:    u.rugMinBinsDropped    ?? 10,   // min bins fallen within the window
-    rugMaxPnlPct:         u.rugMaxPnlPct         ?? -3,   // fire only at/below this pnl (never on profitable dips)
-    rugWindowSec:         u.rugWindowSec         ?? 300,  // trailing window (s) — dumps inside wide ladders are slower than OOR breaks
-    rugMinSpanSec:        u.rugMinSpanSec        ?? 60,   // min trail span before trusting a velocity (s)
-    // Latch (rug-latch.js, 2026-10-17, operator: no shadow stage): a detector hit arms a latch
-    // instead of closing; it fires once the drop has held rugPersistSec with pnl still ≤
-    // rugMaxPnlPct over ≥ 2 distinct valuations, and is cancelled when the bin recovers
-    // rugPersistRecoveryBins above its low (re-arms only at a new low). FTR-SOL 10-16 was
-    // closed at −8.92 % at the bottom of a wick and would have been +0.9 % 2 h later.
-    // off | enforce (off = the immediate close, crashConfirmTicks as before).
-    rugPersistMode:         rugPersistConfig(u).mode,
-    rugPersistSec:          rugPersistConfig(u).persistSec,     // min 5
-    rugPersistRecoveryBins: rugPersistConfig(u).recoveryBins,   // min 1
+    // The crash fast path, the in-range rug detector / latch, the pair-adaptive calm-regime rule,
+    // the socket crash twin and their grace pause / bin-step scaling were removed on 2026-12-06
+    // (operator: "please remove rug and crash rules for good"). A leftover key of those rules
+    // in user-config.json is not read.
     // ── Per-pool range-harvest canary. Positions in an allowlisted pool keep
     //    earning through ordinary in-range PnL oscillation: absolute TP,
     //    trailing TP is suppressed. Downside
@@ -704,6 +694,14 @@ export const config = {
     //    See docs/plans/05-post-close-probe.md. /exits shows the rollup.
     postCloseProbeEnabled: u.postCloseProbeEnabled ?? true,
     postCloseProbeMinutes: u.postCloseProbeMinutes ?? [30, 60, 180],
+    // ── Post-close pool tracker (post-close-track.js, 2026-12-06) — CAPTURE ONLY. Follows every
+    //    closed position's pool for postCloseTrackHours (1–24, default 6) with one batched
+    //    Meteora discovery request per postCloseTrackPollSec (30–600, default 60) → tables
+    //    post_close_ticks / post_close_follows (migration 010). No RPC, no Jupiter, no LLM; no rule
+    //    reads it. Off with postCloseTrackEnabled=false.
+    postCloseTrackEnabled: postCloseTrackConfig(u).enabled,
+    postCloseTrackHours: postCloseTrackConfig(u).hours,
+    postCloseTrackPollSec: postCloseTrackConfig(u).pollSec,
     // ── Wallet dust sweep — auto-swap leftover non-SOL tokens back to SOL.
     //    Catches dust from failed/bypassed auto-swaps and partial fills. Only sweeps
     //    tokens worth >= dustSweepMinUsd (below that, swap gas/route minimums make it
@@ -733,10 +731,8 @@ export const config = {
     //    rather than a real move, and the close is deferred one tick instead of acted
     //    on. Bounded to twapGuardMaxDeferrals consecutive deferrals per position, then
     //    the close proceeds regardless — this guard can never indefinitely block an
-    //    exit. NEVER applies to the crash fast-path (that has its own confirm-tick
-    //    design; delaying rug exits is dangerous) — crash exits are decided entirely
-    //    in index.js's detectPriceCrash()/registerExitSignal path and never flow
-    //    through this guard. While OFF, logs `[TWAP_GUARD_SHADOW]` would-defer lines
+    //    exit. (It never applied to the crash / rug fast paths, removed 2026-12-06.)
+    //    While OFF, logs `[TWAP_GUARD_SHADOW]` would-defer lines
     //    for calibration with zero behavior change. See state.js applyTwapWickGuard()/
     //    evaluateTwapWickGuard().
     twapGuardEnabled:        u.twapGuardEnabled        ?? false,
@@ -773,6 +769,14 @@ export const config = {
     //    swap_token calls are untouched. While OFF logs [SLIPPAGE_CAP_SHADOW].
     swapSlippageCapEnabled:     u.swapSlippageCapEnabled     ?? false,
     swapSlippageCapBps:         u.swapSlippageCapBps         ?? 500, // 5%, matches exitSwapMaxImpactPct
+    // ── Jupiter build-path quote beside each after-close exit swap, LOG ONLY (2026-12-01,
+    //    efficiency review J1, jupiter-build-shadow.js). off (default, absent and any unknown
+    //    value: no extra request) | shadow: after the exit swap's /execute settled, ONE read-only
+    //    GET /swap/v2/build quote for the same amount; both out-amounts logged
+    //    ([JUPITER_BUILD_SHADOW]) and amended onto the exit_swap record. Operator only: read
+    //    from user-config.json at startup, deliberately NOT an update_config key (it spends the
+    //    shared Jupiter key's rate budget on the swap path).
+    jupiterBuildShadowMode:     modeFor("jupiterBuildShadowMode", u.jupiterBuildShadowMode),
     // ── Fast close: skip the separate pre-close claim (default ON; history below).
     //    closePosition Step 1 sends a standalone claimSwapFee (2 txs, measured
     //    2.4–5.3s / median ~3.5s across 13 live closes) before Step 2's
@@ -787,6 +791,16 @@ export const config = {
     //    Since 2026-10-05 (operator) the skip applies to EVERY close, not only urgent ones;
     //    false restores the standalone claim on automatic closes.
     fastCloseSkipClaim:         u.fastCloseSkipClaim         ?? true,
+    // Efficiency review S2: after a close transaction is confirmed, do not wait for its fee read
+    // (accounting; read in the background and added before the record is written), take the
+    // confirmation slot from the send when it knows it, and run the two remaining reads together.
+    closeFastSettle:            u.closeFastSettle            ?? false,
+    // Efficiency review S3 (exit-swap-early.js): start the after-close exit swap as soon as the
+    // close is confirmed and the position account verified closed, before the closed-PnL polling
+    // and the performance record (its outcome is still applied after the record exists); the 2 s
+    // settle sleep is skipped when the close's slot is known. Read from user-config.json at
+    // startup; deliberately NOT an update_config key (a model must not change how exits are sold).
+    exitSwapEarly:              u.exitSwapEarly              ?? false,
     // ── Toxic Inventory Conversion Guard ─────────────────────────
     toxicConversionEnabled:         u.toxicConversionEnabled         ?? false,
     toxicConversionThresholdPct:    u.toxicConversionThresholdPct    ?? 85,
@@ -814,14 +828,14 @@ export const config = {
     defaultBinsBelow: strategyDefaultBinsBelow,
     dynamicVolatilityThreshold: u.dynamicVolatilityThreshold ?? 2.5,
     targetDownsidePct: u.targetDownsidePct ?? null,
-    // Bin-distribution SHAPE fallback when the SCREENER opts into shape selection
-    // but names no shape. "spot" = uniform (today's behavior). Only consulted when
-    // a `shape` is being resolved — an omitted shape arg leaves the existing
-    // strategy→StrategyType resolution untouched, so the default deploy path is
-    // byte-identical regardless of this value. Not tied to playstyle: playstyle
+    // Bin-distribution SHAPE fallback (2026-12-18, resolveDeployShape in bin-shape.js): used for
+    // a deploy that names neither `shape` nor `strategy`, and only when it is a NON-spot shape —
+    // "spot" (the default, prod unset) keeps the legacy strategy→StrategyType resolution
+    // byte-identical (an explicit spot would override a configured strategy such as bid_ask or
+    // dynamic). Before 2026-12-18 it was read only when a shape was already given, i.e. never. Not tied to playstyle: playstyle
     // governs range WIDTH (bins), shape governs the intra-range liquidity CURVE —
     // orthogonal axes, so no shapeByPlaystyle mapping (would conflate the two).
-    defaultShape: u.defaultShape ?? "spot",
+    defaultShape: shapeSetting("defaultShape", u.defaultShape),
   },
 
   // ─── Scheduling ─────────────────────────
@@ -898,6 +912,27 @@ export const config = {
     exitPriorityFeeEnabled:         u.exitPriorityFeeEnabled         ?? true,
     exitPriorityFeeMultiplier:      u.exitPriorityFeeMultiplier      ?? 1.5,
     maxExitPriorityFeeMicroLamports: u.maxExitPriorityFeeMicroLamports ?? 3_000_000,
+    // ── Exit priority-fee floor + per-pool fee cache key (efficiency review S4, exit-fee-floor.js).
+    //    off (default) = today exactly; shadow = one [TX_PRIORITY] line per exit send, nothing
+    //    changed and no extra request; enforce = the first attempt of an exit pays
+    //    max(estimate, floor) and the 30 s fee cache is keyed on the pool (lb_pair). Unknown mode
+    //    → shadow. Floor 1,000–100,000 µL/CU (invalid → 10,000), never above the exit cap. Only
+    //    while exitPriorityFeeEnabled is on (off: exits are priced as normal transactions).
+    exitPriorityFeeFloorMode:       u.exitPriorityFeeFloorMode       ?? "off",
+    exitPriorityFeeFloorMicroLamports: u.exitPriorityFeeFloorMicroLamports ?? 10_000,
+    //    Log-only comparison with the provider's getPriorityFeeEstimate: one extra request per
+    //    exit send while on, fire-and-forget, never used for the send. Operator only (spends RPC
+    //    credits on a free plan): not an update_config key.
+    exitPriorityFeeEstimateShadow:  u.exitPriorityFeeEstimateShadow  ?? false,
+    // ── Re-broadcast of close transactions (efficiency review S1, tx-resend.js). Off = the
+    //    web3.js send-once-and-wait call. On: sign once with a fresh blockhash and send the
+    //    SAME signed bytes again every closeResendIntervalMs until confirmed or expired (one
+    //    signature, so it cannot execute twice). 1100 ms because Helius' free plan allows one
+    //    sendTransaction per second per key; clamped to 250–5000. Operator only: read from
+    //    user-config.json at startup, deliberately NOT an update_config key (a model must
+    //    not be able to change how exits are sent).
+    closeResendEnabled:             u.closeResendEnabled             ?? false,
+    closeResendIntervalMs:          u.closeResendIntervalMs          ?? 1100,
   },
 
   // ─── Common Token Mints ────────────────
@@ -930,6 +965,24 @@ export const config = {
     source: nonEmptyString(u.pnlSource, "rpc"), // rpc | meteora (fallback-only)
     pollIntervalSec: Number(u.pnlPollIntervalSec ?? 3),
     depositCacheTtlSec: Number(u.pnlDepositCacheTtlSec ?? 300),
+    // Jupiter price feed (efficiency review C1, 2026-12-01). priceTimeoutMs: how long the
+    // valuation read waits for the price request (clamped to 250 … 10000; the wallet snapshot
+    // waits twice as long). priceFallbackMaxAgeSec: when the request fails, is slower than that
+    // or omits them, the last good SOL and USDC prices bridge the valuation read — and the last
+    // good price of any held mint bridges the wallet snapshot — for at most this long (ceiling
+    // 120; 0 = never, the old behaviour: a failed request makes every position "missing_price"
+    // and clears its pending exit confirmation). The market price of a pool's base token is not
+    // bridged on the valuation read. Rows built on a bridged price carry price_feed_stale_sec.
+    priceTimeoutMs: Number(u.pnlPriceTimeoutMs ?? 2500),
+    priceFallbackMaxAgeSec: Number(u.pnlPriceFallbackMaxAgeSec ?? 60),
+    // Efficiency review Q1 (screening-poller.js): whether this poller runs during a screening
+    // cycle. off (default) = refused for the whole cycle, as before; shadow = the same, plus a
+    // log-only [SCREEN_POLL_SHADOW] measurement of what the pause costs; enforce = runs during the
+    // cycle except inside the deploy section (a transaction tool call of the screening loop, which
+    // waits ≤ 60 s for a poller tick in flight and is refused past that). Absent / unknown → off.
+    // Operator only: read from user-config.json at startup (restart to change), deliberately NOT
+    // an update_config key (a model must not change when positions are monitored).
+    screeningPollerMode: modeFor("screeningPollerMode", u.screeningPollerMode),
     // Full owner/program discovery is reserved for manual-position adoption and
     // reconciliation. Fast ticks read known accounts only.
     // Background owner discovery is deliberately slower than the 3-5s PnL
@@ -1098,6 +1151,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.tvlDrainEnabled !== undefined) s.tvlDrainEnabled = fresh.tvlDrainEnabled;
     if (fresh.strategy != null) config.strategy.strategy = fresh.strategy;
     if (fresh.playstyle != null) config.strategy.playstyle = fresh.playstyle;
+    if (fresh.defaultShape != null) config.strategy.defaultShape = shapeSetting("defaultShape", fresh.defaultShape);
     if (fresh.dynamicVolatilityThreshold != null) {
       config.strategy.dynamicVolatilityThreshold = Number(fresh.dynamicVolatilityThreshold);
     }
@@ -1107,7 +1161,12 @@ export function reloadScreeningThresholds(overrides = null) {
     // Explicit null = disabled (see the management block comment); absent = untouched.
     if (fresh.adoptedProfitGraceMinutes != null) config.management.adoptedProfitGraceMinutes = Number(fresh.adoptedProfitGraceMinutes);
     if (["paused", "active"].includes(fresh.profitGraceStopLossMode)) config.management.profitGraceStopLossMode = fresh.profitGraceStopLossMode;
-    if (["active", "operator", "all"].includes(fresh.profitGraceRugMode)) config.management.profitGraceRugMode = fresh.profitGraceRugMode;
+    // Same reader as the startup load (absent / unknown mode → shadow; invalid pct → −20 + one warning).
+    {
+      const gb = graceBackstopConfig(fresh);
+      if (overrides == null || fresh.graceBackstopStopMode !== undefined) config.management.graceBackstopStopMode = gb.mode;
+      if (overrides == null || fresh.graceBackstopStopPct !== undefined) config.management.graceBackstopStopPct = gb.pct;
+    }
     if (FIRST_ENTRY_PROBATION_MODES.includes(fresh.firstEntryProbationMode)) config.management.firstEntryProbationMode = fresh.firstEntryProbationMode;
     if (fresh.firstEntryProbationPct != null && Number(fresh.firstEntryProbationPct) < 0) config.management.firstEntryProbationPct = Number(fresh.firstEntryProbationPct);
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;
@@ -1116,6 +1175,9 @@ export function reloadScreeningThresholds(overrides = null) {
     if (FRESH_LANE_MODES.includes(fresh.freshLaneMode)) s.freshLaneMode = fresh.freshLaneMode;
     if (fresh.freshLanePollSec != null) s.freshLanePollSec = freshLaneConfig(fresh).pollSec;
     if (fresh.freshLaneTrackHours != null) s.freshLaneTrackHours = freshLaneConfig(fresh).trackHours;
+    if (fresh.postCloseTrackEnabled !== undefined) config.management.postCloseTrackEnabled = postCloseTrackConfig(fresh).enabled;
+    if (fresh.postCloseTrackHours != null) config.management.postCloseTrackHours = postCloseTrackConfig(fresh).hours;
+    if (fresh.postCloseTrackPollSec != null) config.management.postCloseTrackPollSec = postCloseTrackConfig(fresh).pollSec;
     if (MAX_HOLD_MODES.includes(fresh.maxHoldMode)) config.management.maxHoldMode = fresh.maxHoldMode;
     if (fresh.maxHoldMinutes != null) config.management.maxHoldMinutes = nearestGridMinutes(fresh.maxHoldMinutes);
     if (MAX_HOLD_MODES.includes(fresh.maxHoldEvolveMode)) config.management.maxHoldEvolveMode = fresh.maxHoldEvolveMode;
@@ -1124,6 +1186,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.valuationPriceSource !== undefined) config.management.valuationPriceSource = fresh.valuationPriceSource === "market" ? "market" : "pool";
     if (fresh.closeAuditEnabled !== undefined) config.management.closeAuditEnabled = fresh.closeAuditEnabled !== false;
     if (fresh.netCostEstimateEnabled !== undefined) config.management.netCostEstimateEnabled = fresh.netCostEstimateEnabled !== false;
+    if (fresh.marketPnlDisplayEnabled !== undefined) config.management.marketPnlDisplayEnabled = fresh.marketPnlDisplayEnabled !== false && fresh.marketPnlDisplayEnabled !== "false";
     if (fresh.netCostQuoteMinIntervalSec != null && Number.isFinite(Number(fresh.netCostQuoteMinIntervalSec))) config.management.netCostQuoteMinIntervalSec = Number(fresh.netCostQuoteMinIntervalSec);
     if (fresh.closeAuditReauditSince !== undefined) config.management.closeAuditReauditSince = normalizeReauditSince(fresh.closeAuditReauditSince);
     if (["off", "shadow", "enforce"].includes(fresh.closeAuditGroupMode)) config.management.closeAuditGroupMode = fresh.closeAuditGroupMode;
@@ -1151,9 +1214,6 @@ export function reloadScreeningThresholds(overrides = null) {
     // file: absent → 72, invalid → 0 (exemption off, warned once). Partial overrides leave it alone.
     if (overrides == null || fresh.holdThinPoolYoungTokenHours !== undefined) config.management.holdThinPoolYoungTokenHours = holdThinYoungTokenHours(fresh);
     if (TVL_FLOOR_EXIT_MODES.includes(fresh.tvlFloorExitMode)) config.management.tvlFloorExitMode = fresh.tvlFloorExitMode;
-    if (RUG_PERSIST_MODES.includes(fresh.rugPersistMode)) config.management.rugPersistMode = fresh.rugPersistMode;
-    if (fresh.rugPersistSec != null) config.management.rugPersistSec = rugPersistConfig(fresh).persistSec;
-    if (fresh.rugPersistRecoveryBins != null) config.management.rugPersistRecoveryBins = rugPersistConfig(fresh).recoveryBins;
     if (Number(fresh.tvlFloorExitUsd) > 0) config.management.tvlFloorExitUsd = Number(fresh.tvlFloorExitUsd);
     if (fresh.tvlFloorExitMinReadings != null) config.management.tvlFloorExitMinReadings = Number(fresh.tvlFloorExitMinReadings);
     if (fresh.tvlFloorExitMinMinutes != null) config.management.tvlFloorExitMinMinutes = Number(fresh.tvlFloorExitMinMinutes);
@@ -1176,12 +1236,15 @@ export function reloadScreeningThresholds(overrides = null) {
     if (TVL_RELATIVE_STORED_MODES.includes(fresh.tvlRelativeExitMode)) config.management.tvlRelativeExitMode = fresh.tvlRelativeExitMode;
     // Same parse as the startup load: a stored value outside off | shadow | enforce (garbage included) → shadow.
     if (overrides == null || fresh.holdLimitBounceMode !== undefined) config.management.holdLimitBounceMode = HOLD_LIMIT_BOUNCE_STORED_MODES.includes(fresh.holdLimitBounceMode) ? fresh.holdLimitBounceMode : "shadow";
+    // Same parse as the startup load: a stored value outside off | shadow | enforce → shadow (enforce is live since 2026-12-17).
+    if (overrides == null || fresh.trailRereadShadowMode !== undefined) config.management.trailRereadShadowMode = TRAIL_REREAD_STORED_MODES.includes(fresh.trailRereadShadowMode) ? fresh.trailRereadShadowMode : "shadow";
     if (fresh.tvlRelativeExitPct != null) config.management.tvlRelativeExitPct = tvlRelativeExitConfig(fresh).pct;
     if (fresh.tvlRelativeExitMinReadings != null) config.management.tvlRelativeExitMinReadings = tvlRelativeExitConfig(fresh).minReadings;
     if (fresh.tvlRelativeExitMinMinutes != null) config.management.tvlRelativeExitMinMinutes = tvlRelativeExitConfig(fresh).minMinutes;
     if (fresh.burnMaxUsd != null) config.management.burnMaxUsd = Number(fresh.burnMaxUsd);
     if (fresh.autoSwapRateLimitExtraAttempts != null) config.management.autoSwapRateLimitExtraAttempts = Number(fresh.autoSwapRateLimitExtraAttempts);
-    for (const k of ["harvestStraddleMode", "harvestStraddleShape", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    for (const k of ["harvestStraddleMode", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    if (fresh.harvestStraddleShape != null) config.management.harvestStraddleShape = shapeSetting("harvestStraddleShape", fresh.harvestStraddleShape);
     for (const k of ["harvestStraddleMaxTrendNetPct", "harvestStraddleBins", "harvestStraddleRatio", "harvestStraddleTrendCandles", "harvestStraddleMinProceedsSol", "harvestStraddleMaxImpactPct", "harvestStraddleGraceMinutes", "harvestStraddleHeadroomBps"]) if (fresh[k] != null) config.management[k] = Number(fresh[k]);
     if (fresh.harvestStraddleInPlace != null) config.management.harvestStraddleInPlace = fresh.harvestStraddleInPlace !== false;
     if (fresh.outOfRangeBinsToCloseUnfilled !== undefined) {

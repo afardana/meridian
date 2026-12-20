@@ -1,0 +1,55 @@
+T45 hold bot    JIMMY-SOL      EsbF2V1E raw-fire 11-25 12:47 at 54.1% | capchange | in grace: False | true max 12.1, bot held-high 12.09, final 12.1, period H
+T45 hold ope    JIMMY-SOL      CV7AUcQh raw-fire 11-25 13:55 at 50.5% | unexplained +50.0pp vs ref 0.8, bins +0 | in grace: True | true max 1.5, bot held-high 35.5805, final -26.1, period H
+T45 hold ope    Snowball-SOL   6hQDTzte raw-fire 11-27 12:55 at 50.4% | capchange | in grace: True | true max 4.8, bot held-high 4.97, final 5.0, period H
+T45 hold ope    WINSTON-SOL    2MFT8j5w raw-fire 11-27 15:13 at 45.6% | capchange | in grace: True | true max None, bot held-high 37.4004, final 17.9, period H
+T45 hold ope    FIONA-SOL      3jyL5hyk raw-fire 11-27 21:37 at 70.8% | capchange | in grace: False | true max 15.7, bot held-high 15.73, final -48.4, period H
+T45 hold ope    WLFI-SOL       Czjm1Xz4 raw-fire 11-28 11:19 at 48.8% | capchange | in grace: True | true max 9.7, bot held-high 9.69, final 8.5, period H
+T45 hold ope    Fortnite2-SOL  3gXtmFW3 raw-fire 11-29 01:32 at 82.7% | capchange | in grace: True | true max 0.4, bot held-high 2.09, final -34.0, period H
+T45 hold ope    Fortnite2-SOL  wFZJ52bo raw-fire 11-30 00:18 at 45.6% | capchange | in grace: False | true max 37.6, bot held-high 37.6, final -23.8, period H
+T45 hold ope    JIMMY-SOL      HVJvWFrc raw-fire 11-30 00:19 at 166.4% | capchange | in grace: False | true max 22.7, bot held-high 18.56, final 13.3, period H
+T45 hold ope    INFINITE-SOL   GAc2kFuV raw-fire 11-30 16:50 at 51.4% | capchange | in grace: True | true max 1.1, bot held-high 1.16, final 1.1, period H
+T45 hold ope    TERMINUS-SOL   3Rydu3HX raw-fire 12-02 22:55 at 49.2% | capchange | in grace: True | true max 25.1, bot held-high 24.87, final 25.1, period H
+T45 hold ope    STONK-SOL      7PuruLVb raw-fire 12-03 12:06 at 48.4% | capchange | in grace: True | true max 7.7, bot held-high 7.73, final -0.8, period H
+T45 hold ope    Jesus-SOL      CqVzVW59 raw-fire 12-04 11:09 at 199.7% | capchange | in grace: True | true max 0.7, bot held-high 0.7, final 0.7, period H
+T45 hold ope    Jesus-SOL      goRhWhEw raw-fire 12-05 11:51 at 58.9% | capchange | in grace: False | true max 7.5, bot held-high 7.48, final -26.7, period H
+T45 hold ope    Jesus-SOL      79BbbYHU raw-fire 12-05 13:47 at 49.2% | capchange | in grace: True | true max 10.1, bot held-high 10.13, final 1.0, period H
+T20 hold bot    JIMMY-SOL      EsbF2V1E raw-fire 11-25 12:47 at 54.1% | capchange | in grace: False | true max 12.1, bot held-high 12.09, final 12.1, period H
+T20 hold ope    JIMMY-SOL      CV7AUcQh raw-fire 11-25 13:55 at 50.5% | unexplained +50.0pp vs ref 0.8, bins +0 | in grace: True | true max 1.5, bot held-high 35.5805, final -26.1, period H
+T20 hold ope    Snowball-SOL   6f27z4B8 raw-fire 11-27 03:28 at 38.3% | capchange | in grace: True | true max 24.4, bot held-high 14.57, final 24.2, period H
+T20 hold ope    Snowball-SOL   6hQDTzte raw-fire 11-27 12:55 at 50.4% | capchange | in grace: True | true max 4.8, bot held-high 4.97, final 5.0, period H
+T20 hold ope    WINSTON-SOL    2MFT8j5w raw-fire 11-27 14:46 at 21.8% | capchange | in grace: True | true max None, bot held-high 37.4004, final 17.9, period H
+T20 hold ope    FIONA-SOL      3jyL5hyk raw-fire 11-27 21:37 at 70.8% | capchange | in grace: False | true max 15.7, bot held-high 15.73, final -48.4, period H
+T20 hold ope    MoonBoy-SOL    EbcXot25 raw-fire 11-27 21:40 at 37.9% | capchange | in grace: True | true max 8.7, bot held-high 8.73, final -29.5, period H
+T20 hold ope    WLFI-SOL       Czjm1Xz4 raw-fire 11-28 11:19 at 48.8% | capchange | in grace: True | true max 9.7, bot held-high 9.69, final 8.5, period H
+T20 hold ope    Snowball-SOL   6JRgq7JA raw-fire 11-28 13:50 at 40.0% | capchange | in grace: True | true max 13.7, bot held-high 14.4418, final -10.8, period H
+T20 hold ope    MoonBoy-SOL    3K5vatze raw-fire 11-28 14:12 at 23.9% | capchange | in grace: True | true max 3.3, bot held-high 19.144, final 3.3, period H
+T20 hold ope    Fortnite2-SOL  3gXtmFW3 raw-fire 11-29 01:32 at 82.7% | capchange | in grace: True | true max 0.4, bot held-high 2.09, final -34.0, period H
+T20 hold ope    Fortnite2-SOL  wFZJ52bo raw-fire 11-29 23:34 at 29.9% | unexplained +30.0pp vs ref 0.4, bins +0 | in grace: True | true max 37.6, bot held-high 37.6, final -23.8, period H
+T20 hold ope    INFINITE-SOL   GAc2kFuV raw-fire 11-30 16:50 at 51.4% | capchange | in grace: True | true max 1.1, bot held-high 1.16, final 1.1, period H
+T20 hold ope    TERMINUS-SOL   3Rydu3HX raw-fire 12-02 22:55 at 49.2% | capchange | in grace: True | true max 25.1, bot held-high 24.87, final 25.1, period H
+T20 hold ope    STONK-SOL      7PuruLVb raw-fire 12-03 12:06 at 48.4% | capchange | in grace: True | true max 7.7, bot held-high 7.73, final -0.8, period H
+T20 hold ope    QI-SOL         8RQ1LH6v raw-fire 12-04 04:33 at 25.0% | capchange | in grace: True | true max 13.7, bot held-high 13.71, final 9.2, period H
+T20 hold ope    Jesus-SOL      CqVzVW59 raw-fire 12-04 11:09 at 199.7% | capchange | in grace: True | true max 0.7, bot held-high 0.7, final 0.7, period H
+T20 hold ope    Jesus-SOL      goRhWhEw raw-fire 12-05 11:51 at 58.9% | capchange | in grace: False | true max 7.5, bot held-high 7.48, final -26.7, period H
+T20 hold ope    Jesus-SOL      79BbbYHU raw-fire 12-05 13:47 at 49.2% | capchange | in grace: True | true max 10.1, bot held-high 10.13, final 1.0, period H
+T45 adopt ope    Huss-SOL       E96pMB2p raw-fire 11-24 23:01 at 83.2% | capchange | in grace: True | true max 12.2, bot held-high 12.2, final 6.0, period H
+T45 adopt ope    JIMMY-SOL      CYCbgJBm raw-fire 11-24 23:05 at 314.6% | unexplained +295.1pp vs ref 19.9, bins +0 | in grace: False | true max 38.7, bot held-high None, final 28.9, period H
+T45 adopt ope    Pompom-SOL     A1BM9YU7 raw-fire 11-25 15:41 at 45.8% | capchange | in grace: True | true max 37.4, bot held-high 37.37, final -13.7, period H
+T45 adopt ope    WLFI-SOL       45aCNFig raw-fire 11-28 06:16 at 50.0% | capchange | in grace: True | true max 47.4, bot held-high 47.37, final 47.4, period H
+T45 adopt ope    STONK-SOL      6mafiLyJ raw-fire 12-01 22:50 at 50.0% | capchange | in grace: True | true max 2.6, bot held-high 2.61, final 2.5, period H
+T45 adopt ope    Jellykit-SOL   HNkxvx6K raw-fire 12-02 12:42 at 158.9% | capchange | in grace: True | true max 18.0, bot held-high 18.02, final 15.3, period H
+T45 adopt ope    STONK-SOL      5H1dK1rQ raw-fire 12-04 00:07 at 50.0% | capchange | in grace: True | true max 5.8, bot held-high 5.8, final 5.2, period H
+T45 adopt ope    Jesus-SOL      4d8rbvBQ raw-fire 12-04 11:58 at 65.7% | capchange | in grace: True | true max 45.8, bot held-high 45.79, final 45.8, period H
+T20 adopt ope    Huss-SOL       E96pMB2p raw-fire 11-24 23:01 at 83.2% | capchange | in grace: True | true max 12.2, bot held-high 12.2, final 6.0, period H
+T20 adopt ope    Pompom-SOL     5P3jAEQo raw-fire 11-25 12:49 at 33.7% | capchange | in grace: True | true max 14.0, bot held-high None, final 12.8, period H
+T20 adopt ope    Pompom-SOL     A1BM9YU7 raw-fire 11-25 15:35 at 23.4% | capchange | in grace: True | true max 37.4, bot held-high 37.37, final -13.7, period H
+T20 adopt ope    WLFI-SOL       45aCNFig raw-fire 11-28 06:16 at 50.0% | capchange | in grace: True | true max 47.4, bot held-high 47.37, final 47.4, period H
+T20 adopt ope    JIMMY-SOL      6rc5ij9j raw-fire 11-28 11:37 at 44.4% | capchange | in grace: True | true max 3.5, bot held-high 3.53, final -26.1, period H
+T20 adopt ope    MoonBoy-SOL    3rXTa5L6 raw-fire 11-28 15:27 at 25.0% | capchange | in grace: True | true max 12.0, bot held-high None, final 12.0, period H
+T20 adopt ope    FIONA-SOL      9e3B5Pna raw-fire 11-29 00:41 at 25.0% | capchange | in grace: True | true max 2.0, bot held-high 2.02, final -26.4, period H
+T20 adopt ope    Fortnite2-SOL  9jwRof7U raw-fire 11-29 05:33 at 25.0% | capchange | in grace: True | true max 30.6, bot held-high None, final 29.1, period H
+T20 adopt ope    STONK-SOL      6mafiLyJ raw-fire 12-01 22:50 at 50.0% | capchange | in grace: True | true max 2.6, bot held-high 2.61, final 2.5, period H
+T20 adopt ope    STONK-SOL      AMUPiG7i raw-fire 12-02 12:07 at 33.2% | capchange | in grace: True | true max 1.5, bot held-high 1.49, final 1.5, period H
+T20 adopt ope    Jellykit-SOL   HNkxvx6K raw-fire 12-02 12:42 at 158.9% | capchange | in grace: True | true max 18.0, bot held-high 18.02, final 15.3, period H
+T20 adopt ope    STONK-SOL      5H1dK1rQ raw-fire 12-04 00:07 at 50.0% | capchange | in grace: True | true max 5.8, bot held-high 5.8, final 5.2, period H
+T20 adopt ope    Jesus-SOL      4d8rbvBQ raw-fire 12-04 11:58 at 65.7% | capchange | in grace: True | true max 45.8, bot held-high 45.79, final 45.8, period H

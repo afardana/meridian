@@ -134,3 +134,79 @@ is called before hands-off and before the gate, unchanged), so "old ready" keeps
 position whose old-ready proof the gate held back stays open, so from this date fewer old-ready
 cases are confounded by an old close. Records before / after 2026-11-28 should be reported
 separately. The pass rule above is not edited.
+
+### 2026-12-01 — count reached, time condition not yet (daily run)
+10 positions with a disagreement (all operator positions, all "old rule ready, new rule never fired";
+0 "new fired, old not"; 4 more where both agree), so the count half of the capture rule is met on
+day 4. The rule needs 21 days AND the count: capture continues to **2026-12-18**. Nothing is graded
+before that date. State of the checks for orientation only (not a verdict): check 1 has 5 gradeable
+cases (5 more were closed by the old rule and are excluded), 2 answered by the close PnL (1 at or
+above the old-ready PnL) and 3 that need `price_ticks`; check 2 has one ≤ −30 % case (Fortnite2
+3gXtmFW3), closed by the old rule before the new one could fire — graded by hand at the decision
+date; check 3 lists one recovered position (Fortnite2 9jwRof7U). The ten cases come from two
+tokens on two days: five on 2026-11-28 (WLFI ×4, Snowball; four closed by the old rule, before or
+on the day the distress gate shipped) and five on 2026-11-29 (all Fortnite2; one closed by the old
+rule). Report the periods separately as noted above.
+
+### 2026-12-01 — data-reading note (not a change to the rule)
+`price_ticks` poller rows are deduped from the deploy of efficiency change P5 (2026-12-01): the table
+is a step function (a value holds from a row until the next row of that position; heartbeats ≤ 60 s
+apart; each run's last two readings are stored). Check 1's "PnL 60 min after the old-ready time" is read
+as the **latest row at or before** old-ready + 60 min of that position (not the first row at or after
+it, which on a deduped series is the next change or heartbeat). A gap over 3 min between that row and
+the time means no reading was taken then, as on the full series — such a case is handled as before
+(close PnL when it closed within 60 min, else not gradeable from ticks).
+
+### 2026-12-06 — data-reading note: the shared bar moved to $5,000 (operator config change)
+The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was the $10,000 default). This shadow's first bar (other liquidity < `tvlFloorExitUsd`) and the old rule's "ready" moment both read that key, so from this time a disagreement is measured on a $5,000 bar. The pass rule is unchanged; report would-fires and old-ready moments before and after 2026-12-06T00:06Z separately and do not pool them in checks 1–3 without saying so. Capture still runs to 2026-12-18.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — insufficient; **21-day minimum reached 2026-12-18**
+27 disagreements (need 10), day 17 of 21. Check 1: 15 gradeable cases (6 answered by the close PnL, 4 at/above;
+9 need price_ticks, graded by hand at the decision). Check 2: 3 positions ≤ −30 % with the old rule ready, all
+closed by the old rule before the new one fired (unknown). Check 3: 1 (Fortnite2 16.87 → 29.15 %) — at the limit.
+
+### 2026-12-18 09:30 WIB — decision date reached (21 days, 27 disagreements); graded by hand, registered rule only
+Population as the grader: 15 check-1 cases (12 more closed by the old rule, excluded), 3 check-2 cases ≤ −30 %, 5 would-fires.
+- **Check 1 — PASS.** 11 / 15 at or above the old-ready PnL 60 min later (73 %), Σ +87.41 pp. Six answered by the close PnL
+  (4 at/above, Σ +31.60), nine from `price_ticks` (latest poller row ≤ 1 min before old-ready + 60 min in every case).
+  Split as the 12-06 note requires: before 2026-12-06T00:06Z 7 cases, 4 at/above (57 %, under the 60 % bar), Σ +49.91;
+  after 8 cases, 7 at/above (87.5 %), Σ +37.50. The check is defined on all cases; the earlier period alone would not pass.
+  Ten of the fifteen cases come from two tokens (Fortnite2 ×4, CONCENTRIC ×6).
+- **Check 2 — 3 unknown, 0 caught, 0 failed.** All three were closed by the fixed TVL exit before the new rule fired:
+  Fortnite2 3gXtmFW3 (no new-rule streak; a sibling position's ticks cover only 02:22–03:37, i.e. not the first 13 min,
+  and they are its own PnL), BUFFETT GBucwDoQ (new-rule streak since 03:27, earliest fire ≈ 03:57; nothing covers the
+  window), EET FM34tCS1 (streak since 00:45, earliest fire ≈ 01:15; post-close tracking starts 05:07; its −55.95 % is the
+  cache-fallback figure on the same-range re-deposit basis — its last live tick read −29.09 %, so on the live basis it may
+  not be a ≤ −30 % case at all). Per the Confound section these are "unknown"; the ticks needed to resolve them do not exist.
+- **Check 3 — PASS** (1 case, at the limit: Fortnite2 9jwRof7U 16.87 → 29.15 %).
+
+**Verdict: insufficient — checks 1 and 3 pass; check 2 cannot be established.** The Confound section classes an
+old-closed ≤ −30 % case as "unknown" and the grader holds `insufficient` while any is unresolved (reading A). Reading B
+(unknown does not block) would give `met` → a proposal only. Which reading applies is put to the operator; nothing changed.
+Capture continues (90-day arm 2027-02-25). Since 2026-11-28/29 the distress and liquidity gates hold the old rule back on
+most thin-pool readings, so a future collapse is more likely to reach the new rule before the old one closes it — that is
+the only way check 2 can resolve.
+
+### 2026-12-20 — hand reconstruction of check 2's three unknown cases (operator request; decides nothing by itself)
+Read-only replay of the shadow rule on pool-level readings taken AFTER each close (3-min cycles, other liquidity =
+pool TVL, the record's stored `ref_usd`; position PnL scaled by the active bin from the close, all three were entirely
+below their range; on-chain agreement assumed from the API figure). Working files: session scratchpad `tvlrel/`.
+- **Fortnite2-SOL 3gXtmFW3** (old-ready 02:09:02Z at −33.95 %; ref $15,813 → 50 % = $7,907; no streak at the close):
+  `lane_paper_ticks` of the same pool (~45 s, 01:50–07:30Z): TVL under $7,907 from 02:11:47 and never back above;
+  would-fire ≈ 02:42–02:46Z at bins −581…−583 (close bin −612) → estimated PnL −10 … −15 %. **Caught** (≈ 20 pp better).
+- **BUFFETT-SOL GBucwDoQ** (TVL exit, not the hold limit; old-ready 03:33:01Z at −40.25 %; ref $37,075; streak 5 readings
+  since 03:27:00 at 21.6 % of ref → earliest fire ≈ 03:57Z): no TVL reading after the close; bin known to 03:48:44Z,
+  mcap −18 % / −27 % at +30 / +60 min. Bound only (no deposits, no ≥ 24 % spike in 03:48–03:57): TVL ≤ ~$8.9k API /
+  ~$9.7k on-chain, under the $10k bar; PnL ≈ −38 % (band −31 … −43 %), at worst 2.9 pp under old-ready. **Likely caught —
+  not measured.**
+- **EET-SOL FM34tCS1** (bar $5,000; old-ready 00:54:00Z at −29.24 % on the live basis; ref $18,786; streak 6 readings
+  since 00:45:00 at 11 % of ref → earliest fire ≈ 01:15Z): `lane_paper_ticks` 00:30–05:14Z then `post_close_ticks`:
+  TVL $1,270–2,190 throughout; would-fire ≈ 01:15Z at bins −745…−742 → −29.5 … −28.9 % live (−56.8 … −55.5 % on
+  capital). **Caught** (within ≈ 0.3 pp). Note: on the live basis EET is not a ≤ −30 % case; it enters check 2 through the
+  record's capital-basis −55.95 % (the same-range re-deposit basis issue of 2026-12-06).
+**Reading under the registered wording:** the Confound section admits an old-closed case only with "ticks from another
+position in the same pool". Strict: lane ticks are pool-level readings, not another position's ticks → 3 unknown, as
+before. Admitting pool-level lane data: 2 caught, 1 unknown (BUFFETT). Accepting the bound too: 3 caught. No reading
+gives a failed case. Weaknesses: the post-close path includes our own exit swap and the operator's later re-opens
+(Fortnite2); cycle phase and on-chain agreement are assumed; PnL is a bin scaling that ignores fees; BUFFETT is
+unobserved 03:48–03:57Z. **Verdict unchanged (insufficient) until the operator rules on which reading applies.**

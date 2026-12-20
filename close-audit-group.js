@@ -23,7 +23,7 @@
 // The group's wallet total is a MEASUREMENT. A member's share of the residual is an ALLOCATION
 // (pro rata by capital): the chain cannot say which sibling paid which swap.
 
-import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts } from "./close-audit.js";
+import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy } from "./close-audit.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 import { modeFor } from "./rule-mode.js";
 
@@ -87,9 +87,12 @@ export function buildCloseGroups(records, { tailSec = GROUP_TAIL_SEC } = {}) {
   // One record per position: the LAST one, as every store lookup does (findPerfByPosition) —
   // a few 2026-09 positions carry two records.
   const last = new Map();
-  for (const r of records || []) if (r?.position && r?.base_mint) last.set(r.position, r);
+  // (base_mint is checked AFTER the last record is chosen, so "last" means what it means to
+  // findPerfByPosition — efficiency Q2 write guard; identical when an address has one record)
+  for (const r of records || []) if (r?.position) last.set(r.position, r);
   const byMint = new Map();
   for (const r of last.values()) {
+    if (!r.base_mint) continue;
     // A pool that is not SOL-quoted is never a member: the flows model does not apply to it
     // (close-audit.js nonSolQuotedReason). Should it move a group's token, the group read sees
     // a known non-member position and the group is incomplete, never a mismatch.
@@ -278,6 +281,9 @@ export function evaluateGroupAudit(group, flows) {
       const who = (flows.foreign_positions || []).map((a) => String(a).slice(0, 8)).join(", ");
       return { status: "group_incomplete", retry: flows.foreign_known === true, why: `a position outside the group moved this token inside its window${who ? ` (${who})` : " (not a tracked position)"}`, ...part };
     }
+    // A limit order in this token moved the token inside the window (2026-12-17): never a sale
+    // or a purchase of a member's tokens, and its fills are not known here.
+    if (num(flows.limit_order_ops) > 0) return { status: "group_incomplete", why: "a limit order in this token overlapped the group's window", ...part };
     // The wallet acquired the token and no member deposited it (and no member straddled: a
     // straddle's buy is the position's own even when it was unwound instead of deposited).
     const straddled = members.some((r) => Number(r.straddle_count) > 0 || r.lane === "straddle");
@@ -288,7 +294,7 @@ export function evaluateGroupAudit(group, flows) {
     const unpricedDust = residualSol == null && residualTok > 1e-6 && Math.abs(ledger - wallet) <= dustFloor;
     const residualMatters = !unpricedDust && Math.abs(residualTok) > 1e-6 && (residualSol == null || residualSol > Math.max(0.002, 0.005 * capital));
     if (residualMatters) {
-      const why = flows.tail_cutoff_time != null ? "another position in this token started before the group's remainder was sold" : "token flows of the group do not net to zero";
+      const why = flows.tail_cutoff_time != null ? tailCutoffWhy(flows, "the group's") : "token flows of the group do not net to zero";
       return { status: "group_incomplete", why, residual_token_sol: residualSol != null ? r6(residualSol) : null, ...part };
     }
   }
@@ -482,6 +488,13 @@ export function groupMismatchText(pair, verdict) {
  * next cycle from `session`. A group that waits is decided from the records and the position
  * registry alone. Returns what happened, for the caller's log and the tests.
  */
+/** { position: recorded_at } of the records a group verdict / window was computed from (Q2 write guard). */
+function recordedAtOf(members) {
+  const out = {};
+  for (const r of members || []) if (r?.position && r.recorded_at != null) out[r.position] = r.recorded_at;
+  return out;
+}
+
 export async function runGroupAuditCycle({
   mode = "shadow", since = null, now = Date.now(), horizonDays = 45, maxReads = 250, maxRewrites = 3, session = {},
   getRecords, getPositions = () => [], store, chain, log = () => {}, send = () => {}, escape = (x) => x, sleepMs = 120,
@@ -506,14 +519,27 @@ export async function runGroupAuditCycle({
     // (applied wallet figures + MODELLED figures) when a member still carries an older wallet
     // figure its re-audit no longer stands behind; the wallet total minus this is the effect.
     const booked = g.members.reduce((s, r) => s + ledgerNow(r), 0);
-    const res = store.recordGroup(verdict, { mode });
+    const res = store.recordGroup(verdict, { mode, recordedAt: recordedAtOf(g.members) });
+    if (res?.record_changed) {
+      // Q2: a member's record was replaced by a newer record of its address during the read
+      log(`[CLOSE_AUDIT_GROUP] ${pairOf(g)} ${g.id}: a member's record changed while the group was being audited — verdict not written, redone next cycle`);
+      return res;
+    }
     if (!res || !res.changed) return res;
     const tag = `${pairOf(g)} ${g.id} (${g.members.length} positions, ${g.members.length - verdict.settled_individually.length} unsettled)`;
+    if ((res.restamped ?? 0) === res.changed) {
+      // re-read after a method version bump with the same result: stamp refreshed, nothing moved,
+      // no Telegram (the verdict was announced when it was first made)
+      log(`[CLOSE_AUDIT_GROUP] unchanged ${tag}: re-read at close-audit version ${verdict.audit_version}, same ${verdict.status}${verdict.wallet_sol != null ? ` (wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)})` : ""} — stamp refreshed, nothing applied`);
+      return res;
+    }
     if (verdict.status === "group_ok") {
       const shares = Object.entries(verdict.shares || {}).map(([p, v]) => `${p.slice(0, 8)} ${sol(v)}`).join(", ");
       log(`[CLOSE_AUDIT_GROUP] ${mode === "enforce" ? "applied" : "would-apply"} ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} (bound ◎${verdict.bound_sol}) → ${shares || "nothing to spread"}; ledger effect ${sol(mode === "enforce" ? res.ledger_delta_sol : verdict.wallet_sol - booked)}${res.kept_applied ? ` — ${res.kept_applied} earlier allocation(s) left as they are (shadow)` : ""}${verdict.rpc_reads != null ? `; ${verdict.rpc_reads} RPC reads` : ""}`);
       // one Telegram line per group settled in enforce; shadow stays silent
-      if (mode === "enforce" && res.applied > 0) send(groupSummaryText(escape(pairOf(g)), verdict, res.applied));
+      // Backlog groups (last close more than 24 h ago, e.g. after a method bump or a stall) are
+      // logged only, so a catch-up of dozens of groups does not become dozens of chat lines.
+      if (mode === "enforce" && res.applied > 0 && g.last_close_ms >= now - 24 * 3600_000) send(groupSummaryText(escape(pairOf(g)), verdict, res.applied));
       out.applied += res.applied;
     } else if (verdict.status === "group_mismatch") {
       log(`[CLOSE_AUDIT_GROUP] MISMATCH ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} beyond the bound ◎${verdict.bound_sol} — nothing applied`);
@@ -528,7 +554,7 @@ export async function runGroupAuditCycle({
     if (c.state === "single") {
       // a record that used to be in a group (its window was corrected): the allocation goes
       const r = g.members[0];
-      if (r.chain_audit?.group && (mode === "enforce" || r.pnl_sol_net_source !== "wallet_group") && store.clearGroup(r.position)) {
+      if (r.chain_audit?.group && (mode === "enforce" || r.pnl_sol_net_source !== "wallet_group") && store.clearGroup(r.position, { recordedAt: r.recorded_at })) {
         log(`[CLOSE_AUDIT_GROUP] ${pairOf(g)} ${r.position.slice(0, 8)} is no longer part of a group — stamp cleared`);
       }
     } else if (c.state === "pending") {
@@ -556,7 +582,7 @@ export async function runGroupAuditCycle({
         // Exact windows replace the estimates the grouping started from. When they change who
         // belongs together, this read is not a verdict: the corrected group is taken next cycle.
         if (flows?.windows) {
-          store.noteWindows(flows.windows);
+          store.noteWindows(flows.windows, { recordedAt: recordedAtOf(g.members) });
           const mine = buildCloseGroups(inHorizon().filter((r) => r.base_mint === g.mint)).find((x) => x.members.some((r) => r.position === g.members[0].position));
           if (!mine || memberKey(mine.members).join(",") !== memberKey(g.members).join(",")) {
             out.read.status = "regrouped";
@@ -581,7 +607,7 @@ export async function runGroupAuditCycle({
         // an RPC failure is an incomplete verdict that is retried (30 min apart, 3 times)
         out.read.status = "error";
         log(`[CLOSE_AUDIT_GROUP] ${pairOf(g)} ${g.id}: ${e.message} (attempt ${attempts}/3)`, true);
-        store.recordGroup({ ...evaluateGroupAudit(g, null), why: `read failed: ${String(e.message).slice(0, 120)}`, retry: true, attempts }, { mode });
+        store.recordGroup({ ...evaluateGroupAudit(g, null), why: `read failed: ${String(e.message).slice(0, 120)}`, retry: true, attempts }, { mode, recordedAt: recordedAtOf(g.members) });
       }
     }
   }

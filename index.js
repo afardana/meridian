@@ -2,6 +2,13 @@
 process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta";
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
+import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order: complete flush before the socket monitor stop
+import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
+import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
+import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
+import { rescaleValuationRef, rememberBounded } from "./redeposit-basis.js"; // same-range re-deposit: valuation reference across a percent-basis switch
+import { screeningPollerMode as parseScreeningPollerMode, createScreeningExclusive, createScreenPollShadow, screeningOutcomeBookkeeping, SCREENING_EXCLUSIVE_MAX_WAIT_MS, SCREENING_EXCLUSIVE_READ_IDLE_MS } from "./screening-poller.js"; // Q1: the poller during the screening cycle (screeningPollerMode, default off)
+import { createPollGapTracker } from "./poll-gap.js"; // Q2: [PNL_POLL_GAP] — how long positions went unread, and why
 import "./envcrypt.js";
 import cron from "node-cron";
 import readline from "readline";
@@ -22,16 +29,18 @@ import { tvlFloorLiquidityConfig, ownAmountsFromRows, refRetakeKind, refIdentity
 import { noteTvlLiquidityRef, noteTvlLiquidityRefReplace, noteTvlFloorLiquidityReading, noteTvlFloorLiquidityHeldBack, noteTvlFloorLiquidityFired } from "./state.js";
 import { runGraceReleaseShadow } from "./grace-release-shadow.js";
 import { fetchPoolCandles } from "./tools/rebalance-trend.js";
+import { tickMarketPnlFields } from "./market-pnl.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
 import { handsOffActive, handsOffUntilLabel, handsOffRowSuffix, parseHandsOffBody, handsOffRefusal, heldPositionAction } from "./hands-off.js";
+import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpAnchor, chainForHold, buildHoldTakeProfitExit, heldBackLine, holdTakeProfitWaitingText, refusedCauseWords } from "./hold-take-profit.js";
 // ── Flow guard (flow-guard.js, 2026-11-27): operator-armed per-position flow stop ──
 import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
-import { getPoolActiveBinFresh } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -39,13 +48,15 @@ import { getSolBalance, getWalletBalances, getWalletAddress, getSwapQuote, burnA
 import { closeLimitOrder, inspectLimitOrder, httpStatusForCloseResult, parseCloseLimitOrderBody } from "./tools/limit-order-close.js";
 import { listOpenLimitOrders } from "./limit-orders.js";
 import { renderOrdersMenu, renderOrderCard, renderConfirmOrderCard, renderOrderCloseResult } from "./limit-order-menu.js";
-import { getTopCandidates, degenScore, quoteTokenRejectReason } from "./tools/screening.js";
+import { getTopCandidates, degenScore, quoteTokenRejectReason, effectiveAdmitLimit, recheckSharedCandidates } from "./tools/screening.js";
+import { createCandidateShare } from "./candidate-share.js";
+import { readSlotState, opportunityPositionMaxAgeMs } from "./opportunity-poll.js";
 import { formatFeeEfficiency } from "./fee-efficiency.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
-import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver } from "./lessons.js";
-import { executeTool, registerCronRestarter, sweepWalletDust } from "./tools/executor.js";
+import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, PERF_RECORD_CHANGED } from "./lessons.js";
+import { executeTool, registerCronRestarter, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -89,37 +100,44 @@ import { generateBriefing, generateBriefingData, saveDailyBriefing, getDailyBrie
 import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./report.js";
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
-import { createCrashRegimeState, evaluateCrashRegime, formatCrashRegimeReason } from "./crash-regime.js";
-import { inRangeRugHit, rugPersistConfig, rugLatchReason } from "./rug-latch.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteRugLatchReading, clearRugLatch, isRugPausedByGrace, noteGraceRugPaused, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading } from "./state.js";
+import { parseShape } from "./bin-shape.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
-import { recordTick, flushTicks, getPositionTickPath } from "./db/tick-store.js";
+import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
-import { recordLiquidityTicks, flushLiquidityTicks } from "./db/liquidity-tick-store.js";
+import { recordLiquidityTicks, flushLiquidityTicks, setLiquidityTickCadenceMs } from "./db/liquidity-tick-store.js";
 import { latestBalanceTs, recordBalanceEntry } from "./balance-history.js";
 import { isBalanceJump } from "./balance-jump.js";
 import { countPositionsTowardCap } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
+import { resolveBinStep } from "./bin-step-scale.js";
+import { snapshotAgeMs } from "./position-read-coordinator.js";
+import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
+import { runTrailReread, releaseTrailReread, trailRereadConfig } from "./trail-reread-shadow.js";
+import { createTrailRereadEnforcer } from "./trail-reread-enforce.js"; // trailRereadShadowMode=enforce (2026-12-17)
 import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
+import { noteScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
-import { getCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots } from "./pool-memory.js";
+import { getCachedLpStudy, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
+import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache } from "./screening-skip.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
-import { getPoolDetail, fetchPoolDiscoveryDetail, TIMEFRAME_MINUTES } from "./tools/screening.js";
+import { getPoolDetail, fetchAdoptionPoolDetail, isPoolNotFoundError, TIMEFRAME_MINUTES } from "./tools/screening.js";
+import { isHttpDeadlineError } from "./http-deadline.js";
 
 // Young-token exemption (2026-11-28), per process: positions a management cycle has passed
 // (pool-row step, where a missing creation time is backfilled) and positions whose "creation
@@ -134,10 +152,15 @@ export function _noteMgmtPoolRowSeenForTest(position) { _mgmtPoolRowSeen.add(pos
 // engine (similar_past, evolution, TVL-band tables) was blind to the operator's
 // cohort. Registered into state.js at boot; runs fire-and-forget after every
 // adoption (poller auto-adopt, reconcile cron, /adopt). One discovery GET.
-async function captureAdoptedEntryMetrics(positionAddress, poolAddress, observedPosition = null) {
+export async function captureAdoptedEntryMetrics(positionAddress, poolAddress, observedPosition = null) {
   if (!positionAddress || !poolAddress) return;
   const tf = config.screening.timeframe || "1h";
-  const detail = await fetchPoolDiscoveryDetail({ poolAddress, timeframe: tf });
+  // Review S2 (2026-12-01): fire-and-forget with no busy flag, so a long deadline (15 s) and up to
+  // 3 attempts 5 s apart — a single failed read left entry_tvl null for the position's whole life
+  // (thin-pool hold limit and adoption warning off for it). Never throws.
+  const got = await fetchAdoptionPoolDetail({ poolAddress, timeframe: tf });
+  if (!got.ok) { log("state", `[ADOPT_ENRICH] pool detail for ${poolAddress.slice(0, 8)} unavailable after ${got.attempts} attempts (${got.error}) — entry metrics left null`); return; }
+  const detail = got.detail;
   if (!detail) { log("state", `[ADOPT_ENRICH] no pool detail for ${poolAddress.slice(0, 8)} — entry metrics left null`); return; }
   const tokenXMint = observedPosition?.token_x_mint || detail?.token_x?.address || null;
   const tokenYMint = observedPosition?.token_y_mint || detail?.token_y?.address || null;
@@ -186,11 +209,15 @@ async function captureAdoptedEntryMetrics(positionAddress, poolAddress, observed
 let _freshLane = null;
 let _freshLaneTimer = null;
 let _freshLaneStore = null;
+// One rate gate for the background readers of the discovery API (the lane and the post-close
+// tracker): a 429 or a low x-ratelimit-remaining on either one's answer pauses both.
+const _discoveryRateGate = createDiscoveryRateGate();
 function freshLane() {
   if (_freshLane) return _freshLane;
   _freshLane = createFreshLane({
     getConfig: () => config.screening,
     discoveryBase: "https://pool-discovery-api.datapi.meteora.ag",
+    rateGate: _discoveryRateGate,
     getTokenInfo,
     readMintAccount: (mint) => callRpcMethod("getAccountInfo", [mint, { encoding: "jsonParsed", commitment: "confirmed" }]).then((r) => r?.value ?? null),
     getQuote: (args) => getSwapQuote(args),
@@ -228,11 +255,38 @@ import { recordSolPrice, checkSolVolatility, getSolVolatilityStatus } from "./so
 import { formatRpcHealth, callRpcMethod } from "./tools/rpc.js";
 import { createFreshLane, startFreshLaneTimer } from "./fresh-lane-paper.js";
 import { createLanePaperStore } from "./db/lane-paper-store.js";
+import { createDiscoveryRateGate } from "./discovery-rate-gate.js";
+import { createPostCloseTracker, startPostCloseTrackTimer } from "./post-close-track.js";
+import { createPostCloseStore } from "./db/post-close-store.js";
+
+// ── Post-close pool tracker (2026-12-06 — CAPTURE ONLY) ──────────────────────────────────────
+// Every closed position's pool for postCloseTrackHours after the close, one batched discovery
+// request per poll. No RPC, no Jupiter, no LLM, no transaction; no rule reads what it writes;
+// every failure stays inside post-close-track.js / db/post-close-store.js. Own timer (startCronJobs).
+let _postCloseTracker = null;
+let _postCloseTrackTimer = null;
+let _postCloseStore = null;
+function postCloseTracker() {
+  if (_postCloseTracker) return _postCloseTracker;
+  _postCloseTracker = createPostCloseTracker({
+    getConfig: () => config.management,
+    getPositions: () => getTrackedPositions(false), // read only (no row is marked or mutated)
+    discoveryBase: "https://pool-discovery-api.datapi.meteora.ag",
+    rateGate: _discoveryRateGate,
+    isDraining,
+    store: (_postCloseStore = createPostCloseStore({ log })),
+    // The position's last poller bin at or before the close (price_ticks; pg only, null under json),
+    // read by the store with a 5 s query_timeout.
+    readExitBin: (position, closedAtMs, opts) => _postCloseStore?.readExitBin(position, closedAtMs, opts) ?? null,
+    log,
+  });
+  return _postCloseTracker;
+}
 import { isBlacklisted as isTokenBlacklisted } from "./token-blacklist.js";
 import { isDevBlocked as isDevWalletBlocked } from "./dev-blocklist.js";
 import { monitorEventLoopDelay } from "perf_hooks";
-import { startSocketMonitor, stopSocketMonitor, syncSocketSubscriptions, setBinEventSink, setPositionDiscoverySignalSink } from "./tools/socket-monitor.js";
-import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints } from "./tools/pnl.js";
+import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setPositionDiscoverySignalSink, notePollerActiveBin } from "./tools/socket-monitor.js";
+import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints, readPositionValuationIsolated, peekDepositRecordForReread } from "./tools/pnl.js";
 import { formatLlmStatusLine, formatLlmStatusReport } from "./llm-status.js";
 
 import { REPO_ROOT, repoPath, dataPath } from "./repo-root.js";
@@ -279,7 +333,24 @@ if (isMain) {
   // Initialise the persistence cache before any state accessor runs. Required
   // for the pg backend (Postgres can't be read synchronously); harmless for json.
   await initState();
+  // P2: the agent's verification pass (pg only, unref'd 60 s timer): persists a changed row the
+  // fast path skipped and re-asserts every state_meta key, whether or not anything saves.
+  startStatePersistVerifier();
   await initAllDocStores();
+  // pool-memory keeps a closed position's snapshots only until they are in history_archive
+  // (efficiency review P1 step 2; inert unless poolMemoryArchiveClosedSnapshots is on). A
+  // position the state does not know, or one closed less than 30 min ago (it may be a wrong
+  // close that the next reconciliation resurrects), is "unknown" and its snapshots stay. The
+  // backlog sweep runs once, two minutes after start, off the boot path; later closes archive
+  // themselves 31 min after the close.
+  setOpenPositionResolver((address) => openStateForArchive(peekTrackedPosition(address))); // read-only: no persistence mark
+  const closedSnapshotSweep = setTimeout(() => {
+    archiveClosedPositionSnapshots().then((r) => {
+      if (r.skipped) return;
+      log("pool-memory", `[POOL_MEMORY] closed-snapshot sweep: archived ${r.archived} snapshot(s) from ${r.pools} pool(s), ${r.failed} pool(s) failed (kept), ${r.kept_unknown} row(s) kept for positions of unknown or recently closed state`);
+    });
+  }, 120_000);
+  if (typeof closedSnapshotSweep?.unref === "function") closedSnapshotSweep.unref();
   // One-time relabel of pre-2026-08-21 adoptions recorded with the old "spot"
   // default (see normalizeAdoptedStrategies in state.js). Idempotent.
   try {
@@ -315,7 +386,16 @@ const DEPLOY = config.management.deployAmountSol;
 // pnlJumpSuspectPp between two valuations is treated as suspect:
 //   up   — always (fake peaks); held PNL_JUMP_HOLD_UP_MS so a real pump on a two-sided
 //          position still reaches the profit rules.
-//   down — only while the active bin did NOT fall. For a token/SOL LP the SOL value
+//   down — while the active bin did NOT fall, or (bin step known, 2026-12-10) when the
+//          drop exceeds what the bin fall explains by more than pnlJumpSuspectPp
+//          (valuation-jump.js; TWO-SOL 2026-12-09: −2.75 % → −38.04 % at a 2-bin fall was
+//          trusted). Exception: while the reference is a level reached by an "up" jump that
+//          was accepted only because it persisted (an unindexed top-up read as profit, within
+//          PNL_JUMP_HOLD_DOWN_MS of the acceptance and still within the cap of that level),
+//          the drop back is judged by the old "bin did not fall" test — otherwise the real
+//          reading after such a fake high would stay suspect for 30 min with every exit rule
+//          paused (30-day replay: 19 more such 30-min episodes without this exception, 2 with).
+//          For a token/SOL LP the SOL value
 //          cannot drop while the price rises, so that reading is an unindexed capital
 //          flow, not a loss (tOpenAI-SOL 2026-09-29: +1.61% → −49.20% with the bin
 //          rising 376 → 384 fired the stop loss). A real crash moves the bin down and
@@ -325,14 +405,36 @@ const DEPLOY = config.management.deployAmountSol;
 const PNL_JUMP_HOLD_UP_MS = 60_000;
 const PNL_JUMP_HOLD_DOWN_MS = 30 * 60_000;
 const _lastValuation = new Map(); // position -> { key, pnl, bin, suspect, dir, since }
+const _basisSwitchRefSeen = new Map(); // position -> pct_basis_switch.at already acted on (bounded, rememberBounded)
+const _pnlJumpLevel = new Map(); // position -> { at, pnl } of an "up" jump accepted by persistence (see above)
 function assessValuation(p, now = Date.now()) {
   // A capital change awaits its re-base (capital-rebase.js, 2026-10-17): the last valuation is on
   // the old capital, so the first one on the new capital starts a new reference instead of being
   // judged a one-valuation jump against it (a top-up that halves the percent while the bin does
   // not fall would otherwise read as a suspect "down" jump and pause the rules for up to 30 min).
-  if (getTrackedPosition(p.position)?.capital_rebase_pending) _lastValuation.delete(p.position);
+  const trackedForRef = getTrackedPosition(p.position);
+  if (trackedForRef?.capital_rebase_pending) _lastValuation.delete(p.position);
+  // A percent-basis switch from a counted same-range re-deposit (redeposit-basis.js; state.js
+  // noteRedepositReading stamps pct_basis_switch { at, from_sol, to_sol }): the reference is the
+  // same SOL PnL on the other base, so it is RESCALED by from / to, once per stamp — a suspect
+  // window keeps its trusted reading and start (rescaleValuationRef; unknown factor → new reference).
+  const basisSwitch = trackedForRef?.pct_basis_switch;
+  if (basisSwitch?.at && _basisSwitchRefSeen.get(p.position) !== basisSwitch.at) {
+    rememberBounded(_basisSwitchRefSeen, p.position, basisSwitch.at);
+    const ref = _lastValuation.get(p.position);
+    if (ref) {
+      const scaled = rescaleValuationRef(ref, basisSwitch.from_sol, basisSwitch.to_sol);
+      if (scaled) _lastValuation.set(p.position, scaled); else _lastValuation.delete(p.position);
+    }
+    const lvl = _pnlJumpLevel.get(p.position);
+    if (lvl) {
+      const scaledLvl = rescaleValuationRef(lvl, basisSwitch.from_sol, basisSwitch.to_sol);
+      if (scaledLvl) _pnlJumpLevel.set(p.position, { at: lvl.at, pnl: scaledLvl.pnl }); else _pnlJumpLevel.delete(p.position);
+    }
+  }
   const key = `${p.pnl_pct}|${p.active_bin}|${p.total_value_usd ?? ""}`;
   const last = _lastValuation.get(p.position);
+  if (!last) _pnlJumpLevel.delete(p.position);
   if (last && last.key === key) {
     if (last.suspect) p.pnl_pct_suspicious = true;
     // A trusted reading that has stood unchanged past the refresh cycle counts again
@@ -354,6 +456,9 @@ function assessValuation(p, now = Date.now()) {
     dir = classifyPnlJump({
       lastPnl: last.pnl, lastBin: last.bin, pnl, bin, capPp: cap,
       riseOnFallPp: config.management?.pnlRiseOnFallPp ?? 2, riseOnFallBins: config.management?.pnlRiseOnFallBins ?? 3,
+      // A drop the bin fall cannot explain is suspect too (2026-12-10, TWO-SOL phantom −38 %) —
+      // not while the reference is a persistence-accepted jump level (null = the old test).
+      binStep: jumpLevelActive(_pnlJumpLevel.get(p.position), now) ? null : resolveBinStep(p.bin_step, trackedForRef?.bin_step),
     });
   }
   if (dir) {
@@ -361,16 +466,25 @@ function assessValuation(p, now = Date.now()) {
     const holdMs = dir === "up" ? PNL_JUMP_HOLD_UP_MS : PNL_JUMP_HOLD_DOWN_MS;
     if (now - since < holdMs) {
       if (!(last.suspect && last.dir === dir)) {
-        log("pnl_jump", `[PNL_JUMP] ${p.pair}: ${jump >= 0 ? "+" : ""}${jump.toFixed(2)}pp in one valuation (${last.pnl.toFixed(2)}% → ${pnl.toFixed(2)}%${dir === "down" ? `, active bin ${last.bin} → ${bin}: price not falling` : (Number.isFinite(bin) && Number.isFinite(last.bin) && bin < last.bin ? `, active bin ${last.bin} → ${bin}: price falling` : "")}) — treating as suspect, exit rules and peak confirmation skipped for up to ${Math.round(holdMs / 60_000)}m unless it reverts`);
+        log("pnl_jump", `[PNL_JUMP] ${p.pair}: ${jump >= 0 ? "+" : ""}${jump.toFixed(2)}pp in one valuation (${last.pnl.toFixed(2)}% → ${pnl.toFixed(2)}%${dir === "down" ? `, active bin ${last.bin} → ${bin}: ${Number.isFinite(bin) && bin < last.bin ? `price fell ${last.bin - bin} bin(s), far less than the drop` : "price not falling"}` : (Number.isFinite(bin) && Number.isFinite(last.bin) && bin < last.bin ? `, active bin ${last.bin} → ${bin}: price falling` : "")}) — treating as suspect, exit rules and peak confirmation skipped for up to ${Math.round(holdMs / 60_000)}m unless it reverts`);
       }
       _lastValuation.set(p.position, { key, pnl: last.pnl, bin: last.bin, suspect: true, dir, since, freshAt: now, trustedAt: last.trustedAt ?? (last.suspect ? null : last.freshAt) });
       p.pnl_pct_suspicious = true;
       return { fresh: true, suspect: true };
     }
     log("pnl_jump", `[PNL_JUMP] ${p.pair}: ${pnl.toFixed(2)}% persisted ${Math.round((now - since) / 60_000)}m — accepting it as the new level`);
+    if (dir === "up") _pnlJumpLevel.set(p.position, { at: now, pnl }); else _pnlJumpLevel.delete(p.position);
+  } else {
+    // a trusted reading keeps the jump level only while it is still at that level
+    const lvl = _pnlJumpLevel.get(p.position);
+    if (lvl && !(jumpLevelActive(lvl, now) && Number.isFinite(pnl) && pnl >= lvl.pnl - cap)) _pnlJumpLevel.delete(p.position);
   }
   _lastValuation.set(p.position, { key, pnl, bin, suspect: false, freshAt: now });
   return { fresh: true, suspect: false };
+}
+
+function jumpLevelActive(lvl, now) {
+  return !!lvl && Number.isFinite(lvl.at) && now - lvl.at < PNL_JUMP_HOLD_DOWN_MS;
 }
 
 /**
@@ -433,6 +547,94 @@ function readingGuardAfter(p, before, valuation, { exit = null, registration = n
 }
 
 /**
+ * Trailing re-read confirmation (trail-reread-shadow.js, 2026-12-01, efficiency E4;
+ * docs/experiments/trailing-reread-confirm.md). Called once the live path has acted on a reading
+ * (poller: right after registerExitSignal; management cycle: after the evaluator; both: on a
+ * not-ready reading, which clears the live streak). Opens an episode at a trailing TP's first
+ * breach and closes it from what the live rule then did. At the start it fires ONE isolated
+ * re-read (tools/pnl.js readPositionValuationIsolated), detached: never awaited here. It is a plain
+ * pooled read (no minContextSlot, no endpoint steering). Mode shadow: its result reaches only the
+ * episode. Mode enforce (2026-12-17): an agreeing re-read closes the position through the poller's
+ * close path (trail-reread-enforce.js; the breach tick's row and exit are remembered here). Never throws.
+ */
+function trailRereadAfter(p, { exit = null, registration = null, valuation = null, source, notReady = false, readSlots = null }) {
+  try {
+    const tracked = peekTrackedPosition(p.position);
+    const obs = notReady ? { kind: "not_ready", source, pair: p.pair } : {
+      kind: "reading", source, pair: p.pair,
+      fresh: valuation?.fresh === true,
+      suspect: valuation?.suspect === true || p.pnl_pct_suspicious === true,
+      ready: p.pnl_management_ready !== false,
+      // The first reading's slot: the poller read's C4 facts (non-enumerable on the result), passed
+      // down by the caller — never read from or written to the row.
+      pnl: p.pnl_pct, activeBin: p.active_bin, readSlot: readSlots?.slot ?? null, readSlotMax: readSlots?.slotMax ?? null, readEndpoint: readSlots?.endpoint ?? null,
+      capitalSol: tracked?.amount_sol ?? null, capitalRebasePending: !!tracked?.capital_rebase_pending, peakPct: tracked?.peak_pnl_pct ?? null,
+      exit: exit ? { action: exit.action ?? null, threshold_pnl_pct: exit.threshold_pnl_pct ?? null, peak_pnl_pct: exit.peak_pnl_pct ?? null } : null,
+      registration: registration ? { fire: registration.fire === true, count: registration.count ?? 0, action: registration.action ?? null, stale: registration.stale === true } : null,
+      gate: { draining: isDraining(), closeInFlight: _commandCloseInFlight === true || tracked?.closed === true },
+    };
+    const r = noteTrailRereadReading(p.position, obs, config.management);
+    if (r?.launch) {
+      _trailRereadEnforcer.noteBreach(p.position, r.launch.first_at, { p, exit, registration }); // memory only
+      launchTrailReread(p.position, p.pool, r.launch);
+    }
+  } catch (e) {
+    log("cron_warn", `[TRAIL_REREAD_SHADOW] ${p.pair}: ${e.message}`);
+  }
+}
+
+/**
+ * Trailing re-read ENFORCE wiring (trail-reread-enforce.js, 2026-12-17). The process-flag side
+ * (`_trailRereadRuntime`: the bounded-wait test, the process blockers and the exclusive runner
+ * that takes the management flag + the poller tick flags) is registered by startCronJobs, whose
+ * closure owns the poller's flags, and dropped by stopCronJobs — with the jobs stopped the enforce
+ * path never closes anything.
+ */
+let _trailRereadRuntime = null;
+const _trailRereadEnforcer = createTrailRereadEnforcer({
+  mode: () => trailRereadConfig(config.management).mode,
+  waitBlocker: () => _trailRereadRuntime?.waitBlocker() ?? null,
+  processBlocker: (addr, opts) => (_trailRereadRuntime ? _trailRereadRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
+  runExclusive: (check, work) => (_trailRereadRuntime ? _trailRereadRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
+  claimState: (addr, opts) => claimTrailRereadEnforce(addr, { ...opts, mgmtConfig: config.management }),
+  applyExitGates: (p, exit) => applyExitGates(p, exit),
+  buildExitAction: (p, exit, extra) => buildExitAction(p, exit, extra),
+  executeManagementActions: (positions, map) => executeManagementActions(positions, map, {}),
+  isClosed: (addr) => peekTrackedPosition(addr)?.closed === true,
+  clearPriceHistory: (addr) => clearPriceHistory(addr),
+  noteEnforce: (addr, firstAt, fields) => noteTrailRereadEnforce(addr, firstAt, fields),
+  log,
+});
+export { _trailRereadEnforcer as _trailRereadEnforcerForTest };
+
+/** Start the one isolated re-read of an episode (its in-flight slot is already reserved). Detached. */
+function launchTrailReread(positionAddress, pool, launch) {
+  let started = false;
+  try {
+    // The tracked row and the deposit record as the first reading was valued on, taken NOW,
+    // synchronously, in the same tick (both are read only; the deposit peek writes nothing).
+    const live = peekTrackedPosition(positionAddress);
+    let trackedCopy = live;
+    try { trackedCopy = structuredClone(live); } catch { trackedCopy = live; }
+    const deposit = peekDepositRecordForReread(pool, positionAddress);
+    started = true;
+    void runTrailReread({
+      read: () => readPositionValuationIsolated(positionAddress, { tracked: trackedCopy, pool, deposit }),
+      onResult: (result) => {
+        const applied = noteTrailRereadResult(positionAddress, launch.first_at, result);
+        // Enforce only (mode shadow / off: returns at once, nothing else happens). Never awaited here.
+        void _trailRereadEnforcer.onResult(positionAddress, launch.first_at, applied?.changed ? applied.episode : null).catch(() => {});
+      },
+    });
+  } catch {
+    if (!started) {
+      releaseTrailReread();
+      try { noteTrailRereadResult(positionAddress, launch.first_at, { status: "failed", reason: "re-read not started" }); } catch { /* log only */ }
+    }
+  }
+}
+
+/**
  * Drop a position's last-valuation reference. Called on every tick while a position is on
  * HOLD: no rule reads its valuations then, so the reference would go stale, and the first
  * reading after the release was compared with the last one from BEFORE the hold — a real
@@ -458,6 +660,7 @@ function flowGuardDeps() {
 function holdObserverDeps() {
   return {
     registerExitSignal, forgetValuationReference, peekTrustedValuation, noteHoldPeakReading, noteHoldPathReading, recordTick, checkHoldThinLimit,
+    checkHoldTakeProfit, // take profit on HOLD (hold-take-profit.js); null with holdTakeProfitMode=off
     noteHoldRangeReading: (address, row) => noteHoldRangeReading(address, row, config.management),
     noteHoldCapitalReading: (address, row) => noteHoldCapitalReading(address, row, config.management), // the poller passes no cfg
     evaluateHoldGiveBack, noteHoldGiveBackAlert, evaluateHoldDownside, noteHoldDownsideShadow,
@@ -466,172 +669,19 @@ function holdObserverDeps() {
   };
 }
 export { holdObserverDeps as _holdObserverDepsForTest };
+export { assessValuation as _assessValuationForTest }; // test/hold-take-profit.test.js: the real trusted reference that seeds the held guard
 
 /** Clear price history for a closed position. */
 function clearPriceHistory(positionAddress) {
   clearRecentActiveBins(positionAddress);
   _lastValuation.delete(positionAddress);
-  _binTrail.delete(positionAddress);
-  _rugTrail.delete(positionAddress);
-  _rugLatchBlockedLogged.delete(positionAddress);
-  _crashFired.delete(positionAddress);
-  _socketBinTrail.delete(positionAddress);
-  _socketCrashEpisode.delete(positionAddress);
-  _crashRegime.delete(positionAddress);
   _lastSmartMoneyExodusCheck.delete(positionAddress);
   try { noteReadingGuardClosed(positionAddress); } catch { /* log only: an open reading-guard episode ends `closed` */ }
+  try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` (or `fired_by_reread`) */ }
+  try { if (peekTrackedPosition(positionAddress)?.closed) _trailRereadEnforcer.forget(positionAddress); } catch { /* memory only */ }
 }
 
-// Positions where the crash/rug fast-path fired this process (cleared on close).
-const _crashFired = new Set(); // position_address
-// Pair-adaptive calm-regime detector state (crash-regime.js), one per position.
-const _crashRegime = new Map(); // position_address -> state
 const _lastSmartMoneyExodusCheck = new Map(); // position_address -> timestamp
-
-// ─── Price-crash fast-path (plan #04) ──────────────────────────
-// Velocity-gated downside-break detector, hooked into the PnL poller tick.
-// In-process only (like _recentActiveBins) — never persisted, so a detector
-// fault can never corrupt state. Pure + total: returns {crash,reason} | null,
-// never throws (caller also wraps in try/catch).
-// Three gates: (1) OOR-below only — never fires up-range or in-range;
-// (2) already ≥ crashMinBinDistance bins below the lower edge (anti-flicker);
-// (3) downward velocity ≥ crashBinsPerMin sustained over ≥ crashMinSpanSec.
-// See docs/plans/04-price-crash-fastpath.md for the bin math + thresholds.
-const _binTrail = new Map(); // position_address -> [{ t: ms, bin: number }]
-
-// ─── In-range rug detector (TrumpCoin 2026-07-14 class) ────────
-// The crash fast-path above only fires OOR-below — a rug that dumps INSIDE a wide
-// bid ladder (117 bins bought the collapse "at 100% efficiency", then the drained
-// pool charged 48.9% exit slippage) is invisible to it. This sibling fires while
-// STILL IN RANGE when descent velocity is high AND PnL is already meaningfully
-// negative. The joint gate is the empirical separator (12-position tick study,
-// 2026-07-15): winners dip at up to ~11 b/min and flat pools spike to 18 b/min at
-// pnl≈0, but only genuine dumps combine ≥12 b/min with pnl ≤ −3%. Own trail with
-// a longer window — extending _binTrail's cutoff would dilute the crash detector's
-// first-vs-last velocity math. The rug velocity itself is measured from the trail's
-// window HIGH to the current bin since 2026-10-18 (mucron-SOL: a flat 4 min diluted a
-// 52-bin / 45 s drop to 8.8–11.6 b/min first-to-last; see inRangeRugHit).
-// In-process only; pure + total like detectPriceCrash.
-const _rugTrail = new Map(); // position_address -> [{ t: ms, bin: number }]
-
-function detectInRangeRug(position, tick, cfg, now = Date.now()) {
-  const activeBin = tick.active_bin != null ? Number(tick.active_bin) : null;
-  const lowerBin  = tick.lower_bin  != null ? Number(tick.lower_bin)  : null;
-  const pnlPct    = tick.pnl_pct    != null ? Number(tick.pnl_pct)    : null;
-  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return null;
-
-  const trail = _rugTrail.get(position) ?? [];
-  trail.push({ t: now, bin: activeBin });
-  const cutoff = now - Number(cfg.rugWindowSec ?? 300) * 1000;
-  while (trail.length && trail[0].t < cutoff) trail.shift();
-  _rugTrail.set(position, trail);
-
-  // Gate math (in range, pnl ≤ rugMaxPnlPct, span / depth / velocity from the window high)
-  // lives in rug-latch.js so the latch test can replay it on recorded ticks.
-  return inRangeRugHit(trail, { activeBin, lowerBin, pnlPct }, cfg);
-}
-// Positions whose "hit, not re-armed: needs a new low" line was logged (in-process, per low).
-const _rugLatchBlockedLogged = new Map(); // position_address -> last_low
-
-// Shared crash-gate math (pure): same three gates for the poller-fed detector and
-// the socket-fed shadow twin below. Callers own their trails — this never mutates.
-function evaluateCrashGatesOnTrail(trail, activeBin, lowerBin, cfg) {
-  if (!(activeBin < lowerBin)) return null;                          // GATE 1: OOR-below only
-  const distBelow = lowerBin - activeBin;
-  if (distBelow < Number(cfg.crashMinBinDistance ?? 8)) return null; // GATE 2: min distance
-  if (trail.length < 2) return null;
-  const first = trail[0], last = trail[trail.length - 1];
-  const spanSec = (last.t - first.t) / 1000;
-  if (spanSec < Number(cfg.crashMinSpanSec ?? 9)) return null;       // GATE 3a: min time base
-  const binsDropped = first.bin - last.bin;                          // positive = price fell
-  if (binsDropped <= 0) return null;                                 // net not falling
-  const binsPerMin = binsDropped / (spanSec / 60);
-  if (binsPerMin < Number(cfg.crashBinsPerMin ?? 12)) return null;   // GATE 3b: velocity
-  return { distBelow, spanSec, binsDropped, binsPerMin };
-}
-
-function detectPriceCrash(position, tick, cfg, now = Date.now()) {
-  const activeBin = tick.active_bin != null ? Number(tick.active_bin) : null;
-  const lowerBin  = tick.lower_bin  != null ? Number(tick.lower_bin)  : null;
-  if (!Number.isFinite(activeBin) || !Number.isFinite(lowerBin)) return null;
-
-  // Maintain the trail regardless of range state (so history exists the
-  // moment the position goes OOR), trimmed to the trailing window.
-  const trail = _binTrail.get(position) ?? [];
-  trail.push({ t: now, bin: activeBin });
-  const cutoff = now - Number(cfg.crashWindowSec ?? 90) * 1000;
-  while (trail.length && trail[0].t < cutoff) trail.shift();
-  _binTrail.set(position, trail);
-
-  const hit = evaluateCrashGatesOnTrail(trail, activeBin, lowerBin, cfg);
-  if (!hit) return null;
-  return {
-    crash: true,
-    reason: `crash-below ${hit.binsDropped} bins/${hit.spanSec.toFixed(0)}s ` +
-            `(${hit.binsPerMin.toFixed(1)} b/min ≥ ${cfg.crashBinsPerMin ?? 12}, dist ${hit.distBelow})`,
-  };
-}
-
-// ─── Socket-fed crash detection — Phase 1: SHADOW ONLY ─────────
-// Every websocket lbPair write feeds a socket-side twin of the crash detector, so
-// live dumps measure how much earlier the socket sees a crash than the poller.
-// ZERO behavior change: never closes, never touches _binTrail/_crashFired, faults
-// are swallowed. crashSocketMode: "off" | "shadow" (default). Phase 2 ("enforce")
-// is deliberately NOT implemented — an unknown mode value degrades to shadow.
-// Episode logs (one each per below-range episode; episode resets on range recovery):
-//   armed            — first socket event where all crash gates pass
-//   would-close      — Phase-2 confirm semantics met (≥ crashConfirmTicks gate-passing
-//                      events spanning ≥ crashSocketConfirmSpanSec since arm)
-//   poller confirmed — lead time socket→poller detection (the payoff metric)
-//   recovered        — armed but price re-entered range with no poller confirm (false arm)
-const _socketBinTrail = new Map();      // position_address -> [{ t, bin }]
-const _socketCrashEpisode = new Map();  // position_address -> episode state
-
-function handleSocketBinEvent(poolAddress, activeBinRaw, now) {
-  const cfg = config.management;
-  if (modeFor("crashSocketMode", cfg.crashSocketMode) === "off") return;
-  const activeBin = Number(activeBinRaw);
-  if (!Number.isFinite(activeBin)) return;
-  const tracked = getTrackedPositions(true).find((p) => p.pool === poolAddress && p.hold_mode !== true);
-  if (!tracked) return;
-  tracked.pair = tracked.pair || tracked.pool_name || poolAddress.slice(0, 8);
-  const lowerBin = Number(tracked.bin_range?.min);
-  if (!Number.isFinite(lowerBin)) return;
-  const pos = tracked.position;
-
-  const trail = _socketBinTrail.get(pos) ?? [];
-  trail.push({ t: now, bin: activeBin });
-  const cutoff = now - Number(cfg.crashWindowSec ?? 90) * 1000;
-  while (trail.length && trail[0].t < cutoff) trail.shift();
-  _socketBinTrail.set(pos, trail);
-
-  const ep = _socketCrashEpisode.get(pos);
-  if (activeBin >= lowerBin) {
-    // Back in range: close out the episode. An arm with no poller confirm is the
-    // false-arm case Phase 2 must not fire on — log it with the wick duration.
-    if (ep && !ep.pollerLogged) {
-      log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] recovered ${tracked.pair}: back in range ${((now - ep.armedAt) / 1000).toFixed(0)}s after arm, poller never confirmed (false arm)`);
-    }
-    _socketCrashEpisode.delete(pos);
-    return;
-  }
-
-  const hit = evaluateCrashGatesOnTrail(trail, activeBin, lowerBin, cfg);
-  if (!hit) return;
-
-  if (!ep) {
-    _socketCrashEpisode.set(pos, { armedAt: now, confirms: 1, wouldCloseLogged: false, pollerLogged: false });
-    log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] armed ${tracked.pair}: ${hit.binsDropped} bins/${hit.spanSec.toFixed(0)}s (${hit.binsPerMin.toFixed(1)} b/min, dist ${hit.distBelow})`);
-    return;
-  }
-  ep.confirms += 1;
-  const confirmSpanSec = (now - ep.armedAt) / 1000;
-  const needed = Math.max(1, Number(cfg.crashConfirmTicks ?? 3));
-  if (!ep.wouldCloseLogged && ep.confirms >= needed && confirmSpanSec >= Number(cfg.crashSocketConfirmSpanSec ?? 15)) {
-    ep.wouldCloseLogged = true;
-    log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] would-close ${tracked.pair} ${confirmSpanSec.toFixed(0)}s after arm (${ep.confirms} confirming events — Phase 2 would fire here)`);
-  }
-}
 
 // ═══════════════════════════════════════════
 //  CYCLE TIMERS
@@ -666,7 +716,21 @@ function buildPrompt() {
 let _cronTasks = [];
 let _pnlDiscoveryRetryTimer = null;
 let _managementBusy = false; // prevents overlapping management cycles
+// The only writer of `_managementBusy` (busy-flag.js): take() → own release; true while ANY holder
+// (a management cycle, the health check, a close fired by the PnL poller) still holds it.
+const _managementFlag = createBusyFlag("managementBusy", {
+  onChange: (isBusy) => { _managementBusy = isBusy; if (!isBusy) requestTelegramQueueDrain(); }, // the write first; the drain is only scheduled (never runs here)
+  log: (line) => log("busy_flag", line),
+});
 let _mgmtCycleCount = 0; // drives the periodic dust-sweep cadence (every ~10th cycle)
+// Q2: which part of a `_managementBusy` holder refused a poller tick (poll-gap.js causes): null =
+// the management cycle's deciding part; "dust_sweep" = its dust sweep; "health_check".
+let _managementPhase = null;
+// Q2: poller gap measurement (bookkeeping only). Re-configured with the poll interval when the
+// cron jobs start; read through getPnlPollGapStats() (not in /command/health: that answer carries
+// no diagnostic counters).
+const _pollGap = createPollGapTracker({ pollMs: 5000, log: (line) => log("pnl_poll_gap", line) });
+export function getPnlPollGapStats() { return _pollGap.stats(); }
 let _screeningBusy = false;  // prevents overlapping screening cycles
 
 // Profit skimmer (2026-11-25): proposals bound to amount + destination + expiry + a
@@ -679,6 +743,61 @@ let _pnlPollTickActive = false;
 let _skimSendInFlight = false; // set by sendSkim's pre-broadcast claim until the broadcast: no new poller tick starts
 let _skimOwnsCloseSlot = false; // the skimmer (not a dashboard close) holds _commandCloseInFlight
 let _lastBaselineScanResult = { at: 0, ok: false };
+
+// Efficiency review Q1 (screening-poller.js): the PnL poller during a screening cycle.
+// `_screeningCycleMode` is the mode the running (or last) cycle took at its start — off (default,
+// the poller is refused for the whole cycle), shadow (the same + [SCREEN_POLL_SHADOW] measurement)
+// or enforce (the poller runs except inside `_screeningExclusive`, the deploy section). The mode is
+// read from config.pnl.screeningPollerMode, which config.js sets at startup only.
+let _screeningCycleMode = "off";
+const _screeningExclusive = createScreeningExclusive({
+  isPollerTickActive: () => _pnlPollTickActive, // set and cleared with the tick flag, a close it fires included
+  // The deploy check's forced position read must not JOIN a read that started before the section
+  // (a close-and-reopen straddle's in-between read lists neither position): wait ≤ 5 s for the
+  // read in flight to finish, then proceed (the executor's own check still runs).
+  beforeRun: async (kind) => {
+    const w = await waitForPositionReadsIdle(SCREENING_EXCLUSIVE_READ_IDLE_MS);
+    if (!w?.idle) log("screening", `[SCREEN_POLL] ${kind}: a position read was still in flight after ${Math.round(SCREENING_EXCLUSIVE_READ_IDLE_MS / 1000)} s — the deploy check may share it`);
+  },
+  log: (line) => log("screening", line),
+});
+const _screenPollShadow = createScreenPollShadow({ log: (line) => log("screen_poll_shadow", line) });
+/** Q1 shadow counters (cycles, paused seconds by phase, first-tick exit signals by family). */
+export function getScreenPollShadowStats() { return _screenPollShadow.stats(); }
+/** The screening cycle moved to another phase — shadow bookkeeping only. */
+function screenPollPhase(phase) {
+  if (_screeningCycleMode === "shadow") _screenPollShadow.setPhase(phase);
+}
+/** Every place the screening cycle clears its flag (mode off: exactly `_screeningBusy = false`). */
+function releaseScreeningBusy() {
+  _screeningBusy = false;
+  requestTelegramQueueDrain(); // scheduled on a later macrotask, never throws
+  if (_screeningCycleMode === "shadow") _screenPollShadow.endCycle();
+}
+/**
+ * agentLoop toolGate for a screening cycle in mode enforce: a transaction-sending tool runs inside
+ * the exclusive section (no poller tick starts; it waits ≤ SCREENING_EXCLUSIVE_MAX_WAIT_MS for a tick
+ * in flight and is refused past that — `onRefused` tells the cycle, which records deploy_deferred);
+ * every other tool runs directly. The deploy's checks then re-read positions and balance; the
+ * AMOUNT is the model's (the goal text's computeDeployAmount from the cycle's pre-read). A plain
+ * close only raises free SOL, but the pre-read can land mid-straddle (stage A's SOL in the wallet,
+ * stage B not yet spent), so the amount may be sized from a balance about to drop — the executor's
+ * fresh balance check (amount + gasReserve) and maxDeployAmount still bound it. A management-cycle
+ * straddle does the same in the parent.
+ */
+async function screeningToolGate(name, run, onRefused = null) {
+  if (!TX_TOOLS.has(name)) return run();
+  const r = await _screeningExclusive.run(name, run);
+  if (r.ran) return r.value;
+  const waitedS = Math.round((r.waited_ms ?? SCREENING_EXCLUSIVE_MAX_WAIT_MS) / 1000);
+  try { onRefused?.({ tool: name, waited_ms: r.waited_ms ?? null }); } catch { /* bookkeeping only */ }
+  log("screening", `[SCREEN_POLL] ${name} deferred to the next screening cycle — recorded as deploy_deferred (no declined fingerprint, no verdict entries)`);
+  return {
+    blocked: true,
+    deferred: true,
+    reason: `DEFERRED by the system: ${name} was not started because a position close by the PnL poller was still running after ${waitedS} s. This is not a judgment on the pool — the next screening cycle will evaluate it again. The deploy attempt for this cycle is used; state in your report that the deploy was deferred by the system.`,
+  };
+}
 
 let _screeningLastTriggered = 0; // epoch ms — prevents management from spamming screening
 // Declined-candidates suppressor: when a screening LLM decision declines a candidate set,
@@ -697,6 +816,15 @@ let _lastDeclinedCandidates = { fp: null, at: 0 };
 // only written on a genuine judgment decline (not no-tool fallbacks, not failed
 // deploy attempts); cleared entirely on any successful deploy. In-memory.
 const _verdictCache = new Map(); // pool_address → { at, mcap, holders, name }
+// The early run of the two checks above (efficiency review L1) skips only when at least this much
+// of the cooldown / verdict window remains, because it runs before work the late run waits for:
+// the active-bin reads (getPool → DLMM.create through the RPC pool, 15 s per endpoint attempt with
+// fail-over and backoff, then two SDK reads with no deadline — no hard bound exists), the LP study
+// (≤ 4 × (2 × 8 s deadline + 250 ms)) and the candidate blocks. If that work would take longer than
+// this, ONE cycle at the very end of a window can be skipped where the old order would have asked
+// the model; nothing is re-stamped, so the next trigger asks and the delay never extends.
+// Not a config key: a proof margin.
+const SCREENING_EARLY_SKIP_MARGIN_MS = 5 * 60_000;
 let _lastNotifiedMgmtSig = null; // last management state (status+action+set) we notified on — suppresses unchanged "all STAY" spam
 // Persisted separately from the last-outbound marker so these ids survive a PM2
 // restart without allowing another worker's direct message to be overwritten.
@@ -827,20 +955,35 @@ async function maybeRunMissedBriefing() {
   await runBriefing();
 }
 
+/**
+ * The steps that stop every scheduler (cron tasks, intervals, timers) — everything stopCronJobs()
+ * stops except the socket monitor. stopCronJobs() runs them in order as before (a throw propagates,
+ * as it always did); shutdown runs each one isolated (shutdown-sequence.js).
+ */
+function schedulerStopSteps() {
+  return [
+    ["position discovery trigger", () => setPositionDiscoveryTrigger(null)],
+    ["position discovery signal sink", () => setPositionDiscoverySignalSink(null)],
+    ..._cronTasks.map((task, i) => [`cron task ${i}`, () => task.stop()]),
+    ["pnl poll interval", () => { if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval); }],
+    ["pnl discovery interval", () => { if (_cronTasks._pnlDiscoveryInterval) clearInterval(_cronTasks._pnlDiscoveryInterval); }],
+    ["adoption burst interval", () => { if (_cronTasks._adoptionBurstInterval) clearInterval(_cronTasks._adoptionBurstInterval); }],
+    ["pnl discovery retry timer", () => {
+      if (_pnlDiscoveryRetryTimer) {
+        clearTimeout(_pnlDiscoveryRetryTimer);
+        _pnlDiscoveryRetryTimer = null;
+      }
+    }],
+    ["opportunity poll interval", () => { if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval); }],
+    ["fresh lane timer", () => { if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; } }],
+    ["post-close track timer", () => { if (_postCloseTrackTimer) { try { _postCloseTrackTimer.stop(); } catch { /* capture only */ } _postCloseTrackTimer = null; } }],
+    ["trail re-read close runner", () => { _trailRereadRuntime = null; }],
+    ["cron task list", () => { _cronTasks = []; }],
+  ];
+}
+
 function stopCronJobs() {
-  setPositionDiscoveryTrigger(null);
-  setPositionDiscoverySignalSink(null);
-  for (const task of _cronTasks) task.stop();
-  if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval);
-  if (_cronTasks._pnlDiscoveryInterval) clearInterval(_cronTasks._pnlDiscoveryInterval);
-  if (_cronTasks._adoptionBurstInterval) clearInterval(_cronTasks._adoptionBurstInterval);
-  if (_pnlDiscoveryRetryTimer) {
-    clearTimeout(_pnlDiscoveryRetryTimer);
-    _pnlDiscoveryRetryTimer = null;
-  }
-  if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval);
-  if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; }
-  _cronTasks = [];
+  for (const [, fn] of schedulerStopSteps()) fn();
   try {
     stopSocketMonitor();
   } catch (e) {
@@ -856,7 +999,10 @@ function stopCronJobs() {
  * configured slot. Slots that missed their grace window (restart gap) are
  * marked stale rather than retried forever. Exit-review Telegram notification
  * is emitted when the m60 anchor is written (or m180 fallback), while longer
- * slots remain analytics-only. 0–2 fetches/cycle in steady state.
+ * slots remain analytics-only. 0–2 fetches/cycle in steady state. A slot is marked
+ * `delisted` only when the API answers that the pool is not there; a timeout or other
+ * failure leaves it open for the next cycle (review S1), and a timeout, an HTTP 429 or a 5xx
+ * answer ends this cycle's probing (at most one such failed request per cycle).
  */
 async function runPostCloseProbes() {
   const mins = (Array.isArray(config.management.postCloseProbeMinutes) && config.management.postCloseProbeMinutes.length)
@@ -865,7 +1011,13 @@ async function runPostCloseProbes() {
   const maxAgeMin = Math.max(...mins) + 60;
   const graceMin = 20;
   const now = Date.now();
+  // Efficiency Q2: only the LAST record of a position address (by array position, as
+  // findPerfByPosition) can be written; an older duplicate is skipped.
+  const seen = new Set();
   for (const perf of [...getAllPerformance()].reverse()) { // newest-first
+    const olderDuplicate = perf?.position != null && seen.has(perf.position);
+    if (perf?.position != null) seen.add(perf.position);
+    if (olderDuplicate) continue;
     const ageMin = (now - Date.parse(perf.recorded_at)) / 60000;
     if (!Number.isFinite(ageMin)) continue;
     if (ageMin > maxAgeMin) break; // append-ordered → everything older is done or out of scope
@@ -874,28 +1026,59 @@ async function runPostCloseProbes() {
       // A reconciled external close whose baseline read is still in flight (exit-baseline.js):
       // look again next cycle instead of marking it unprobeable. No request is made here.
       if (isExitBaselinePending(perf.position)) continue;
-      markPostCloseUnprobeable(perf.position);
+      markPostCloseUnprobeable(perf.position, { recordedAt: perf.recorded_at });
       continue;
     }
     for (const m of mins) {
       if (perf.post_close?.[`m${m}`] != null) continue; // idempotent
       if (ageMin < m) continue;                          // not due yet
       if (ageMin >= m + graceMin) {                      // missed its window (restart gap)
-        recordPostCloseProbe(perf.position, m, { status: "stale", minutes: mins });
+        recordPostCloseProbe(perf.position, m, { status: "stale", minutes: mins, recordedAt: perf.recorded_at });
         continue;
       }
-      try {
-        const detail = await getPoolDetail({ pool_address: perf.pool, timeframe: "5m" });
-        const mcap = parseFloat(detail?.token_x?.market_cap) || null;
-        recordPostCloseProbe(perf.position, m, { mcap, minutes: mins });
-        log("probe", `Post-close m${m} for ${perf.pool_name || perf.pool.slice(0, 8)}: mcap ${mcap ?? "n/a"} (exit ${perf.exit_mcap})`);
-      } catch {
-        recordPostCloseProbe(perf.position, m, { status: "delisted", minutes: mins });
-        log("probe", `Post-close m${m} for ${perf.pool_name || perf.pool.slice(0, 8)}: pool gone from discovery API → delisted`);
+      const outcome = await postCloseProbeOutcome(() => getPoolDetail({ pool_address: perf.pool, timeframe: "5m" }));
+      const tag = perf.pool_name || perf.pool.slice(0, 8);
+      if (outcome.kind === "mcap") {
+        recordPostCloseProbe(perf.position, m, { mcap: outcome.mcap, minutes: mins, recordedAt: perf.recorded_at });
+        log("probe", `Post-close m${m} for ${tag}: mcap ${outcome.mcap ?? "n/a"} (exit ${perf.exit_mcap})`);
+      } else if (outcome.kind === "delisted") {
+        recordPostCloseProbe(perf.position, m, { status: "delisted", minutes: mins, recordedAt: perf.recorded_at });
+        log("probe", `Post-close m${m} for ${tag}: pool gone from discovery API → delisted`);
+      } else {
+        // Review S1 (2026-12-01): a timeout or any other failure is NOT a verdict. The slot stays
+        // unset and the next cycle asks again inside its grace window; once the window has
+        // passed the slot is marked stale (above), so it never retries forever. After a TIMEOUT
+        // no further probe runs this cycle (each one can cost the whole 5 s deadline), and the same
+        // after an HTTP 429 / 5xx answer, so a slow or rate-limiting API adds at most one failed
+        // request per cycle; any other fast failure moves on.
+        log("probe", `Post-close m${m} for ${tag}: pool detail unavailable (${outcome.error}) — slot left open, retried next cycle within ${graceMin} min of m${m}`);
+        if (outcome.error === "timeout" || outcome.rate_limited_or_server_error) return;
       }
     }
   }
 }
+
+/**
+ * One post-close probe read → { kind: "mcap", mcap } | { kind: "delisted" } | { kind: "error", error }.
+ * "delisted" only when the discovery API ANSWERED that the pool is not there (no row for the
+ * address, or HTTP 404 — isPoolNotFoundError); a timeout, a network error or any other HTTP status
+ * is "error" (review S1). Never throws. Exported for tests.
+ */
+export async function postCloseProbeOutcome(readDetail) {
+  try {
+    const detail = await readDetail();
+    return { kind: "mcap", mcap: parseFloat(detail?.token_x?.market_cap) || null };
+  } catch (e) {
+    if (isPoolNotFoundError(e)) return { kind: "delisted" };
+    const error = isHttpDeadlineError(e) ? "timeout" : String(e?.message || e).slice(0, 120);
+    // HTTP 429 / 5xx (the pool-detail read names the status: "Pool detail API error: 429 …"):
+    // like a timeout it ends this cycle's probing.
+    const status = Number(e?.status ?? e?.statusCode) || Number(/API error: (\d{3})\b/.exec(String(e?.message || ""))?.[1]) || null;
+    return { kind: "error", error, ...(status === 429 || (status >= 500 && status <= 599) ? { rate_limited_or_server_error: true } : {}) };
+  }
+}
+/** Test hook. */
+export const runPostCloseProbesForTests = () => runPostCloseProbes();
 
 /**
  * End-of-cycle maintenance, shared by BOTH management-cycle paths (with
@@ -948,6 +1131,14 @@ async function runCloseAudits() {
       ? (_closeAuditBackfillAttempts.get(rec.position) ?? 0) + 1
       : (rec.chain_audit?.version === CLOSE_AUDIT_VERSION ? (rec.chain_audit?.attempts ?? 0) : 0) + 1;
     const tag = `${rec.pool_name || rec.position.slice(0, 8)} ${String(rec.position).slice(0, 8)}`;
+    // Q2: the identity of the record evaluated here — the writers refuse a newer record of the same
+    // address pushed while the reads below run (nothing written, attempts unchanged, not counted).
+    const recordedAt = rec.recorded_at;
+    const recordChanged = (stored) => {
+      if (stored !== PERF_RECORD_CHANGED) return false;
+      log("close_audit", `[CLOSE_AUDIT] ${tag}: the record changed while it was being audited — verdict not written, will be audited again`);
+      return true;
+    };
     try {
       // A pool that is not SOL-quoted gets a non-verdict before any chain read (close-audit.js).
       const notSolQuoted = nonSolQuotedReason(rec) != null;
@@ -968,18 +1159,20 @@ async function runCloseAudits() {
           _closeAuditBackfillAttempts.set(rec.position, attempts);
           log("close_audit", `[CLOSE_AUDIT] backfill ${tag}: ${verdict.why || "short read"} — retry (${attempts}/3)`);
         } else if (outcome === "keep") {
-          markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION);
+          if (recordChanged(markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION, { recordedAt }))) continue;
           _closeAuditBackfillProcessed++;
           log("close_audit", `[CLOSE_AUDIT] backfill ${tag}: ${verdict.why || "wallet history not readable"} — stored verdict kept (${was})`);
         } else {
-          const stored = recordCloseAuditBackfill(rec.position, { ...verdict, attempts: 1, version: CLOSE_AUDIT_VERSION }, { txWindow });
+          const stored = recordCloseAuditBackfill(rec.position, { ...verdict, attempts: 1, version: CLOSE_AUDIT_VERSION }, { txWindow, recordedAt });
+          if (recordChanged(stored)) continue;
           _closeAuditBackfillProcessed++;
           log("close_audit", `[CLOSE_AUDIT] backfill ${verdict.status} ${tag}${verdict.booked_sol != null ? `: booked ◎${verdict.booked_sol} vs wallet ◎${verdict.net_sol} (diff ◎${verdict.diff_sol})` : ""}${verdict.why ? ` — ${verdict.why}` : ""} (${was}; ${stored?.backfill?.changed ? `changed, ledger ◎${stored.backfill.ledger_delta_sol}` : "unchanged"}; no alert)`);
         }
         continue;
       }
       const repeat = isRepeatVerdict(rec.chain_audit ? { ...rec.chain_audit } : null, verdict);
-      const stored = recordCloseAudit(rec.position, { ...verdict, attempts, version: CLOSE_AUDIT_VERSION }, { force: true, txWindow });
+      const stored = recordCloseAudit(rec.position, { ...verdict, attempts, version: CLOSE_AUDIT_VERSION }, { force: true, txWindow, recordedAt });
+      if (recordChanged(stored)) continue;
       if (verdict.status === "mismatch") {
         log("close_audit", `[CLOSE_AUDIT] MISMATCH ${tag}: booked ◎${verdict.booked_sol} vs wallet ◎${verdict.net_sol} (diff ◎${verdict.diff_sol}, tolerance ◎${verdict.tolerance_sol}, ${verdict.tx_count} txs)${repeat ? " — unchanged from the stored verdict, no alert" : ""}`);
         const applied = stored?.applied === true;
@@ -992,11 +1185,11 @@ async function runCloseAudits() {
       if (isBackfill) {
         // An RPC failure never overwrites a stored verdict: retry, then keep it.
         _closeAuditBackfillAttempts.set(rec.position, attempts);
-        if (attempts >= 3) { markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION); _closeAuditBackfillProcessed++; }
+        if (attempts >= 3 && !recordChanged(markCloseAuditBackfillChecked(rec.position, CLOSE_AUDIT_VERSION, { recordedAt }))) _closeAuditBackfillProcessed++;
         log("close_audit_warn", `[CLOSE_AUDIT] backfill ${tag}: ${e.message} (attempt ${attempts}/3${attempts >= 3 ? ", stored verdict kept" : ""})`);
         continue;
       }
-      recordCloseAudit(rec.position, { status: attempts >= 3 ? "error" : "pending", attempts, version: CLOSE_AUDIT_VERSION, error: String(e.message).slice(0, 160) }, { force: true });
+      if (recordChanged(recordCloseAudit(rec.position, { status: attempts >= 3 ? "error" : "pending", attempts, version: CLOSE_AUDIT_VERSION, error: String(e.message).slice(0, 160) }, { force: true, recordedAt }))) continue;
       log("close_audit_warn", `[CLOSE_AUDIT] ${rec.pool_name || rec.position.slice(0, 8)}: ${e.message} (attempt ${attempts}/3)`);
     }
   }
@@ -1023,15 +1216,18 @@ async function runMaxHoldCfCapture() {
       try {
         const ticks = await getPositionTickPath(rec.position, maxHoldCfTickWindow(rec) || {});
         const cf = computeMaxHoldCf(rec, ticks);
-        recordMaxHoldCf(rec.position, cf);
+        // Q2: not written on a newer record of the address — then nothing is logged (the next pass
+        // does not select this record again: maxHoldCfQueue skips an older duplicate)
+        const stored = recordMaxHoldCf(rec.position, cf, { recordedAt: rec.recorded_at });
         _maxHoldCfAttempts.delete(rec.position);
+        if (!stored) continue;
         const cells = cf.grid ? Object.entries(cf.grid).filter(([, c]) => c.affected).map(([T, c]) => `${T}:${c.delta_sol >= 0 ? "+" : ""}${c.delta_sol}`) : [];
         log("max_hold", `[MAX_HOLD_CF] ${tag}: ${cf.unavailable ? `unavailable (${cf.unavailable})` : `${cf.ticks} ticks, affected ${cells.length ? cells.join(" ") : "none"}`}`);
       } catch (e) {
         const attempts = (_maxHoldCfAttempts.get(rec.position) ?? 0) + 1;
         _maxHoldCfAttempts.set(rec.position, attempts);
         if (attempts >= 3) {
-          recordMaxHoldCf(rec.position, { version: MAX_HOLD_CF_VERSION, computed_at: new Date().toISOString(), unavailable: `read_error: ${String(e.message).slice(0, 120)}`, source: "price_ticks" });
+          recordMaxHoldCf(rec.position, { version: MAX_HOLD_CF_VERSION, computed_at: new Date().toISOString(), unavailable: `read_error: ${String(e.message).slice(0, 120)}`, source: "price_ticks" }, { recordedAt: rec.recorded_at });
           _maxHoldCfAttempts.delete(rec.position);
         }
         log("max_hold", `[MAX_HOLD_CF] ${tag}: ${e.message} (attempt ${attempts}/3${attempts >= 3 ? ", stamped unavailable" : ""})`);
@@ -1042,7 +1238,31 @@ async function runMaxHoldCfCapture() {
   }
 }
 
-async function runPostCloseMaintenance({ closedCount = 0 } = {}) {
+/**
+ * Efficiency review Q2 (2026-12-01): end-of-cycle maintenance is split in two.
+ *
+ * runPostCloseTxMaintenance — the part that can SEND transactions (the dust sweep, which also
+ * sells the deferred exit-swap remainders and reclaims empty token accounts). It stays inside the
+ * management cycle, under `_managementBusy`, so the poller, the opportunity poll, the skimmer and a
+ * dashboard close still cannot start alongside it — exactly as before. Same cadence counter.
+ *
+ * runPostCloseReadMaintenance — reads + perf-record writes only (post-close probes, the max-hold
+ * counterfactual, the close audits, the group audit). It runs after the cycle has released
+ * `_managementBusy`, through the single-flight `_postCloseReads` (management-tail.js), so the PnL
+ * poller keeps reading positions and running the exit rules while it runs. It used to hold the
+ * flag for 25–100 s at cycle boundaries.
+ */
+async function runPostCloseTxMaintenance({ closedCount = 0 } = {}) {
+  _mgmtCycleCount++;
+  if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
+    _managementPhase = "dust_sweep"; // poll-gap cause label only
+    try { await sweepWalletDust(); }
+    catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
+    finally { _managementPhase = null; }
+  }
+}
+
+async function runPostCloseReadMaintenance() {
   if (config.management.postCloseProbeEnabled) {
     try { await runPostCloseProbes(); }
     catch (e) { log("probe_warn", `Post-close probe pass failed (non-fatal): ${e.message}`); }
@@ -1063,12 +1283,15 @@ async function runPostCloseMaintenance({ closedCount = 0 } = {}) {
       catch (e) { log("close_audit_warn", `[CLOSE_AUDIT_GROUP] pass failed (non-fatal): ${e.message}`); }
     }
   }
-  _mgmtCycleCount++;
-  if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
-    try { await sweepWalletDust(); }
-    catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
-  }
 }
+
+// One maintenance read pass at a time: a cycle that finds the previous cycle's pass still running
+// does not start another (rate-limited [MAINTENANCE] line). Not started while shutdown drains.
+const _postCloseReads = createPostCloseReads({
+  run: runPostCloseReadMaintenance,
+  log: (line) => log("cron", line),
+  isDraining,
+});
 
 /**
  * Group audit (close-audit-group.js, 2026-10-12): positions of one token whose lifetimes
@@ -1123,15 +1346,15 @@ const STATE_CHANGING_TOOLS = new Set(["close_position", "claim_fees", "swap_toke
 
 // Exit urgency (may skip closePosition's redundant pre-close claim, fastCloseSkipClaim)
 // travels on the exit object itself (`urgent`, stamped by state.js finalizeExit) —
-// the single evaluator is the only source of exit objects besides the crash/rug
-// fast paths below, which build the same shape.
+// the single evaluator is the only source of exit objects (the crash / rug fast paths that
+// built the same shape in the poller were removed 2026-12-06).
 const EXIT_LABEL = {
   young_stop: "Young stop", stop_loss: "Stop loss", trailing_tp: "Trailing TP", take_profit: "Take profit",
   round_trip: "Round-trip harvest", pumped_above: "Pumped above", unfilled_above: "Unfilled ladder",
   oor_below: "OOR below", oor_above: "OOR above", low_yield: "Low yield", surge_decay: "Surge decay",
   toxic_conversion: "Toxic conversion", crash: "Crash fast-path", tvl_floor: "TVL floor",
   hold_limit: "Thin-pool hold limit", probation_stop: "First-entry probation", max_hold: "Max hold",
-  flow_guard: "Flow guard",
+  flow_guard: "Flow guard", hold_take_profit: "Take profit on HOLD", grace_backstop: "Grace backstop stop",
 };
 // A rate-limited RPC close should not be retried on every 5-second PnL tick.
 // Keep this in-process because it is only a safety valve for a transient
@@ -1353,24 +1576,9 @@ After evaluating, write a brief one-line result per position.
 // neither: always notify (manual /forcesync, explicit runs).
 export async function runManagementCycle({ silent = false, quiet = false } = {}) {
   if (_managementBusy || _commandCloseInFlight || busy) return null;
-  _managementBusy = true;
-  timers.managementLastRun = Date.now();
-  writeHeartbeat("management");
-
-  // Log heap usage and telemetry warning if > 70% of 2048MB
-  const mem = process.memoryUsage();
-  const heapUsedMb = Math.round(mem.heapUsed / 1024 / 1024);
-  log("memory", `Heap usage: ${heapUsedMb} MB / 2048 MB (limit)`);
-  if (heapUsedMb > 1433) {
-    log("memory_warn", `Heap usage is high: ${heapUsedMb} MB (> 70% of limit)`);
-    recordError("memory_warning", `High memory usage: ${heapUsedMb} MB`);
-  }
-
-  // Tag the model, mirroring the screening cycle line. Without it there is no
-  // per-cycle record of which model handled a management decision — which matters
-  // now that this role routes through the claude-cli backend, where a rate limit or
-  // error_during_execution silently falls back to claudeCliFallbackModel.
-  log("cron", `Starting management cycle [model: ${config.llm.managementModel}]`);
+  // Taken immediately after the check (check-and-take is one synchronous step: no second cycle can
+  // pass the check meanwhile); released only by this cycle's own release, first thing in the finally.
+  const releaseManagementFlag = _managementFlag.take("management_cycle");
   let mgmtReport = null;
   let positions = [];
   let liveMessage = null;
@@ -1381,9 +1589,30 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
   // NEW Telegram message (which pushes a notification) — the default in-place
   // bubble edit is silent, which is why real closes went unannounced.
   let stateChanged = false;
+  // Set once the cycle has reached its post-close maintenance: the read part then starts AFTER
+  // `_managementBusy` is released (releaseManagementCycle in the finally, efficiency review Q2).
+  let maintenanceDue = false;
   const screeningCooldownMs = 5 * 60 * 1000;
 
   try {
+    // Inside the try since 2026-12-01 (busy-flag.js), in their old order: a throw here releases the flag.
+    timers.managementLastRun = Date.now();
+    writeHeartbeat("management");
+
+    // Log heap usage and telemetry warning if > 70% of 2048MB
+    const mem = process.memoryUsage();
+    const heapUsedMb = Math.round(mem.heapUsed / 1024 / 1024);
+    log("memory", `Heap usage: ${heapUsedMb} MB / 2048 MB (limit)`);
+    if (heapUsedMb > 1433) {
+      log("memory_warn", `Heap usage is high: ${heapUsedMb} MB (> 70% of limit)`);
+      recordError("memory_warning", `High memory usage: ${heapUsedMb} MB`);
+    }
+
+    // Tag the model, mirroring the screening cycle line. Without it there is no
+    // per-cycle record of which model handled a management decision — which matters
+    // now that this role routes through the claude-cli backend, where a rate limit or
+    // error_during_execution silently falls back to claudeCliFallbackModel.
+    log("cron", `Starting management cycle [model: ${config.llm.managementModel}]`);
     if (!silent && telegramEnabled()) {
       // Reuse (edit) the previous management bubble when the chat still ends in
       // the rolling-bubble pair (mgmt or screening); start a fresh one if anything
@@ -1416,14 +1645,19 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       publishReportTracked({ positions: [], actions: null, nextScreenSec: null, aum: _lastSampledAum });
       // Maintenance still runs with an empty book — post-close probes are due
       // precisely AFTER closes empty it, and orphaned dust needs sweeping.
-      await runPostCloseMaintenance();
+      // The dust sweep (sends transactions) here, under the flag; the reads after its release.
+      await runPostCloseTxMaintenance();
+      maintenanceDue = true;
       return mgmtReport;
     }
 
     // Snapshot + load pool memory (+ pool-level metrics for health alerts)
     const poolHealthCfg = getPoolHealthConfig(config.management);
     const tvlFloorCfg = tvlFloorExitConfig(config.management);
-    const positionData = await Promise.all(positions.map(async (p) => {
+    // One pool-memory write for the whole cycle instead of one per position: each
+    // recordPositionSnapshot below would otherwise serialise and upsert the entire document
+    // (efficiency review P1; pool-memory.js withPoolMemoryBatch).
+    const positionData = await withPoolMemoryBatch(() => Promise.all(positions.map(async (p) => {
       let poolMetrics = null;
       // TVL-floor exit reading (tvl-floor-exit.js): the RAW `tvl` of a successful fetch of this
       // pool, or a failed reading. Kept apart from pool_tvl below, whose `|| null` / active_tvl
@@ -1473,7 +1707,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       // judged on a missing-data fee/TVL of 0. See adoptGraceMinutes.
       const fresh_snapshots = snaps.filter((s) => s.position === p.position).length;
       return { ...enriched, recall: recallForPool(p.pool), health, fresh_snapshots, prevSnap };
-    }));
+    })));
 
     // PVP rival check for open positions
     const pvpMap = await checkPositionsPvp(positionData).catch((e) => {
@@ -1532,6 +1766,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       if (valuationUnsafe && !operatorHold) {
         registerExitSignal(p.position, null, 1);
+        trailRereadAfter(p, { source: "management", notReady: true }); // log only: the live streak was just cleared
         log("pnl_safety", `Automatic exits suppressed for ${p.pair}: valuation is not management-ready (${p.pnl_quality || "unknown"}${p.pnl_quality_reason ? `; ${p.pnl_quality_reason}` : ""})`);
       }
       if (!operatorHold && !valuationUnsafe) {
@@ -1554,6 +1789,9 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
             fetchCandles: fetchPoolCandles, noteCheck: noteGraceReleaseCheck, noteShadow: noteGraceReleaseShadow, log,
           });
         }
+        // Trailing re-read, log only (trail-reread-shadow.js): a management-cycle trailing exit
+        // confirms an open episode, another rule's exit supersedes it; no episode starts here.
+        trailRereadAfter(p, { exit, valuation, source: "management" });
       }
     }
 
@@ -1820,9 +2058,11 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       clearPriceHistory(posAddr);
     }
 
-    // Post-close probes + dust sweep — shared with the zero-positions early
-    // return above so an empty book still gets maintained.
-    await runPostCloseMaintenance({ closedCount: closedActions.length });
+    // Dust sweep (sends transactions) — under the flag, as before. The post-close reads (probes,
+    // max-hold counterfactual, close audits, group audit) run after the flag is released, in the
+    // finally below (efficiency review Q2). Shared with the zero-positions early return above.
+    await runPostCloseTxMaintenance({ closedCount: closedActions.length });
+    maintenanceDue = true;
 
     // Display-only cost estimates (net-cost.js). Never while this cycle acted on a position.
     await runNetCostMaintenance({ positions: positionData, acted: actionPositions.length })
@@ -1841,7 +2081,13 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     mgmtReport = `🚨 <b>Management cycle failed:</b> <code>${escapeHTML(error.message)}</code>`;
     cycleFailed = true;
   } finally {
-    _managementBusy = false;
+    // Q2: the flag goes FIRST, then the post-close reads start (own single-flight), beside the
+    // Telegram finalize and alerts below; the cycle awaits them at the end of this block.
+    const maintenanceReads = releaseManagementCycle({
+      release: releaseManagementFlag, // this cycle's own hold only (a poller close may still hold the flag)
+      readsDue: maintenanceDue,
+      reads: _postCloseReads,
+    });
     // Notify decision (for the separate OOR alerts + the silent-cycle one-off):
     // silent → actions only; quiet → actions or a state change; otherwise → always.
     const changed = mgmtSig !== _lastNotifiedMgmtSig;
@@ -1903,9 +2149,28 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Remember the state we last surfaced (bubble edit counts), so the next
     // cycle's `changed` check compares against what the user last saw.
     if (mgmtSig != null && (liveMessage || shouldNotify)) _lastNotifiedMgmtSig = mgmtSig;
+    if (maintenanceReads) await maintenanceReads; // never rejects (createPostCloseReads)
   }
   return mgmtReport;
 }
+
+// Short-lived shared candidate fetch (efficiency review L2, candidate-share.js): the opportunity
+// poll stores what it fetched; the screening cycle it triggers (or the next cron cycle within
+// 30 s of the poll's fetch START) may use it once instead of fetching again. The key's open
+// pools / base mints are, on the producer side, the position view getTopCandidates itself used
+// (onOccupancy) and, on the consumer side, the cycle's forced read (prePositions) — no position
+// read of its own. The model's get_top_candidates tool and the Telegram commands always fetch.
+const candidateShare = createCandidateShare({
+  fetch: ({ limit, onOccupancy }) => getTopCandidates({ limit, onOccupancy }),
+  // limit + config part: read live by the consumer, captured at the fetch's START by the producer
+  snapshotOf: ({ limit }) => ({ limit: effectiveAdmitLimit(limit), cfg: JSON.stringify(config.screening) }),
+  keyOf: ({ limit, occupancy, snap }) => {
+    const s = snap ?? { limit: effectiveAdmitLimit(limit), cfg: JSON.stringify(config.screening) };
+    return JSON.stringify([s.limit, s.cfg, occupancy.pools, occupancy.mints]);
+  },
+  recheck: (candidates, { occupancy }) => recheckSharedCandidates(candidates, { occupancy }),
+  log: (m) => log("screening", m),
+});
 
 export async function runScreeningCycle({ silent = false } = {}) {
   if (_screeningBusy || _commandCloseInFlight || busy) {
@@ -1914,6 +2179,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
   }
   _screeningBusy = true; // set immediately — prevents TOCTOU race with concurrent callers
   _screeningLastTriggered = Date.now();
+  _screeningCycleMode = parseScreeningPollerMode(config.pnl); // Q1: one mode for the whole cycle
+  if (_screeningCycleMode === "shadow") _screenPollShadow.beginCycle();
   writeHeartbeat("screening");
 
   // Hard guards — don't even run the agent if preconditions aren't met
@@ -1943,7 +2210,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       log("cron", `Screening skipped — SOL volatility guard: ${solVol.changePct.toFixed(1)}% ${solVol.direction} move in 1h`);
       screenReport = `Screening skipped — SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}`;
       appendDecision({ type: "skip", actor: "SCREENER", summary: `SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}` });
-      _screeningBusy = false;
+      releaseScreeningBusy();
       return screenReport;
     }
 
@@ -1972,7 +2239,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         summary: "Screening skipped",
         reason: skipReason,
       });
-      _screeningBusy = false;
+      releaseScreeningBusy();
       return screenReport;
     }
     const minRequired = config.management.deployAmountSol + config.management.gasReserve;
@@ -2002,27 +2269,32 @@ export async function runScreeningCycle({ silent = false } = {}) {
         summary: "Screening skipped",
         reason: skipReason,
       });
-      _screeningBusy = false;
+      releaseScreeningBusy();
       return screenReport;
     }
   } catch (e) {
-    log("cron_error", `Screening pre-check failed: ${e.message}`);
-    screenReport = `🚨 <b>Screening pre-check failed:</b> <code>${escapeHTML(e.message)}</code>`;
-    _screeningBusy = false;
+    try {
+      log("cron_error", `Screening pre-check failed: ${e.message}`);
+      screenReport = `🚨 <b>Screening pre-check failed:</b> <code>${escapeHTML(e.message)}</code>`;
+    } finally {
+      releaseScreeningBusy(); // same order as before; also when log() throws (it appends to a file)
+    }
     return screenReport;
   }
-  if (!silent && telegramEnabled()) {
-    // Same rolling-bubble reuse as the management cycle (see isRollingBubbleLast).
-    const canReuse = _lastScreenMsgId != null && isRollingBubbleLast();
-    liveMessage = await createLiveMessage("🔍 Screening Cycle", "Scanning candidates...", {
-      role: "screening",
-      reuseMessageId: canReuse ? _lastScreenMsgId : null,
-    });
-    rememberRollingMessage("screening", liveMessage?.getMessageId?.());
-  }
-  timers.screeningLastRun = Date.now();
-  log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
   try {
+    // First in the main try since 2026-12-01 (its finally releases `_screeningBusy`): a rejected
+    // createLiveMessage or a throw here used to leave the flag set — and the poller stopped — for good.
+    if (!silent && telegramEnabled()) {
+      // Same rolling-bubble reuse as the management cycle (see isRollingBubbleLast).
+      const canReuse = _lastScreenMsgId != null && isRollingBubbleLast();
+      liveMessage = await createLiveMessage("🔍 Screening Cycle", "Scanning candidates...", {
+        role: "screening",
+        reuseMessageId: canReuse ? _lastScreenMsgId : null,
+      });
+      rememberRollingMessage("screening", liveMessage?.getMessageId?.());
+    }
+    timers.screeningLastRun = Date.now();
+    log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
     // Reuse pre-fetched balance — no extra RPC call needed
     const currentBalance = preBalance;
     let deployAmount = computeDeployAmount(currentBalance.sol);
@@ -2055,7 +2327,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       + (activeStrategy ? `\nSTRATEGY CONTEXT: ${activeStrategy.name} — entry: ${activeStrategy.entry?.condition || "n/a"} | exit: ${activeStrategy.exit?.notes || "n/a"} | best for: ${activeStrategy.best_for}` : "");
 
     // Fetch top candidates, then recon each sequentially with a small delay to avoid 429s
-    const topCandidates = await getTopCandidates({ limit: 10 }).catch((e) => ({ _error: e.message }));
+    const topCandidates = await candidateShare.fetchOrReuse({ limit: 10, positions: prePositions?.error ? null : prePositions?.positions }).catch((e) => ({ _error: e.message }));
     if (topCandidates?._error) {
       screenReport = `🚨 <b>Screening failed:</b> <code>${escapeHTML(topCandidates._error)}</code>`;
       return screenReport;
@@ -2216,6 +2488,47 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
 
+    // Early skip (efficiency review L1, 2026-12-01). The two "do not ask the model again"
+    // checks below (identical declined set, per-pool verdict cache) read only the passing set
+    // and their two in-memory stores — all final at this point — so they run here first and a
+    // cycle they would end skips the active-bin reads, the LP study and the candidate blocks.
+    // The early call skips only with ≥ 5 min of the window left (SCREENING_EARLY_SKIP_MARGIN_MS),
+    // which covers the moved work unless it takes longer than that; a cycle in the last 5 min of
+    // a window, or not skipped, falls through and the checks run again at their old place,
+    // unchanged. Proof sketch: screening-skip.js. Nothing between here and the late check may
+    // write _verdictCache / _lastDeclinedCandidates or change the passing set (test-guarded).
+    {
+      const early = screeningSkipDecision({
+        passing,
+        lastDeclined: _lastDeclinedCandidates,
+        verdictCache: _verdictCache,
+        cooldownMin: config.opportunity.retriggerCooldownMin,
+        verdictCacheEnabled: config.screening.verdictCacheEnabled,
+        verdictTtlMin: config.screening.verdictCacheTtlMin,
+        now: Date.now(),
+        marginMs: SCREENING_EARLY_SKIP_MARGIN_MS,
+      });
+      if (early.kind) {
+        // The Darwinian signal capture the candidate-block builder would have staged; the LP
+        // study only from its cache (no request) — absent when the cache had expired.
+        if (config.darwin?.enabled) {
+          const studied = new Set(config.screening.lpStudyEnabled
+            ? passing.slice(0, config.screening.lpStudyMaxPools ?? 4).map(({ pool }) => pool.pool)
+            : []);
+          for (const c of passing) {
+            const peek = studied.has(c.pool.pool) ? peekCachedLpStudy(c.pool.pool) : { hit: false };
+            stageCandidateSignals(c, peek.hit ? peek.data : undefined);
+          }
+        }
+        if (early.kind === "verdict_cache") pruneVerdictCache(_verdictCache, { ttlMs: early.verdict.ttlMs, now: Date.now() });
+        candidatesReachedLLM = true; // as on the late skip: candidates existed, not a starvation cycle
+        screenReport = reportScreeningSkip({ kind: early.kind, declined: early.declined, verdict: early.verdict, passing });
+        log("cron", `[SCREEN_SKIP_EARLY] ${early.kind} — skipped before the active-bin reads (${passing.length}) and the LP study${config.screening.lpStudyEnabled ? ` (${Math.min(passing.length, config.screening.lpStudyMaxPools ?? 4)} pool(s))` : " (off)"}`);
+        recordFunnel();
+        return screenReport;
+      }
+    }
+
     // Pre-fetch active_bin for all passing candidates in parallel
     const activeBinResults = await Promise.allSettled(
       passing.map(({ pool }) => getActiveBin({ pool_address: pool.pool }))
@@ -2304,74 +2617,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         mem ? `  memory_untrusted: ${sanitizeUntrustedPromptText(mem, 500)}` : null,
       ].filter(Boolean).join("\n");
 
-      // Stage signals for Darwinian weighting — captured before LLM decides
-      if (config.darwin?.enabled) {
-        const baseMint = pool.base?.mint || pool.base_mint || ti?.mint || null;
-        stageSignals(pool.pool, {
-          base_mint:             baseMint,
-          organic_score:         pool.organic_score         ?? null,
-          fee_tvl_ratio:         pool.fee_active_tvl_ratio  ?? null,
-          volume:                pool.volume_window         ?? null,
-          mcap:                  pool.mcap                  ?? null,
-          holder_count:          ti?.holders                ?? null,
-          // Jupiter-audit bot-holder % at entry — the maxBotHoldersPct filter censors
-          // everything above the cap, so our perf records carry NO outcome data on
-          // high-bot pools and "should the cap move?" is unanswerable from our own
-          // closes. Persisting the sub-cap distribution at least calibrates the
-          // low side (does 25-35% underperform <15%?) with real outcomes.
-          bot_holders_pct:       ti?.audit?.bot_holders_pct ?? null,
-          top10_pct:             ti?.audit?.top_holders_pct ?? null,
-          // Entry momentum — shown to the LLM in the candidate block but never
-          // persisted, so "do deploys into a rising 1h candle gap OOR-above and
-          // fee-die?" (KET/CATE 2026-07-31/08-01: OOR-above from t≈0, zero fees,
-          // low-yield close at 121m) was unanswerable from our own closes.
-          price_change_1h:       ti?.stats_1h?.price_change ?? null,
-          net_buyers_1h:         ti?.stats_1h?.net_buyers   ?? null,
-          smart_wallets_present: (sw?.in_pool?.length ?? 0) > 0,
-          narrative_quality:     n?.narrative ? "present" : "absent",
-          volatility:            pool.volatility            ?? null,
-          // Already computed per candidate but never persisted, so "do young tokens rug
-          // more?" was untestable against our own closes (minTokenAgeHours defaults to
-          // null = no floor on the Meteora path). Practitioner claim to validate: tokens
-          // that rug do so <24h old. TrumpCoin (worst loss, -64% in-range) was ~7h old.
-          token_age_hours:       pool.token_age_hours       ?? null,
-          // ── Practitioner rug heuristics (rug-signals.js) — capture only ──
-          // Free (projected off the getTokenInfo recon call), fail-open, and gated by
-          // nothing: rugFilterMode="off" still records these. In a few weeks these
-          // columns make "do insider-heavy / concentrated / factory-minted tokens rug
-          // more?" answerable against our own closes instead of on practitioner say-so.
-          // NOTE: sparse by nature — a null means the audit omitted the field, which is
-          // ambiguous between "zero" and "unknown". Do not read null as 0 when analysing.
-          rug_insider_pct:       pool._rugSignals?.insider_pct     ?? null,
-          rug_sniper_pct:        pool._rugSignals?.sniper_pct      ?? null,
-          rug_top10_pct:         pool._rugSignals?.top10_pct       ?? null,
-          rug_dev_balance_pct:   pool._rugSignals?.dev_balance_pct ?? null,
-          rug_bundler_pct:       pool._rugSignals?.bundler_pct     ?? null,
-          rug_bundler_pct_ath:   pool._rugSignals?.bundler_pct_ath ?? null,
-          rug_dev_mints:         pool._rugSignals?.dev_mints       ?? null,
-          rug_dev_migrations:    pool._rugSignals?.dev_migrations  ?? null,
-          rug_permanent_control: pool._rugSignals?.permanent_control ?? null,
-          rug_liq_burnt:         pool._rugSignals?.liq_burnt       ?? null,
-          // Which checks WOULD have rejected this deploy at the current thresholds —
-          // recorded even while the gate is off, so the counterfactual is measurable.
-          rug_checks_tripped:    pool._rugVerdict?.tripped?.map((t) => t.check).join(",") || null,
-          cri_score:             pool.cri?.cri                     ?? null,
-          cri_risk_level:        pool.cri?.risk_level              ?? null,
-          cri_concentration:     pool.cri?.concentration           ?? null,
-          smart_flow_ratio:      pool._intelScore?.breakdown?.smart_flow_ratio ?? null,
-          // Intel score dimensions
-          intel_safety:          pool._intelScore?.safety   ?? null,
-          intel_yield:           pool._intelScore?.yield    ?? null,
-          intel_momentum:        pool._intelScore?.momentum ?? null,
-          intel_trust:           pool._intelScore?.trust    ?? null,
-          intel_total:           pool._intelScore?.total    ?? null,
-          intel_safety_enriched: pool._intelSafetyEnriched  ?? null,
-          intel_total_enriched:  pool._intelTotalEnriched   ?? null,
-          // LPAgent winning-LPer signal (plan #3) — for later "did matching style help?" validation
-          lper_suggested_style:  lpStudies[pool.pool]?.patterns?.suggested_style ?? null,
-          lper_consensus_style:  lperConsensusStyle(lpStudies[pool.pool])?.name ?? null,
-        });
-      }
+      if (config.darwin?.enabled) stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool]);
 
       return block;
     });
@@ -2382,57 +2628,41 @@ export async function runScreeningCycle({ silent = false } = {}) {
 
     let deployAttempted = false;
     let deploySucceeded = false;
+    let gateRefusal = null; // Q1: set when the exclusive section deferred a deploy (enforce only)
     candidatesReachedLLM = true; // ≥1 candidate survived the funnel and is being evaluated by the LLM
 
     // Declined-candidates suppressor — identical set was declined by the LLM within the
     // cooldown: skip the call, the answer won't change. candidatesReachedLLM stays true
     // (candidates DID exist — this must not feed the starvation counter).
-    const candidateFp = passing.map((p) => p.pool).sort().join(",");
-    {
-      const cooldownMs = Math.max(0, Number(config.opportunity.retriggerCooldownMin ?? 30)) * 60 * 1000;
-      const age = Date.now() - _lastDeclinedCandidates.at;
-      if (candidateFp && candidateFp === _lastDeclinedCandidates.fp && age < cooldownMs) {
-        const minLeft = Math.ceil((cooldownMs - age) / 60000);
-        log("cron", `Screening: identical candidate set declined ${Math.round(age / 60000)}m ago — skipping LLM re-ask (${minLeft}m cooldown left)`);
-        screenReport = `Screening skipped — same candidate set already declined ${Math.round(age / 60000)}m ago.`;
-        recordFunnel();
-        return screenReport;
-      }
+    // The same check also runs earlier (see "Early skip" above); here it runs exactly as it
+    // always has, for the cycles the early call left alone (screening-skip.js, margin 0).
+    const declinedLate = declinedSetDecision({
+      passing, last: _lastDeclinedCandidates, cooldownMin: config.opportunity.retriggerCooldownMin, now: Date.now(),
+    });
+    const candidateFp = declinedLate.fp;
+    if (declinedLate.skip) {
+      screenReport = reportScreeningSkip({ kind: "declined_set", declined: declinedLate, passing });
+      recordFunnel();
+      return screenReport;
     }
     // Per-pool verdict cache — skips even when the SET differs, as long as every
     // individual candidate was recently declined and its metrics haven't moved.
     if (config.screening.verdictCacheEnabled !== false) {
-      const ttlMin = Math.max(1, Number(config.screening.verdictCacheTtlMin ?? 30));
-      const ttlMs = ttlMin * 60_000;
       const now = Date.now();
-      for (const [k, v] of _verdictCache) if (now - v.at > ttlMs) _verdictCache.delete(k); // prune expired
-      const needsJudgment = passing.filter(({ pool }) => {
-        const cached = _verdictCache.get(pool.pool);
-        if (!cached) return true;
-        // Condensed-candidate field names (audit 01 §2: this read pool.base.market_cap /
-        // base_token_holders, which condensePool never emits, so every pool counted as
-        // drifted and the cache never skipped a call).
-        const mcapNow = Number(pool.mcap) || 0;
-        const holdersNow = Number(pool.holders) || 0;
-        // Missing data on either side → treat as drifted (fail-open: re-judge).
-        const mcapDrift = mcapNow > 0 && cached.mcap > 0 ? Math.abs(mcapNow / cached.mcap - 1) : 1;
-        const holderDrift = holdersNow > 0 && cached.holders > 0 ? Math.abs(holdersNow / cached.holders - 1) : 0;
-        // Renewed-flow invalidation: a NO-DEPLOY issued during a fee trough must not
-        // suppress re-judgment once live fee velocity recovers (MANLET 2026-08-21).
-        const feeNow = Number(pool.fee_active_tvl_ratio) || 0;
-        const feeFlowRecovered = feeNow > 0 && cached.fee_tvl > 0 && feeNow / cached.fee_tvl >= 1.6;
-        return mcapDrift > 0.20 || holderDrift > 0.30 || feeFlowRecovered;
+      const verdict = verdictCacheDecision({
+        passing, cache: _verdictCache, enabled: config.screening.verdictCacheEnabled, ttlMin: config.screening.verdictCacheTtlMin, now,
       });
-      if (needsJudgment.length === 0) {
-        log("cron", `[VERDICT_CACHE] all ${passing.length} candidate(s) carry a fresh NO-DEPLOY verdict (<${ttlMin}m, mcap ±20% / holders ±30% unmoved) — skipping LLM re-ask`);
-        screenReport = `Screening skipped — all ${passing.length} candidate(s) recently declined with unchanged metrics (verdict cache).`;
+      pruneVerdictCache(_verdictCache, { ttlMs: verdict.ttlMs, now }); // prune expired
+      if (verdict.skip) {
+        screenReport = reportScreeningSkip({ kind: "verdict_cache", verdict, passing });
         recordFunnel();
         return screenReport;
       }
-      if (needsJudgment.length < passing.length) {
-        log("cron", `[VERDICT_CACHE] ${passing.length - needsJudgment.length}/${passing.length} candidate(s) cached NO-DEPLOY, ${needsJudgment.length} changed/new — running LLM on the full set`);
+      if (verdict.needsJudgment.length < passing.length) {
+        log("cron", `[VERDICT_CACHE] ${passing.length - verdict.needsJudgment.length}/${passing.length} candidate(s) cached NO-DEPLOY, ${verdict.needsJudgment.length} changed/new — running LLM on the full set`);
       }
     }
+    screenPollPhase("llm"); // Q1 shadow bookkeeping
     const { content, noToolFallback } = await agentLoop(`
 SCREENING CYCLE
 ${strategyBlock}
@@ -2507,7 +2737,10 @@ STEPS:
 IMPORTANT:
 - Keep the whole report compact and highly scannable for Telegram.
       `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+        // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
+        ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
         onToolStart: async ({ name, input }) => {
+          if (TX_TOOLS.has(name)) screenPollPhase("deploy"); // Q1 shadow bookkeeping
           if (name === "deploy_position") deployAttempted = true;
           let poolName = null;
           if (input?.pool_address) {
@@ -2516,6 +2749,7 @@ IMPORTANT:
           await liveMessage?.toolStart(name, { poolName, amountSol: input?.amount_y || input?.amount_sol });
         },
         onToolFinish: async ({ name, input, result, success }) => {
+          if (TX_TOOLS.has(name)) screenPollPhase("llm"); // Q1 shadow bookkeeping
           if (name === "deploy_position") {
             deployAttempted = true;
             deploySucceeded = Boolean(success && result?.success !== false && !result?.error && !result?.blocked);
@@ -2531,26 +2765,21 @@ IMPORTANT:
           await liveMessage?.toolFinish(name, result, success, { poolName, amountSol: input?.amount_y || input?.amount_sol });
         },
       });
-    if (deploySucceeded) {
-      _lastDeclinedCandidates = { fp: null, at: 0 }; // set changed by the deploy — next cycle re-evaluates
-      _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
-    } else {
-      _lastDeclinedCandidates = { fp: candidateFp, at: Date.now() }; // declined (incl. structured NO DEPLOY / no-tool fallback)
-      // Cache per-pool NO-DEPLOY verdicts — only on a genuine judgment decline.
-      // A no-tool fallback is a model failure, not a verdict; a failed deploy
-      // attempt means the model WANTED one of these pools (executor blocked it).
-      if (!noToolFallback && !deployAttempted && config.screening.verdictCacheEnabled !== false) {
-        for (const { pool } of passing) {
-          _verdictCache.set(pool.pool, {
-            at: Date.now(),
-            mcap: Number(pool.mcap) || 0,
-            holders: Number(pool.holders) || 0,
-            fee_tvl: Number(pool.fee_active_tvl_ratio) || 0,
-            name: pool.name || null,
-          });
-        }
-      }
-    }
+    screenPollPhase("other"); // Q1 shadow bookkeeping
+    // Declined fingerprint, verdict cache and decision log (screening-poller.js
+    // screeningOutcomeBookkeeping — the parent's inline logic, plus the Q1 gate refusal).
+    // candidateFp is the sorted pool addresses (screening-skip.js); null is never stored. Per-pool
+    // NO-DEPLOY verdicts only on a genuine judgment decline: a no-tool fallback is a model
+    // failure, a failed deploy attempt means the model WANTED one of these pools. A deploy the
+    // exclusive section deferred (screeningPollerMode=enforce) writes neither and is logged as
+    // deploy_deferred.
+    const outcome = screeningOutcomeBookkeeping({
+      deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, candidateFp,
+      verdictCacheEnabled: config.screening.verdictCacheEnabled, passing, content, now: Date.now,
+    });
+    if (outcome.declined !== "keep") _lastDeclinedCandidates = outcome.declined;
+    if (outcome.clearVerdictCache) _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
+    for (const [k, v] of outcome.verdictEntries) _verdictCache.set(k, v);
     const funnelAppend = buildFunnelReport(funnelStageCounts, funnelAllFiltered);
     if (noToolFallback) {
       // Model declined to emit a tool call this cycle — present as a calm info
@@ -2559,33 +2788,15 @@ IMPORTANT:
       screenReport = `ℹ️ ${content}`;
     } else {
       screenReport = funnelAppend ? `${content}\n\n─────────────\n${funnelAppend}` : content;
+      // Display only: remember the model's answer so later "skipped" reports can show it.
+      noteScreenVerdict({ at: Date.now(), text: content, deployed: deployedThisCycle, candidates: passing });
     }
-    if (/⛔\s*NO DEPLOY/i.test(content)) {
+    if (outcome.decision) {
       appendDecision({
-        type: "no_deploy",
+        type: outcome.decision.type,
         actor: "SCREENER",
-        summary: "LLM chose no deploy",
-        reason: stripThink(content).slice(0, 500),
-        metrics: {
-          candidates: passing.map(p => ({
-            name: p.pool?.name,
-            pool: p.pool?.pool,
-            intel_score: p.pool?._intelScore ? {
-              total: p.pool._intelScore.total,
-              safety: p.pool._intelScore.safety,
-              yield: p.pool._intelScore.yield,
-              momentum: p.pool._intelScore.momentum,
-              trust: p.pool._intelScore.trust,
-            } : null
-          }))
-        }
-      });
-    } else if (!deploySucceeded) {
-      appendDecision({
-        type: "no_deploy",
-        actor: "SCREENER",
-        summary: deployAttempted ? "Deploy attempt did not succeed" : "No successful deploy in screening cycle",
-        reason: stripThink(content).slice(0, 500),
+        summary: outcome.decision.summary,
+        reason: outcome.decision.useContent ? stripThink(content).slice(0, 500) : outcome.decision.reason,
         metrics: {
           candidates: passing.map(p => ({
             name: p.pool?.name,
@@ -2619,7 +2830,7 @@ IMPORTANT:
     recordError("llm_error", `Screening cycle failed: ${error.message}`);
     screenReport = `🚨 <b>Screening cycle failed:</b> <code>${escapeHTML(error.message)}</code>`;
   } finally {
-    _screeningBusy = false;
+    releaseScreeningBusy();
     // Cycle-based starvation tracking + relaxer (deadlock breaker). Never allowed
     // to break the cycle — fully try/catch-isolated.
     if (candidatesReachedLLM || funnelRan) {
@@ -2887,9 +3098,10 @@ export function startCronJobs() {
     : `*/${healthEveryMin} * * * *`;
   const healthTask = cron.schedule(healthCron, async () => {
     if (_managementBusy) return;
-    _managementBusy = true;
-    log("cron", "Starting health check");
+    const releaseManagementFlag = _managementFlag.take("health_check");
     try {
+      _managementPhase = "health_check"; // poll-gap cause label only
+      log("cron", "Starting health check");
       // Health telemetry must be read-only. A MANAGER agent exposes close/claim
       // tools, so using agentLoop here allowed a health summary to become an
       // autonomous close (Qenis-SOL, 2026-08-30). Keep the hourly check useful
@@ -2907,7 +3119,8 @@ export function startCronJobs() {
     } catch (error) {
       log("cron_error", `Health check failed: ${error.message}`);
     } finally {
-      _managementBusy = false;
+      releaseManagementFlag();
+      _managementPhase = null;
     }
   });
 
@@ -2927,7 +3140,11 @@ export function startCronJobs() {
   // single noisy tick can't close a position; confirmed exits close DIRECTLY here (no
   // management-interval cooldown gate that used to swallow rule hits).
   const pnlPollMs = Math.max(1, Number(config.pnl.pollIntervalSec ?? 3)) * 1000;
+  // Tick dedupe (db/tick-dedupe.js): an observation gap = TICK_GAP_FACTOR poll intervals without a reading.
+  setTickPollerCadenceMs(pnlPollMs);
+  setLiquidityTickCadenceMs(pnlPollMs);
   const confirmTicks = Math.max(1, Number(config.pnl.confirmTicks ?? 2));
+  _pollGap.configure({ pollMs: pnlPollMs }); // Q2: threshold max(3 × interval, 20 s); no gap across a restart of the jobs
   let _pnlPollBusy = false;
   // Keep a short dwell before adopting an untracked on-chain position so a
   // deploy that is still finishing its local trackPosition write is not
@@ -3120,7 +3337,7 @@ export function startCronJobs() {
       }
     }
     for (const position of _missingTrackedCheckAt.keys()) {
-      if (discovered.has(position) || !getTrackedPosition(position)?.closed) continue;
+      if (discovered.has(position) || !peekTrackedPosition(position)?.closed) continue;
       _missingTrackedCheckAt.delete(position);
     }
   };
@@ -3143,6 +3360,41 @@ export function startCronJobs() {
       _pnlDiscoveryRetryTimer = null;
       runPnlDiscovery().catch((e) => log("cron_warn", `Queued PnL discovery failed (ignored): ${e.message}`));
     }, delayMs);
+  };
+  // Trailing re-read ENFORCE (trail-reread-enforce.js, 2026-12-17): the poller-flag side, here
+  // because this closure owns _pnlPollBusy / _pnlDiscoveryBusy. `processBlocker` = the poller's own
+  // skip test (owned: the caller already holds the management + poller flags) plus the process
+  // drain, the close slot and a close of this position in flight. `runExclusive` checks everything
+  // and takes the management flag + the poller tick flags in ONE synchronous step, so no poller
+  // tick, management cycle or discovery read starts while the close on the re-read runs.
+  const trailRereadProcessBlocker = (addr, { owned = false } = {}) => {
+    if (isDraining()) return "the process is shutting down";
+    if (_commandCloseInFlight) return "a dashboard close, limit-order close or skim holds the close slot";
+    if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+    const skip = pollerSkipReason({ managementBusy: owned ? false : _managementBusy, screeningBusy: _screeningBusy, pollBusy: owned ? false : (_pnlPollBusy || _pnlPollTickActive), discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
+    return skip ? `the poller would not run now (${skip})` : null;
+  };
+  const runTrailRereadExclusive = async (check, work) => {
+    const blocker = check();
+    if (blocker || _managementBusy || _pnlPollBusy || _pnlPollTickActive) {
+      return { ran: false, reason: blocker || "the management flag or a poller tick is held" };
+    }
+    const releaseManagementFlag = _managementFlag.take("trail_reread_close");
+    try {
+      _pnlPollBusy = true;
+      _pnlPollTickActive = true;
+      return { ran: true, result: await work() };
+    } finally {
+      releaseManagementFlag(); // only this close's hold
+      _pnlPollBusy = false;
+      _pnlPollTickActive = false;
+      if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
+    }
+  };
+  _trailRereadRuntime = {
+    waitBlocker: () => (_pnlPollBusy || _pnlPollTickActive ? "a poller tick is running" : _pnlDiscoveryBusy ? "an owner-discovery read is running" : null),
+    processBlocker: trailRereadProcessBlocker,
+    runExclusive: runTrailRereadExclusive,
   };
   const runPnlDiscovery = async () => {
     // A busy guard must defer discovery, not drop it. The old return-only guard
@@ -3209,6 +3461,8 @@ export function startCronJobs() {
 
   const pnlPollInterval = setInterval(async () => {
     writeHeartbeat("pnl_poll");
+    // Diagnostics only (busy-flag.js): one [BUSY_FLAG] line per hold older than 30 min; never releases.
+    try { _managementFlag.checkLongHolds(); _busyFlag.checkLongHolds(); } catch { /* log only */ }
     // R1: Live Force Sync check
     const forceSyncFile = repoPath(".force-sync");
     if (fs.existsSync(forceSyncFile)) {
@@ -3233,13 +3487,44 @@ export function startCronJobs() {
       }
     }
 
-    if (_managementBusy || _screeningBusy || _pnlPollBusy || _pnlDiscoveryBusy || _skimSendInFlight) return;
-    if (getTrackedPositions(true).length === 0) return;
+    // Q2: post-close maintenance reads are deliberately not a reason to skip (management-tail.js).
+    // The _pollGap calls are bookkeeping only ([PNL_POLL_GAP], poll-gap.js; they never throw).
+    // Q1 (screening-poller.js): in mode enforce the screening flag refuses a tick only while the
+    // cycle's deploy section is active; in off / shadow the two extra flags are always false.
+    const pollSkip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
+    if (pollSkip) {
+      _pollGap.noteRefused(pollSkip === "management_cycle" && _managementPhase ? _managementPhase : pollSkip);
+      if (pollSkip === "screening_cycle" && _screeningCycleMode === "shadow") {
+        try { if (getTrackedPositions(true).length > 0) _screenPollShadow.noteRefusedTick(); } catch { /* bookkeeping only */ }
+      }
+      return;
+    }
+    if (getTrackedPositions(true).length === 0) { _pollGap.noteIdle(); return; }
+    let screenFirstTick = false; // Q1 shadow: this tick is the first read after a screening cycle that refused ticks
     _pnlPollBusy = true;
     _pnlPollTickActive = true;
+    const pollReadStartedAt = Date.now();
     try {
       const result = await getMyPositions({ force: true, silent: true }).catch(() => null);
-      if (!result?.positions) return;
+      if (!result?.positions) { _pollGap.noteRefused("read_failed"); return; }
+      // Backstop for efficiency review C2: a read older than two poll intervals is not a current
+      // valuation, whatever handed it over (the read coordinator no longer gives the fast path a
+      // reused discovery result). Skip the tick: nothing is confirmed and nothing is cleared.
+      const snapshotAge = snapshotAgeMs(result);
+      if (snapshotAge != null && snapshotAge > Math.max(2 * pnlPollMs, 15_000)) {
+        log("pnl_warn", `[STALE_SNAPSHOT] poller read is ${Math.round(snapshotAge / 1000)} s old (source ${result.source ?? "?"}) — tick skipped`);
+        _pollGap.noteRefused("stale_snapshot");
+        return;
+      }
+      // Backstop for efficiency review C4: every valuation read records the slot its accounts
+      // came from (tools/pnl.js; same request as before). A read answered at a slot BEFORE the last
+      // evaluated read's (another backend, behind) is skipped the same way — nothing confirmed,
+      // nothing cleared; the next read is one interval later. valuation-slot.js resets the
+      // reference after 3 skips / 30 s. Reads without a slot (Meteora-API fallback) pass untouched.
+      // A skipped tick leaves the positions unread: it counts toward the poll gap as its own cause.
+      if (pollerSlotGate(result)) { _pollGap.noteRefused("slot_regression"); return; }
+      _pollGap.noteRead(pollReadStartedAt); // positions read: the unread clock restarts at this read's start
+      if (_screenPollShadow.hasPending()) screenFirstTick = _screenPollShadow.beginFirstTick(pollReadStartedAt) === true;
       // The fast path intentionally contains tracked positions only. Do not
       // pass it through observeOrphanPositions: its cleanup treats an absent
       // address as no longer on-chain, which would erase a manual orphan's
@@ -3261,16 +3546,23 @@ export function startCronJobs() {
         }
       } catch (e) { log("cron_warn", `poller fast report publish failed (ignored): ${e.message}`); }
 
+      // Trailing re-read shadow, log only: the slot facts of THIS read (C4, non-enumerable on the
+      // result — never put on a row); read once here and handed to the shadow at a first breach.
+      const tickReadSlots = { slot: result.snapshot_slot ?? null, slotMax: result.snapshot_slot_max ?? null, endpoint: result.slot_endpoint ?? null };
       for (const p of result.positions) {
+        // Silent-subscription detector (socket-monitor.js): the poller's active bin for this pool.
+        // O(1), never throws, no allocation unless the bin moved; HOLD positions included.
+        notePollerActiveBin(p.pool, p.active_bin, p.pair);
         const heldRow = getTrackedPosition(p.position);
         const operatorHold = heldRow?.hold_mode === true;
         if (operatorHold) {
           // Hold branch (hold-observer.js): record-only trackers + the thin-pool hold limit.
           const holdLimitExit = observeHeldPosition(p, heldRow, { source: "poller", confirmTicks, deps: holdObserverDeps() });
+          if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: holdLimitExit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!holdLimitExit, fired: !!holdLimitExit });
           if (holdLimitExit) {
             const actionSpec = await buildExitAction(p, holdLimitExit);
             log("state", `[PnL poll] ${holdLimitExit.action} confirmed: ${p.pair} — ${holdLimitExit.reason} — closing directly`);
-            _managementBusy = true;
+            const releaseManagementFlag = _managementFlag.take("poller_hold_limit_close");
             try {
               const rpt = await executeManagementActions([p], new Map([[p.position, actionSpec]]), {});
               if (getTrackedPosition(p.position)?.closed) clearPriceHistory(p.position);
@@ -3278,7 +3570,7 @@ export function startCronJobs() {
             } catch (e) {
               log("cron_error", `Poll-triggered hold-limit close failed: ${e.message}`);
             } finally {
-              _managementBusy = false;
+              releaseManagementFlag(); // only this close's hold: a management cycle started mid-tick keeps the flag
             }
             break; // one action per tick
           }
@@ -3286,6 +3578,7 @@ export function startCronJobs() {
         }
         if (p.pnl_management_ready === false) {
           registerExitSignal(p.position, null, confirmTicks);
+          trailRereadAfter(p, { source: "poller", notReady: true }); // log only: the live streak was just cleared
           recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
           continue;
         }
@@ -3303,132 +3596,12 @@ export function startCronJobs() {
         // floor + adoption grace apply here too (the poller can fire low-yield).
         p.fresh_snapshots = getPoolSnapshots(p.pool).filter((s) => s.position === p.position).length;
         // Single ordered evaluator (state.js) + the close-efficiency gate (a deferred
-        // trailing exit is dropped for this tick; the crash/rug paths below still run).
+        // trailing exit is dropped for this tick).
         let exit = await applyExitGates(p, updatePnlAndCheckExits(p.position, p, config.management));
         // Grace counterfactual + profit lock, log only — after the evaluator, so a capital change
         // it reconciled on this tick is pending and the shadows skip the reading (2026-11-26).
         if (valuation.fresh && !valuation.suspect) feedGraceShadow(p, confirmTicks);
 
-        // Price-crash fast-path (plan #04) — outranks the (slow) OOR-time rule when a
-        // downside break is moving fast enough to be a rug. The detector always runs
-        // (shadow mode): when the flag is OFF a would-fire is only logged as
-        // `crash_shadow` for live threshold calibration — zero closes. Detector is
-        // total; still wrapped so a fault can't break the poller loop — on error we
-        // simply keep the normal signal above.
-        try {
-          const crash = detectPriceCrash(p.position, p, config.management);
-          if (crash) {
-            // Socket-shadow lead-time metric: how long before this poller detection
-            // did the socket twin arm? (One log per episode.)
-            const sep = _socketCrashEpisode.get(p.position);
-            if (sep && !sep.pollerLogged) {
-              sep.pollerLogged = true;
-              log("crash_socket_shadow", `[CRASH_SOCKET_SHADOW] poller confirmed ${p.pair} ${((Date.now() - sep.armedAt) / 1000).toFixed(0)}s after socket armed`);
-            }
-            // Mark this position as a velocity-crash even in shadow mode, so the
-            _crashFired.add(p.position);
-            if (config.management.crashFastPathEnabled) {
-              exit = finalizeExit({ action: "CRASH_FASTPATH", rule: "crash", reason: crash.reason, urgent: true, confirm_ticks: Math.max(1, Number(config.management.crashConfirmTicks ?? 3)) });
-            } else {
-              log("crash_shadow", `[shadow] would fast-close ${p.pair}: ${crash.reason} (crashFastPathEnabled=false)`);
-            }
-          }
-        } catch (e) {
-          log("cron_warn", `crash detector error (ignored): ${e.message}`);
-        }
-        // In-range rug detector — same contract as the crash fast-path (always runs,
-        // shadow-logs while OFF, crash outranks it when both fire on one tick).
-        // Latched since 2026-10-17 (rug-latch.js, rugPersistMode=enforce): a hit ARMS a latch
-        // on the position instead of closing; the latch fires on a fresh valuation once the
-        // drop has held rugPersistSec (30 s) with pnl still ≤ rugMaxPnlPct over ≥ 2 distinct
-        // valuations, and is cancelled when the bin recovers rugPersistRecoveryBins (3) above
-        // its low (FTR-SOL 10-16 closed at the bottom of a 35-bin wick). The latch IS the
-        // confirmation: confirm_ticks 1. rugPersistMode=off = the immediate close below.
-        try {
-          if (exit?.rule !== "crash") {
-            const rug = detectInRangeRug(p.position, p, config.management);
-            const latchCfg = rugPersistConfig(config.management);
-            // Paused inside a profit grace (grace-rug-pause.js, 2026-11-24, operator): the
-            // detector still runs (its trail stays fed) but a hit neither arms the latch nor
-            // closes; the hit is kept on the position as grace_rug_paused. Crash-below above
-            // and the TVL exit are untouched.
-            const rugPaused = config.management.inRangeRugEnabled && isRugPausedByGrace(p.position, config.management);
-            if (rug && !rugPaused) _crashFired.add(p.position);
-            if (rugPaused) {
-              if (rug) noteGraceRugPaused(p.position, { rule: "rug_latch", pnl: p.pnl_pct, bin: p.active_bin, reason: rug.reason }, config.management);
-              else clearRugLatch(p.position);
-            } else if (!config.management.inRangeRugEnabled) {
-              clearRugLatch(p.position);
-              if (rug) log("rug_shadow", `[RUG_SHADOW] would fast-close ${p.pair}: ${rug.reason} (inRangeRugEnabled=false)`);
-            } else if (latchCfg.mode === "off") {
-              clearRugLatch(p.position);
-              if (rug) exit = finalizeExit({ action: "RUG_FASTPATH", rule: "crash", reason: rug.reason, urgent: true, confirm_ticks: Math.max(1, Number(config.management.crashConfirmTicks ?? 3)) });
-            } else {
-              const reading = { bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : NaN, fresh: valuation.fresh, suspect: valuation.suspect, hit: rug };
-              const r = noteRugLatchReading(p.position, reading, config.management);
-              const l = r?.state?.latch;
-              if (r?.action === "arm") {
-                log("rug_persist", `[RUG_PERSIST] armed ${p.pair}: ${rug.reason} — at bin ${l.low_bin}; closes after ${latchCfg.persistSec}s unless the bin recovers ${latchCfg.recoveryBins} bins (rugPersistMode=enforce)`);
-              } else if (r?.action === "cancel") {
-                log("rug_persist", `[RUG_PERSIST] cancelled ${p.pair}: bin recovered ${r.recovered} bins (low ${r.state.last_low} → ${reading.bin}), pnl ${fmtPct(reading.pnl)} — re-arms only below bin ${r.state.last_low}`);
-              } else if (r?.action === "expire") {
-                log("rug_persist", `[RUG_PERSIST] expired ${p.pair}: latch older than ${latchCfg.windowSec}s without a fire (pnl ${fmtPct(reading.pnl)}) — dropped; re-arms only below bin ${r.state.last_low}`);
-              } else if (r?.action === "none" && r.blocked && _rugLatchBlockedLogged.get(p.position) !== r.state.last_low) {
-                _rugLatchBlockedLogged.set(p.position, r.state.last_low);
-                log("rug_persist", `[RUG_PERSIST] ${p.pair}: detector hit at bin ${reading.bin} not re-armed — needs a new low below bin ${r.state.last_low}`);
-              } else if (r?.action === "fire") {
-                const reason = rugLatchReason(l, { elapsedSec: r.elapsedSec, pnl: reading.pnl, bin: reading.bin, recoveryBins: latchCfg.recoveryBins });
-                log("rug_persist", `[RUG_PERSIST] fired ${p.pair}: ${reason}`);
-                exit = finalizeExit({ action: "RUG_FASTPATH", rule: "crash", reason, urgent: true, confirm_ticks: 1 });
-              }
-            }
-          }
-        } catch (e) {
-          log("cron_warn", `rug detector error (ignored): ${e.message}`);
-        }
-        // Pair-adaptive calm regime (crash-regime.js, 2026-09-26). Runs on every non-suspect
-        // valuation so its noise estimate stays warm; acts only on calm, profile-eligible
-        // pairs (noisy pairs stay on the live detectors above). crashRegimeMode:
-        // off | shadow (log would-close) | enforce (close through the crash path).
-        try {
-          const regimeMode = modeFor("crashRegimeMode", config.management.crashRegimeMode);
-          if (regimeMode !== "off" && !valuation.suspect) {
-            const tracked = getTrackedPosition(p.position);
-            const st = _crashRegime.get(p.position) ?? createCrashRegimeState();
-            _crashRegime.set(p.position, st);
-            const lower = p.lower_bin != null ? Number(p.lower_bin) : Number(tracked?.bin_range?.min);
-            const r = evaluateCrashRegime(st, {
-              t: Date.now(), bin: Number(p.active_bin), pnl: p.pnl_pct != null ? Number(p.pnl_pct) : null, lower, fresh: valuation.fresh,
-            }, {
-              volatility: tracked?.volatility, entry_tvl: tracked?.entry_tvl, token_age_hours: tracked?.token_age_hours_at_deploy,
-            }, config.management);
-            // The below-range half runs log-only by default (crashRegimeBelowMode, 2026-09-29):
-            // its only live fire (e/acc-SOL) closed a 4-bin step at the range edge that
-            // recovered 60 %, and the 31-day replay credits it +0.33 pp in total; the
-            // in-range half carries the rule's edge. Below the range the live crash-below
-            // detector above still applies.
-            const belowMode = modeFor("crashRegimeBelowMode", config.management.crashRegimeBelowMode);
-            const actMode = r.where === "below" && belowMode !== "enforce"
-              ? (belowMode === "off" ? "off" : "shadow")
-              : regimeMode;
-            if (r.fire && actMode !== "off" && (!exit || exit.urgent !== true)) {
-              const reason = formatCrashRegimeReason(r, lower, Number(p.active_bin));
-              // The in-range half is a rug rule (family `rug`): paused inside a profit grace
-              // like the latch (grace-rug-pause.js). The below-range half keeps its own mode.
-              if (actMode === "enforce" && r.where !== "below" && isRugPausedByGrace(p.position, config.management)) {
-                noteGraceRugPaused(p.position, { rule: "calm_regime", pnl: p.pnl_pct, bin: p.active_bin, reason }, config.management);
-              } else if (actMode === "enforce") {
-                _crashFired.add(p.position);
-                exit = finalizeExit({ action: r.where === "below" ? "CRASH_FASTPATH" : "RUG_FASTPATH", rule: "crash", reason, urgent: true, confirm_ticks: 1 });
-              } else if (Date.now() - st.lastLogAt >= 10 * 60_000) {
-                st.lastLogAt = Date.now();
-                log("crash_regime_shadow", `[CRASH_REGIME_SHADOW] would-close ${p.pair} at pnl ${Number(p.pnl_pct).toFixed(2)}%: ${reason} (${r.where === "below" ? `crashRegimeBelowMode=${belowMode}` : `crashRegimeMode=${regimeMode}`})`);
-              }
-            }
-          }
-        } catch (e) {
-          log("cron_warn", `crash regime detector error (ignored): ${e.message}`);
-        }
         // ── Event-Driven Smart Money Exodus Watcher ──
         if (config.screening?.smartExodusAlertEnabled) {
           try {
@@ -3460,8 +3633,8 @@ export function startCronJobs() {
             log("cron_warn", `smart exodus detector error (ignored): ${e.message}`);
           }
         }
-        // Per-rule confirmation rides on the object (crash/rug: crashConfirmTicks;
-        // trailing overshoot: 1); everything else uses the poller default.
+        // Per-rule confirmation rides on the object (trailing overshoot: 1); everything else
+        // uses the poller default.
         const effectiveConfirm = exit?.confirm_ticks ?? confirmTicks;
         const signalContext = exit?.action === "TRAILING_TP"
           ? {
@@ -3480,6 +3653,8 @@ export function startCronJobs() {
         // materially overshot trailing breach, which is safe to act on now.
         const registration = registerExitSignal(p.position, exit?.action ?? null, effectiveConfirm, signalContext, { fresh: valuation.fresh });
         readingGuardAfter(p, rgBefore, valuation, { exit, registration, source: "poller" });
+        if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: exit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!exit?.action && Number(registration?.count) >= 1, fired: !!(exit?.action && registration?.fire) });
+        trailRereadAfter(p, { exit, registration, valuation, source: "poller", readSlots: tickReadSlots }); // log only (trail-reread-shadow.js)
         const firstContext = registration.first_context || signalContext;
         if (exit?.action === "TRAILING_TP" && registration.count === 1) {
           log(
@@ -3534,16 +3709,16 @@ export function startCronJobs() {
         const actionSpec = await buildExitAction(p, exit, { exit_context: exitContext });
         log("state", `[PnL poll] ${exit.action} confirmed (${effectiveConfirm} ticks${exit.bypass_confirmation ? "; overshoot-immediate" : ""}): ${p.pair} — ${exit.reason} — ${actionSpec.action === "STRADDLE" ? "straddling" : "closing directly"}`);
         // Hold the management lock so the cron cycle can't double-act on this position.
-        _managementBusy = true;
+        const releaseManagementFlag = _managementFlag.take("poller_exit_close");
         try {
           const actMap = new Map([[p.position, actionSpec]]);
           const rpt = await executeManagementActions([p], actMap, {});
-          clearPriceHistory(p.position); // drop _recentActiveBins + _binTrail for the closed position
+          clearPriceHistory(p.position); // drop _recentActiveBins + the valuation reference for the closed position
           log("state", `[PnL poll] ${p.pair}: ${rpt || "closed"}`);
         } catch (e) {
           log("cron_error", `Poll-triggered close failed: ${e.message}`);
         } finally {
-          _managementBusy = false;
+          releaseManagementFlag(); // only this close's hold: a management cycle started mid-tick keeps the flag
         }
         break; // one action per tick
       }
@@ -3567,7 +3742,7 @@ export function startCronJobs() {
           // the persisted open LP set. During restart/discovery the known-address
           // reader can temporarily return a partial set; marking that partial
           // result complete would make the dashboard close still-live rows.
-          const liveTickPositions = (result.positions || []).filter((p) => !getTrackedPosition(p.position)?.closed);
+          const liveTickPositions = (result.positions || []).filter((p) => !peekTrackedPosition(p.position)?.closed);
           const expectedPositionIds = new Set(getTrackedPositions(true).map((p) => p.position));
           const tickPositionIds = new Set(liveTickPositions.map((p) => p.position));
           const completeTick = expectedPositionIds.size === tickPositionIds.size
@@ -3596,6 +3771,9 @@ export function startCronJobs() {
             ...tickNetCostFields(p),
             // display only: is this PnL reading verified (the card marks an unverified one)
             ...tickPnlReadinessFields(p),
+            // display only: the same reading valued at Jupiter's market price (market-pnl.js) — the
+            // card shows it as its headline; every rule keeps the pool-priced pnl_pct above.
+            ...tickMarketPnlFields(p),
             bins: Array.isArray(p.bins) && p.bins.length > 0 ? p.bins : null,
           }));
           // Dashboard movement telemetry uses the same already-computed PnL
@@ -3628,6 +3806,7 @@ export function startCronJobs() {
         log("cron_warn", `tick notify build error (ignored): ${e.message}`);
       }
     } finally {
+      if (screenFirstTick) _screenPollShadow.finishFirstTick(); // Q1 shadow summary line (never throws)
       _pnlPollBusy = false;
       _pnlPollTickActive = false;
       // If the discovery timer fired during this tick, run that scan as soon
@@ -3658,15 +3837,25 @@ export function startCronJobs() {
         // Capacity is the cheapest guard and normally blocks deployments first.
         // Only read native SOL when a slot is actually available; a full AUM
         // snapshot here previously drove the paid Wallet API every 45 seconds.
-        const positions = await getMyPositions({ force: true, silent: true }).catch(() => null);
-        if (!positions || positionsTowardCap(positions.positions) >= config.risk.maxPositions) return;
+        // L2: the slot pre-check accepts the position cache the PnL poller refreshes every ~5 s,
+        // unless a deploy / close / claim happened since the read that filled it started
+        // (tools/dlmm.js mutation counter); otherwise it is today's forced read. The
+        // cycle this may trigger re-reads the positions with force:true, and the deploy's own
+        // check is unchanged.
+        const slot = await readSlotState({
+          getPositions: getMyPositions,
+          countTowardCap: positionsTowardCap,
+          maxPositions: config.risk.maxPositions,
+          maxAgeMs: opportunityPositionMaxAgeMs(oppMs),
+        });
+        if (!slot.hasSlot) return;
         const minRequired = config.management.deployAmountSol + config.management.gasReserve;
         const solBalance = process.env.DRY_RUN === "true"
           ? Infinity
           : await getSolBalance().catch(() => null);
         if (process.env.DRY_RUN !== "true" && (solBalance == null || solBalance < minRequired)) return;
 
-        const top = await getTopCandidates({ limit: config.opportunity.limit }).catch(() => null);
+        const top = await candidateShare.fetchAndStore({ limit: config.opportunity.limit }).catch(() => null);
         // SOL-quote rule (2026-10-11): admission already drops non-SOL-quoted pools; re-checked
         // here so such a pool can never trigger a screening cycle + LLM call that must end in
         // NO DEPLOY (CLAUDIA-USDC re-triggered from 17:05 to 19:55 on 10-11).
@@ -3732,6 +3921,13 @@ export function startCronJobs() {
     _freshLaneTimer = startFreshLaneTimer(freshLane(), () => config.screening.freshLanePollSec);
   } catch (e) {
     log("cron_error", `[FRESH_LANE] timer not started: ${e.message}`);
+  }
+  // Post-close pool tracker (capture only): its own timer; postCloseTrackEnabled=false → each tick returns at once.
+  try {
+    if (_postCloseTrackTimer) _postCloseTrackTimer.stop();
+    _postCloseTrackTimer = startPostCloseTrackTimer(postCloseTracker(), () => config.management.postCloseTrackPollSec);
+  } catch (e) {
+    log("cron_error", `[POST_CLOSE_TRACK] timer not started: ${e.message}`);
   }
 
   const balanceHistoryTask = cron.schedule(`*/5 * * * *`, recordBalanceHistory);
@@ -3827,10 +4023,9 @@ export function startCronJobs() {
   _cronTasks._opportunityPollInterval = opportunityPollInterval;
 
   // WebSocket active bin monitor for low-latency range checks
-  setBinEventSink(handleSocketBinEvent); // socket-fed crash-detector shadow (Phase 1)
   // lesson-owner.js: tells a recovered bot deploy from an operator position for the lessons
   // filter (prompt text only).
-  setLessonOwnerResolver(getTrackedPosition);
+  setLessonOwnerResolver(peekTrackedPosition); // read-only, called for every adopted perf record: no persistence mark
   // plan #12: entry metrics for adopted positions; + the display-only entry-cost read (net-cost.js)
   setAdoptionEnricher((positionAddress, poolAddress, observed) => {
     scheduleEntryCostMeasure(positionAddress);
@@ -3843,8 +4038,7 @@ export function startCronJobs() {
   });
   getPnlConnectionWithFailover().then(async (pnlConn) => {
     await startSocketMonitor(pnlConn, { walletAddress: getWalletAddress() });
-    const openPositions = getTrackedPositions(true);
-    await syncSocketSubscriptions(openPositions);
+    requestSocketSync("startup", { urgent: true }); // schedule only (the monitor also asks at start); never awaited
   }).catch((err) => {
     log("cron_error", `Failed to initialize WebSocket active bin monitor: ${err.message}`);
   });
@@ -3870,7 +4064,8 @@ function withTimeout(promise, ms) {
 }
 
 // D2: how long shutdown waits for operations in flight. kill_timeout (ecosystem.config.cjs) is 90 s:
-// this wait + the 5 s position snapshot + the time-boxed flushes (≤ ~38 s) stay under it.
+// early flush (≤ 10 s) + this wait + the 5 s position snapshot + the final flushes (≤ 33 s) stay
+// under it (≤ 88 s; shutdown-sequence.js).
 const SHUTDOWN_TX_WAIT_MS = 40_000;
 
 async function shutdown(signal) {
@@ -3882,52 +4077,65 @@ async function shutdown(signal) {
   const shutdownStartedAt = Date.now(); // PM2's kill_timeout clock starts with the signal
 
   log("shutdown", `Received ${signal}. Shutting down...`);
-  startDraining(); // D2: no new transaction from here on (executeTool refuses the tx tools)
-  stopPolling();
-  stopCronJobs();
-  _commandServer?.close();
-  try { stopAllBounceFollowers("shutdown"); } catch { /* log only */ } // hold-limit bounce shadow: record the followers unresolved before the flush
-
-  // D2: let a close / deploy / swap / skim that is already running finish (time-boxed), so a
-  // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
-  // back to SOL). PM2's kill_timeout (ecosystem.config.cjs) must stay above this + the flushes.
-  // Skipped entirely (no early flush, no wait) when no wallet operation is in flight.
-  if (walletOpInFlight()) {
-    // Save what we have first: if PM2's kill_timeout is shorter than the wait (an entry started
-    // before this change keeps 10 s until it is recreated), the flushes still happen.
-    await withTimeout(flushState().catch(() => {}), 5000);
-    await withTimeout(flushAllDocStores().catch(() => {}), 5000);
-    // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
-    const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
-    log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
-    const w = await waitForTxIdle(waitMs, { isBusy: () => _commandCloseInFlight || _skimSendInFlight, pollMs: 100 });
-    if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
-    else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
-  }
-
-  const positions = await withTimeout(
-    getMyPositions({ force: true, silent: true }).catch((error) => {
-      log("shutdown", `Position snapshot failed during shutdown: ${error.message}`);
-      return null;
-    }),
-    5000
-  );
-  if (positions) {
-    log("shutdown", `Open positions at shutdown: ${positions.total_positions}`);
-  } else {
-    log("shutdown", "Open position snapshot skipped during shutdown timeout");
-  }
-  // Drain any pending async state persists before exiting so the last mutation
-  // (e.g. a position close) is not lost on restart.
-  await withTimeout(flushState().catch(() => {}), 5000);
-  await withTimeout(flushAllDocStores().catch(() => {}), 5000);
-  // Drain any buffered price/bin ticks (data-capture ring) before exit.
-  await withTimeout(flushTicks().catch(() => {}), 5000);
-  await withTimeout(flushFlowReadings().catch(() => {}), 5000);
-  await withTimeout(flushHistoryArchive().catch(() => {}), 5000);
-  await withTimeout(flushLiquidityTicks().catch(() => {}), 5000);
-  if (_freshLaneStore) await withTimeout(_freshLaneStore.flush().catch(() => {}), 3000); // lane paper capture (plan 16), last and time-boxed
-  process.exit(0);
+  // The order lives in shutdown-sequence.js: draining first (D2); every scheduler stop, each
+  // isolated; the early state + doc-store flush; the D2 wait; the snapshot; the FINAL state +
+  // doc-store flush; only then the socket monitor (isolated, never awaited); the capture flushes; exit.
+  await runShutdownSequence({
+    log,
+    startDraining, // D2: no new transaction from here on (executeTool refuses the tx tools)
+    stopSteps: [
+      ["telegram polling", () => stopPolling()],
+      ...schedulerStopSteps(),
+      ["command server", () => _commandServer?.close()],
+      ["bounce followers", () => stopAllBounceFollowers("shutdown")], // hold-limit bounce shadow: record the followers unresolved before the flush
+      // agentShutdown: a last full verification pass and every state_meta key from the agent's
+      // cache (state.js "Write efficiency"); the "I am the agent" flag outlives this stop.
+      ["state persist verifier", () => stopStatePersistVerifier()],
+    ],
+    flushState, // the sequence passes { agentShutdown: true }; 5 s each
+    flushDocStores: flushAllDocStores,
+    // D2: let a close / deploy / swap / skim that is already running finish (time-boxed), so a
+    // restart does not cut it between its transactions (e.g. after the withdraw, before the swap
+    // back to SOL). Skipped entirely when no wallet operation is in flight. The early flush has
+    // already run, so a kill_timeout shorter than the wait still finds the state saved.
+    walletOpInFlight,
+    waitForTx: async () => {
+      // PM2 passes the entry's kill_timeout: never wait so long that PM2 kills before the final flushes.
+      const waitMs = shutdownWaitMs(process.env.kill_timeout, { maxMs: SHUTDOWN_TX_WAIT_MS, elapsedMs: Date.now() - shutdownStartedAt });
+      log("shutdown", `Waiting up to ${Math.round(waitMs / 1000)}s for operations in flight: ${inFlightKinds().join(", ")}`);
+      const w = await waitForTxIdle(waitMs, { isBusy: () => _commandCloseInFlight || _skimSendInFlight, pollMs: 100 });
+      if (w.idle) log("shutdown", `Operations finished after ${Math.round(w.waited_ms / 1000)}s`);
+      else log("shutdown_warn", `Still in flight after ${Math.round(w.waited_ms / 1000)}s (${[...new Set([...w.still, ...inFlightKinds()])].join(", ")}); exiting anyway`);
+    },
+    txWaitBoundMs: SHUTDOWN_TX_WAIT_MS + 1_000, // backstop only: waitForTxIdle is bounded by waitMs
+    snapshot: async () => {
+      const positions = await withTimeout(
+        getMyPositions({ force: true, silent: true }).catch((error) => {
+          log("shutdown", `Position snapshot failed during shutdown: ${error.message}`);
+          return null;
+        }),
+        5000
+      );
+      if (positions) log("shutdown", `Open positions at shutdown: ${positions.total_positions}`);
+      else log("shutdown", "Open position snapshot skipped during shutdown timeout");
+    },
+    snapshotTimeoutMs: 5_000,
+    // Stopped after the final state / doc-store flush: while draining its callbacks only write
+    // out-of-range marks, buffered ticks, discovery hints and shadow logs (none starts a transaction),
+    // and process.exit closes the socket anyway, so its unsubscribes are not awaited.
+    stopSocketMonitor,
+    // Drain any buffered price/bin ticks (data-capture ring) and the other buffers before exit.
+    extraFlushes: [
+      ["ticks", () => flushTicks(), 5000],
+      ["flow readings", () => flushFlowReadings(), 5000],
+      ["history archive", () => flushHistoryArchive(), 5000],
+      ["liquidity ticks", () => flushLiquidityTicks(), 5000],
+      // lane paper capture (plan 16) + post-close tracker: one step, flushed in parallel under the
+      // lane's own 3 s bound, so the shutdown's worst case does not grow.
+      ["capture stores", () => Promise.all([_freshLaneStore?.flush(), _postCloseStore?.flush()]), 3000],
+    ],
+    exit: (code) => process.exit(code),
+  });
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));
@@ -4012,7 +4220,7 @@ async function buildExitAction(p, exit, extra = {}) {
     reason: exit.reason,
     urgent: exit.urgent === true,
     oor_direction: exit.oor_direction ?? null,
-    hold_override: exit.hold_override ?? null, // only the TVL-floor exit sets it
+    hold_override: exit.hold_override ?? null, // set by the HOLD-overriding rules (hold-override.js)
     ...extra,
   };
 }
@@ -4370,7 +4578,7 @@ export function startTvlLiquidityRefCaptures(rows, { chainTvl = getPoolOnChainTv
     const list = Array.isArray(rows) ? rows : [];
     // prune the per-position memory of positions no longer open
     for (const m of [_tvlLiqRefLastTry, _tvlLiqRefLastFail, _tvlLiqRefNextTry]) {
-      for (const k of [...m.keys()]) { const t = getTrackedPosition(k); if (!t || t.closed) m.delete(k); }
+      for (const k of [...m.keys()]) { const t = peekTrackedPosition(k); if (!t || t.closed) m.delete(k); }
     }
     const cands = [];
     for (const p of list) {
@@ -4668,6 +4876,105 @@ export function holdThinLimitAlertText({ pair, pnlPct, heldSec, valuations, entr
     `Pool TVL at entry ${usdInt(entryTvlUsd)}, under the ${usdInt(cfg.tvlUsd)} thin-pool bar.\n` +
     "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL." +
     "\n<i>Switch: holdThinPoolLimitMode (enforce | shadow | off).</i>";
+}
+
+// ── Take profit on HOLD (hold-take-profit.js, 2026-12-06) ────────────────────────────────────
+// position → chain of the held-reading guard (in memory; a restart starts every chain afresh, as
+// the guard's own reference does). Bounded like the other in-memory maps.
+const _holdTpChains = new Map();
+let _holdTpInertLogged = null;
+/** Test hook: forget the in-memory chains. */
+export function _resetHoldTakeProfitChains() { _holdTpChains.clear(); _holdTpInertLogged = null; }
+
+/**
+ * Take profit on HOLD for one HELD position (hold-take-profit.js; operator 2026-12-06): the fixed
+ * take-profit on readings the held-reading guard checked and accepted (`guard`, hold-observer.js
+ * heldReadingVerdict), anchored below the level (or standing 15 min), and — where Meteora's figure
+ * is on our basis — confirmed by it; 2 distinct valuations and confirmSec at or over the level.
+ * Called from observeHeldPosition (poller + management cycle; one streak on the position).
+ * Synchronous, no network call. Mode off → null, nothing read or written. shadow: one
+ * `[HOLD_TAKE_PROFIT_SHADOW] would-close` per position. enforce: stamps the HOLD-override and
+ * returns the exit (one Telegram alert per streak). Any fault returns null.
+ */
+export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
+  try {
+    const cfg = holdTakeProfitConfig(config.management);
+    if (cfg.mode === "off") return null;
+    const tracked = getTrackedPosition(p.position);
+    if (!tracked || tracked.closed || tracked.hold_mode !== true) return null;
+    if (cfg.levelPct == null && _holdTpInertLogged !== cfg.levelReason) {
+      _holdTpInertLogged = cfg.levelReason;
+      log("hold_take_profit", `[HOLD_TAKE_PROFIT] no level in force (${cfg.levelReason}) — the take profit on HOLD is inert (holdTakeProfitMode=${cfg.mode})`);
+    }
+    const nowMs = Date.now();
+    const binStep = Number(p.bin_step ?? tracked.bin_step) || null;
+    // The chain of the guard's accepted readings and this rule's anchor (in memory). A new hold
+    // (hold_set_at moved) drops the anchor: it belongs to one hold.
+    let chain = chainForHold(_holdTpChains.get(p.position) ?? null, tracked.hold_set_at);
+    const guardPnl = Number(p.pnl_pct);
+    if (guard && !guard.unusable && !guard.no_bin_step && Number.isFinite(guardPnl) && cfg.levelPct != null) {
+      chain = advanceTpChain(chain, guard, guardPnl, cfg.levelPct, nowMs);
+    }
+    if (chain) chain = { ...chain, hold_set_at: tracked.hold_set_at ?? null };
+    const res = noteHoldTakeProfitReading(p.position, p, config.management, { guard, chain, binStep, nowMs });
+    // The anchor follows the latest usable reading under the level that the guard accepted
+    // (after the check, so a reading is never judged against itself).
+    if (chain && cfg.levelPct != null) chain = advanceTpAnchor(chain, holdTakeProfitReading(p, getTrackedPosition(p.position) ?? tracked), guard, cfg.levelPct, nowMs);
+    if (chain) rememberBounded(_holdTpChains, p.position, chain); else _holdTpChains.delete(p.position);
+    if (!res) return null;
+    const pair = p.pair || p.position.slice(0, 8);
+    const level = cfg.levelPct;
+    if (res.first_cause) {
+      log("hold_take_profit", heldBackLine({ pair, pnl: res.obs.pnl, levelPct: level, reason: res.obs.reason, cause: res.first_cause }) + ` (holdTakeProfitMode=${cfg.mode})`);
+    }
+    // Starved take-profit, ALERT ONLY (2026-12-06): usable readings at/over the level refused for
+    // ≥ 15 min (not the settle wait, not the guard's refusals) — one line per run, ≤ 1 per 6 h.
+    if (res.refused_alert_due) {
+      try {
+        const mins = Math.floor(res.refused_run_ms / 60_000);
+        log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: waiting — PnL ${fmtPct(res.obs.pnl)} has been at or over ${level}% for ${mins} min but the bot cannot confirm it (${refusedCauseWords(res.obs)}); nothing closed (holdTakeProfitMode=${cfg.mode})`);
+        noteHoldTakeProfitMark(p.position, { topPatch: { refused_alerted_at: new Date(nowMs).toISOString() }, summaryPatch: { refused_alerts: (Number(res.summary?.refused_alerts) || 0) + 1 } });
+        if (cfg.mode === "enforce") {
+          const text = holdTakeProfitWaitingText({ taggedPair: tagPair(escapeHTML(pair), ownerOf(p)), pnlPct: res.obs.pnl, levelPct: level, runMs: res.refused_run_ms, obs: res.obs });
+          try { Promise.resolve(send(text)).catch(() => {}); } catch { /* a sender that throws synchronously */ }
+        }
+      } catch { /* alert only: never affects the hold branch */ }
+    }
+    if (res.event === "started" || res.event === "restarted") {
+      log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: PnL ${fmtPct(res.obs.pnl)} at or over the ${level}% take-profit level on a held position (price-explained) — valuation 1, needs ${2} and ${cfg.confirmSec}s`);
+    } else if (res.event === "reset") {
+      log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: PnL ${fmtPct(res.obs.pnl)} back under ${level}% — streak cleared`);
+    }
+    const s = res.streak;
+    if (!res.ready || !s || (res.event !== "counted" && res.event !== "repeat")) return null;
+    const exit = buildHoldTakeProfitExit({ pnlPct: res.obs.pnl, heldSec: res.held_sec, valuations: s.count, levelPct: level });
+    const firstFire = !res.summary?.fired_at;
+    const summaryPatch = firstFire ? { fired_at: new Date(nowMs).toISOString(), fire_pnl_pct: res.obs.pnl, readings: s.count, held_sec: Math.round(res.held_sec), mode: cfg.mode } : {};
+    if (cfg.mode !== "enforce") {
+      if (!res.summary?.shadow_logged_at) {
+        noteHoldTakeProfitMark(p.position, { summaryPatch: { ...summaryPatch, shadow_logged_at: new Date(nowMs).toISOString() } });
+        log("hold_take_profit", `[HOLD_TAKE_PROFIT_SHADOW] would-close ${pair}: ${exit.reason} — nothing closed (holdTakeProfitMode=${cfg.mode})`);
+      }
+      return null;
+    }
+    const firstAlert = !s.alerted_at;
+    if (!noteHoldTakeProfitMark(p.position, { streakPatch: firstAlert ? { alerted_at: new Date(nowMs).toISOString() } : {}, summaryPatch, confirm: true })) return null;
+    log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: ${exit.reason}; closing a HELD position`);
+    if (firstAlert) {
+      Promise.resolve(send(holdTakeProfitAlertText({ pair, pnlPct: res.obs.pnl, heldSec: res.held_sec, valuations: s.count, levelPct: level, owner: ownerOf(p) }))).catch(() => {});
+    }
+    return exit;
+  } catch (e) {
+    log("hold_take_profit_warn", `[HOLD_TAKE_PROFIT] ${p.pair}: check failed, nothing closed (${e.message})`);
+    return null;
+  }
+}
+
+/** Telegram text when the take profit on HOLD closes a held position (one per streak). */
+export function holdTakeProfitAlertText({ pair, pnlPct, heldSec, valuations, levelPct, owner = null }) {
+  return `🎯 <b>Take profit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)} has been at or over the ${levelPct}% take-profit level for ${Math.round(heldSec)}s (${valuations} valuations), each reading explained by the price move within 5 pp and confirmed by Meteora's own figure. ` +
+    "This position was On Hold; closing now and selling the remainder to SOL." +
+    "\n<i>Switch: holdTakeProfitMode (enforce | shadow | off) in user-config.json, restart to change.</i>";
 }
 
 /**
@@ -5062,6 +5369,94 @@ function buildFunnelReport(stageCounts, allFiltered = []) {
   return [stageLine, breakdown ? `rejects:\n${breakdown}` : null].filter(Boolean).join("\n");
 }
 
+// Log + report of a "do not ask the model again" skip — the texts the cycle has always used.
+function reportScreeningSkip({ kind, declined, verdict, passing }) {
+  if (kind === "declined_set") {
+    log("cron", `Screening: identical candidate set declined ${Math.round(declined.ageMs / 60000)}m ago — skipping LLM re-ask (${declined.minLeft}m cooldown left)`);
+    return skipReportWithVerdict({
+      base: `Screening skipped — same candidate set already declined ${Math.round(declined.ageMs / 60000)}m ago.`,
+      now: Date.now(), cooldownMinLeft: declined.minLeft,
+    });
+  }
+  log("cron", `[VERDICT_CACHE] all ${passing.length} candidate(s) carry a fresh NO-DEPLOY verdict (<${verdict.ttlMin}m, mcap ±20% / holders ±30% unmoved) — skipping LLM re-ask`);
+  return skipReportWithVerdict({
+    base: `Screening skipped — all ${passing.length} candidate(s) recently declined with unchanged metrics (verdict cache).`,
+    now: Date.now(),
+  });
+}
+
+// Stage signals for Darwinian weighting — captured before the LLM decides. Built from the
+// candidate's recon (pool, smart wallets, narrative, token info) and its LP study (undefined when
+// none was taken). Moved out of the candidate-block builder unchanged (efficiency review L1) so a
+// cycle that skips the model before the LP study still captures it.
+function stageCandidateSignals({ pool, sw, n, ti }, lpStudy) {
+  const baseMint = pool.base?.mint || pool.base_mint || ti?.mint || null;
+  stageSignals(pool.pool, {
+    base_mint:             baseMint,
+    organic_score:         pool.organic_score         ?? null,
+    fee_tvl_ratio:         pool.fee_active_tvl_ratio  ?? null,
+    volume:                pool.volume_window         ?? null,
+    mcap:                  pool.mcap                  ?? null,
+    holder_count:          ti?.holders                ?? null,
+    // Jupiter-audit bot-holder % at entry — the maxBotHoldersPct filter censors
+    // everything above the cap, so our perf records carry NO outcome data on
+    // high-bot pools and "should the cap move?" is unanswerable from our own
+    // closes. Persisting the sub-cap distribution at least calibrates the
+    // low side (does 25-35% underperform <15%?) with real outcomes.
+    bot_holders_pct:       ti?.audit?.bot_holders_pct ?? null,
+    top10_pct:             ti?.audit?.top_holders_pct ?? null,
+    // Entry momentum — shown to the LLM in the candidate block but never
+    // persisted, so "do deploys into a rising 1h candle gap OOR-above and
+    // fee-die?" (KET/CATE 2026-07-31/08-01: OOR-above from t≈0, zero fees,
+    // low-yield close at 121m) was unanswerable from our own closes.
+    price_change_1h:       ti?.stats_1h?.price_change ?? null,
+    net_buyers_1h:         ti?.stats_1h?.net_buyers   ?? null,
+    smart_wallets_present: (sw?.in_pool?.length ?? 0) > 0,
+    narrative_quality:     n?.narrative ? "present" : "absent",
+    volatility:            pool.volatility            ?? null,
+    // Already computed per candidate but never persisted, so "do young tokens rug
+    // more?" was untestable against our own closes (minTokenAgeHours defaults to
+    // null = no floor on the Meteora path). Practitioner claim to validate: tokens
+    // that rug do so <24h old. TrumpCoin (worst loss, -64% in-range) was ~7h old.
+    token_age_hours:       pool.token_age_hours       ?? null,
+    // ── Practitioner rug heuristics (rug-signals.js) — capture only ──
+    // Free (projected off the getTokenInfo recon call), fail-open, and gated by
+    // nothing: rugFilterMode="off" still records these. In a few weeks these
+    // columns make "do insider-heavy / concentrated / factory-minted tokens rug
+    // more?" answerable against our own closes instead of on practitioner say-so.
+    // NOTE: sparse by nature — a null means the audit omitted the field, which is
+    // ambiguous between "zero" and "unknown". Do not read null as 0 when analysing.
+    rug_insider_pct:       pool._rugSignals?.insider_pct     ?? null,
+    rug_sniper_pct:        pool._rugSignals?.sniper_pct      ?? null,
+    rug_top10_pct:         pool._rugSignals?.top10_pct       ?? null,
+    rug_dev_balance_pct:   pool._rugSignals?.dev_balance_pct ?? null,
+    rug_bundler_pct:       pool._rugSignals?.bundler_pct     ?? null,
+    rug_bundler_pct_ath:   pool._rugSignals?.bundler_pct_ath ?? null,
+    rug_dev_mints:         pool._rugSignals?.dev_mints       ?? null,
+    rug_dev_migrations:    pool._rugSignals?.dev_migrations  ?? null,
+    rug_permanent_control: pool._rugSignals?.permanent_control ?? null,
+    rug_liq_burnt:         pool._rugSignals?.liq_burnt       ?? null,
+    // Which checks WOULD have rejected this deploy at the current thresholds —
+    // recorded even while the gate is off, so the counterfactual is measurable.
+    rug_checks_tripped:    pool._rugVerdict?.tripped?.map((t) => t.check).join(",") || null,
+    cri_score:             pool.cri?.cri                     ?? null,
+    cri_risk_level:        pool.cri?.risk_level              ?? null,
+    cri_concentration:     pool.cri?.concentration           ?? null,
+    smart_flow_ratio:      pool._intelScore?.breakdown?.smart_flow_ratio ?? null,
+    // Intel score dimensions
+    intel_safety:          pool._intelScore?.safety   ?? null,
+    intel_yield:           pool._intelScore?.yield    ?? null,
+    intel_momentum:        pool._intelScore?.momentum ?? null,
+    intel_trust:           pool._intelScore?.trust    ?? null,
+    intel_total:           pool._intelScore?.total    ?? null,
+    intel_safety_enriched: pool._intelSafetyEnriched  ?? null,
+    intel_total_enriched:  pool._intelTotalEnriched   ?? null,
+    // LPAgent winning-LPer signal (plan #3) — for later "did matching style help?" validation
+    lper_suggested_style:  lpStudy?.patterns?.suggested_style ?? null,
+    lper_consensus_style:  lperConsensusStyle(lpStudy)?.name ?? null,
+  });
+}
+
 function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
   if (!pool) return "missing candidate data";
   const tokenInfo = ti || {};
@@ -5113,7 +5508,32 @@ function computeBinsBelow(volatility) {
 const isTTY = process.stdin.isTTY;
 let cronStarted = false;
 let busy = false;
-const _telegramQueue = []; // queued messages received while agent was busy
+// The only writer of `busy` (busy-flag.js): true while ANY holder (the Telegram agent, an agy
+// command, the REPL, a dashboard close) still holds it; each holder releases only its own hold.
+const _busyFlag = createBusyFlag("busy", {
+  onChange: (isBusy) => { busy = isBusy; if (!isBusy) requestTelegramQueueDrain(); },
+  log: (line) => log("busy_flag", line),
+});
+const _telegramQueue = []; // queued messages received while agent was busy: { msg, queuedAt }
+// Drains the queue whenever the bot BECOMES free (any of the three flags clears), whoever held it —
+// not only after a Telegram agent turn. Single-flight, scheduled on a later macrotask (telegram-queue-drain.js).
+const _telegramQueueDrainer = createQueueDrainer({
+  canDrain: () => _telegramQueue.length > 0 && !_managementBusy && !_screeningBusy && !busy,
+  takeNext: () => _telegramQueue.shift(),
+  // Announce the run BEFORE any branch handles it (a queued /close, /deploy … acts on its own): fire-and-forget,
+  // never delays or blocks the message. If the gate then bounces it (rare), it is announced again when it really runs.
+  beforeHandle: (entry) => { sendMessage(queuedRunNoticeText({ text: entry.msg?.text?.trim(), queuedAt: entry.queuedAt, sanitize: skimSafeLogText })).catch(() => {}); },
+  maxAgeMs: QUEUED_MESSAGE_MAX_AGE_MS, // an old message is not run by itself
+  onExpired: (entry) => { sendMessage(queuedExpiredNoticeText({ text: entry.msg?.text?.trim(), queuedAt: entry.queuedAt, sanitize: skimSafeLogText })).catch(() => {}); },
+  // The message goes to the handler marked as a drained delivery (an argument, not a property of the Telegram message).
+  handle: (entry) => telegramHandler(entry.msg, { drained: true, queuedAt: entry.queuedAt }),
+  isShuttingDown: () => _shuttingDown || isDraining(),
+  onError: (e) => { try { log("telegram", `[QUEUE_DRAIN] ${e?.message || e}`); } catch { /* ignore */ } },
+});
+/** Called from the three flag-release paths, after the flag variable is written; never throws. */
+function requestTelegramQueueDrain() {
+  try { _telegramQueueDrainer.request(); } catch { /* a broken drainer must not break a release */ }
+}
 const sessionHistory = []; // persists conversation across REPL turns
 const MAX_HISTORY = 20;    // keep last 20 messages (10 exchanges)
 let _ttyInterface = null;
@@ -5155,6 +5575,9 @@ function inFlightKinds() {
   const kinds = activitiesInFlight();
   if (_managementBusy) kinds.push("management_cycle");
   if (_screeningBusy) kinds.push("screening_cycle");
+  // Q2: post-close maintenance reads (no transaction, not `busy`: a restart mid-audit is safe —
+  // an unfinished audit leaves no verdict and is taken again after the restart).
+  if (_postCloseReads.isRunning()) kinds.push("post_close_maintenance");
   if (busy) kinds.push("agent");
   if (_commandCloseInFlight) kinds.push("close_slot");
   if (_skimSendInFlight) kinds.push("skim_broadcast");
@@ -5221,21 +5644,14 @@ async function handleCommandClose(req, res) {
     return commandJson(res, 400, { success: false, error: "Missing or malformed `position` (base58 address expected)" });
   }
 
+  const isStreaming = req.headers["accept"]?.includes("application/x-ndjson");
   if (_commandCloseInFlight) {
     return commandJson(res, 503, { success: false, error: "A close is already in progress" });
   }
-
-  // Reserve the command slot before any asynchronous lookup/wait.
+  // Reserve the command slot before any asynchronous lookup/wait. Everything after it runs inside
+  // the try whose finally clears it (2026-12-01: the response head and the first progress line used
+  // to sit between the two, so a throw there would have kept every cycle out for good).
   _commandCloseInFlight = true;
-  const isStreaming = req.headers["accept"]?.includes("application/x-ndjson");
-  if (isStreaming) {
-    res.writeHead(200, {
-      "Content-Type": "application/x-ndjson",
-      "Cache-Control": "no-cache, no-transform",
-      "Connection": "keep-alive",
-    });
-  }
-
   const sendProgress = (stage, step, pct, message, meta = {}) => {
     if (isStreaming) {
       try {
@@ -5244,9 +5660,16 @@ async function handleCommandClose(req, res) {
     }
   };
 
-  sendProgress("initiating", 0, 15, "Contacting bot engine & verifying position…");
-
   try {
+    if (isStreaming) {
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+      });
+    }
+    sendProgress("initiating", 0, 15, "Contacting bot engine & verifying position…");
+
     const tracked = getTrackedPosition(positionAddress);
     if (tracked && tracked.closed) {
       const err = "Position is already closed in the bot";
@@ -5261,8 +5684,9 @@ async function handleCommandClose(req, res) {
     }
 
     // Make inbound Telegram commands queue (index.js telegramHandler gate) instead
-    // of interleaving with the close.
-    busy = true;
+    // of interleaving with the close. Released below without touching another holder's `busy`
+    // (a Telegram agent or REPL command still running keeps it set).
+    const releaseBusy = _busyFlag.take("dashboard_close");
     let result;
     try {
       sendProgress("withdrawing", 1, 35, "Withdrawing liquidity & claiming fees on Solana…");
@@ -5279,7 +5703,7 @@ async function handleCommandClose(req, res) {
         },
       }, { operatorOverride: true });
     } finally {
-      busy = false;
+      releaseBusy();
     }
 
     if (result?.blocked === true) {
@@ -7211,7 +7635,7 @@ function paginateForTelegram(text, max = AGY_PAGE_CHARS) {
   return out.length ? out : [""];
 }
 
-async function runAgyCommand(promptText, isContinuation) {
+async function runAgyCommand(promptText, isContinuation, releaseBusy = () => {}) {
   let args = ["--dangerously-skip-permissions", "--print"];
   
   if (isContinuation && _agyActiveConversationId) {
@@ -7370,27 +7794,31 @@ async function runAgyCommand(promptText, isContinuation) {
 
   const updateTimer = setInterval(() => { render(false).catch(() => {}); }, 1500);
 
-  const killTimeout = setTimeout(() => {
-    child.kill("SIGKILL");
-    if (updateTimer) clearInterval(updateTimer);
-    typingIndicator.stop();
-    sendMessage("⚠️ Google Antigravity CLI execution timed out (5 minutes). Process killed.").catch(() => {});
-  }, 300000);
+  // `busy` (this command's hold only) is released on the child's 'exit', 'error' or 'close' — 'close'
+  // waits for every stdio pipe, which a grandchild that inherited stdout can keep open — and at the
+  // latest when the 5-minute kill timeout fires (busy-flag.js bindChildHold; release is idempotent).
+  const childHold = bindChildHold(child, releaseBusy, {
+    timeoutMs: 300000,
+    onTimeout: () => {
+      child.kill("SIGKILL");
+      if (updateTimer) clearInterval(updateTimer);
+      typingIndicator.stop();
+      sendMessage("⚠️ Google Antigravity CLI execution timed out (5 minutes). Process killed.").catch(() => {});
+    },
+  });
 
   child.on("error", async (err) => {
-    clearTimeout(killTimeout);
+    childHold.cancelTimeout();
     if (updateTimer) clearInterval(updateTimer);
     typingIndicator.stop();
-    busy = false;
     const errMessage = `❌ Process error: ${err.message}`;
     await sendMessage(errMessage).catch(() => {});
   });
 
   child.on("close", async (code) => {
-    clearTimeout(killTimeout);
+    childHold.cancelTimeout();
     if (updateTimer) clearInterval(updateTimer);
     typingIndicator.stop();
-    busy = false;
 
     // Let any in-flight timer render finish so the final render isn't skipped by
     // the re-entrancy guard.
@@ -7439,13 +7867,6 @@ async function runAgyCommand(promptText, isContinuation) {
   });
 }
 
-
-async function drainTelegramQueue() {
-  while (_telegramQueue.length > 0 && !_managementBusy && !_screeningBusy && !busy) {
-    const queued = _telegramQueue.shift();
-    await telegramHandler(queued);
-  }
-}
 
 function isExplicitHoldRequest(text) {
   const value = String(text || "").trim();
@@ -7530,7 +7951,7 @@ async function handleTelegramHoldControl(text) {
   return true;
 }
 
-async function telegramHandler(msg) {
+async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
   const text = msg?.text?.trim();
   if (!text) return;
 
@@ -7558,14 +7979,14 @@ async function telegramHandler(msg) {
 
   // Auto-route non-command messages if session is active
   if (_agySessionActive && !msg.isCallback && !text.startsWith("/")) {
-    busy = true;
+    const releaseBusy = _busyFlag.take("agy");
     _agyLastActiveTime = Date.now();
-    try {
-      runAgyCommand(text, true);
-    } catch (e) {
+    // Released by the child's 'error' / 'close' handler, or here when runAgyCommand rejects before
+    // the child exists (an async function never throws synchronously, so a try/catch caught nothing).
+    runAgyCommand(text, true, releaseBusy).catch((e) => {
       sendMessage(`Error: ${e.message}`).catch(() => {});
-      busy = false;
-    }
+      releaseBusy();
+    });
     return;
   }
 
@@ -7671,10 +8092,18 @@ async function telegramHandler(msg) {
   if (await handleSkimTextCommand(text, msg)) {
     return;
   }
-  if (_managementBusy || _screeningBusy || busy) {
+  // A NEW message never overtakes queued ones (FIFO); a message the drainer is delivering passes this clause.
+  if (_managementBusy || _screeningBusy || busy || (!drained && _telegramQueue.length > 0)) {
+    if (drained && Number.isFinite(queuedAt)) {
+      // A drained message that meets a busy flag in the window before this gate goes back to the FRONT with its
+      // original age: no cap (it was already counted), no second notice (its 'Running' notice is sent again when it really runs).
+      _telegramQueue.unshift({ msg, queuedAt });
+      return;
+    }
     if (_telegramQueue.length < 5) {
-      _telegramQueue.push(msg);
+      _telegramQueue.push({ msg, queuedAt: Date.now() });
       sendMessage(`⏳ Queued (${_telegramQueue.length} in queue): "${skimSafeLogText(text).slice(0, 60)}"`).catch(() => {});
+      requestTelegramQueueDrain(); // nothing may be left behind when the bot is already free
     } else {
       sendMessage("Queue is full (5 messages). Wait for the agent to finish.").catch(() => {});
     }
@@ -7736,14 +8165,13 @@ async function telegramHandler(msg) {
       _agyActiveConversationId = null;
     }
 
-    busy = true;
-    try {
-      const isContinuation = _agySessionActive && _agyActiveConversationId !== null;
-      runAgyCommand(actualPrompt, isContinuation);
-    } catch (e) {
+    const releaseBusy = _busyFlag.take("agy");
+    const isContinuation = _agySessionActive && _agyActiveConversationId !== null;
+    // Released by the child's 'error' / 'close' handler, or here when runAgyCommand rejects.
+    runAgyCommand(actualPrompt, isContinuation, releaseBusy).catch((e) => {
       sendMessage(`Error: ${e.message}`).catch(() => {});
-      busy = false;
-    }
+      releaseBusy();
+    });
     return;
   }
 
@@ -7908,7 +8336,14 @@ async function telegramHandler(msg) {
       const target = await resolveTelegramPositionByIndex(rebalanceMatch[1]);
       if (!target) return;
       const pos = target.pos;
-      const targetStrategy = rebalanceMatch[2]?.toLowerCase() || "curve";
+      // Shared shape normaliser (bin-shape.js, 2026-12-18): bidask / bid_ask / curve / spot (any
+      // case); an unknown word is refused instead of silently becoming curve.
+      const shapeArg = parseShape(rebalanceMatch[2], { fallback: "curve", what: "shape" });
+      if (!shapeArg.ok) {
+        await sendHTML(`❌ <b>Rebalance not started:</b> ${escapeHTML(shapeArg.error)}`);
+        return;
+      }
+      const targetStrategy = shapeArg.shape;
       await sendHTML(`🔄 <b>Rebalancing</b> <code>${escapeHTML(pos.pair)}</code> (${escapeHTML(targetStrategy)}, ≤70 bins)...`);
       const result = await executeTool("rebalance_position", {
         position_address: pos.position,
@@ -8370,7 +8805,7 @@ async function telegramHandler(msg) {
     return;
   }
 
-  busy = true;
+  const releaseBusy = _busyFlag.take("telegram_agent");
   let liveMessage = null;
   try {
     log("telegram", `Incoming: ${skimSafeLogText(text)}`);
@@ -8397,9 +8832,9 @@ async function telegramHandler(msg) {
     if (liveMessage) await liveMessage.fail(e.message).catch(() => {});
     else await sendMessage(`Error: ${e.message}`).catch(() => {});
   } finally {
-    busy = false;
+    releaseBusy();
     refreshPrompt();
-    drainTelegramQueue().catch(() => {});
+    requestTelegramQueueDrain();
   }
 }
 
@@ -8437,10 +8872,11 @@ if (isMain && isTTY) {
 
   async function runBusy(fn) {
     if (busy) { console.log("Agent is busy, please wait..."); rl.prompt(); return; }
-    busy = true; rl.pause();
+    rl.pause();
+    const releaseBusy = _busyFlag.take("repl");
     try { await fn(); }
     catch (e) { console.error(`Error: ${e.message}`); }
-    finally { busy = false; rl.setPrompt(buildPrompt()); rl.resume(); rl.prompt(); }
+    finally { releaseBusy(); rl.setPrompt(buildPrompt()); rl.resume(); rl.prompt(); }
   }
 
   // ── Startup: show wallet + top candidates ──
@@ -8452,7 +8888,7 @@ if (isMain && isTTY) {
 
   console.log("Fetching wallet and top pool candidates...\n");
 
-  busy = true;
+  const releaseStartupBusy = _busyFlag.take("repl_startup");
   try {
     const [wallet, positions, { candidates, total_eligible, total_screened }] = await Promise.all([
       getWalletBalances(),
@@ -8480,7 +8916,7 @@ if (isMain && isTTY) {
   } catch (e) {
     console.error(`Startup fetch failed: ${e.message}`);
   } finally {
-    busy = false;
+    releaseStartupBusy();
   }
 
   // Always start autonomous cycles on launch

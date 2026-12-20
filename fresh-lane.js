@@ -331,12 +331,5 @@ export function wouldEnterLine(snap, mode = "shadow") {
  * Rate headers of the discovery API (x-ratelimit-limit / -remaining / -reset; reset is a unix
  * timestamp in seconds, a small value is read as seconds from now). Headers object or Map-like.
  */
-export function parseRateHeaders(headers, now) {
-  const get = (k) => { try { return typeof headers?.get === "function" ? headers.get(k) : headers?.[k]; } catch { return null; } };
-  const limit = num(get("x-ratelimit-limit"));
-  const remaining = num(get("x-ratelimit-remaining"));
-  const reset = num(get("x-ratelimit-reset"));
-  let resetMs = null;
-  if (reset != null) resetMs = reset > 1e12 ? reset : reset > 1e9 ? reset * 1000 : now + reset * 1000;
-  return { limit, remaining, resetMs };
-}
+// x-ratelimit-* parsing moved to discovery-rate-gate.js (shared with the post-close tracker); re-exported here.
+export { parseRateHeaders } from "./discovery-rate-gate.js";

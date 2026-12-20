@@ -1,8 +1,6 @@
-import fs from "fs";
-import path from "path";
 import { makeDocStore } from "./db/doc-store.js";
 import { usePg, query } from "./db/pool.js";
-import { repoPath, dataPath } from "./repo-root.js";
+import { dataPath } from "./repo-root.js";
 import { log } from "./logger.js";
 import { config } from "./config.js";
 import { getPerformanceSummary, getExitQualitySummary } from "./lessons.js";
@@ -12,6 +10,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { getLatestLedgerTruth } from "./ledger-truth.js";
 import { holdThinLimitConfig, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { reportNetCostFields } from "./net-cost.js";
+import { reportMarketPnlFields } from "./market-pnl.js";
 
 /**
  * Dashboard report publisher — the single source of truth for the web
@@ -55,29 +54,6 @@ export async function pgNotify(channel, payload) {
     await query("SELECT pg_notify($1, $2)", [channel, payload]);
   } catch (e) {
     try { log("report_warn", `pg_notify(${channel}) failed (non-fatal): ${e.message}`); } catch { /* never throw */ }
-  }
-}
-
-// Count crash_shadow would-fire lines in today's + yesterday's logs (plan #04
-// calibration signal). Best-effort file scan; returns null when logs are absent.
-function countCrashShadow() {
-  try {
-    const dir = repoPath("logs");
-    if (!fs.existsSync(dir)) return null;
-    const days = [0, 1].map((back) => {
-      const d = new Date(Date.now() - back * 24 * 60 * 60 * 1000);
-      return `agent-${d.toISOString().split("T")[0]}.log`;
-    });
-    let count = 0;
-    for (const f of days) {
-      const p = path.join(dir, f);
-      if (!fs.existsSync(p)) continue;
-      const content = fs.readFileSync(p, "utf8");
-      count += (content.match(/crash_shadow/g) || []).length;
-    }
-    return count;
-  } catch {
-    return null;
   }
 }
 
@@ -217,11 +193,15 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...reportThinLimitFields(p), // thin_pool, entry_tvl_usd, hold_thin_limit_exempt / _pct / _mode
         ...reportYoungTokenFields(p), // hold_thin_limit_young, base_token_age_h_at_entry, hold_thin_limit_young_hours
         hands_off_until: reportHandsOffUntil(p), // ISO while the operator's hands-off is in force, else null
+        ...(p.hold_take_profit_pct != null ? { hold_take_profit_pct: p.hold_take_profit_pct } : {}), // take profit on HOLD: the level for a held position in enforce; absent otherwise (hold-take-profit.js)
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,
         // net_cost_est_pct, net_cost_partial, pnl_net_est_pct (% of capital, SOL basis).
         ...reportNetCostFields(p),
+        // Display-only market-price PnL (market-pnl.js): pnl_market_pct / _pct_usd / _sol / _true_usd,
+        // value_market_sol, market_price_sol, market_vs_pool_pct, market_price_age_sec (null when not shown).
+        ...reportMarketPnlFields(p),
         trailing_active: p.trailing_active ?? null,
         stop_pct: p.stop_pct ?? null,
         trailing_floor_pct: p.trailing_floor_pct ?? null,
@@ -314,8 +294,6 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
       ledger_truth: (() => { try { return getLatestLedgerTruth(); } catch { return null; } })(),
       held_tokens: heldTokens,
       timing_line: timingLine,
-      crash_shadow_count_48h: countCrashShadow(),
-      crash_fast_path_enabled: !!config.management.crashFastPathEnabled,
       screening_funnel: _lastScreeningFunnel || null,
       // Profit-skimmer destination, masked (index.js skimDestinationReportField) — a second channel for a change.
       skim_destination: skimDestination && typeof skimDestination === "object"

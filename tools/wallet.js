@@ -17,14 +17,16 @@ import {
 } from "@solana/spl-token";
 import bs58 from "bs58";
 import { log } from "../logger.js";
+import { guardClient } from "../ws-call-guard.js";
 import { config } from "../config.js";
 import { getSolPriceUsd, setSolPriceUsd } from "../sol-price.js";
-import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot } from "./pnl.js";
-import { getTrackedPosition, getTrackedPositions } from "../state.js";
+import { getCachedSymbol, getJupiterPrices, getPositionDiscoverySnapshot, clampPriceTimeoutMs, configuredPriceFallbackMs } from "./pnl.js";
+import { peekTrackedPosition, getTrackedPositions } from "../state.js";
 import { classifyTokenSwap, classifyBaselineWithdrawal, walkSignaturesInOrder, initTokenSwapEvictedTotal, trimTokenSwapRing, accountKeyString } from "../baseline-classify.js";
 import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRefusal } from "../tx-version.js";
 import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
 import { closedAccounts } from "../ata-close-ledger.js";
+import { fetchWithDeadline } from "../http-deadline.js";
 
 let _connection = null;
 let _wallet = null;
@@ -32,6 +34,7 @@ let _wallet = null;
 export function getConnection() {
   if (!_connection) {
     _connection = new Connection(process.env.RPC_URL, RPC_CONNECTION_OPTIONS);
+    guardClient(_connection._rpcWebSocket); // WebSocket call guard (ws-call-guard.js): confirmTransaction subscribes to the signature
     registerRpcConnection(_connection, {
       pool: "standard",
       url: process.env.RPC_URL,
@@ -109,7 +112,16 @@ export async function fetchRpcWalletSnapshot(walletAddress, { mintOverride = nul
   byMint.delete(config.tokens.SOL);
 
   const pricedMints = [config.tokens.SOL, ...byMint.keys()];
-  const prices = await getJupiterPrices(pricedMints);
+  // A failed or slow price request must not zero a held token's USD value: the after-close swap
+  // skips a balance worth < $0.10 as dust. Fall back to the last good price of ANY held mint for
+  // the same age as the valuation read (pnlPriceFallbackMaxAgeSec; that read asks for an open
+  // position's token on every tick, so the price a close leaves behind is seconds old). A token
+  // that moved inside that window is judged on the remembered price here and by the swap's own
+  // guards afterwards. Efficiency review C1.
+  const prices = await getJupiterPrices(pricedMints, {
+    timeoutMs: clampPriceTimeoutMs(Number(config.pnl?.priceTimeoutMs ?? 2500) * 2, 5000),
+    fallbackMaxAgeMs: configuredPriceFallbackMs(),
+  });
   const solPrice = Number(prices[config.tokens.SOL]) || getSolPriceUsd() || 0;
   if (solPrice > 0) setSolPriceUsd(solPrice);
 
@@ -170,6 +182,12 @@ export async function readWalletMintBalance(mint, { minContextSlot = null, after
       return { balance: null, behind: true, slot: null, min_slot: minSlot };
     }
     throw new Error(`getTokenAccountsByOwner (${response.error.code ?? "?"}): ${response.error.message || "RPC error"}`);
+  }
+  // A node that ignores minContextSlot answers from an older slot instead of refusing: the same
+  // "behind" as -32016 (efficiency review C4).
+  const answeredSlot = Number(response?.result?.context?.slot);
+  if (minSlot && Number.isFinite(answeredSlot) && answeredSlot < minSlot) {
+    return { balance: null, behind: true, slot: answeredSlot, min_slot: minSlot };
   }
   let balance = 0;
   for (const { account } of response?.result?.value || []) {
@@ -296,7 +314,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
         if (discoveryFresh) {
           for (const p of discovery.positions) {
             if (!p?.position || aumPositions.has(p.position)) continue;
-            if (getTrackedPosition(p.position)?.closed) continue;
+            if (peekTrackedPosition(p.position)?.closed) continue; // read-only: no persistence mark
             aumUntrackedPositionCount++;
             if (!Number.isFinite(Number(p.total_value_usd))) {
               aumValuationComplete = false;
@@ -507,6 +525,26 @@ export function normalizeMint(mint) {
  * ~0.01% on outAmount. Callers pricing a balance they DO hold (the exit-swap
  * guard) keep the taker so the quote matches the real swap exactly.
  */
+// Jupiter Swap V2 deadlines (2026-12-01, efficiency review T1).
+//  - /order (the quote and the unsigned transaction): 8 s. Nothing is signed or broadcast before
+//    /order answers, so a timeout is an ordinary failed request: getSwapQuote throws (its callers
+//    fail open), swapToken returns { success: false } into the caller's existing retry path.
+//  - /execute (POSTs the SIGNED transaction; Jupiter lands it): deliberately NO deadline. Aborting
+//    the request does not stop Jupiter from landing the swap; reporting "failed" there would send
+//    swapBaseToSolWithRetry / the dust sweeper / a straddle unwind into another /order and a
+//    second sale, or record no swap although the tokens were sold. undici's own 300 s header
+//    timeout is unchanged (see docs/system-logic/02 and the efficiency review T1 notes).
+export const JUPITER_ORDER_TIMEOUT_MS = 8000;
+
+/** Body of a failed /order answer for the error text; never throws (the status is what matters). */
+async function orderBodyText(res) {
+  try {
+    return String(await res.text());
+  } catch (e) {
+    return `(body not read: ${e?.code === "HTTP_DEADLINE" ? "deadline" : (e?.message || "error")})`;
+  }
+}
+
 export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw, skip_taker = false }) {
   input_mint = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -533,11 +571,13 @@ export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw
     taker: skip_taker ? null : wallet.publicKey.toString(),
   });
   const jupiterApiKey = getJupiterApiKey();
-  const orderRes = await fetch(`${JUPITER_SWAP_V2_API}/order?${search.toString()}`, {
+  const orderRes = await fetchWithDeadline(`${JUPITER_SWAP_V2_API}/order?${search.toString()}`, {
     headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
-  });
+  }, { timeoutMs: JUPITER_ORDER_TIMEOUT_MS, label: "Jupiter quote" });
   if (!orderRes.ok) {
-    throw new Error(`Swap V2 quote failed: ${orderRes.status} ${await orderRes.text()}`);
+    // The status must reach the message even when the body read fails or runs past the deadline
+    // (a 429 is told apart by "429" in the text).
+    throw new Error(`Swap V2 quote failed: ${orderRes.status} ${await orderBodyText(orderRes)}`);
   }
   const order = await orderRes.json();
   if (order.errorCode || order.errorMessage) {
@@ -581,6 +621,56 @@ export async function fetchSwapTxOutcome(conn, signature, { wallet, outputMint, 
   return { fee_lamports: null, landed: null };
 }
 
+/**
+ * Read-only `GET /swap/v2/build` quote (efficiency review J1, jupiter-build-shadow.js; LOG ONLY).
+ * Nothing is signed or sent: the answer is a quote plus raw instructions, and only the quote is
+ * read. `taker` is a required parameter of /build (a request without it answers 400 "Required"),
+ * so the caller passes the bot wallet's PUBLIC key — the same key every /order already carries.
+ * 5 s deadline (fetchWithDeadline). Never throws for an HTTP status: returns { http_status, body
+ * (parsed JSON or null), ratelimit_remaining (number or null) }; a deadline or network error
+ * rejects (the shadow records it as a status).
+ */
+export async function fetchJupiterBuildQuote({ input_mint, output_mint, amount_raw, taker, timeoutMs = 5000 }) {
+  // /build takes the same four parameters as a taker /order (and nothing else here: no slippage,
+  // no platform fee), so the same pure builder makes the query.
+  const search = buildJupiterOrderQuery({
+    inputMint: String(input_mint),
+    outputMint: String(output_mint),
+    amountRaw: String(amount_raw),
+    taker: String(taker),
+  });
+  const jupiterApiKey = getJupiterApiKey();
+  const res = await fetchWithDeadline(`${JUPITER_SWAP_V2_API}/build?${search.toString()}`, {
+    headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
+  }, { timeoutMs, label: "Jupiter build shadow" });
+  let remaining = null;
+  try {
+    const h = res.headers?.get?.("x-ratelimit-remaining");
+    if (h != null && h !== "" && Number.isFinite(Number(h))) remaining = Number(h);
+  } catch { /* no headers */ }
+  let body = null;
+  try { body = await res.json(); } catch (e) {
+    if (e?.code === "HTTP_DEADLINE") throw e;
+    body = null;
+  }
+  return { http_status: res.status, body, ratelimit_remaining: remaining };
+}
+
+/**
+ * The swap's `after_execute` hook (jupiter-build-shadow.js): called at most once per swapToken
+ * call, only after /execute accepted the swap (HTTP OK, status not "Failed") — never on a failure
+ * path. The context is built by `makeCtx` INSIDE the try, so nothing evaluated for the hook can
+ * throw into the swap. Synchronous, never throws, and whatever the hook returns is ignored (a
+ * returned promise gets a rejection handler) — the swap's own result and timing cannot depend on it.
+ */
+function notifyAfterExecute(hook, makeCtx) {
+  if (typeof hook !== "function") return;
+  try {
+    const p = hook(makeCtx());
+    if (p && typeof p.then === "function") p.then(() => {}, () => {});
+  } catch { /* shadow only */ }
+}
+
 // D2: a swap counts as in flight until it has settled.
 export async function swapToken(...args) {
   return withActivity("swap", () => swapTokenInner(...args));
@@ -597,6 +687,9 @@ async function swapTokenInner({
   // Callers decide the tier (see swapBaseToSolWithRetry in executor.js);
   // this function is mechanism-only.
   slippage_bps = null,
+  // Log-only hook (efficiency review J1): called once, only after /execute accepted the swap.
+  // Only the after-close exit swap passes one, and only with jupiterBuildShadowMode=shadow.
+  after_execute = null,
 }) {
   input_mint  = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -633,11 +726,14 @@ async function swapTokenInner({
     const orderUrl = `${JUPITER_SWAP_V2_API}/order?${search.toString()}`;
     const jupiterApiKey = getJupiterApiKey();
 
-    const orderRes = await fetch(orderUrl, {
+    const orderRes = await fetchWithDeadline(orderUrl, {
       headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
-    });
+    }, { timeoutMs: JUPITER_ORDER_TIMEOUT_MS, label: "Jupiter order" });
     if (!orderRes.ok) {
-      const body = await orderRes.text();
+      // The status must reach the message even when the body read fails or runs past the
+      // deadline: the auto-swap retry loop (executor.js isRateLimited) recognises a 429 by
+      // "429" in this text and then uses its rate-limit back-off.
+      const body = await orderBodyText(orderRes);
       throw new Error(`Swap V2 order failed: ${orderRes.status} ${body}`);
     }
 
@@ -654,6 +750,8 @@ async function swapTokenInner({
     const signedTx = Buffer.from(tx.serialize()).toString("base64");
 
     // ─── Execute ───────────────────────────────────────────────
+    // No deadline here, on purpose (see JUPITER_ORDER_TIMEOUT_MS above): the transaction is
+    // signed, and a timeout cannot tell "not landed" from "landed but slow to answer".
     const execRes = await fetch(`${JUPITER_SWAP_V2_API}/execute`, {
       method: "POST",
       headers: {
@@ -672,6 +770,13 @@ async function swapTokenInner({
     }
 
     log("swap", `SUCCESS tx: ${result.signature}`);
+    // The swap was accepted: only now may the log-only build-path quote start
+    // (jupiter-build-shadow.js) — once per SOLD swap, never on a failure path. Nothing is awaited.
+    if (after_execute) notifyAfterExecute(after_execute, () => ({
+      input_mint, output_mint, in_amount_raw: amountStr,
+      order_out_raw: order.outAmount ?? null, router: order.router ?? null, fee_bps: order.feeBps ?? null,
+      taker: wallet.publicKey.toString(), executed_at: Date.now(),
+    }));
 
     // Look up the actual swap gas fee and what the swap really delivered, from ONE read of the
     // confirmed transaction (retried: it is often not yet queryable right after confirmation).
@@ -705,6 +810,8 @@ async function swapTokenInner({
       amount_out_source: landed ? "tx_meta" : "quote",
       fee_bps_applied: order.feeBps ?? null,
       fee_mint: order.feeMint ?? null,
+      // the router that won the /order (metis | jupiterz | dflow | okx), free on the /order answer
+      router: order.router ?? null,
       gas_cost_sol: swap_gas_lamports / 1e9,
     };
   } catch (error) {

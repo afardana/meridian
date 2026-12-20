@@ -1,5 +1,6 @@
 import { writeUserConfigAtomic } from "../user-config-io.js"; // atomic user-config.json write (update_config)
 import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { exitSwapEarlyEnabled, createEarlyExitSwap, unwrapSettled, processEarlySwapAfterFailedClose, swapSolReceivedRaw } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
 import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
 import {
   getActiveBin,
@@ -12,19 +13,20 @@ import {
   rebalancePosition,
   searchPools,
 } from "./dlmm.js";
-import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance } from "./wallet.js";
+import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote } from "./wallet.js";
+import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens } from "../exit-swap-wait.js";
 import { getCachedSymbol } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
-import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf } from "../lessons.js";
+import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
 import { countPositionsTowardCap } from "../position-cap.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
 import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor-distress.js";
+import { canonicalShape } from "../bin-shape.js";
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
 import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES } from "../state.js";
-import { PROFIT_GRACE_RUG_MODES } from "../grace-rug-pause.js";
 import { simulatePnlCurve } from "../pnl-curve.js";
 import { simulatePool } from "../pool-simulator.js";
 import { predictRangeSurvival, binsToRangePct } from "../range-survival.js";
@@ -55,15 +57,19 @@ const TIMEFRAME_MINUTES = {
   "24h": 1440,
 };
 import { log, logAction } from "../logger.js";
+import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
-import { rugPersistConfig, RUG_PERSIST_MODES } from "../rug-latch.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
+import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
+import { isValidPostCloseTrackEnabled, isValidPostCloseTrackHours } from "../post-close-track-config.js";
 import { isValidLowYieldMinutes, isValidLowYieldCooldownHours } from "../low-yield-guard.js";
-import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML } from "../telegram.js";
+import { isValidExitFeeFloor } from "../exit-fee-floor.js";
+import { notifyDeploy, notifyClose, notifySwap, notifyRebalance, sendHTML, escapeHTML, solscanTx } from "../telegram.js";
 import { modeFor } from "../rule-mode.js";
+import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
 const SENSITIVE_CONFIG_KEYS = new Set([
   "gmgnApiKey",
@@ -135,7 +141,9 @@ async function fetchFreshPoolDetail(poolAddress, timeframe = config.screening.ti
   const encodedTimeframe = encodeURIComponent(timeframe);
   const filter = encodeURIComponent(`pool_address=${poolAddress}`);
   const url = `${POOL_DISCOVERY_BASE}/pools?page_size=1&filter_by=${filter}&timeframe=${encodedTimeframe}`;
-  const res = await fetch(url);
+  // 5 s deadline (2026-12-01, efficiency review T1): also run by the straddle re-check inside the
+  // management cycle; a timeout throws like any failed request (the deploy / straddle is refused).
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Pool detail (deploy check)" });
   if (!res.ok) throw new Error(`Pool Discovery API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   return (data?.data || [])[0] ?? null;
@@ -241,6 +249,33 @@ export function txFloorDecision(txPerMin, effectiveMinTx, { existingPosition = f
   const d = entryRuleDecision({ rule: "minTxPerMin", value: txPerMin, bound: effectiveMinTx, existingPosition });
   if (d.refuse) return { pass: false, exempt: false, reason: d.reason };
   return { pass: true, exempt: d.entryRuleOnly };
+}
+
+/**
+ * "No duplicate base token" (one open position per token). Pure; exported for tests.
+ * Mints checked: the pool's own token X mint (authoritative, from the fresh pool detail) when
+ * known, plus the caller's `base_mint` argument when present — so a wrong or missing argument
+ * can never remove a refusal: every deploy refused before this change is still refused, and the
+ * only new refusals are deploys whose pool's real base token is already held. Neither known →
+ * no check (as before) and `unresolved: true` for the log.
+ * @returns {{ refuse: boolean, reason?: string, mints: string[], unresolved: boolean, mismatch: {arg:string,pool:string}|null }}
+ */
+export function duplicateBaseTokenDecision({ positions = [], poolBaseMint = null, argBaseMint = null } = {}) {
+  const pool = poolBaseMint ? String(poolBaseMint) : null;
+  const arg = argBaseMint ? String(argBaseMint) : null;
+  const mints = [...new Set([pool, arg].filter(Boolean))];
+  const mismatch = pool && arg && pool !== arg ? { arg, pool } : null;
+  if (mints.length === 0) return { refuse: false, mints, unresolved: true, mismatch };
+  for (const mint of mints) {
+    if ((positions || []).some((p) => p?.base_mint != null && String(p.base_mint) === mint)) {
+      return {
+        refuse: true,
+        reason: `Already holding base token ${mint} in another pool. One position per token only.`,
+        mints, unresolved: false, mismatch,
+      };
+    }
+  }
+  return { refuse: false, mints, unresolved: false, mismatch };
 }
 
 // → { refuse, reason, entryRuleOnly } (the entryRuleDecision shape; no scout alternative).
@@ -404,7 +439,12 @@ async function validateDeployPoolThresholds(args) {
     log("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
   }
 
-  const baseMint = detail?.token_x?.address || detail?.base_token_address || null;
+  // Token X mint of THIS pool — used by the deploy block's duplicate-token check. A row that
+  // names another pool (filter ignored upstream) gives no mint, so it can never cause a refusal.
+  const detailPool = detail?.pool_address ?? null;
+  const baseMint = detailPool && String(detailPool) !== String(args.pool_address)
+    ? null
+    : (detail?.token_x?.address || detail?.base_token_address || null);
   const baseTokenCreatedAt = tokenCreatedFromPoolRow(detail, { pool: args.pool_address });
   const entryMarketData = {
     entry_mcap: numberOrNull(detail?.token_x?.market_cap ?? detail?.base_token_market_cap),
@@ -494,7 +534,9 @@ async function validateDeployPoolThresholds(args) {
 
   // baseMint is returned so downstream safety gates don't have to trust the
   // OPTIONAL args.base_mint the LLM may or may not pass. Derived here from the
-  // fresh pool detail we already fetched, so it costs nothing extra.
+  // fresh pool detail we already fetched, so it costs nothing extra. Read by the
+  // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
+  // before that it was returned but never used.
   return { pass: true, entryMarketData, baseMint, scoutTier };
 }
 
@@ -814,6 +856,8 @@ const toolMap = {
       // Net-of-cost estimate on open positions (net-cost.js) — display only.
       netCostEstimateEnabled: ["management", "netCostEstimateEnabled"],
       netCostQuoteMinIntervalSec: ["management", "netCostQuoteMinIntervalSec"],
+      // Market-price PnL on open positions (market-pnl.js) — display only.
+      marketPnlDisplayEnabled: ["management", "marketPnlDisplayEnabled"],
       closeAuditReauditSince: ["management", "closeAuditReauditSince"], // ISO timestamp | null (one-off wider re-audit window)
       closeAuditGroupMode: ["management", "closeAuditGroupMode"], // off | shadow | enforce (group audit of overlapping positions)
       closeAuditGroupSince: ["management", "closeAuditGroupSince"], // ISO timestamp | null (groups whose last close is at/after it)
@@ -857,9 +901,9 @@ const toolMap = {
       tvlRelativeExitMinMinutes: ["management", "tvlRelativeExitMinMinutes"], // >= 5
       // Hold-limit bounce exit (hold-limit-bounce-shadow.js) — LOG ONLY. off | shadow (no enforce).
       holdLimitBounceMode: ["management", "holdLimitBounceMode"],
+      // Trailing re-read confirmation (trail-reread-shadow.js) — LOG ONLY. off | shadow (no enforce).
+      trailRereadShadowMode: ["management", "trailRereadShadowMode"],
       burnMaxUsd: ["management", "burnMaxUsd"],
-      crashRegimeMode: ["management", "crashRegimeMode"],
-      crashRegimeBelowMode: ["management", "crashRegimeBelowMode"],
       pumpGateMode: ["screening", "pumpGateMode"],
       feeEdgeGateMode: ["screening", "feeEdgeGateMode"],
       feeEdgeGateMin: ["screening", "feeEdgeGateMin"],
@@ -873,17 +917,6 @@ const toolMap = {
       freshLaneMode: ["screening", "freshLaneMode"], // off | shadow — fresh top-performer lane paper capture (no transactions)
       freshLanePollSec: ["screening", "freshLanePollSec"],
       freshLaneTrackHours: ["screening", "freshLaneTrackHours"],
-      crashRegimeNoiseGate: ["management", "crashRegimeNoiseGate"],
-      crashRegimeNoisePrior: ["management", "crashRegimeNoisePrior"],
-      crashRegimeK: ["management", "crashRegimeK"],
-      crashRegimeVMin: ["management", "crashRegimeVMin"],
-      crashRegimeVMax: ["management", "crashRegimeVMax"],
-      crashRegimeDMin: ["management", "crashRegimeDMin"],
-      crashRegimeConfirm: ["management", "crashRegimeConfirm"],
-      crashRegimeViolentPersistSec: ["management", "crashRegimeViolentPersistSec"],
-      crashRegimeMaxVolatility: ["management", "crashRegimeMaxVolatility"],
-      crashRegimeMinTvl: ["management", "crashRegimeMinTvl"],
-      crashRegimeMinTokenAgeHours: ["management", "crashRegimeMinTokenAgeHours"],
       outOfRangeBinsToClose: ["management", "outOfRangeBinsToClose"],
       pnlJumpSuspectPp: ["management", "pnlJumpSuspectPp"],
       valuationReconfirmSec: ["management", "valuationReconfirmSec"],
@@ -892,8 +925,9 @@ const toolMap = {
       adoptedProfitGraceMinutes: ["management", "adoptedProfitGraceMinutes"],
       // A profit grace pauses the stop loss / young stop / first-entry probation too. paused | active.
       profitGraceStopLossMode: ["management", "profitGraceStopLossMode"],
-      // In-range rug detection inside a profit grace: active | operator | all (grace-rug-pause.js).
-      profitGraceRugMode: ["management", "profitGraceRugMode"],
+      // Grace backstop stop (grace-backstop.js) — off | shadow only here (enforce is operator-only,
+      // user-config.json). graceBackstopStopPct is operator-only too: not an update_config key.
+      graceBackstopStopMode: ["management", "graceBackstopStopMode"],
       // First-entry probation (first-entry-probation.js) — off | shadow | enforce; pct < 0; minutes (min 10).
       firstEntryProbationMode: ["management", "firstEntryProbationMode"],
       firstEntryProbationPct: ["management", "firstEntryProbationPct"],
@@ -921,23 +955,11 @@ const toolMap = {
       outOfRangeWaitMinutes: ["management", "outOfRangeWaitMinutes"],
       outOfRangeWaitMinutesAbove: ["management", "outOfRangeWaitMinutesAbove"],
       outOfRangeWaitMinutesBelow: ["management", "outOfRangeWaitMinutesBelow"],
-      crashFastPathEnabled: ["management", "crashFastPathEnabled"],
-      crashBinsPerMin: ["management", "crashBinsPerMin"],
-      crashMinBinDistance: ["management", "crashMinBinDistance"],
-      crashConfirmTicks: ["management", "crashConfirmTicks"],
-      crashWindowSec: ["management", "crashWindowSec"],
-      crashMinSpanSec: ["management", "crashMinSpanSec"],
-      inRangeRugEnabled: ["management", "inRangeRugEnabled"],
-      rugBinsPerMin: ["management", "rugBinsPerMin"],
-      rugMinBinsDropped: ["management", "rugMinBinsDropped"],
-      rugMaxPnlPct: ["management", "rugMaxPnlPct"],
-      rugWindowSec: ["management", "rugWindowSec"],
-      rugMinSpanSec: ["management", "rugMinSpanSec"],
-      // In-range rug latch (rug-latch.js) — off | enforce; hold seconds (min 5); recovery bins that cancel it (min 1).
-      rugPersistMode: ["management", "rugPersistMode"],
-      rugPersistSec: ["management", "rugPersistSec"],
-      rugPersistRecoveryBins: ["management", "rugPersistRecoveryBins"],
       postCloseProbeEnabled: ["management", "postCloseProbeEnabled"],
+      // Post-close pool tracker (post-close-track.js) — capture only, like the probe above. Its poll
+      // interval is operator-only (user-config.json), so no model can raise the request rate.
+      postCloseTrackEnabled: ["management", "postCloseTrackEnabled"],
+      postCloseTrackHours: ["management", "postCloseTrackHours"],
       dustSweepEnabled: ["management", "dustSweepEnabled"],
       dustSweepMinUsd: ["management", "dustSweepMinUsd"],
       dustSweepMaxUsd: ["management", "dustSweepMaxUsd"],
@@ -968,6 +990,7 @@ const toolMap = {
       // Fast close: skip the redundant pre-close claim on urgent exits — default OFF, shadow mode.
       // See closePosition Step 1 in tools/dlmm.js.
       fastCloseSkipClaim: ["management", "fastCloseSkipClaim"],
+      closeFastSettle: ["management", "closeFastSettle"],
       // Auto-swap slippage cap (fixed slippageBps on sweeper-retryable remainders) — default OFF, shadow.
       // See swapBaseToSolWithRetry above.
       swapSlippageCapEnabled: ["management", "swapSlippageCapEnabled"],
@@ -1107,6 +1130,10 @@ const toolMap = {
       exitPriorityFeeEnabled: ["tx", "exitPriorityFeeEnabled"],
       exitPriorityFeeMultiplier: ["tx", "exitPriorityFeeMultiplier"],
       maxExitPriorityFeeMicroLamports: ["tx", "maxExitPriorityFeeMicroLamports"],
+      // exit priority-fee floor (efficiency review S4): bounded by the exit cap, same class as the
+      // keys above. exitPriorityFeeEstimateShadow is deliberately NOT here (spends RPC credits).
+      exitPriorityFeeFloorMode: ["tx", "exitPriorityFeeFloorMode"],
+      exitPriorityFeeFloorMicroLamports: ["tx", "exitPriorityFeeFloorMicroLamports"],
       // GMGN token-info client (the GMGN discovery source was removed 2026-09-25)
       gmgnFeeSource: ["gmgn", "feeSource"],
       gmgnApiKey: ["gmgn", "apiKey"],
@@ -1167,13 +1194,30 @@ const toolMap = {
         }
       }
       if (match[0] === "closeAuditGroupMode" && !["off", "shadow", "enforce"].includes(val)) { unknown.push(key); continue; }
-      if (match[0] === "rugPersistMode" && !RUG_PERSIST_MODES.includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "exitPriorityFeeFloorMode" && !["off", "shadow", "enforce"].includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "exitPriorityFeeFloorMicroLamports") {
+        // µL/CU, finite, 1,000 … 100,000; capped at maxExitPriorityFeeMicroLamports where it is used.
+        if (!isValidExitFeeFloor(val)) { unknown.push(key); continue; }
+        normalizedVal = Math.round(Number(val));
+      }
+      // Bin-distribution shapes through the shared normaliser (bin-shape.js, 2026-12-18): an unknown
+      // word is refused, an alias (bidask, any case) is stored canonical (spot | curve | bid_ask).
+      if (match[0] === "defaultShape" || match[0] === "harvestStraddleShape") {
+        const shape = canonicalShape(val);
+        if (!shape) { unknown.push(key); continue; }
+        normalizedVal = shape;
+      }
       if (match[0] === "profitGraceStopLossMode" && !PROFIT_GRACE_STOP_LOSS_MODES.includes(val)) { unknown.push(key); continue; }
-      if (match[0] === "profitGraceRugMode" && !PROFIT_GRACE_RUG_MODES.includes(val)) { unknown.push(key); continue; }
+      // off | shadow only: enforce (a close inside the profit grace, 2026-12-18) is set by the operator in
+      // user-config.json, never by a model — like trailRereadShadowMode.
+      if (match[0] === "graceBackstopStopMode" && !GRACE_BACKSTOP_UPDATE_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "holdLimitBounceMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
+      // off | shadow only: enforce (an exit-timing rule, 2026-12-17) is set by the operator in user-config.json
+      // (read at startup and on hot reload), never by a model — like the other operator-only exit keys.
+      if (match[0] === "trailRereadShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; }
       if (match[0] === "tvlFloorExitDistressMode" && !isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
       if (TVL_DISTRESS_NUMERIC_KEYS.includes(match[0])) {
         if (!isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
@@ -1227,6 +1271,14 @@ const toolMap = {
         if (!isValidFreshLanePollSec(val)) { unknown.push(key); continue; } // ≥ 30 s
         normalizedVal = Number(val);
       }
+      if (match[0] === "postCloseTrackEnabled") {
+        if (!isValidPostCloseTrackEnabled(val)) { unknown.push(key); continue; } // true / false
+        normalizedVal = val === true || val === "true";
+      }
+      if (match[0] === "postCloseTrackHours") {
+        if (!isValidPostCloseTrackHours(val)) { unknown.push(key); continue; } // 1–24 h
+        normalizedVal = Number(val);
+      }
       if (match[0] === "freshLaneTrackHours") {
         if (!isValidFreshLaneTrackHours(val)) { unknown.push(key); continue; } // 1–24 h
         normalizedVal = Number(val);
@@ -1249,15 +1301,13 @@ const toolMap = {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
       }
-      if (match[0] === "maxHoldAppliesToAdopted") {
+      if (match[0] === "marketPnlDisplayEnabled") {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
       }
-      if (match[0] === "rugPersistSec" || match[0] === "rugPersistRecoveryBins") {
-        // Floors (5 s / 1 bin) and rounding come from the same helper the config load uses.
-        if (!Number.isFinite(Number(val))) { unknown.push(key); continue; }
-        const rc = rugPersistConfig({ [match[0]]: Number(val) });
-        normalizedVal = match[0] === "rugPersistSec" ? rc.persistSec : rc.recoveryBins;
+      if (match[0] === "maxHoldAppliesToAdopted") {
+        if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
+        normalizedVal = val === true || val === "true";
       }
       if (match[0] === "closeAuditGroupSince") {
         normalizedVal = normalizeReauditSince(val);
@@ -1444,6 +1494,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function swapBaseToSolWithRetry(baseMint, label, {
   urgent = false, expectedTokens = null, expectedSource = null, minContextSlot = null, refPriceSol = null,
   checkRemainder = false, pair = null, symbol = null, deps = null,
+  // { position } — the AFTER-CLOSE exit swap of a position's base token only (efficiency review
+  // J1, jupiter-build-shadow.js, LOG ONLY): with jupiterBuildShadowMode=shadow the attempt whose
+  // /execute accepted the swap starts one read-only /build quote. null (every other caller) = nothing.
+  buildShadow = null,
 } = {}) {
   // The mint to sell IS SOL (2026-11-26): an operator position in a pool whose token X is SOL
   // (SOL-HYPE Hm6oyHv3 2026-11-25) has base_mint = wSOL, and the "after close" call tried to swap
@@ -1459,6 +1513,15 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
     now: () => Date.now(), ...(deps || {}),
   };
   const sym0 = symbol || getCachedSymbol(baseMint) || String(baseMint).slice(0, 8);
+  // One shadow chain per call (= per swap attempt chain): its hook fires for the attempt that sold.
+  let shadowChain = null;
+  if (buildShadow?.position && jupiterBuildShadowMode(config.management) === "shadow") {
+    shadowChain = createBuildShadowChain({
+      position: buildShadow.position,
+      pair: pair || sym0,
+      deps: { log, fetchBuild: fetchJupiterBuildQuote, amend: amendExitSwapBuildShadow, ...(deps?.buildShadow || {}) },
+    });
+  }
   const useFresh = expectedTokens != null && Number.isFinite(Number(expectedTokens));
   let waitResult = null;
   if (useFresh && shouldWaitForCloseTokens(expectedTokens, refPriceSol)) {
@@ -1573,7 +1636,10 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
           }
         }
         log("executor", `Auto-swapping ${label} ${token.symbol || baseMint.slice(0, 8)} ($${token.usd.toFixed(2)}) back to SOL (attempt ${attempt}/${attempts})${capBps ? ` [slippage cap ${capBps} bps]` : ""}`);
-        const swapResult = await d.swapToken({ input_mint: baseMint, output_mint: "SOL", amount: token.balance, slippage_bps: capBps });
+        const swapArgs = { input_mint: baseMint, output_mint: "SOL", amount: token.balance, slippage_bps: capBps };
+        // called by swapToken only when /execute accepted the swap; `attempt` = this attempt (1-based)
+        if (shadowChain) swapArgs.after_execute = (ctx) => shadowChain.afterExecute({ ...ctx, attempt });
+        const swapResult = await d.swapToken(swapArgs);
         const ok = swapResult && swapResult.success !== false && !swapResult.error && (swapResult.tx || swapResult.amount_out);
         if (ok) {
           // Sold — drop any guard-deferral marker so the sweeper's open-position
@@ -1609,6 +1675,93 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
     if (rem) out.remainder_above_ceiling = rem;
   }
   return out;
+}
+
+// Tests only (efficiency S3): the swap function behind afterCloseSwapCall, and a tool of toolMap.
+// Each setter returns its restore function. They refuse unless MERIDIAN_DATA_DIR is set — the test
+// runner always sets it (scripts/run-tests.js), production never does — so no production code path
+// can rewrite the tool map through them.
+function assertTestHookAllowed(name) {
+  if (!process.env.MERIDIAN_DATA_DIR) throw new Error(`${name} is a test hook: refused (MERIDIAN_DATA_DIR is not set)`);
+}
+let _afterCloseSwapForTests = null;
+export function _setAfterCloseSwapForTests(fn) {
+  assertTestHookAllowed("_setAfterCloseSwapForTests");
+  _afterCloseSwapForTests = typeof fn === "function" ? fn : null;
+  return () => { _afterCloseSwapForTests = null; };
+}
+export function _setToolForTests(name, fn) {
+  assertTestHookAllowed("_setToolForTests");
+  const prev = toolMap[name];
+  toolMap[name] = fn;
+  return () => { toolMap[name] = prev; };
+}
+
+/**
+ * The fields recordExitSwapOutcome gets from an exit swap — the same as the success path below
+ * builds inline (kept inline there so the key-off path is untouched; a test compares the two), or
+ * null when the swap landed no figure. Used only for an early swap's untaken outcome (S4).
+ */
+function exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol }) {
+  const { outRaw, source } = swapSolReceivedRaw(swapResult);
+  if (!outRaw) return null;
+  const solReceived = Number(outRaw) / 1e9; // SOL output is lamports (9 dp)
+  const solPrice = Number(balances?.sol_price) || 0;
+  return {
+    sol_received: solReceived,
+    sol_received_source: source,
+    sol_received_quoted: swapResult.amount_out != null && Number.isFinite(Number(swapResult.amount_out)) ? Number(swapResult.amount_out) / 1e9 : null,
+    gas_sol: swapResult.gas_cost_sol ?? null,
+    market_usd: token?.usd ?? null,
+    value_usd: solPrice > 0 ? solReceived * solPrice : null,
+    tokens_swapped: token?.balance ?? null,
+    ref_price_sol: refPriceSol ?? null,
+    // free on the /order answer (efficiency review J1), as on the success path
+    fee_bps: swapResult.fee_bps_applied ?? null,
+    router: swapResult.router ?? null,
+  };
+}
+
+/**
+ * S3 review S4: an early exit swap whose outcome the success block never took (it threw before),
+ * on a close that reported success — so its record exists. Applies the swap's outcome to that
+ * record (recordExitSwapOutcome, once). true = applied, false = nothing to apply / no record.
+ */
+async function applyUntakenEarlySwapOutcome(s, hint) {
+  if (!s?.ok || !hint?.position) return false;
+  const { swapped, result: swapResult, token, balances } = s.value || {};
+  if (!swapped) return false;
+  const fields = exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol: hint.exit_ref_price_sol });
+  if (!fields) return false;
+  const { recordExitSwapOutcome } = await import("../lessons.js");
+  const recorded = recordExitSwapOutcome(hint.position, fields) === true;
+  // J1: the log-only /build quote (if one was started) is logged and amended now that the outcome
+  // is on the record (no-op without one).
+  settleBuildShadowSwap(hint.position, { recorded, landed_out_raw: fields.sol_received_source === "tx_meta" ? swapResult.amount_out_landed : null });
+  return recorded;
+}
+
+/**
+ * The "after close" exit swap of a close's base token: ONE place builds its arguments, from the
+ * close's hint — the close result (exitSwapEarly off) or the identical hint closePosition hands
+ * over once the account is verified closed (exitSwapEarly on, efficiency review S3). `swapFn` is
+ * for tests.
+ */
+export function afterCloseSwapCall(hint, args, swapFn = _afterCloseSwapForTests || swapBaseToSolWithRetry) {
+  if (!isSolMint(hint.base_mint)) args.onProgress?.("swapping", `Auto-swapping ${hint.base_mint.slice(0, 8)} back to SOL via Jupiter…`);
+  return swapFn(hint.base_mint, "after close", {
+    urgent: args.urgent === true,
+    // wait for the close's own tokens before selling (exit-swap-wait.js, CLAUDIA-SOL 2026-10-18)
+    expectedTokens: hint.expected_base_tokens ?? null,
+    expectedSource: hint.expected_base_source ?? null,
+    minContextSlot: hint.close_slot ?? null,
+    refPriceSol: hint.exit_ref_price_sol ?? null,
+    checkRemainder: true,
+    pair: hint.pool_name || null,
+    // log-only /build quote beside this swap, late or early (efficiency review J1,
+    // jupiterBuildShadowMode); the key is absent from the options in mode off
+    ...(hint.position && jupiterBuildShadowMode(config.management) === "shadow" ? { buildShadow: { position: hint.position } } : {}),
+  });
 }
 
 /**
@@ -1822,10 +1975,37 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
   }
 
   // ─── Execute ──────────────────────────────
+  // Efficiency review S3 (exitSwapEarly, default off): closePosition starts the after-close swap
+  // through this handle once the account is verified closed; its outcome is processed below, after
+  // closePosition has returned (so after the record it amends exists). Off: no handle, no callback.
+  const earlyExitSwap = (name === "close_position" && exitSwapEarlyEnabled(config.management) && !args.skip_swap)
+    ? createEarlyExitSwap((hint) => afterCloseSwapCall(hint, args))
+    : null;
+  // S3 review S4: the close reported success (its record exists) — the finally applies an early
+  // swap's outcome nobody took. Only set with an early-swap handle.
+  let closeReportedSuccess = false;
   try {
-    const result = await fn(operatorOverride ? { ...args, _operator_override: true } : args);
+    const callArgs = operatorOverride ? { ...args, _operator_override: true } : args;
+    const result = await fn(earlyExitSwap ? { ...callArgs, on_close_landed: earlyExitSwap.start } : callArgs);
     const duration = Date.now() - startTime;
     const success = result?.success !== false && !result?.error;
+    if (earlyExitSwap) {
+      closeReportedSuccess = success;
+      // S3 review S3: the close failed after its early swap had started (e.g. the record write
+      // threw) — the sale goes on the failed result and to Telegram before the result is returned.
+      if (!success && earlyExitSwap.started()) {
+        await processEarlySwapAfterFailedClose({
+          handle: earlyExitSwap, result, log,
+          context: `close_position ${String(args?.position_address || "").slice(0, 8)}`,
+          maxImpactPct: config.management.exitSwapMaxImpactPct,
+          notify: (html) => sendHTML(html).catch((e) => log("telegram_error", `[EXIT_SWAP_EARLY] notice failed: ${e.message}`)),
+          escape: escapeHTML, txUrl: solscanTx,
+        });
+        // J1: no record to amend — a pending /build quote is logged only and dropped (no-op without one).
+        const shadowPos = earlyExitSwap.hint()?.position;
+        if (shadowPos) settleBuildShadowSwap(shadowPos, { recorded: false });
+      }
+    }
 
     logAction({
       tool: name,
@@ -1902,24 +2082,23 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           gasSol: result.total_gas_sol ?? result.gas_cost_sol ?? null,
           peakPnlPct: result.peak_pnl_pct ?? null,
         }).catch((e) => log("telegram_error", `notifyClose failed: ${e.message}`));
-        // Note low-yield closes in pool memory so screener avoids redeploying
-        if (args.reason && args.reason.toLowerCase().includes("yield")) {
+        // Note low-yield closes in pool memory so screener avoids redeploying. With an early-swap
+        // handle a non-string reason cannot throw here before the swap's outcome is taken (S4).
+        const lowYieldReason = earlyExitSwap ? (typeof args.reason === "string" ? args.reason : "") : args.reason;
+        if (lowYieldReason && lowYieldReason.toLowerCase().includes("yield")) {
           const poolAddr = result.pool || args.pool_address;
           if (poolAddr) addPoolNote({ pool_address: poolAddr, note: `Closed: low yield (fee/TVL below threshold) at ${new Date().toISOString().slice(0,10)}` }).catch?.(() => {});
         }
         // Auto-swap base token back to SOL unless user said to hold (retried).
         if (!args.skip_swap && result.base_mint) {
-          if (!isSolMint(result.base_mint)) args.onProgress?.("swapping", `Auto-swapping ${result.base_mint.slice(0, 8)} back to SOL via Jupiter…`);
-          const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling } = await swapBaseToSolWithRetry(result.base_mint, "after close", {
-            urgent: args.urgent === true,
-            // wait for the close's own tokens before selling (exit-swap-wait.js, CLAUDIA-SOL 2026-10-18)
-            expectedTokens: result.expected_base_tokens ?? null,
-            expectedSource: result.expected_base_source ?? null,
-            minContextSlot: result.close_slot ?? null,
-            refPriceSol: result.exit_ref_price_sol ?? null,
-            checkRemainder: true,
-            pair: result.pool_name || null,
-          });
+          // An early swap (started by closePosition after the landing) is the same call; its
+          // outcome — or its throw — lands here exactly where the late one's does.
+          const earlySwap = earlyExitSwap?.take() ?? null;
+          const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling } = earlySwap
+            ? unwrapSettled(await earlySwap)
+            : await afterCloseSwapCall(result, args);
+          let exitSwapRecorded = false;
+          let exitSwapLandedRaw = null;
           if (remainder_above_ceiling) result.exit_remainder_unsold = remainder_above_ceiling;
           if (skipped_high_impact) {
             // Guard held the token — steer the LLM away from re-selling it manually
@@ -1939,6 +2118,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
             const outRaw = useLanded ? landedRaw : swapResult?.amount_out;
             const solReceivedSource = useLanded ? "tx_meta" : "quote";
             if (outRaw) result.sol_received = outRaw;
+            if (useLanded) exitSwapLandedRaw = swapResult.amount_out_landed;
 
             // Thread the realized exit-swap cost back into the closed-performance
             // record. recordPerformance already ran inside closePosition with a
@@ -1950,7 +2130,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
                 const solPrice = Number(balances?.sol_price) || 0;
                 const valueUsd = solPrice > 0 ? solReceived * solPrice : null;
                 const { recordExitSwapOutcome, exitSwapSlippageSol } = await import("../lessons.js");
-                recordExitSwapOutcome(result.position, {
+                exitSwapRecorded = recordExitSwapOutcome(result.position, {
                   sol_received: solReceived,
                   sol_received_source: solReceivedSource,
                   sol_received_quoted: swapResult.amount_out != null && Number.isFinite(Number(swapResult.amount_out)) ? Number(swapResult.amount_out) / 1e9 : null,
@@ -1959,7 +2139,10 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
                   value_usd: valueUsd,
                   tokens_swapped: token?.balance ?? null,
                   ref_price_sol: result.exit_ref_price_sol ?? null,
-                });
+                  // free on the /order answer (efficiency review J1): Jupiter's applied fee + winning router
+                  fee_bps: swapResult.fee_bps_applied ?? null,
+                  router: swapResult.router ?? null,
+                }) === true;
                 // Slippage against the pool price the close was valued at; the market feed
                 // (token.usd) is only the fallback when the pool reference is unavailable.
                 const poolSlipSol = exitSwapSlippageSol({ tokens_swapped: token?.balance, ref_price_sol: result.exit_ref_price_sol, sol_received: solReceived });
@@ -2007,6 +2190,9 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
               log("executor_warn", `Failed to reclaim rent: ${err.message}`);
             }
           }
+          // The exit swap chain is over: the log-only /build quote (if one was started) can now be
+          // logged and amended onto exit_swap (no-op without one).
+          if (result.position) settleBuildShadowSwap(result.position, { recorded: exitSwapRecorded, landed_out_raw: exitSwapLandedRaw });
           args.onProgress?.("cleaning_ata", "Finalizing on-chain settlement & PnL accounting…");
         }
         if (!args.skip_swap && Array.isArray(result.asset_mints)) {
@@ -2051,9 +2237,9 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
 
       if (name === "deploy_position" || name === "close_position" || name === "rebalance_position") {
         try {
-          const { getTrackedPositions } = await import("../state.js");
-          const { syncSocketSubscriptions } = await import("./socket-monitor.js");
-          await syncSocketSubscriptions(getTrackedPositions(true));
+          // Schedule only (debounced, single-flight): the tool result never waits for the sync.
+          const { requestSocketSync } = await import("./socket-monitor.js");
+          requestSocketSync(name, { urgent: name !== "close_position" });
         } catch (e) {
           log("executor_warn", `Failed to sync WebSocket subscriptions after ${name}: ${e.message}`);
         }
@@ -2077,6 +2263,16 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
       error: error.message,
       tool: name,
     };
+  } finally {
+    // An early exit swap nobody processed: wait for it, so the tool's in-flight activity covers it,
+    // and log its outcome. The close reported success but the handling above threw before it took
+    // the outcome (S4): the record exists — apply the outcome to it now (once). Never throws.
+    if (earlyExitSwap) {
+      await earlyExitSwap.drain(log, `close_position ${String(args?.position_address || "").slice(0, 8)}`, {
+        closeSucceeded: closeReportedSuccess,
+        onUnprocessed: (s, hint) => applyUntakenEarlySwapOutcome(s, hint),
+      });
+    }
   }
 }
 
@@ -2121,9 +2317,11 @@ async function runSafetyChecks(name, args) {
       if (topHint) {
         if (args.bins_below == null && args.downside_pct == null) args.bins_below = topHint.bins_below ?? 69;
         if (args.bins_above == null && args.upside_pct == null) args.bins_above = topHint.bins_above ?? 0;
-        if (args.shape == null) args.shape = topHint.shape ?? "spot";
+        // An explicit strategy is the caller's shape choice (shape beats strategy in deployPosition),
+        // so the hint's shape is not added on top of it (2026-12-18).
+        if (args.shape == null && (args.strategy == null || String(args.strategy).trim() === "")) args.shape = topHint.shape ?? "spot";
         args.lane = "top_performer";
-        log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} shape=${args.shape}`);
+        log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} ${args.shape != null ? `shape=${args.shape}` : `strategy=${args.strategy} kept (no hint shape)`}`);
       }
       if (args.bins_below != null && Number(args.bins_below) > MAX_SAFE_BINS_BELOW) {
         log("executor", `Clamping args.bins_below from ${args.bins_below} to ${MAX_SAFE_BINS_BELOW} to preserve single position account (<= 70 total bins)`);
@@ -2206,18 +2404,22 @@ async function runSafetyChecks(name, args) {
         };
       }
 
-      // Block same base token across different pools
-      if (args.base_mint) {
-        const alreadyHasMint = positions.positions.some(
-          (p) => p.base_mint === args.base_mint
-        );
-        if (alreadyHasMint) {
-          return {
-            pass: false,
-            reason: `Already holding base token ${args.base_mint} in another pool. One position per token only.`,
-          };
-        }
+      // Block same base token across different pools. The pool's own token X mint (from the
+      // fresh pool detail validateDeployPoolThresholds read) is checked whether or not the caller
+      // passed base_mint — the argument is optional for the model and the CLI never sends it,
+      // so this check used to be skipped for them (L2 follow-up, 2026-12-01).
+      const dupToken = duplicateBaseTokenDecision({
+        positions: positions.positions,
+        poolBaseMint: poolThresholds.baseMint,
+        argBaseMint: args.base_mint,
+      });
+      if (dupToken.mismatch) {
+        log("executor_warn", `[DUP_TOKEN] ${args.pool_name || args.pool_address}: base_mint argument ${dupToken.mismatch.arg} differs from the pool's token X ${dupToken.mismatch.pool} — both checked`);
       }
+      if (dupToken.unresolved) {
+        log("executor_warn", `[DUP_TOKEN] ${args.pool_name || args.pool_address}: base mint unknown (pool detail has no token X mint, no base_mint argument) — duplicate-token check skipped`);
+      }
+      if (dupToken.refuse) return { pass: false, reason: dupToken.reason };
 
       // ── Scout tier: hard size clamp + concurrency cap ──────────────────
       // validateDeployPoolThresholds marked this deploy as a scout (sub-TVL-floor,
@@ -2356,10 +2558,13 @@ async function runSafetyChecks(name, args) {
 /**
  * Summarize a result for logging (truncate large responses).
  */
+// The display-only market-price fields (market-pnl.js) are left out of the audit summary, so the
+// logged text is what it was before they existed (the text a model may later read in the logs too).
 function summarizeResult(result) {
-  const str = JSON.stringify(result);
+  const str = JSON.stringify(result, marketPnlJsonReplacer);
   if (str.length > 1000) {
     return str.slice(0, 1000) + "...(truncated)";
   }
-  return result;
+  return str === JSON.stringify(result) ? result : JSON.parse(str);
 }
+export const summarizeResultForTests = (result) => summarizeResult(result);

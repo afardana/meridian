@@ -1,8 +1,8 @@
 /**
  * Perf-record assembly for the three close sites in tools/dlmm.js (2026-11-05).
  *
- * Leaf module: imports only state.js / rug-latch.js / first-entry-probation.js /
- * grace-lock-shadow.js / reading-guard-shadow.js / tvl-relative-exit.js / hold-limit-bounce-shadow.js
+ * Leaf module: imports only state.js / first-entry-probation.js /
+ * grace-lock-shadow.js / reading-guard-shadow.js / trail-reread-shadow.js / tvl-relative-exit.js / hold-limit-bounce-shadow.js
  * (no RPC, no SDK), so the record shape can be tested without a chain.
  *
  * ONE builder, buildPerfRecord(), assembles every field the three records share from the
@@ -29,15 +29,43 @@
  *       close and the external reconcile added / passed the raw stored value; identical for
  *       numeric inputs).
  */
-import { adoptionPrePnlSol, holdRecordFields, profitShadowRecordFields } from "./state.js";
-import { rugLatchRecordFields } from "./rug-latch.js";
+import { adoptionPrePnlSol, holdRecordFields, profitShadowRecordFields, redepositRecordFields } from "./state.js";
 import { firstEntryRecordFields } from "./first-entry-probation.js";
 import { graceLockShadowRecordField } from "./grace-lock-shadow.js";
 import { readingGuardRecordField } from "./reading-guard-shadow.js";
+import { trailRereadRecordField } from "./trail-reread-shadow.js";
 import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
+import { straddleLeftoverRecordField } from "./straddle-flow.js";
+import { config } from "./config.js";
+import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
+import { graceBackstopRecordField, graceBackstopConfig } from "./grace-backstop.js";
+
+/**
+ * `hold_take_profit` (hold-take-profit.js, 2026-12-06): the take profit on HOLD summary — { level_pct,
+ * first_streak_at, fired_at, fire_pnl_pct, readings, held_sec, rejected_count, rejected_causes, mode }
+ * — or null when nothing happened. Absent altogether while holdTakeProfitMode=off and nothing was
+ * recorded, so off records are byte-identical to before (the redeposit_basis precedent).
+ */
+export function holdTakeProfitRecordFields(tracked) {
+  let field = null;
+  try { field = holdTakeProfitRecordField(tracked); } catch { field = null; }
+  if (field == null && holdTakeProfitConfig(config.management).mode === "off") return {};
+  return { hold_take_profit: field };
+}
+
+/**
+ * `grace_backstop` (grace-backstop.js, 2026-12-18): the record, or null in shadow / enforce with
+ * nothing recorded; absent while graceBackstopStopMode=off and nothing was recorded.
+ */
+export function graceBackstopRecordFields(tracked) {
+  let field = null;
+  try { field = graceBackstopRecordField(tracked); } catch { field = null; }
+  if (field == null && graceBackstopConfig(config.management).mode === "off") return {};
+  return { grace_backstop: field };
+}
 
 /**
  * How a close was scored (2026-10-07) — spread into every perf record.
@@ -87,6 +115,11 @@ export function avgCostBasisRecordField(tracked) {
 /** The bounce shadow's record field; a corrupt stored value can never throw into a close (→ null). */
 function safeBounceRecordField(tracked, closeReason) {
   try { return holdLimitBounceRecordField(tracked, closeReason); } catch { return null; }
+}
+
+/** trail_reread_shadow for the record; a corrupt stored value must never throw into a close. */
+function safeTrailRereadRecordField(tracked) {
+  try { return trailRereadRecordField(tracked); } catch { return null; }
 }
 
 /** Bins in the recorded range (inclusive), null when either edge is unknown. */
@@ -171,10 +204,13 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     entry_vs_first_open_pct: tracked.entry_vs_first_open_pct ?? null,
     lane: tracked.lane ?? null,
     straddle_count: tracked.straddle_count ?? 0,
+    // base tokens straddle stage C left in the wallet (straddle-flow.js) — record + modelled net; absent without one
+    ...(straddleLeftoverRecordField(tracked) ? { straddle_leftover: straddleLeftoverRecordField(tracked) } : {}),
     adoption_lifetime: close.adoption_lifetime,
     ...closeScoringStamp(source, tracked, { rebaseSkipped: close.adoption_rebase_skipped }),
     rebalance_count: tracked.rebalance_count ?? 0,
     rebalance_events: Array.isArray(tracked.rebalance_events) ? tracked.rebalance_events : null,
+    ...redepositRecordFields(tracked), // redeposit_basis (redeposit-basis.js): same-range re-deposits counted, null; absent in mode off with none
     straddle_gate_events: Array.isArray(tracked.straddle_gate_events) ? tracked.straddle_gate_events : null,
     parent_position: tracked.parent_position ?? null,
     // Price-path features tracked per poller tick (state.js updatePnlAndCheckExits)
@@ -184,20 +220,21 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     max_bins_above: tracked.max_bins_above ?? null,
     peak_pnl_pct: tracked.peak_pnl_pct ?? null,
     ...holdRecordFields(tracked), // was_held, hold_peak_pnl_pct (held high when closed while held)
-    ...rugLatchRecordFields(tracked), // rug_latch: in-range rug latch summary (armed / cancelled), null if never armed
     ...firstEntryRecordFields(tracked), // first_entry(_strict), organic_score_exact_75, first_entry_probation (would-fire)
     grace_release_shadow: tracked.grace_release_shadow ?? null,
     ...profitShadowRecordFields(tracked), // grace_shadow (no-grace counterfactual), trail_straddle_shadow (3 % trigger verdict) — log only
     grace_lock_shadow: graceLockShadowRecordField(tracked), // grace profit lock would-close (grace-lock-shadow.js) — log only
     reading_guard_shadow: readingGuardRecordField(tracked), // reading-guard-shadow.js: unexplained-PnL episodes on non-held readings — log only
+    trail_reread_shadow: safeTrailRereadRecordField(tracked), // trail-reread-shadow.js: re-read at a trailing first breach vs the live confirmation — log only
     hold_limit_bounce_shadow: safeBounceRecordField(tracked, close.close_reason), // hold-limit-bounce-shadow.js: close on the first bounce after the hold-limit proof — log only
     flow_guard: flowGuardRecordField(tracked), // flow-guard.js: operator-armed flow stop (params, references, fire details) or null
     flow_guard_shadow: tracked.flow_guard_shadow ?? null, // flow-guard.js shadow: first would-fire of the default thresholds — log only
     grace_stop_paused: tracked.grace_stop_paused ?? null, // a stop that a profit grace held back (profitGraceStopLossMode=paused)
-    grace_rug_paused: tracked.grace_rug_paused ?? null, // in-range rug hits a profit grace held back (grace-rug-pause.js)
+    ...graceBackstopRecordFields(tracked), // grace-backstop.js: −20 % inside the paused grace (would-fire / fire); absent in mode off with none
     adoption_pnl_shadow: tracked.adoption_pnl_shadow ?? null,
     max_hold_shadow: tracked.max_hold_shadow ?? null, // max-hold.js: first would-fire at the cap (shadow), or the enforced close's
     low_yield_unverified: tracked.low_yield_unverified ?? null, // low-yield-guard.js: a persisted low reading that verification did not confirm
+    ...holdTakeProfitRecordFields(tracked), // take profit on HOLD summary (hold-take-profit.js); absent in mode off with none
     hold_thin_limit_young: tracked.hold_thin_limit_young ?? null, // young-token exemption: the thin-pool hold limit ran log-only (hold-thin-limit.js)
     base_token_created_at: tracked.base_token_created_at ?? null, // base token creation time (ISO) the exemption read — record only
     ...tvlRelativeRecordFields(tracked, close.close_reason), // tvl_relative_exit + tvl_floor_shadow_compare (tvl-relative-exit.js) — log only
@@ -296,7 +333,7 @@ export function externalReconcilePerfRecord({ tracked, recovered, position_addre
 }
 
 /** The bot's own close (closePosition). Zero realized fees / deposits are stored as null here. */
-export function closePositionPerfRecord({ tracked, position_address, poolAddress, poolMeta, closeBaseMint, pnlSol, pnlTrueUsd, feesSolTrue, feesUsdTrue, depSolTrue, depUsdTrue, adoptionLifetime, realizedPnlSource, adoptionRebaseSkipped, feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol, exitMarket }) {
+export function closePositionPerfRecord({ tracked, position_address, poolAddress, poolMeta, closeBaseMint, pnlSol, pnlTrueUsd, feesSolTrue, feesUsdTrue, depSolTrue, depUsdTrue, adoptionLifetime, realizedPnlSource, adoptionRebaseSkipped, feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol, exitMarket, exitSwapEarly = false }) {
   return buildPerfRecord({
     source: realizedPnlSource,
     tracked,
@@ -322,6 +359,8 @@ export function closePositionPerfRecord({ tracked, position_address, poolAddress
       signal_snapshot: signalSnapshot,
       gas_sol: close_gas_sol,
     },
-    extra: { ...exitMarket }, // exit_mcap / exit_tvl / exit_volume when the pool read succeeded
+    // exit_mcap / exit_tvl / exit_volume when the pool read succeeded; exit_swap_early only when the
+    // exit swap was started before the bookkeeping (efficiency S3; absent otherwise).
+    extra: { ...exitMarket, ...(exitSwapEarly === true ? { exit_swap_early: true } : {}) },
   });
 }

@@ -32,11 +32,42 @@
       "on_met": "build_enforce proposal; drop clause at the threshold",
       "on_met_kind": "proposal", "operator_question": null
     },
+    "trailing-reread-confirm": {
+      "by": "grader", "recheck_days": 1,
+      "need": { "metric": "trailing first-breach episodes with a usable re-read (pooled across records; the record counter cannot count episodes)", "target": 30 },
+      "time_arm": "2027-03-01", "report_by": null,
+      "on_met": "proposal to the operator (enforce built 2026-12-17, operator-only switch in user-config.json; never automatic); once enforced, the revert check on closes fired by the re-read; drop at 30 with Σ Δ ≤ 0; 2027-03-01 under 30 → closed insufficient",
+      "on_met_kind": "proposal", "operator_question": null
+    },
     "flow-guard": {
       "by": "grader", "recheck_days": 1,
       "need": { "metric": "shadow would-fires (default flow thresholds, non-armed positions)", "target": 15 },
       "time_arm": "2027-02-25", "report_by": null,
       "on_met": "proposal: offer default arming as a mode (never automatic); 2027-02-25 without 15 would-fires → closed insufficient",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "flow-guard-holder-exodus": {
+      "by": "records", "recheck_days": 7,
+      "how": "export records with flow_guard_shadow.condition = holder_exodus and first_would_fire_at >= 2026-12-06T02:00Z; delta = (pnl_pct - pnl_pct_at_fire) / 100 x amount_sol_at_fire; pass rule in docs/experiments/flow-guard-holder-exodus.md",
+      "need": { "metric": "forward holder-exodus would-fires of the flow-guard shadow (from >= 5 pools)", "target": 10 },
+      "time_arm": null, "report_by": "2027-02-28",
+      "on_met": "proposal to the operator: default arming of the holder-exodus condition on operator positions (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "hold-dead-trade": {
+      "by": "replay", "recheck_days": 7,
+      "how": "forward replay per docs/experiments/hold-dead-trade.md (code docs/research/2026-12-06-exit-rule-review/v/) on holds started >= 2026-12-07T00:00Z, from a fresh export",
+      "need": { "metric": "forward fires (2 snapshots with 1h volume / TVL <= 0.25 and PnL <= -10 % on HOLD), from >= 6 pools", "target": 12 },
+      "time_arm": null, "report_by": "2027-03-31",
+      "on_met": "proposal to the operator: alert or log-only shadow on held positions first (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "hold-sell-pressure-1h": {
+      "by": "replay", "recheck_days": 7,
+      "how": "forward replay per docs/experiments/hold-sell-pressure-1h.md (code docs/research/2026-12-06-exit-rule-review/v/) on holds started >= 2026-12-07T00:00Z, from a fresh export incl. flow_readings",
+      "need": { "metric": "forward fires (2 flow readings with 1h sell / buy >= 1.3 and PnL <= 0 on HOLD), from >= 6 pools", "target": 15 },
+      "time_arm": null, "report_by": "2027-03-31",
+      "on_met": "proposal to the operator: alert or log-only shadow on held positions first (never automatic)",
       "on_met_kind": "proposal", "operator_question": null
     },
     "grace-backstop-stop": {
@@ -63,6 +94,14 @@
       "time_arm": null, "report_by": "2027-02-28",
       "on_met": "operator decision (existing key holdThinPoolTvlUsd)",
       "on_met_kind": "operator_decision", "operator_question": null
+    },
+    "calm-inrange-operator": {
+      "by": "replay", "recheck_days": 7,
+      "how": "extension replay per docs/experiments/calm-inrange-operator.md (operator_trailing_replay.js extension model) on closes whose reason contains 'in-range rug (calm regime)' since 2026-09-30; operator group decides, bot group reported",
+      "need": { "metric": "operator fires of the calm-pair in-range rule (usable path and fit)", "target": 10 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "proposal to the operator: per-owner mode for the in-range half (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
     },
     "young-token-limit-exempt": {
       "by": "records", "recheck_days": 7,
@@ -112,6 +151,15 @@
       "time_min": "2026-12-18", "time_arm": "2027-02-25", "report_by": null,
       "on_met": "proposal to the operator: replace the fixed $10K TVL exit (never automatic)",
       "on_met_kind": "proposal", "operator_question": null
+    },
+    "jupiter-build-path": {
+      "by": "records", "recheck_days": 7,
+      "how": "export records with exit_swap.build_shadow.status == 'ok' (bot and operator); report median and sum of diff_bps_vs_order / diff_bps_vs_landed (bps and SOL) by fee_bps bucket and gap_ms tercile; pass rule in docs/experiments/jupiter-build-path.md. Capture ships off: n stays 0 until the operator sets jupiterBuildShadowMode=shadow",
+      "need": { "metric": "exit swaps with a /build shadow quote status ok", "target": 50 },
+      "time_arm": null, "report_by": "2027-03-01",
+      "on_met": "proposal to the operator for a /build prototype sent through RPC_URL (own registration); not met → close as no action",
+      "on_met_kind": "proposal", "operator_question": null,
+      "config_keys": ["jupiterBuildShadowMode"]
     },
     "grace-shadow": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none (context for the grace experiments)", "on_met_kind": "none", "operator_question": null },
     "grace-early-release": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },

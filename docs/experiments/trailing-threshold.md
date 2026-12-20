@@ -1,8 +1,8 @@
 ---
 id: trailing-threshold
 config_key: trailingTriggerPct / trailingDropPct (existing keys; no new code path)
-status: applied_under_revert_check (replay verdict met_with_deviation; V9 2 / 1.0 applied in prod 2026-11-25)
-mode: none (replay only; prod trailingDropPct 1.0 since 2026-11-25, revert check running)
+status: closed (kept at 2 / 1.0 by the operator 2026-12-11; replay verdict met_with_deviation; V9 applied in prod 2026-11-25)
+mode: none (replay only; prod trailingDropPct 1.0 since 2026-11-25, kept)
 registered_at: 2026-11-25
 enforce_built: true (the keys exist; a change is the operator's decision)
 ---
@@ -158,3 +158,31 @@ Proposal to the operator: `trailingDropPct` 1.5 → 1.0, trigger unchanged. Not 
   are the first direct evidence. Any other exit-rule change made in the same window (stop, harvest,
   grace, above-range caps, max hold, low yield) will confound the re-grade; such changes are to be
   listed in this log when they happen.
+
+### 2026-12-01 — data-reading note for the revert re-grade
+`price_ticks` poller rows are deduped from the deploy of efficiency change P5 (2026-12-01) — a run of
+identical readings is stored as its first reading, heartbeats ≤ 60 s apart and its last two readings
+(`scripts/replay/README.md`). The revert rule itself reads perf records (Σ `pnl_sol_net` per bot
+trailing close), not ticks. If the re-grade re-runs the tick replay (path = the position's own
+`price_ticks`), read the value at a time as the latest row at or before it, and rebuild per-poll readings
+with `fillSteadyGaps` (db/tick-dedupe.js) wherever the replay counts readings or confirmations.
+
+### 2026-12-07 — weekly re-evaluation: report date 2026-12-09 comes before the sample
+4 of 20 bot trailing-TP closes since the change (2026-11-25 10:29 UTC); none since 2026-11-28 02:14
+WIB (no bot close at all since then), so 4 / 20 is what the 2026-12-09 report date will find. The
+re-grade on 4 closes cannot apply the revert rule; the operator decides on 12-09 whether to wait for
+20. Exit-rule changes in the window, listed per the confound note above (all affect live closes from
+their date): 2026-12-06 `tvlFloorExitUsd` 10,000 → 5,000; 2026-12-06 the crash fast path, in-range rug
+latch and calm-pair crash rule removed from the code (they could close bot positions before trailing);
+2026-12-06 `redepositBasisMode` enforce (PnL % basis after a same-range re-deposit; operator
+positions); 2026-12-06 take profit on HOLD at 45 % (held positions only). None of the 4 closes so far
+is after these dates.
+
+### 2026-12-11 — closed by the operator: kept at 2 / 1.0
+Revert check at 10 of 20 bot trailing-TP closes since the change (2026-11-25 10:29 UTC): all 10 net
+positive, `pnl_sol_net` mean ◎+0.031 / median ◎+0.021 per close against the 2 / 1.5 era median
+◎+0.006, so the revert rule was not triggered at that point. The operator closed the experiment on
+2026-12-11 with the setting kept (`trailingTriggerPct` 2, `trailingDropPct` 1.0,
+`trailingOvershootPct` 0.5); the remaining 10 closes are not awaited. Confounds in the window (listed
+2026-12-07) stand; the 10 closes are partly after them. No config change. Any later change of the
+trailing keys needs a new registration.

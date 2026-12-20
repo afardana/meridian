@@ -110,5 +110,5 @@ test("wiring: pending is marked before the record is written; the probe skips a 
   assert.ok(iMark > 0 && iRec > iMark && iCap > iRec, "mark → record → fire-and-forget capture");
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
   const probe = idx.slice(idx.indexOf("async function runPostCloseProbes"), idx.indexOf("async function runPostCloseProbes") + 2500);
-  assert.match(probe, /if \(perf\.exit_mcap == null\) \{\s+\/\/[^\n]*\n[^\n]*\n\s+if \(isExitBaselinePending\(perf\.position\)\) continue;\s+markPostCloseUnprobeable\(perf\.position\);/);
+  assert.match(probe, /if \(perf\.exit_mcap == null\) \{\s+\/\/[^\n]*\n[^\n]*\n\s+if \(isExitBaselinePending\(perf\.position\)\) continue;\s+markPostCloseUnprobeable\(perf\.position, \{ recordedAt: perf\.recorded_at \}\);/);
 });

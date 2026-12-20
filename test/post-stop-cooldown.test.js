@@ -23,8 +23,8 @@ const rec = (h, reason, over = {}) => ({ pool: POOL, pool_name: "HIGH-SOL", reco
 const opts = { familyOf: exitFamilyOf };
 const cfg24 = { postStopCooldownMode: "shadow", postStopCooldownHours: 24 };
 
-test("stop-class families only — stop_loss, rug, crash, probation_stop, young_stop", () => {
-  assert.deepEqual([...PS.POST_STOP_FAMILIES], ["stop_loss", "rug", "crash", "probation_stop", "young_stop"]);
+test("stop-class families only — stop_loss, rug, crash, probation_stop, young_stop, grace_backstop", () => {
+  assert.deepEqual([...PS.POST_STOP_FAMILIES], ["stop_loss", "rug", "crash", "probation_stop", "young_stop", "grace_backstop"]);
   for (const f of PS.POST_STOP_FAMILIES) assert.equal(PS.isStopClassFamily(f), true, f);
   for (const f of ["trailing_tp", "harvest", "low_yield", "oor_below", "oor_above_unfilled", "tvl_floor", "hold_limit", "manual", "max_hold", null, undefined, ""]) {
     assert.equal(PS.isStopClassFamily(f), false, String(f));
@@ -36,6 +36,7 @@ test("stop-class families only — stop_loss, rug, crash, probation_stop, young_
     "Crash-below fast path: 14 b/min": true,
     "First-entry probation: PnL -8.20% <= -8% at 100 min": true,
     "Young-token stop: PnL -10%": true,
+    "Grace backstop stop: PnL -21.30% <= -20% inside the profit grace (stop loss paused; 41 min left)": true,
     "Trailing TP: peak 3.8% → current 2.3%": false,
     "Round-trip complete: harvest": false,
     "Low yield: fees 0.1% over 120 min": false,
