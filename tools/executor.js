@@ -1,3 +1,4 @@
+import { writeUserConfigAtomic } from "../user-config-io.js"; // atomic user-config.json write (update_config)
 import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { exitSwapEarlyEnabled, createEarlyExitSwap, unwrapSettled, processEarlySwapAfterFailedClose, swapSolReceivedRaw } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
 import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
@@ -679,6 +680,8 @@ async function predictPositionRangeSurvival({ position_address, pool_address } =
 
 // Registered by index.js so update_config can restart cron jobs when intervals change
 let _cronRestarter = null;
+/** How often update_config has saved each key since the start (the dashboard write path reads it). */
+export const configKeySaves = new Map();
 export function registerCronRestarter(fn) { _cronRestarter = fn; }
 
 // Map tool names to implementations
@@ -1423,7 +1426,8 @@ const toolMap = {
     const tunedAt = new Date().toISOString();
     if (wroteUserConfig) {
       userConfig._lastAgentTune = tunedAt;
-      fs.writeFileSync(USER_CONFIG_PATH, JSON.stringify(userConfig, null, 2));
+      writeUserConfigAtomic(USER_CONFIG_PATH, userConfig); // temp + fsync + rename (D10, 2026-11-30): never a torn file
+      for (const key of Object.keys(applied)) configKeySaves.set(key, (configKeySaves.get(key) ?? 0) + 1);
     }
     if (wroteGmgnConfig) {
       gmgnConfig._lastAgentTune = tunedAt;

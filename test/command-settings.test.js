@@ -82,7 +82,7 @@ test("index.js: no command handler compares the token with !== / ===; each check
   assert.deepEqual(tokenHandlers.sort(), [
     "handleCommandClose", "handleCommandCloseLimitOrder", "handleCommandReleaseGrace",
     "handleCommandSetFlowGuard", "handleCommandSetHandsOff", "handleCommandSetHold",
-    "handleCommandSetThinLimitExempt", "handleCommandSettings",
+    "handleCommandSetThinLimitExempt", "handleCommandSettings", "handleCommandSettingsChange",
   ]);
   for (const h of tokenHandlers) {
     const start = idx.indexOf(`async function ${h}(req, res) {`);
@@ -92,7 +92,7 @@ test("index.js: no command handler compares the token with !== / ===; each check
     assert.ok(empty > 0 && check > empty, `${h}: 503 on an empty token, then the constant-time check`);
     assert.match(body.slice(check, check + 160), /commandJson\(res, 401, \{ success: false, error: "Unauthorized" \}\)/, `${h}: 401`);
   }
-  assert.equal((idx.match(/commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)/g) || []).length, 8);
+  assert.equal((idx.match(/commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)/g) || []).length, 9);
   assert.match(idx, /_commandServer = http\.createServer\(handleCommandRequest\);/);
 });
 
@@ -100,7 +100,7 @@ test("HTTP: every token endpoint answers 401 to a missing, wrong or wrong-length
   const srv = await serve();
   try {
     const endpoints = [
-      ["GET", "/command/settings"],
+      ["GET", "/command/settings"], ["POST", "/command/settings"],
       ["POST", "/command/close"], ["POST", "/command/set-hold"], ["POST", "/command/release-grace"],
       ["POST", "/command/set-hands-off"], ["POST", "/command/set-flow-guard"],
       ["POST", "/command/set-thin-limit-exempt"], ["POST", "/command/close-limit-order"],
@@ -161,10 +161,10 @@ test("HTTP: GET /command/settings serves the menu table with explanations and cu
   }
 });
 
-test("HTTP: there is no settings write endpoint; /command/health keeps its shape", async () => {
+test("HTTP: /command/settings takes GET and POST only (POST: test/command-settings-change.test.js); /command/health keeps its shape", async () => {
   const srv = await serve();
   try {
-    for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
+    for (const m of ["PUT", "PATCH", "DELETE"]) {
       const r = await request(srv, m, "/command/settings", { "x-meridian-token": TOKEN, "Content-Type": "application/json" }, m === "DELETE" ? null : JSON.stringify({ key: "maxPositions", value: 0 }));
       assert.equal(r.status, 404, `${m} /command/settings`);
     }
