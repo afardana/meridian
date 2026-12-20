@@ -10,6 +10,9 @@ node_modules/
 # User config (contains RPC URL, wallet key, API keys)
 user-config.json
 gmgn-config.json
+# Copies of it: backups before a dashboard change, and a temp file left by a hard kill mid-write
+config-backups/
+.user-config.json.*.tmp
 
 # Stray Claude Code worktrees
 .claude/worktrees/
