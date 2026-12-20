@@ -31,6 +31,7 @@
  * hash of its raw form, so the fingerprint still changes when a withheld value changes.
  */
 import { createHash } from "node:crypto";
+import { normalizeLlmModel } from "./config.js"; // (settings-menu.js already loads it)
 import { SETTINGS_PAGES, settingHelp } from "./settings-help.js";
 import { allMenuKeys, settingValue, storedSettingValue, parseMenuInput } from "./settings-menu.js";
 
@@ -176,6 +177,19 @@ const ACTOR_MAX = 80;
 export function cleanActor(actor) {
   const s = typeof actor === "string" ? actor.replace(/[^\x20-\x7e]/g, "?").trim().slice(0, ACTOR_MAX) : "";
   return s || null;
+}
+
+/**
+ * The value user-config.json holds for an item, in its served form; undefined when the file does
+ * not hold the key, cannot be parsed, or holds something that is not served. A model id is
+ * normalized as config.js does at load, so a legacy alias is not mistaken for an edit.
+ */
+export function fileSettingValue(entry, key, fileText) {
+  let doc;
+  try { doc = JSON.parse(fileText); } catch { return undefined; }
+  if (!doc || typeof doc !== "object" || !Object.prototype.hasOwnProperty.call(doc, key)) return undefined;
+  const raw = doc[key];
+  return servedValueForEntry(entry, entry.allowCustom === true ? normalizeLlmModel(raw) ?? undefined : raw) ?? undefined;
 }
 
 const CHOICE_TEXT_MAX = 120; // the choices themselves decide; this only bounds what an error echoes

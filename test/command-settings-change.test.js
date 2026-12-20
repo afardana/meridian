@@ -222,6 +222,49 @@ test("applied in memory but not saved is reported as such (500 applied_not_saved
   }
 });
 
+test("a value that could not be saved is saved when it is sent again (never 'unchanged' while the file holds the old one)", { skip: process.getuid?.() === 0 && "root ignores directory permissions" }, async () => {
+  const dir = path.dirname(USER_CONFIG);
+  const inFile = () => JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).maxPositions;
+  const cur = Number(stored("maxPositions"));
+  assert.equal(inFile(), cur);
+  fs.chmodSync(dir, 0o500);
+  try {
+    assert.equal((await post({ key: "maxPositions", value: cur + 1, expect: cur, actor: "op" })).json.outcome, "applied_not_saved");
+    const again = await post({ key: "maxPositions", value: cur + 1, expect: cur + 1, actor: "op" });
+    assert.equal(again.json.outcome, "applied_not_saved", "still not saved, and still said so");
+  } finally { fs.chmodSync(dir, 0o700); }
+  assert.equal(inFile(), cur);
+  const retry = await post({ key: "maxPositions", value: cur + 1, expect: cur + 1, actor: "op" });
+  assert.equal(retry.status, 200, retry.text);
+  assert.equal(retry.json.unchanged, undefined);
+  assert.equal(retry.json.from, cur, "what the file held");
+  assert.equal(inFile(), cur + 1);
+  assert.equal((await post({ key: "maxPositions", value: cur + 1, expect: cur + 1, actor: "op" })).json.unchanged, true, "now it really is");
+  assert.equal((await post({ key: "maxPositions", value: cur, expect: cur + 1, actor: "op" })).status, 200);
+});
+
+test("a hand edit of user-config.json that the bot has not loaded is never overwritten (409)", async () => {
+  const cur = Number(stored("maxPositions"));
+  const original = fs.readFileSync(USER_CONFIG, "utf8");
+  const edited = JSON.stringify({ ...JSON.parse(original), maxPositions: cur + 3 }, null, 2);
+  fs.writeFileSync(USER_CONFIG, edited);
+  try {
+    for (const value of [cur + 1, cur, cur + 3]) {
+      const r = await post({ key: "maxPositions", value, expect: cur, actor: "op" });
+      assert.equal(r.status, 409, r.text);
+      assert.match(r.json.error, /user-config\.json holds/);
+    }
+    assert.equal(fs.readFileSync(USER_CONFIG, "utf8"), edited);
+    assert.equal(Number(stored("maxPositions")), cur);
+  } finally { fs.writeFileSync(USER_CONFIG, original); }
+  // A legacy model alias in the file is not an edit: config.js loads it as the default model.
+  const { fileSettingValue } = await import("../settings-command.js");
+  const { DEFAULT_LLM_MODEL } = await import("../config.js");
+  const entry = { kind: "choice", allowCustom: true, choices: [] };
+  assert.equal(fileSettingValue(entry, "generalModel", JSON.stringify({ generalModel: "deepseek-v4-flash-vision-exp" })), DEFAULT_LLM_MODEL);
+  for (const t of [null, "", "{torn", "[]", "{}"]) assert.equal(fileSettingValue(entry, "generalModel", t), undefined);
+});
+
 test("saved, but a follow-up step failed (the lesson write) is reported as saved", async () => {
   const lessons = dataPath("lessons.json");
   const keep = `${lessons}.keep`;
@@ -347,6 +390,7 @@ test("LLM models: a change through HTTP, from one of the choices and from a cust
     assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).screeningModel, "claude-cli/claude-sonnet-5-5", "persisted");
     // A stored id outside the choices (OpenRouter, a legacy alias) can be replaced, never set.
     config.llm.screeningModel = "google/gemini-3.7-flash";
+    fs.writeFileSync(USER_CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")), screeningModel: "google/gemini-3.7-flash" }, null, 2)); // and the file, as a real one would
     const set = await post({ key: "screeningModel", value: "google/gemini-3.7-flash", expect: "google/gemini-3.7-flash", actor: "op" });
     assert.equal(set.status, 400, "a custom id is not selectable");
     const b = await post({ key: "screeningModel", value: "claude-cli/claude-haiku-5-5", expect: "google/gemini-3.7-flash", actor: "op" });
@@ -382,13 +426,20 @@ test("source: the handler goes through parseSettingsChange → backup → update
   assert.ok(order.every((x, i) => x > 0 && (i === 0 || x > order[i - 1])), `order ${order}`);
   assert.doesNotMatch(h, /writeFileSync|writeUserConfigAtomic|config\.\w+\s*=[^=]/, "no direct write; update_config persists");
   assert.match(h, /reason: "dashboard settings page"/);
-  assert.match(h, /cron_restarted: SETTINGS_INTERVAL_KEYS\.has\(p\.key\) && cronStarted/);
+  assert.match(h, /const cronRestarted = SETTINGS_INTERVAL_KEYS\.has\(p\.key\) && cronStarted;/);
+  assert.match(h, /cron_restarted: cronRestarted/);
   const ex = read("../tools/executor.js");
   assert.doesNotMatch(ex, /fs\.writeFileSync\(USER_CONFIG_PATH/);
   assert.match(ex, /writeUserConfigAtomic\(USER_CONFIG_PATH, userConfig\)/);
 });
 
 // ── user-config-io.js ─────────────────────────────────────────────────────────────────
+test("backups and a leftover temp file (copies of a file that can hold secrets) are ignored by git", () => {
+  const ignore = read("../.gitignore").split("\n");
+  assert.ok(ignore.includes("config-backups/"));
+  assert.ok(ignore.includes(".user-config.json.*.tmp"));
+});
+
 test("writeUserConfigAtomic: keeps the mode, leaves no temp file, replaces a symlink instead of writing through it", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ucio-"));
   test.after(() => fs.rmSync(dir, { recursive: true, force: true }));

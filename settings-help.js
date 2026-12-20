@@ -220,13 +220,13 @@ export const SETTINGS_HELP = Object.freeze({
   managementIntervalMin: {
     label: "Manage interval", page: "screen", kind: "number", unit: "min", digits: 0,
     check: { min: 1, max: 60, integer: true },
-    help: "How often the management cycle runs (pool-data exits such as the TVL exit, fee claims, the management model); the PnL poller checks prices every few seconds regardless. Only divisors of 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60) give an even schedule: others run at the minutes divisible by it in each hour (45 → :00 and :45). The schedule restarts at once.",
+    help: "How often the management cycle runs (pool-data exits such as the TVL exit, fee claims, the management model); the PnL poller checks prices every few seconds regardless. Only divisors of 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60) give an even schedule: others run at the minutes divisible by it in each hour (45 → :00 and :45). Takes effect after a bot restart, or Telegram /pause then /resume.",
     accepts: "whole minutes from 1 to 60",
   },
   screeningIntervalMin: {
     label: "Screen interval", page: "screen", kind: "number", unit: "min", digits: 0,
     check: { min: 1, max: 60, integer: true },
-    help: "How often screening looks for a new deploy (it also starts after a management cycle when a slot is free); each run can call the screening model. Only divisors of 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60) give an even schedule: others run at the minutes divisible by it in each hour (7 → a short gap at the top of the hour). The schedule restarts at once.",
+    help: "How often screening looks for a new deploy (it also starts after a management cycle when a slot is free); each run can call the screening model. Only divisors of 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60) give an even schedule: others run at the minutes divisible by it in each hour (7 → a short gap at the top of the hour). Takes effect after a bot restart, or Telegram /pause then /resume.",
     accepts: "whole minutes from 1 to 60",
   },
 

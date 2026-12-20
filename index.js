@@ -63,7 +63,7 @@ import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skim
 import { createSkimAddressChangeStore, createSkimAddressCommands, skimAddressHoldHours, SKIM_DEST_SOURCE_LABEL, skimDestinationLineText } from "./skim-destination.js";
 import { randomBytes } from "node:crypto";
 import { commandTokenMatches } from "./command-auth.js"; // constant-time x-meridian-token check (every /command/* handler)
-import { buildSettingsDoc, parseSettingsChange, servedValueForEntry } from "./settings-command.js"; // GET / POST /command/settings (the dashboard's Settings page)
+import { buildSettingsDoc, fileSettingValue, parseSettingsChange, servedValueForEntry } from "./settings-command.js"; // GET / POST /command/settings (the dashboard's Settings page)
 import { backupUserConfig } from "./user-config-io.js"; // a user-config.json backup before each dashboard settings change
 import {
   startPolling,
@@ -6074,6 +6074,10 @@ export async function handleCommandSettings(req, res) {
 // endpoints. Refused while the bot is shutting down (not while a cycle runs, as in Telegram);
 // one change at a time. Sends no transaction.
 let _settingsChangeInFlight = false;
+// Keys whose last change runs in memory but could not be saved: key → { mem, file } as they were
+// then. While both still hold, the same value sent again is written (not "unchanged") and the
+// difference from the file is not taken for somebody else's edit.
+const _settingsUnsaved = new Map();
 const SETTINGS_INTERVAL_KEYS = new Set(["managementIntervalMin", "screeningIntervalMin"]);
 export async function handleCommandSettingsChange(req, res) {
   if (!COMMAND_TOKEN) {
@@ -6097,7 +6101,18 @@ export async function handleCommandSettingsChange(req, res) {
       const { ok, status, ...rest } = p;
       return commandJson(res, status, { success: false, ...rest });
     }
-    if (p.unchanged) {
+    const readFileText = () => { try { return fs.readFileSync(dataPath("user-config.json"), "utf8"); } catch { return null; } };
+    const fileBefore = readFileText();
+    const held = servedValueForEntry(p.entry, storedSettingValue(p.key, config)) ?? null; // the running bot's stored value
+    const inFile = fileSettingValue(p.entry, p.key, fileBefore);
+    const un = _settingsUnsaved.get(p.key);
+    const unsaved = !!un && un.mem === held && un.file === inFile;
+    // The file was edited (by hand, cli.js) after the bot read it: never overwrite that silently.
+    if (!unsaved && inFile !== undefined && inFile !== held) {
+      return commandJson(res, 409, { success: false, label: p.entry.label, error: `${p.entry.label} not changed: user-config.json holds ${JSON.stringify(inFile)} but the running bot uses ${JSON.stringify(held)} (the file was edited, or an earlier save failed). Restart the bot to load the file, or set it in Telegram /settings` });
+    }
+    if (unsaved) p.from = inFile === undefined ? null : inFile; // what the file moves from
+    else if (p.unchanged) {
       return commandJson(res, 200, { success: true, unchanged: true, key: p.key, from: p.from, to: p.from });
     }
     let backup;
@@ -6112,16 +6127,16 @@ export async function handleCommandSettingsChange(req, res) {
     // What update_config did, judged afterwards (it applies to the live config, then writes the
     // file, then the lesson / cron restart — an error can come after either step).
     const snap = () => JSON.stringify([storedSettingValue(p.key, config), settingValue(p.key, config)]);
-    const readFileText = () => { try { return fs.readFileSync(dataPath("user-config.json"), "utf8"); } catch { return null; } };
     const memBefore = snap();
-    const fileBefore = readFileText();
     const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: "dashboard settings page" });
     const nowRaw = servedValueForEntry(p.entry, settingValue(p.key, config));
     const to = nowRaw === undefined ? null : nowRaw;
     if (!result?.success) {
-      const applied = snap() !== memBefore;
+      const applied = snap() !== memBefore || unsaved; // (an unsaved value sent again was applied before)
       if (applied) {
         const saved = readFileText() !== fileBefore; // the file is rewritten (with a new _lastAgentTune) on every applied save
+        if (saved) _settingsUnsaved.delete(p.key);
+        else _settingsUnsaved.set(p.key, { mem: servedValueForEntry(p.entry, storedSettingValue(p.key, config)) ?? null, file: inFile });
         const outcome = saved ? "applied_saved_followup_failed" : "applied_not_saved";
         const what = saved
           ? `is now ${JSON.stringify(to)} and saved, but a follow-up step failed (${result?.error || "update_config error"})`
@@ -6134,11 +6149,15 @@ export async function handleCommandSettingsChange(req, res) {
       log("command", `settings change ${p.key} refused by update_config (dashboard: ${p.actor})`);
       return commandJson(res, 400, { success: false, error: `${p.entry.label} not changed: ${detail}`, accepts: p.entry.accepts, update_config: result ?? null });
     }
+    _settingsUnsaved.delete(p.key);
+    // The timers are replaced only when cronStarted is set (Telegram /resume); at a PM2 start it is not.
+    const cronRestarted = SETTINGS_INTERVAL_KEYS.has(p.key) && cronStarted;
+    const later = SETTINGS_INTERVAL_KEYS.has(p.key) && !cronRestarted ? ". Saved; the running timers keep the old interval until a bot restart or /pause then /resume" : "";
     log("command", `settings change ${p.key}: ${JSON.stringify(p.from)} → ${JSON.stringify(to)} (dashboard: ${p.actor})${backup ? "" : " (no user-config.json to back up)"}`);
-    sendHTML(`⚙️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> — changed on the dashboard by ${escapeHTML(p.actor)}`).catch(() => {});
+    sendHTML(`⚙️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> — changed on the dashboard by ${escapeHTML(p.actor)}${later}`).catch(() => {});
     return commandJson(res, 200, {
       success: true, key: p.key, from: p.from, to,
-      cron_restarted: SETTINGS_INTERVAL_KEYS.has(p.key) && cronStarted, // update_config restarts the cron jobs only once they run
+      cron_restarted: cronRestarted,
       backup: !backup ? "none (no user-config.json yet)" : backup.reused ? "kept (identical to the newest backup)" : "written",
       update_config: result,
     });
