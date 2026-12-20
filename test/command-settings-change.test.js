@@ -243,6 +243,51 @@ test("a value that could not be saved is saved when it is sent again (never 'unc
   assert.equal((await post({ key: "maxPositions", value: cur, expect: cur + 1, actor: "op" })).status, 200);
 });
 
+test("raising Min bins above Max bins never blocks a later Max bins change; the answer carries the stored value", async () => {
+  const min0 = stored("minBinsBelow"), max0 = stored("maxBinsBelow");
+  const ok = async (key, value) => { const r = await post({ key, value, expect: stored(key), actor: "op" }); assert.equal(r.status, 200, r.text); return r.json; };
+  await ok("minBinsBelow", 35);
+  await ok("maxBinsBelow", 50);
+  await ok("minBinsBelow", 60);
+  assert.equal(stored("maxBinsBelow"), 60, "raised with it in memory");
+  assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).maxBinsBelow, 50, "the file keeps what was sent");
+  await ok("maxBinsBelow", 65);
+  const low = await ok("minBinsBelow", 20);
+  assert.equal(low.stored, stored("minBinsBelow"), "limited by the bot, and said so");
+  await ok("maxBinsBelow", max0);
+  await ok("minBinsBelow", min0);
+});
+
+test("an unsaved key: a save by another caller ends it, a refused value is a refusal, `from` is never a made-up 'off'", { skip: process.getuid?.() === 0 && "root ignores directory permissions" }, async () => {
+  const dir = path.dirname(USER_CONFIG);
+  const { executeTool } = await import("../tools/executor.js");
+  const original = fs.readFileSync(USER_CONFIG, "utf8");
+  const cur = Number(stored("maxPositions"));
+  const failSave = async (key, value) => {
+    fs.chmodSync(dir, 0o500);
+    try { assert.equal((await post({ key, value, expect: stored(key), actor: "op" })).json.outcome, "applied_not_saved"); } finally { fs.chmodSync(dir, 0o700); }
+  };
+  await failSave("maxPositions", cur + 1);
+  // Telegram saves the key, ending on the same value; then the file is edited back by hand.
+  for (const v of [cur + 2, cur + 1]) assert.equal((await executeTool("update_config", { changes: { maxPositions: v }, reason: "t" })).success, true);
+  fs.writeFileSync(USER_CONFIG, original);
+  assert.equal((await post({ key: "maxPositions", value: cur + 3, expect: cur + 1, actor: "op" })).status, 409, "the hand edit is kept");
+  await executeTool("update_config", { changes: { maxPositions: cur }, reason: "t" });
+  // The file never held this key: the retry reports the running value, not "off".
+  const doc = JSON.parse(fs.readFileSync(USER_CONFIG, "utf8"));
+  delete doc.tvlFloorExitLossPct;
+  fs.writeFileSync(USER_CONFIG, JSON.stringify(doc));
+  const loss = stored("tvlFloorExitLossPct");
+  const next = loss === -30 ? -31 : -30;
+  await failSave("tvlFloorExitLossPct", next);
+  const refused = await post({ key: "tvlFloorExitLossPct", value: -0.5, expect: next, actor: "op" });
+  assert.equal(refused.status, 400, refused.text);
+  const retry = await post({ key: "tvlFloorExitLossPct", value: next, expect: next, actor: "op" });
+  assert.equal(retry.status, 200, retry.text);
+  assert.equal(retry.json.from, next);
+  if (loss != null) assert.equal((await post({ key: "tvlFloorExitLossPct", value: loss, expect: next, actor: "op" })).status, 200);
+});
+
 test("a hand edit of user-config.json that the bot has not loaded is never overwritten (409)", async () => {
   const cur = Number(stored("maxPositions"));
   const original = fs.readFileSync(USER_CONFIG, "utf8");
@@ -262,6 +307,7 @@ test("a hand edit of user-config.json that the bot has not loaded is never overw
   const { DEFAULT_LLM_MODEL } = await import("../config.js");
   const entry = { kind: "choice", allowCustom: true, choices: [] };
   assert.equal(fileSettingValue(entry, "generalModel", JSON.stringify({ generalModel: "deepseek-v4-flash-vision-exp" })), DEFAULT_LLM_MODEL);
+  assert.equal(fileSettingValue({ kind: "number", nullable: true }, "trailingMinPnlPct", '{"trailingMinPnlPct":null}'), null, "off, written by hand");
   for (const t of [null, "", "{torn", "[]", "{}"]) assert.equal(fileSettingValue(entry, "generalModel", t), undefined);
 });
 

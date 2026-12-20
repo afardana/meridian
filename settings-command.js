@@ -189,6 +189,7 @@ export function fileSettingValue(entry, key, fileText) {
   try { doc = JSON.parse(fileText); } catch { return undefined; }
   if (!doc || typeof doc !== "object" || !Object.prototype.hasOwnProperty.call(doc, key)) return undefined;
   const raw = doc[key];
+  if (raw === null && entry.nullable === true) return null; // "off", written as null
   return servedValueForEntry(entry, entry.allowCustom === true ? normalizeLlmModel(raw) ?? undefined : raw) ?? undefined;
 }
 
