@@ -1,8 +1,9 @@
 /**
- * GET /command/settings — the Telegram /settings table, for the dashboard's Settings page
- * (2026-11-30, dashboard API-key / Settings work, step 2; design note
- * meridian-dashboard docs/plans/2026-11-30-api-key-and-settings.md §B2). READ-ONLY: nothing
- * here writes, and there is no write endpoint yet.
+ * GET and POST /command/settings — the Telegram /settings table, for the dashboard's Settings
+ * page (2026-11-30, dashboard API-key / Settings work; design note meridian-dashboard
+ * docs/plans/2026-11-30-api-key-and-settings.md §B2 / §B3). Nothing in this module writes:
+ * buildSettingsDoc() builds the GET answer, parseSettingsChange() checks one POSTed change; the
+ * handler in index.js applies it through update_config.
  *
  * The item list is built from the SAME functions the Telegram menu uses — allMenuKeys() for the
  * keys and their order, settingHelp() for label / explanation / accepted input,
@@ -177,10 +178,12 @@ export function cleanActor(actor) {
   return s || null;
 }
 
+const CHOICE_TEXT_MAX = 120; // the choices themselves decide; this only bounds what an error echoes
+
 // The typed text the menu's parser expects for a JSON value of the item's kind, or null.
 function asMenuText(entry, value) {
   if (entry.kind === "toggle") return typeof value === "boolean" ? (value ? "on" : "off") : null;
-  if (entry.kind === "choice") return typeof value === "string" && value.length <= 40 ? value : null;
+  if (entry.kind === "choice") return typeof value === "string" && value.length <= CHOICE_TEXT_MAX ? value : null;
   if (entry.kind === "number") {
     if (value === null) return "off"; // accepted by the parser only for nullable items
     if (typeof value !== "number" || !Number.isFinite(value)) return null;
@@ -205,7 +208,7 @@ export function parseSettingsChange(body, cfg) {
 
   // Lost-update guard: the stored value must still be the one the page showed.
   const rawStored = storedSettingValue(key, cfg);
-  const stored = valueForKind(entry, rawStored);
+  const stored = servedValueForEntry(entry, rawStored); // as GET served it (a custom model id included)
   if (stored === undefined) {
     return { ok: false, status: 409, error: `${entry.label}: the stored value has an unexpected type; change it in Telegram /settings`, label: entry.label };
   }
@@ -223,7 +226,12 @@ export function parseSettingsChange(body, cfg) {
     return { ok: false, status: 400, error: `${entry.label} not changed: ${parsed.error || "not accepted"}`, label: entry.label, accepts: entry.accepts };
   }
   const value = parsed.value;
-  const from = valueForKind(entry, settingValue(key, cfg));
+  // The parser is written for typed text: it trims and lower-cases a choice. A menu button sends
+  // exactly one of the choices, so only the exact value is accepted here.
+  if (value !== body.value) {
+    return { ok: false, status: 400, error: `${entry.label} not changed: the value must be exactly one the menu offers`, label: entry.label, accepts: entry.accepts };
+  }
+  const from = servedValueForEntry(entry, settingValue(key, cfg));
   const unchanged = sameValue(rawStored, value) && sameValue(settingValue(key, cfg), value);
   return { ok: true, key, entry, value, from: from === undefined ? null : from, unchanged, actor };
 }

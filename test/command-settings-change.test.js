@@ -259,6 +259,122 @@ test("one change at a time; refused while the bot shuts down", async () => {
   }
 });
 
+// ── what is writable (2026-12-20) ─────────────────────────────────────────────────────
+// The reviewed list. A new menu item fails here until someone decides it may be changed from the
+// dashboard (and whether the dashboard must ask for the typed confirmation: settings-route.js there).
+const WRITABLE = [
+  "solMode", "trailingTakeProfit",
+  "deployAmountSol", "gasReserve", "maxPositions", "maxPositionsExcludeHold", "maxDeployAmount", "takeProfitPct",
+  "stopLossPct", "trailingTriggerPct", "trailingDropPct", "trailingMinPnlPct", "trailingOvershootPct",
+  "toxicConversionEnabled", "toxicConversionThresholdPct",
+  "strategy", "minBinsBelow", "maxBinsBelow", "rebalanceMaxCount", "rebalanceBinsBelow", "rebalanceBinsAbove",
+  "topPerformersEnabled", "topPerformersRequireTrend", "topPerformerTrendTimeframe", "topPerformersMinTvl",
+  "topPerformersLimit", "topPerformerTrendCandles", "minTxPerMin", "minVolumeTvlRatio", "blockPvpSymbols",
+  "managementIntervalMin", "screeningIntervalMin",
+  "tvlFloorExitMode", "tvlFloorExitDistressMode", "tvlFloorExitUsd", "tvlFloorExitMinReadings", "tvlFloorExitMinMinutes",
+  "tvlFloorExitLossPct", "tvlFloorExitPriceDropPct", "tvlFloorExitDumpTurnover", "tvlFloorExitDumpPricePct",
+  "tvlFloorExitLiquidityMode", "tvlFloorExitLiquidityLeftPct",
+  "screeningModel", "managementModel", "generalModel",
+];
+// Operator-only: set in user-config.json or by their own commands, never from the dashboard's page.
+const OPERATOR_ONLY = [
+  "trailRereadShadowMode", "graceBackstopStopMode", "graceBackstopStopPct", "redepositBasisMode",
+  "flowGuardMode", "flowGuardShadowMode", "exitSwapEarly", "screeningPollerMode", "jupiterBuildShadowMode",
+  "holdTakeProfitMode", "holdTakeProfitPct", "closeResendEnabled", "closeResendIntervalMs", "postCloseTrackPollSec", "autoSkim", "autoSkimEnabled", "holdThinPoolLimitMode", "harvestStraddleMode",
+  "claudeCliFallbackModel",
+];
+
+test("writable keys: exactly the menu table's 46, whatever else update_config or user-config.json knows", async () => {
+  const C = await import("../settings-command.js");
+  const { SETTINGS_HELP } = await import("../settings-help.js");
+  const ex = read("../tools/executor.js");
+  const map = ex.slice(ex.indexOf("const CONFIG_MAP = {"), ex.indexOf("\n    };", ex.indexOf("const CONFIG_MAP = {")));
+  const tunable = [...map.matchAll(/^\s{6}([A-Za-z_]\w*):\s*\[/gm)].map((m) => m[1]);
+  const fileKeys = [...read("../config.js").matchAll(/\b(?:u|fresh)\??\.([A-Za-z_]\w*)/g)].map((m) => m[1]);
+  assert.ok(tunable.length > 150 && fileKeys.length > 150, `the key lists were read from the source (${tunable.length}, ${fileKeys.length})`);
+  const everyKey = new Set([...tunable, ...fileKeys, ...OPERATOR_ONLY, ...Object.keys(SETTINGS_HELP), ...WRITABLE]);
+  // 403 is the only answer for a key that is not offered; an offered one gets as far as its `expect`.
+  const offered = [...everyKey].filter((key) => C.parseSettingsChange({ key, value: {}, expect: { no: 1 }, actor: "op" }, config).status !== 403);
+  assert.deepEqual(offered.sort(), [...WRITABLE].sort());
+  assert.deepEqual([...WRITABLE].sort(), menu.allMenuKeys(config).sort(), "the menu's own keys");
+  assert.deepEqual([...WRITABLE].sort(), Object.keys(SETTINGS_HELP).sort(), "the help table's keys");
+  // …and each of them is a key update_config writes under that very name.
+  for (const key of WRITABLE) assert.ok(tunable.includes(key), `${key} is in update_config's map`);
+});
+
+test("operator-only keys are refused over HTTP (403, nothing written), also in another letter case", async () => {
+  const before = fs.readFileSync(USER_CONFIG, "utf8");
+  for (const key of [...OPERATOR_ONLY, "MAXPOSITIONS", "maxpositions", "SolMode"]) {
+    for (const value of ["enforce", "off", 1, true]) {
+      const r = await post({ key, value, expect: null, actor: "op" });
+      assert.equal(r.status, 403, `${key}=${value}: ${r.text}`);
+    }
+  }
+  assert.equal(fs.readFileSync(USER_CONFIG, "utf8"), before);
+});
+
+test("every choice the menu offers is accepted with its exact value; nothing else is", async () => {
+  const C = await import("../settings-command.js");
+  const { SETTINGS_HELP } = await import("../settings-help.js");
+  const choiceKeys = WRITABLE.filter((k) => SETTINGS_HELP[k].kind === "choice");
+  assert.ok(choiceKeys.length >= 8);
+  for (const key of choiceKeys) {
+    const item = C.buildSettingsDoc(config).items.find((i) => i.key === key);
+    const ask = (value) => C.parseSettingsChange({ key, value, expect: item.stored, actor: "op" }, config);
+    for (const c of SETTINGS_HELP[key].choices) {
+      const p = ask(c);
+      assert.equal(p.ok, true, `${key}=${c}: ${p.error}`);
+      assert.equal(p.value, c);
+      for (const bad of [c.toUpperCase(), ` ${c}`, `${c} `, `${c}x`]) {
+        if (bad !== c) assert.equal(ask(bad).status, 400, `${key}=${JSON.stringify(bad)}`);
+      }
+    }
+    for (const bad of ["", "cancel", "off ", "enforced", "openai/gpt-x", "claude-cli/opus", null, 1, true, ["off"]]) {
+      if (!SETTINGS_HELP[key].choices.includes(bad)) assert.equal(ask(bad).status, 400, `${key}=${JSON.stringify(bad)}`);
+    }
+  }
+});
+
+test("LLM models: a change through HTTP, from one of the choices and from a custom stored id", async () => {
+  const keep = config.llm.screeningModel;
+  try {
+    config.llm.screeningModel = "claude-cli/claude-opus-5-5";
+    const a = await post({ key: "screeningModel", value: "claude-cli/claude-sonnet-5-5", expect: "claude-cli/claude-opus-5-5", actor: "op" });
+    assert.equal(a.status, 200, a.text);
+    assert.equal(a.json.from, "claude-cli/claude-opus-5-5");
+    assert.equal(a.json.to, "claude-cli/claude-sonnet-5-5");
+    assert.equal(config.llm.screeningModel, "claude-cli/claude-sonnet-5-5", "live");
+    assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).screeningModel, "claude-cli/claude-sonnet-5-5", "persisted");
+    // A stored id outside the choices (OpenRouter, a legacy alias) can be replaced, never set.
+    config.llm.screeningModel = "google/gemini-3.7-flash";
+    const set = await post({ key: "screeningModel", value: "google/gemini-3.7-flash", expect: "google/gemini-3.7-flash", actor: "op" });
+    assert.equal(set.status, 400, "a custom id is not selectable");
+    const b = await post({ key: "screeningModel", value: "claude-cli/claude-haiku-5-5", expect: "google/gemini-3.7-flash", actor: "op" });
+    assert.equal(b.status, 200, b.text);
+    assert.equal(b.json.from, "google/gemini-3.7-flash");
+    const stale = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-5", expect: "google/gemini-3.7-flash", actor: "op" });
+    assert.equal(stale.status, 409, "changed meanwhile");
+    // A value GET withholds (no provider prefix) cannot be changed here, and is not echoed.
+    config.llm.screeningModel = "sk-Looks-Like-A-Key";
+    const hid = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-5", expect: null, actor: "op" });
+    assert.equal(hid.status, 409);
+    assert.doesNotMatch(hid.text, /sk-Looks/);
+  } finally {
+    config.llm.screeningModel = keep;
+  }
+});
+
+test("a change takes no busy flag and starts no wallet activity (D9: as Telegram /settings, also while a cycle runs)", () => {
+  const idx = read("../index.js");
+  const h = idx.slice(idx.indexOf("export async function handleCommandSettingsChange"), idx.indexOf("// The command server's request handler"));
+  assert.ok(h.length > 1000);
+  assert.doesNotMatch(h, /Busy|\bbusy\b|\.take\(|withActivity|beginActivity/);
+  // From the drain check to update_config there is no await, so a shutdown cannot start in between.
+  const span = h.slice(h.indexOf("if (isDraining())"), h.indexOf('await executeTool("update_config"'));
+  assert.ok(span.length > 500);
+  assert.doesNotMatch(span, /\bawait\b/);
+});
+
 test("source: the handler goes through parseSettingsChange → backup → update_config; no direct config write", () => {
   const idx = read("../index.js");
   const h = idx.slice(idx.indexOf("export async function handleCommandSettingsChange"), idx.indexOf("// The command server's request handler"));

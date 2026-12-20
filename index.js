@@ -63,7 +63,7 @@ import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skim
 import { createSkimAddressChangeStore, createSkimAddressCommands, skimAddressHoldHours, SKIM_DEST_SOURCE_LABEL, skimDestinationLineText } from "./skim-destination.js";
 import { randomBytes } from "node:crypto";
 import { commandTokenMatches } from "./command-auth.js"; // constant-time x-meridian-token check (every /command/* handler)
-import { buildSettingsDoc, parseSettingsChange, valueForKind } from "./settings-command.js"; // GET / POST /command/settings (the dashboard's Settings page)
+import { buildSettingsDoc, parseSettingsChange, servedValueForEntry } from "./settings-command.js"; // GET / POST /command/settings (the dashboard's Settings page)
 import { backupUserConfig } from "./user-config-io.js"; // a user-config.json backup before each dashboard settings change
 import {
   startPolling,
@@ -6055,7 +6055,7 @@ async function handleCommandCloseLimitOrder(req, res) {
 // GET /command/settings (2026-11-30, dashboard Settings page, read-only): the Telegram /settings
 // table — label, explanation, accepted input and current value of every menu item — built by
 // settings-command.js from the menu's own functions. Token auth as the other endpoints. Writes
-// nothing; there is no settings write endpoint.
+// nothing (the write endpoint is POST /command/settings below).
 export async function handleCommandSettings(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
@@ -6116,7 +6116,7 @@ export async function handleCommandSettingsChange(req, res) {
     const memBefore = snap();
     const fileBefore = readFileText();
     const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: "dashboard settings page" });
-    const nowRaw = valueForKind(p.entry, settingValue(p.key, config));
+    const nowRaw = servedValueForEntry(p.entry, settingValue(p.key, config));
     const to = nowRaw === undefined ? null : nowRaw;
     if (!result?.success) {
       const applied = snap() !== memBefore;
