@@ -1311,6 +1311,7 @@ export function gradeExperiment(def, records, { cfg = {}, now = Date.now() } = {
     mode_value: m.value,
     mode_source: m.source,
     enforceBuilt: def.enforceBuilt,
+    ...(def.autoPromote === false ? { autoPromote: false } : {}),
     registeredAt: def.registeredAt,
     shadowSince: def.shadowSince,
     rule: def.rule,
@@ -1374,6 +1375,7 @@ export function actionFor(res, decision = null) {
     case "met":
       if (!res.enforceBuilt) return "build_enforce";
       if (res.mode !== "shadow") return "none";
+      if (res.autoPromote === false) return "escalate"; // never automatic: the operator decides (definitions.js autoPromote)
       return res.robust && res.robust.all_pass === true ? "promote" : "escalate";
     case "drop":
       return res.mode === "off" ? "none" : "drop";
@@ -1396,6 +1398,7 @@ export function revertCheck(def, records, promotedAtIso) {
   if (!def.exitFamily) return { id: def.id, verdict: "not_applicable", reason: "no exit family: not a promotable exit rule" };
   const at = Date.parse(promotedAtIso);
   if (!Number.isFinite(at)) return { id: def.id, verdict: "insufficient", reason: `unreadable promotion time ${promotedAtIso}` };
+  if (def.revertCloses === "trail_reread_fired") return trailRereadRevertCheck(def, records, at);
   const closes = (Array.isArray(records) ? records : []).filter((r) => r?.exit_family === def.exitFamily && tsOf(r) > at);
   const scored = closes.filter((r) => SCORED_EXIT_QUALITY.includes(r?.post_close?.exit_quality?.verdict));
   const count = (v) => scored.filter((r) => r.post_close.exit_quality.verdict === v).length;
@@ -1404,6 +1407,54 @@ export function revertCheck(def, records, promotedAtIso) {
   if (scored.length < REVERT_MIN_N) return { id: def.id, promoted_at: new Date(at).toISOString(), ...counts, verdict: "insufficient", reason: `${scored.length}/${REVERT_MIN_N} scored closes by the rule since promotion` };
   const revert = early > good;
   return { id: def.id, promoted_at: new Date(at).toISOString(), ...counts, verdict: revert ? "revert" : "keep", reason: `early_exit ${early} ${revert ? ">" : "≤"} good_exit ${good} over ${scored.length} scored closes` };
+}
+
+/** The episode of a record that the enforce path closed on its re-read (trailing re-read confirmation), or null. */
+export function trailRereadFiredEpisode(r) {
+  const g = r?.trail_reread_shadow;
+  if (!g || typeof g !== "object" || !Array.isArray(g.recent)) return null;
+  return g.recent.find((ep) => ep && (ep.fired_by_reread === true || ep.live_outcome === "fired_by_reread")) || null;
+}
+
+/**
+ * Revert check of the trailing re-read confirmation (docs/experiments/trailing-reread-confirm.md,
+ * Revert rule, 2026-12-17; amended the same day before any enforced data, after review). Its closes
+ * share exit_family trailing_tp with the live rule, so the closes are the records carrying an
+ * episode fired_by_reread (also a close sent but not confirmed at the check, close_confirmed false),
+ * closed after promotion. (1) ≥ revertMinAboveThreshold (2) of them with record pnl_pct >
+ * episode threshold_pct + revertMaxAboveThresholdPp → revert; (2) ≥ REVERT_MIN_N scored, early_exit >
+ * good_exit AND their early_exit share ≥ the control's + revertEarlyShareMarginPp (20 pp), the control
+ * = the live-confirmed trailing closes of the same window (exit_family trailing_tp without such an
+ * episode; no scored control → insufficient) → revert; ≥ REVERT_MIN_N scored otherwise → keep.
+ */
+function trailRereadRevertCheck(def, records, at) {
+  const inWindow = (Array.isArray(records) ? records : []).filter((r) => tsOf(r) > at && inPopulation(def, r));
+  const rows = inWindow.map((r) => ({ r, ep: trailRereadFiredEpisode(r) })).filter((x) => x.ep);
+  const closes = rows.map((x) => x.r);
+  const control = inWindow.filter((r) => exitFamilyOf(r) === def.exitFamily && !trailRereadFiredEpisode(r));
+  const maxAbove = Number(def.revertMaxAboveThresholdPp ?? 1);
+  const minAbove = Number(def.revertMinAboveThreshold ?? 2);
+  const marginPp = Number(def.revertEarlyShareMarginPp ?? 20);
+  const above = rows.filter(({ r, ep }) => num(r.pnl_pct) != null && num(ep.threshold_pct) != null && Number(r.pnl_pct) > Number(ep.threshold_pct) + maxAbove)
+    .map(({ r, ep }) => ({ ...recordRef(r), pnl_pct: num(r.pnl_pct), threshold_pct: num(ep.threshold_pct) }));
+  const scoredOf = (rs) => rs.filter((r) => SCORED_EXIT_QUALITY.includes(r?.post_close?.exit_quality?.verdict));
+  const countIn = (rs, v) => rs.filter((r) => r.post_close.exit_quality.verdict === v).length;
+  const scored = scoredOf(closes), ctrl = scoredOf(control);
+  const early = countIn(scored, "early_exit"), good = countIn(scored, "good_exit");
+  const share = scored.length ? early / scored.length : null;
+  const ctrlShare = ctrl.length ? countIn(ctrl, "early_exit") / ctrl.length : null;
+  const counts = {
+    n_closes: closes.length, n_scored: scored.length, early_exit: early, good_exit: good, flat: countIn(scored, "flat"), marginal: countIn(scored, "marginal"),
+    net_sol: r6(sum(closes, netSol)), unconfirmed_closes: rows.filter((x) => x.ep.close_confirmed === false).length, above_threshold: above,
+    early_share: r4(share), control: { n_closes: control.length, n_scored: ctrl.length, early_exit: ctrl.length ? countIn(ctrl, "early_exit") : 0, early_share: r4(ctrlShare) },
+  };
+  const base = { id: def.id, promoted_at: new Date(at).toISOString(), ...counts };
+  if (above.length >= minAbove) return { ...base, verdict: "revert", reason: `${above.length} close(s) fired by the re-read realised more than ${maxAbove} pp above the threshold in force (need ${minAbove}): ${above.map((a) => `${a.pool_name ?? a.position}: ${a.pnl_pct}% vs ${a.threshold_pct}%`).join("; ")}` };
+  if (scored.length < REVERT_MIN_N) return { ...base, verdict: "insufficient", reason: `${scored.length}/${REVERT_MIN_N} scored closes fired by the re-read since promotion` + (above.length ? `; ${above.length}/${minAbove} above the threshold` : "") };
+  if (ctrlShare == null) return { ...base, verdict: "insufficient", reason: `${scored.length} scored closes fired by the re-read but no scored live-confirmed trailing close in the window to compare with` };
+  const marginOk = (share - ctrlShare) * 100 >= marginPp - 1e-9;
+  const revert = early > good && marginOk;
+  return { ...base, verdict: revert ? "revert" : "keep", reason: `early_exit ${early} ${early > good ? ">" : "≤"} good_exit ${good} over ${scored.length} scored closes fired by the re-read; early share ${Math.round(share * 100)} % vs ${Math.round(ctrlShare * 100)} % for the live-confirmed trailing closes (revert needs ≥ ${marginPp} pp more)` };
 }
 
 export function gradeAll(defs, records, { cfg = {}, now = Date.now(), only = null, promoted = {}, ungraded = [], decisions = {} } = {}) {

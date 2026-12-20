@@ -1,8 +1,8 @@
 ---
 id: trailing-threshold
 config_key: trailingTriggerPct / trailingDropPct (existing keys; no new code path)
-status: applied_under_revert_check (replay verdict met_with_deviation; V9 2 / 1.0 applied in prod 2026-11-25)
-mode: none (replay only; prod trailingDropPct 1.0 since 2026-11-25, revert check running)
+status: closed (kept at 2 / 1.0 by the operator 2026-12-11; replay verdict met_with_deviation; V9 applied in prod 2026-11-25)
+mode: none (replay only; prod trailingDropPct 1.0 since 2026-11-25, kept)
 registered_at: 2026-11-25
 enforce_built: true (the keys exist; a change is the operator's decision)
 ---
@@ -177,3 +177,12 @@ latch and calm-pair crash rule removed from the code (they could close bot posit
 2026-12-06 `redepositBasisMode` enforce (PnL % basis after a same-range re-deposit; operator
 positions); 2026-12-06 take profit on HOLD at 45 % (held positions only). None of the 4 closes so far
 is after these dates.
+
+### 2026-12-11 — closed by the operator: kept at 2 / 1.0
+Revert check at 10 of 20 bot trailing-TP closes since the change (2026-11-25 10:29 UTC): all 10 net
+positive, `pnl_sol_net` mean ◎+0.031 / median ◎+0.021 per close against the 2 / 1.5 era median
+◎+0.006, so the revert rule was not triggered at that point. The operator closed the experiment on
+2026-12-11 with the setting kept (`trailingTriggerPct` 2, `trailingDropPct` 1.0,
+`trailingOvershootPct` 0.5); the remaining 10 closes are not awaited. Confounds in the window (listed
+2026-12-07) stand; the 10 closes are partly after them. No config change. Any later change of the
+trailing keys needs a new registration.

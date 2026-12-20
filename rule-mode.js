@@ -66,10 +66,14 @@ export const RULE_MODE_SPECS = Object.freeze({
   // parse). Log only: enforce is not built, so "enforce" and any unknown value read as shadow
   // (config.js keeps a stored "enforce" so index.js can log it once).
   holdLimitBounceMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
-  // trail-reread-shadow.js trailRereadConfig() + config.js load (2026-12-01; no earlier parse). Log
-  // only: enforce is not built, so "enforce" and any unknown value read as shadow (config.js keeps
-  // a stored "enforce" so index.js can log it once).
-  trailRereadShadowMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
+  // trail-reread-shadow.js trailRereadConfig() + config.js load (2026-12-01; no earlier parse).
+  // Enforce built 2026-12-17 (trail-reread-enforce.js): off | shadow | enforce; absent and any
+  // unknown value read as shadow.
+  trailRereadShadowMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
+  // grace-backstop.js graceBackstopConfig() + config.js load (2026-12-18; no earlier parse). A
+  // −20 % stop inside a paused profit grace: absent and any unknown value → shadow (log only — a
+  // typo never closes). enforce is set by the operator in user-config.json (update_config: off | shadow).
+  graceBackstopStopMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // fresh-lane.js freshLaneConfig() + config.js load (2026-11-27; no earlier parse). Capture
   // only: enforce is not built, so anything but "off" reads as shadow.
   freshLaneMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),

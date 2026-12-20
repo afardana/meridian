@@ -81,6 +81,8 @@ import { expectedCloseBaseTokens } from "../exit-swap-wait.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
+import { straddleStageFlow, stageCLeftover } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
+import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
 
 // HTTP deadlines (2026-12-01, efficiency review T1). Reads on the close path and the position
 // read (pool name, exit market row, closed record, portfolio fallback) — 4–5 s; the LLM's pool
@@ -417,18 +419,27 @@ async function prependPriorityFee(tx, urgency = "normal", overrideMicroLamports 
  * confirmation. Falls back to the 5000-lamport base fee only if every attempt
  * misses (so accounting degrades to a floor rather than throwing).
  */
-export async function fetchTxFeeLamports(conn, txHash, { attempts = 4, delayMs = 800 } = {}) {
+export async function fetchTxFeeLamports(conn, txHash, opts = {}) {
+  return (await fetchTxFeeAndTx(conn, txHash, opts)).fee;
+}
+
+/**
+ * The same reads as fetchTxFeeLamports, also handing back the transaction they found
+ * ({ fee, tx }; tx null when every attempt missed). No extra request: the straddle reads its
+ * landed amounts from it (straddle-flow.js, 2026-12-18).
+ */
+export async function fetchTxFeeAndTx(conn, txHash, { attempts = 4, delayMs = 800 } = {}) {
   for (let i = 0; i < attempts; i++) {
     try {
       const txMeta = await conn.getTransaction(txHash, {
         commitment: "confirmed",
         maxSupportedTransactionVersion: 0,
       });
-      if (txMeta?.meta?.fee) return txMeta.meta.fee;
+      if (txMeta?.meta?.fee) return { fee: txMeta.meta.fee, tx: txMeta };
     } catch (_) { /* not indexed yet — retry */ }
     if (i < attempts - 1) await new Promise((r) => setTimeout(r, delayMs));
   }
-  return 5000;
+  return { fee: 5000, tx: null };
 }
 
 // Label prefixes that are exit-intent (closes). Deploys and standalone fee claims
@@ -456,7 +467,14 @@ async function sendAndConfirmWithRetry(conn, tx, signers, label, maxRetries, opt
  * feePromise, slot }. `feePromise` never rejects. Without it: { txHash, fee, slot } as before
  * (`slot` is new: the confirmation slot when the send path knows it, else null).
  */
-async function settledSend(conn, txHash, label, { deferFee = false, slot = null } = {}) {
+async function settledSend(conn, txHash, label, { deferFee = false, slot = null, keepTx = false } = {}) {
+  if (keepTx && !deferFee) {
+    // `keepTx` (straddle stages, 2026-12-18): the same fee read, also returning the transaction
+    // it found (null when every attempt missed) — no extra request.
+    const { fee, tx } = await fetchTxFeeAndTx(conn, txHash);
+    if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
+    return { txHash, fee, slot, tx };
+  }
   const read = fetchTxFeeLamports(conn, txHash).then((fee) => {
     if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
     return fee;
@@ -471,6 +489,11 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
   const urgency = urgencyForLabel(label);
   let prevFee = await prependPriorityFee(tx, urgency) ?? 0; // fee set on the previous attempt (exit enforce: a retry never bids less)
   let lastSig = null; // signature broadcast by the most recent attempt, if the error surfaced it
+  // Every attempt's signature (2026-12-18): a caller that wants to send AGAIN after a failure
+  // (the straddle stage-A funding retry) must check them all — an earlier attempt can land late.
+  // `attemptSignaturesComplete` is false when an attempt's signature could not be read.
+  const attemptSigs = [];
+  let attemptSigsComplete = true;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       if (attempt > 0) {
@@ -484,8 +507,8 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
             const st = value?.[0];
             if (st && !st.err && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
               log("tx_retry", `${label}: prior tx ${lastSig} already landed (${st.confirmationStatus}); not resubmitting`);
-              const fee = await fetchTxFeeLamports(conn, lastSig);
-              return { txHash: lastSig, fee, slot: Number.isFinite(Number(st.slot)) && Number(st.slot) > 0 ? Number(st.slot) : null };
+              const { fee, tx: landedTx } = await fetchTxFeeAndTx(conn, lastSig);
+              return { txHash: lastSig, fee, slot: Number.isFinite(Number(st.slot)) && Number(st.slot) > 0 ? Number(st.slot) : null, ...(opts?.keepTx === true ? { tx: landedTx } : {}) };
             }
           } catch (statusErr) {
             log("tx_retry", `${label}: could not verify prior tx status (${statusErr?.message || statusErr}); resubmitting`);
@@ -556,7 +579,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         txHash = await sendAndConfirmTransaction(conn, tx, signers);
       }
       // Look up the actual fee paid (includes priority fee), with retries.
-      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot });
+      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot, keepTx: opts?.keepTx === true });
     } catch (e) {
       // Capture the broadcast signature so the next attempt's guard can check
       // whether it landed before resubmitting. Expiry/timeout errors carry it on
@@ -566,6 +589,12 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       } else {
         const sm = /signature\s+([1-9A-HJ-NP-Za-km-z]{43,88})/i.exec(String(e?.message || ""));
         if (sm) lastSig = sm[1];
+      }
+      {
+        let sig = typeof e?.signature === "string" && e.signature ? e.signature : null;
+        if (!sig) { try { sig = tx?.signature ? bs58.encode(tx.signature) : null; } catch { sig = null; } }
+        if (!sig) sig = lastSig;
+        if (sig) { if (!attemptSigs.includes(sig)) attemptSigs.push(sig); } else attemptSigsComplete = false;
       }
       // An unknown outcome (tx-resend.js) is never retried with a new signature, whatever its
       // message says.
@@ -583,6 +612,9 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         // can surface after the transaction landed; callers can seed cache
         // invalidation with this signature instead of querying history.
         e.confirmedSignature = lastSig;
+      }
+      if (typeof e === "object" && e) {
+        try { e.attemptSignatures = [...attemptSigs]; e.attemptSignaturesComplete = attemptSigsComplete && attemptSigs.length > 0; } catch { /* frozen error */ }
       }
       const { recordError } = await import("../error-telemetry.js");
       recordError("tx_failed", `${label} failed: ${e.message}`);
@@ -1254,38 +1286,33 @@ export async function deployPosition({
     );
   }
 
-  const strategyMap = {
-    spot: StrategyType.Spot,
-    curve: StrategyType.Curve,
-    bid_ask: StrategyType.BidAsk,
-    bidask: StrategyType.BidAsk, // shape-param alias (no underscore)
-  };
-
-  let strategyType = strategyMap[activeStrategy];
-  if (strategyType === undefined) {
+  // One shape normaliser (bin-shape.js, 2026-12-18): spot | curve | bid_ask, "bidask" accepted
+  // (any case); the canonical name is what is recorded as the position's strategy.
+  const legacyShape = canonicalShape(activeStrategy);
+  if (!legacyShape) {
     throw new Error(`Invalid strategy: ${activeStrategy}. Use spot, curve, or bid_ask.`);
   }
+  activeStrategy = legacyShape;
+  let strategyType = strategyTypeOf(legacyShape, StrategyType);
 
   // ── Bin-distribution SHAPE override (optional, LLM-choosable) ──────────
   // `shape` selects the intra-range liquidity curve independently of the range
-  // WIDTH (bins) and of the legacy `strategy` field. It is OPT-IN: when omitted
-  // the strategyType above (derived from `strategy`) is used verbatim, so the
-  // default deploy path is byte-identical to before. Only when a shape is
-  // explicitly requested do we consult config.strategy.defaultShape as its
-  // fallback and remap strategyType. The resolved shape then becomes the
-  // recorded `strategy` string so closed-position analytics can segment by it.
-  //   spot   → Spot   (uniform, today's default)
-  //   curve  → Curve  (concentrated near the active bin — max fees in-range)
-  //   bidask → BidAsk (weighted to the range edges — dip-accumulator below)
-  if (shape != null) {
-    const resolvedShape = String(shape ?? config.strategy.defaultShape ?? "spot").toLowerCase();
-    const shapeType = strategyMap[resolvedShape];
-    if (shapeType === undefined) {
-      throw new Error(`Invalid shape: ${shape}. Use spot, curve, or bidask.`);
-    }
-    strategyType = shapeType;
-    activeStrategy = resolvedShape; // flows to trackPosition → recordPerformance for analytics
-    log("deploy", `Bin-distribution shape override: '${resolvedShape}' (StrategyType.${StrategyType[shapeType]})`);
+  // WIDTH (bins) and of the legacy `strategy` field. Omitted, the strategyType above
+  // (derived from `strategy`) is used verbatim — unless config.strategy.defaultShape is an
+  // explicitly configured NON-spot shape and no `strategy` was passed (resolveDeployShape):
+  // the code default "spot" keeps the legacy path byte-identical (2026-12-18; before, the
+  // key was read only when a shape was already given, i.e. never).
+  //   spot    → Spot   (uniform, today's default)
+  //   curve   → Curve  (concentrated near the active bin — max fees in-range)
+  //   bid_ask → BidAsk (weighted to the range edges — dip-accumulator below)
+  const shapePick = resolveDeployShape({ shape, strategy, defaultShape: config.strategy.defaultShape });
+  if (!shapePick.ok) {
+    throw new Error(`Invalid shape: ${shape}. Use spot, curve, or bid_ask (bidask).`);
+  }
+  if (shapePick.shape) {
+    strategyType = strategyTypeOf(shapePick.shape, StrategyType);
+    activeStrategy = shapePick.shape; // flows to trackPosition → recordPerformance for analytics
+    log("deploy", `Bin-distribution shape ${shapePick.source === "defaultShape" ? "from defaultShape" : "override"}: '${shapePick.shape}' (StrategyType.${StrategyType[strategyType]})`);
   }
 
   if (process.env.DRY_RUN === "true") {
@@ -1294,7 +1321,7 @@ export async function deployPosition({
       would_deploy: {
         pool_address,
         strategy: activeStrategy,
-        shape: shape != null ? activeStrategy : null,
+        shape: shapePick.shape,
         strategy_type: StrategyType[strategyType],
         bins_below: activeBinsBelow,
         bins_above: activeBinsAbove,
@@ -2888,6 +2915,11 @@ function logExitTelemetry(exitContext, phase, fields = {}) {
 // double-count recordClose in the learning loop. One in-flight close per
 // position address, across all callers.
 const _closesInFlight = new Set();
+/** Is a close of this position in flight right now (any caller)? Read only (trail-reread-enforce.js). */
+export function isPositionCloseInFlight(position_address) {
+  if (position_address == null) return false;
+  try { return _closesInFlight.has(normalizeMint(position_address)); } catch { return _closesInFlight.has(String(position_address)); }
+}
 
 /**
  * Hold-limit bounce shadow, LOG ONLY (hold-limit-bounce-shadow.js, 2026-11-29): the thin-pool
@@ -3600,6 +3632,10 @@ export async function rebalancePosition({
   in_place = true,
 }) {
   position_address = normalizeMint(position_address);
+  // One shape normaliser (bin-shape.js, 2026-12-18): an unknown word used to become curve here.
+  const shapeArg = parseShape(target_strategy, { fallback: "curve", what: "target_strategy" });
+  if (!shapeArg.ok) return { success: false, rebalanced: false, error: shapeArg.error, position: position_address };
+  target_strategy = shapeArg.shape;
   const tracked = getTrackedPosition(position_address);
   if (straddle && in_place !== false) {
     return straddlePositionInPlace({ position_address, target_strategy, straddle_ratio, straddle_max_impact_pct, reason, _operator_override });
@@ -3860,14 +3896,11 @@ export async function rebalancePosition({
     let minBinId = activeBin.binId - bBelow;
     let maxBinId = activeBin.binId + bAbove;
 
-    let strategyType = StrategyType.Curve;
-    if (target_strategy === "spot" || target_strategy === "spot_balanced") {
-      strategyType = StrategyType.Spot;
-    } else if (target_strategy === "bid_ask") {
-      strategyType = StrategyType.BidAsk;
-    }
+    const strategyType = strategyTypeOf(target_strategy, StrategyType);
 
-    // Single-sided edge cases
+    // Single-sided edge cases: the whole width goes to the one side that holds tokens.
+    // The recorded bins_below / bins_above are what was deployed (rebalanceDeployedSides),
+    // not the requested 35 / 34 (2026-12-18).
     if (totalXLamports.gt(new BN(0)) && totalYLamports.isZero()) {
       minBinId = activeBin.binId;
       maxBinId = activeBin.binId + Math.min(69, bAbove + bBelow);
@@ -3875,6 +3908,7 @@ export async function rebalancePosition({
       minBinId = activeBin.binId - Math.min(69, bAbove + bBelow);
       maxBinId = activeBin.binId;
     }
+    const deployedSides = rebalanceDeployedSides({ minBinId, maxBinId, activeBinId: activeBin.binId });
 
     log("rebalance", `Rebalance step 2: deploying new position account ${minBinId}..${maxBinId} (${target_strategy})`);
     const newPosition = Keypair.generate();
@@ -3905,7 +3939,7 @@ export async function rebalancePosition({
     const newPosRecord = rebalancePositionState({
       old_position_address: position_address,
       new_position_address: newPositionAddress,
-      new_bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, bins_below: bBelow, bins_above: bAbove },
+      new_bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, ...deployedSides },
       new_strategy: target_strategy,
       amount_sol: quoteAmount,
       amount_x: tokenXAmount,
@@ -3960,7 +3994,7 @@ export async function rebalancePosition({
       position: newPositionAddress,
       pool: poolAddress,
       pool_name: tracked?.pool_name || null,
-      bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, bins_below: bBelow, bins_above: bAbove },
+      bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, ...deployedSides },
       strategy: target_strategy,
       rebalance_count: newPosRecord?.rebalance_count ?? 1,
       amount_sol: quoteAmount,
@@ -3977,6 +4011,65 @@ export async function rebalancePosition({
 }
 
 class StraddleAbort extends Error {}
+
+/**
+ * May a failed stage-A send be sent once more (2026-12-18, review of e70e873)? A second landing
+ * would withdraw the SOL ratio twice, so every doubt answers no (the failure path, as before):
+ *   - only on the first failure (`attempt` 1);
+ *   - a REAL funding refusal: insufficient funds / custom 0x1 in the error, its logs or a
+ *     landed status — not the broad "resulted in an error" the stage-C retry accepts;
+ *   - EVERY signature the send produced (all attempts of sendAndConfirmWithRetry) is known and
+ *     looked up with searchTransactionHistory; none is confirmed/finalized without an error,
+ *     and none is merely processed;
+ *   - the position account, read at a slot ≥ the failed transactions' (or, with none landed,
+ *     the current confirmed slot), is byte-identical to the read taken before the send
+ *     (`rawBefore`); a minContextSlot refusal or any read error is a no.
+ * @returns {Promise<{ retry:boolean, reason:string }>}
+ */
+export async function stageAFundingRetryAllowed({ attempt, sendErr, conn, positionPubKey, rawBefore }) {
+  const no = (reason) => ({ retry: false, reason });
+  try {
+    if (attempt !== 1) return no(`attempt ${attempt} — one retry only`);
+    if (!rawBefore) return no("no account snapshot before the send");
+    const sigs = Array.isArray(sendErr?.attemptSignatures) ? sendErr.attemptSignatures : [];
+    if (sendErr?.attemptSignaturesComplete !== true || sigs.length === 0) return no("not every attempt's signature is known");
+    const res = await conn.getSignatureStatuses(sigs, { searchTransactionHistory: true });
+    const statuses = res?.value;
+    if (!Array.isArray(statuses) || statuses.length !== sigs.length) return no("signature statuses unreadable");
+    let minSlot = 0;
+    const errTexts = [];
+    for (let i = 0; i < sigs.length; i++) {
+      const st = statuses[i];
+      if (st == null) continue; // never landed (or not found): the slot read below covers a late landing
+      if (!st.err) return no(`attempt signature ${sigs[i].slice(0, 8)} is ${st.confirmationStatus || "seen"} without an error`);
+      errTexts.push(JSON.stringify(st.err));
+      if (Number.isFinite(Number(st.slot))) minSlot = Math.max(minSlot, Number(st.slot));
+    }
+    const logs = sendErr?.logs ?? sendErr?.transactionLogs ?? [];
+    const text = [String(sendErr?.message || ""), ...(Array.isArray(logs) ? logs : []), ...errTexts].join("\n");
+    if (!isRealFundingError(text)) return no("not a funding refusal (insufficient funds / custom 0x1)");
+    if (!(minSlot > 0)) {
+      minSlot = Number(await conn.getSlot("confirmed"));
+      if (!(minSlot > 0)) return no("current slot unreadable");
+    }
+    const acct = await conn.getAccountInfo(positionPubKey, { commitment: "confirmed", minContextSlot: minSlot });
+    const after = acct?.data;
+    if (!after || !Buffer.from(after).equals(Buffer.from(rawBefore))) return no(`position account changed or unreadable at slot ≥ ${minSlot}`);
+    return { retry: true, reason: `funding refusal; ${sigs.length} signature(s) not landed; account unchanged at slot ≥ ${minSlot}` };
+  } catch (e) {
+    return no(`check failed: ${String(e?.message || e).slice(0, 120)}`);
+  }
+}
+
+/** Insufficient funds / custom program error 0x1 (SPL token) in an error text, its logs or a status err. */
+export function isRealFundingError(text) {
+  return /insufficient (funds|lamports)|custom program error: 0x1\b|"Custom":\s*1\b/i.test(String(text || ""));
+}
+
+/** Bins below / above the active bin of a range as deployed. Pure (exported for tests). */
+export function rebalanceDeployedSides({ minBinId, maxBinId, activeBinId }) {
+  return { bins_below: Math.max(0, activeBinId - minBinId), bins_above: Math.max(0, maxBinId - activeBinId) };
+}
 
 /**
  * Is a getWalletBalances result usable as a balance snapshot? (2026-12-01.) That function does
@@ -4073,6 +4166,10 @@ export async function straddlePositionInPlace({
   _operator_override = false,
 }) {
   position_address = normalizeMint(position_address);
+  // One shape normaliser (bin-shape.js, 2026-12-18): an unknown word used to become spot here.
+  const shapeArg = parseShape(target_strategy, { fallback: "spot", what: "target_strategy" });
+  if (!shapeArg.ok) return { success: false, rebalanced: false, in_place: true, error: shapeArg.error, position: position_address };
+  target_strategy = shapeArg.shape;
   const tracked = getTrackedPosition(position_address);
   if (tracked?.hold_mode === true && _operator_override !== true) {
     return { success: false, blocked: true, reason: "Position is On Hold; automatic straddles are disabled.", position: position_address };
@@ -4086,7 +4183,8 @@ export async function straddlePositionInPlace({
   let stage = "init";
   let rerangeLanded = false; // stage A landed (send confirmed, or the re-read shows it): the account is re-ranged, half the SOL is out
   let stageAOutcome = null;  // set when stage A's send failed: what the re-read account shows (classifyStageAOutcome)
-  let boughtX = 0;
+  let boughtX = 0;   // base bought in stage B (entry cost)
+  let straddleX = 0; // base this straddle holds in the wallet before C: bought + returned by A's X headroom
   let baseMint = null;
   let poolRef = null;
   const label = tracked?.pool_name || position_address.slice(0, 8);
@@ -4100,7 +4198,7 @@ export async function straddlePositionInPlace({
     baseMint = pool.lbPair.tokenXMint.toString();
     const quoteMint = pool.lbPair.tokenYMint.toString();
     if (quoteMint !== config.tokens.SOL) return { success: false, in_place: true, error: "in-place straddle supports SOL-quoted pools only" };
-    const strategyType = target_strategy === "curve" ? StrategyType.Curve : target_strategy === "bid_ask" ? StrategyType.BidAsk : StrategyType.Spot;
+    const strategyType = strategyTypeOf(target_strategy, StrategyType);
     const wm = await import("./wallet.js");
     const pre = await wm.getWalletBalances({});
     // Same blind spot as rebalancePosition's snapshot (2026-12-01): a failed read is preSol = 0 /
@@ -4117,13 +4215,17 @@ export async function straddlePositionInPlace({
     const preX = Number(pre.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);
     const mintInfoX = await getConnection().getParsedAccountInfo(new PublicKey(baseMint));
     const decX = mintInfoX.value?.data?.parsed?.info?.decimals ?? 9;
+    // The confirmed transaction of each stage, from the fee read (no extra request): the flow
+    // is booked from what landed (straddle-flow.js, 2026-12-18), keyed by the simulation sent.
+    const landedTxFor = new Map();
     const sendRebalance = async (resp, lbl) => {
       const { initBinArrayInstructions, rebalancePositionInstruction } = await pool.rebalancePosition(resp, new BN(3), wallet.publicKey, 100);
       const tx = new Transaction().add(...initBinArrayInstructions, ...rebalancePositionInstruction);
       tx.feePayer = wallet.publicKey;
-      const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl);
+      const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl, undefined, { keepTx: true });
       txHashes.push(txHash);
       gasLamports += fee;
+      if (landedTx) landedTxFor.set(resp, landedTx);
       return txHash;
     };
 
@@ -4152,7 +4254,22 @@ export async function straddlePositionInPlace({
     };
     const noteFlow = (resp, solPerBase, what) => {
       if (!Number.isFinite(netSol)) return;
-      const out = principalOutSol(netOutSol(resp, solPerBase), claimedFeesSol);
+      // What the confirmed transaction moved through the pool's reserves; the SDK simulation
+      // only when that cannot be read (straddle-flow.js, 2026-12-18 — BROK-SOL 63RxugjK: the
+      // simulation booked ◎0.030 more than stage C took, pnl read 1.5 pp low until the close).
+      let flow;
+      try {
+        flow = straddleStageFlow({ tx: landedTxFor.get(resp), resp, lbPair: poolAddress, mintX: baseMint, mintY: quoteMint, decX, solPerBase });
+      } catch (e) {
+        flow = { out: netOutSol(resp, solPerBase), source: "simulation", reason: `read error: ${e?.message || e}` };
+      }
+      if (flow.source === "landed") {
+        const d = flow.out - flow.simulated_out;
+        log("rebalance", `[STRADDLE_FLOW] ${label}: ${what} booked from the landed transaction — net ${flow.out >= 0 ? "out" : "in"} ◎${Math.abs(flow.out).toFixed(4)} (simulated ◎${Math.abs(flow.simulated_out).toFixed(4)}, Δ ${d >= 0 ? "+" : "−"}◎${Math.abs(d).toFixed(4)})`);
+      } else {
+        log("rebalance_warn", `[STRADDLE_FLOW] ${label}: landed amounts unavailable (${flow.reason}) — booked from the simulation`);
+      }
+      const out = principalOutSol(flow.out, claimedFeesSol);
       // The fees the rebalance claimed go into the claim ledger at once: Meteora's indexer
       // shows them minutes later, and until then they were in neither the basis nor the
       // claimed fees — pnl read low by exactly the fees (Aiden-SOL 2026-10-04: 4.87 % →
@@ -4177,9 +4294,22 @@ export async function straddlePositionInPlace({
     const widthBefore = pd.upperBinId - pd.lowerBinId + 1;
     const rangeBefore = `${pd.lowerBinId}..${pd.upperBinId}`;
     const abA = await pool.getActiveBin();
-    const solPerBaseA = Number(abA?.pricePerToken ?? abA?.price);
-    const respA = await pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(0), new BN(0), new BN(0), new BN(Math.round(ratio * 10000)));
-    log("rebalance", `[STRADDLE] ${label}: A — re-centre ${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL; bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);
+    let solPerBaseA = Number(abA?.pricePerToken ?? abA?.price);
+    // Stage-A headroom on the X leg (2026-12-18): stage A re-deposited 100 % of the position's
+    // own base and was sent ~7 s after its simulation, so a price move or the program's per-bin
+    // rounding needed a hair more base than the withdrawal returned — and the wallet holds none
+    // (TWO-SOL tqLQyCz2 / QEPE-SOL 4YMZCH7c 2026-12-10: RebalanceLiquidity → deposit →
+    // TransferChecked of token X → insufficient funds 0x1). Like stage C, `harvestStraddleHeadroomBps`
+    // (+ the mint's Token-2022 transfer fee) of the position's base now stays out of the
+    // re-deposit, so it flows back to the wallet (stageAXWithdrawBps); a funding refusal with the
+    // account unchanged re-reads, re-simulates with double the headroom and sends once more.
+    // The base A returns is re-deposited at stage C (straddleBaseSplit) — it is not "bought".
+    const hs = await import("../harvest-straddle.js");
+    const feeBpsX = hs.transferFeeBpsFromParsedMint(mintInfoX.value?.data?.parsed?.info);
+    let headroomA = Math.min(500, Math.max(0, Number(config.management.harvestStraddleHeadroomBps ?? 100)));
+    const simulateA = () => pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(0), new BN(0), new BN(hs.stageAXWithdrawBps(headroomA, feeBpsX)), new BN(Math.round(ratio * 10000)));
+    let respA = await simulateA();
+    log("rebalance", `[STRADDLE] ${label}: A — re-centre ${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL and ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base (headroom); bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);
     // Check the buy BEFORE anything is sent. The quote used to come after stage A, so a
     // refusal left a re-centred SOL-only half ladder with the other half idle in the wallet
     // (5 of the straddle attempts on 2026-10-04: buy impact 3.1–5.5 % vs the 3 % cap).
@@ -4202,6 +4332,9 @@ export async function straddlePositionInPlace({
         return { success: false, rebalanced: false, in_place: true, position_intact: true, changed: false, pre_check: true, stage: "pre", aborted: true, error: pre.reason, txs: [] };
       }
     }
+    // Raw position account before the send: the funding retry needs it byte-identical afterwards.
+    const rawPositionNow = async () => (await getConnection().getAccountInfo(posPk, "confirmed").catch(() => null))?.data ?? null;
+    let rawBeforeA = await rawPositionNow();
     stage = "A";
     noteClaimableFees(pd, solPerBaseA);
     // Liquidity snapshot (fees apart), base valued in SOL at the active bin.
@@ -4211,10 +4344,12 @@ export async function straddlePositionInPlace({
       baseSol: solPerBaseA > 0 ? (n(d.totalXAmount) / Math.pow(10, decX)) * solPerBaseA : 0,
       feesSol: unclaimedFeesSolOf(d, decX, solPerBaseA),
     } : null;
-    const beforeA = snapA(pd);
+    let beforeA = snapA(pd);
+    for (let attemptA = 1; ; attemptA++) {
     try {
       await sendRebalance(respA, "straddle:withdraw");
       rerangeLanded = true;
+      break;
     } catch (sendErr) {
       // The send not resolving says nothing about the account: a timed-out send can have
       // landed, and another transaction of this wallet can have re-ranged the account first
@@ -4269,14 +4404,41 @@ export async function straddlePositionInPlace({
         log("rebalance", `[STRADDLE] ${label}: stage A did not land, but the account was changed by ANOTHER transaction (${seen}; our transaction: ${ourTx}) — not ours, position kept`);
       } else {
         log("rebalance", `[STRADDLE] ${label}: stage A did not land — account ${verdict.outcome === "unchanged" ? "unchanged" : "could not be re-read"} (${seen})`);
+        // One retry on a funding refusal, only when OUR transaction provably did not execute and
+        // the account is as it was (a second landing would withdraw the ratio twice).
+        const gate = verdict.outcome === "unchanged" && ourTx === "failed"
+          ? await stageAFundingRetryAllowed({ attempt: attemptA, sendErr, conn: getConnection(), positionPubKey: posPk, rawBefore: rawBeforeA })
+          : { retry: false, reason: `outcome ${verdict.outcome}, our transaction ${ourTx}` };
+        if (!gate.retry && attemptA < 2) log("rebalance", `[STRADDLE] ${label}: A not retried — ${gate.reason}`);
+        if (gate.retry) {
+          const pdRetry = (await pool.getPosition(posPk).catch(() => null))?.positionData;
+          const rawRetry = pdRetry ? await rawPositionNow() : null;
+          if (pdRetry && rawRetry) {
+            rawBeforeA = rawRetry;
+            headroomA = Math.min(500, headroomA * 2 || 100);
+            pd = pdRetry;
+            const abRetry = await pool.getActiveBin().catch(() => null);
+            const pxRetry = Number(abRetry?.pricePerToken ?? abRetry?.price);
+            if (pxRetry > 0) solPerBaseA = pxRetry;
+            respA = await simulateA();
+            noteClaimableFees(pd, solPerBaseA);
+            beforeA = snapA(pd);
+            stageAOutcome = null;
+            log("rebalance", `[STRADDLE] ${label}: A funding refused (${String(sendErr?.message || "").slice(0, 120)}; ${gate.reason}) — retrying with ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base kept out (re-simulated at active bin ${abRetry?.binId ?? "?"}, target ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId})`);
+            continue;
+          }
+        }
       }
       throw sendErr;
+    }
     }
     noteFlow(respA, solPerBaseA, "withdraw");
     await sleep(3000);
     markPositionsMutated();
     const mid = await wm.getWalletBalances({});
     const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol);
+    // Base stage A handed back (its X headroom), read before the buy so it is not booked as bought.
+    const midX = rebalanceSnapshotProblem(mid) ? null : Number(mid.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);
 
     // ── B: buy the base side with the withdrawn SOL (impact-capped, fail-closed)
     const swapSol = Math.floor(withdrawnSol * 0.995 * 1e4) / 1e4;
@@ -4296,9 +4458,11 @@ export async function straddlePositionInPlace({
     if (!sw || sw.error || sw.success === false) throw new StraddleAbort(`buy swap failed: ${sw?.error || "unknown"}`);
     await sleep(3000);
     const post = await wm.getWalletBalances({});
-    boughtX = Math.max(0, Number(post.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0) - preX);
+    const split = hs.straddleBaseSplit({ preX, midX, postX: Number(post.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0) });
+    boughtX = split.bought;
+    straddleX = split.depositable;
     if (!(boughtX > 0)) throw new StraddleAbort("swap confirmed but no base received (balance read lag?)");
-    log("rebalance", `[STRADDLE] ${label}: B — bought ${boughtX} base with ◎${swapSol.toFixed(4)} (quoted impact ${impactPct.toFixed(2)}%)`);
+    log("rebalance", `[STRADDLE] ${label}: B — bought ${boughtX} base with ◎${swapSol.toFixed(4)} (quoted impact ${impactPct.toFixed(2)}%)${split.returnedA > 0 ? `; stage A returned ${split.returnedA} base (headroom) — both re-deposited at C` : ""}${midX == null ? " (wallet read after A failed — A's returned base counted as bought)" : ""}`);
 
     // ── C: top up the base and re-deposit centred (same account), with headroom
     // (harvest-straddle.js): re-depositing 100 % of both legs left GO 0.03 % base short,
@@ -4306,20 +4470,19 @@ export async function straddlePositionInPlace({
     // short. Keep `headroom` bps of the bought base (+ the mint's transfer fee) and of the
     // position's own X/Y out of the deposit (the SDK returns that share to the wallet);
     // on a funding failure re-read, double the headroom and retry once.
-    const { transferFeeBpsFromParsedMint, straddleTopUpRaw, isStraddleFundingError } = await import("../harvest-straddle.js");
-    const feeBpsX = transferFeeBpsFromParsedMint(mintInfoX.value?.data?.parsed?.info);
+    const { straddleTopUpRaw, isStraddleFundingError } = hs;
     let headroomBps = Math.min(500, Math.max(0, Number(config.management.harvestStraddleHeadroomBps ?? 100)));
     stage = "C";
     let respC = null;
     for (let attempt = 1; ; attempt++) {
       pos = await pool.getPosition(posPk);
       pd = pos.positionData;
-      const topUpRaw = straddleTopUpRaw(boughtX, decX, headroomBps, feeBpsX);
+      const topUpRaw = straddleTopUpRaw(straddleX, decX, headroomBps, feeBpsX);
       respC = await pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(topUpRaw), new BN(0), new BN(headroomBps), new BN(headroomBps));
       try {
         noteClaimableFees(pd, solPerBase);
         await sendRebalance(respC, "straddle:deposit");
-        log("rebalance", `[STRADDLE] ${label}: C — deposited ${(topUpRaw / Math.pow(10, decX)).toFixed(6)} of ${boughtX} base (headroom ${headroomBps} bps${feeBpsX ? `, transfer fee ${feeBpsX} bps` : ""}, attempt ${attempt})`);
+        log("rebalance", `[STRADDLE] ${label}: C — deposited ${(topUpRaw / Math.pow(10, decX)).toFixed(6)} of ${straddleX} base (headroom ${headroomBps} bps${feeBpsX ? `, transfer fee ${feeBpsX} bps` : ""}, attempt ${attempt})`);
         break;
       } catch (e) {
         if (attempt >= 2 || !isStraddleFundingError(e.message)) throw e;
@@ -4335,6 +4498,16 @@ export async function straddlePositionInPlace({
     const activeNow = (await pool.getActiveBin())?.binId ?? pool.lbPair.activeId;
     const gas_cost_sol = gasLamports / 1e9;
 
+    // Base tokens stage C left in the wallet (headroom, transfer fee, a price move): outside the
+    // position's books, recorded for the record and the modelled net (straddle-flow.js).
+    let leftover = null;
+    try {
+      const lo = stageCLeftover({ tx: landedTxFor.get(respC), resp: respC, wallet: wallet.publicKey.toString(), mintX: baseMint, decX, boughtX: straddleX });
+      if (lo.tokens > 0 && solPerBase > 0) {
+        leftover = { tokens: lo.tokens, sol_per_base: solPerBase, source: lo.source };
+        log("rebalance", `[STRADDLE_FLOW] ${label}: C left ${lo.tokens.toFixed(6)} of ${straddleX} base in the wallet (≈ ◎${(lo.tokens * solPerBase).toFixed(4)} at the stage-B price, ${lo.source}${lo.reason ? `: ${lo.reason}` : ""}) — outside the position, sold with the next auto-swap of this mint`);
+      }
+    } catch (e) { log("rebalance_warn", `[STRADDLE_FLOW] ${label}: leftover not recorded (${e.message})`); }
     const { recordInPlaceStraddle } = await import("../state.js");
     const { straddleEntryCost } = await import("../net-cost.js");
     const rec = recordInPlaceStraddle(position_address, {
@@ -4346,6 +4519,7 @@ export async function straddlePositionInPlace({
       reason,
       // display only (net-cost.js): SOL paid − tokens bought × the active-bin price at the buy
       buy_premium_sol: straddleEntryCost({ swapSol, boughtTokens: boughtX, solPerBase }),
+      leftover,
     });
     appendDecision({
       type: "straddle", actor: "MANAGER", pool: poolAddress, pool_name: label, position: position_address,
@@ -4365,11 +4539,12 @@ export async function straddlePositionInPlace({
     // The position account always survives. After A it is narrower/one-sided with the
     // withdrawn SOL in the wallet; after B the bought base sits in the wallet — sell it
     // back (best effort) so nothing is stranded.
-    if (stage === "C" && boughtX > 0 && baseMint) {
+    if (stage === "C" && straddleX > 0 && baseMint) {
       try {
         const wm = await import("./wallet.js");
-        const back = await wm.swapToken({ input_mint: baseMint, output_mint: config.tokens.SOL, amount: boughtX });
-        log("rebalance", `[STRADDLE] unwound ${boughtX} base back to SOL: ${back?.error ? "FAILED " + back.error : "ok"}`);
+        // Bought base + what stage A's headroom returned: neither is in the position any more.
+        const back = await wm.swapToken({ input_mint: baseMint, output_mint: config.tokens.SOL, amount: straddleX });
+        log("rebalance", `[STRADDLE] unwound ${straddleX} base back to SOL: ${back?.error ? "FAILED " + back.error : "ok"}`);
       } catch (e) { log("rebalance_warn", `[STRADDLE] unwind failed: ${e.message} — base left for the dust sweeper`); }
     }
     if (stage !== "init") {

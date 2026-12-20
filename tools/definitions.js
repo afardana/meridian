@@ -127,8 +127,8 @@ WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`,
           },
           shape: {
             type: "string",
-            enum: ["spot", "curve", "bidask"],
-            description: "Optional bin-distribution shape (intra-range liquidity curve). Omit for the default (spot). spot = uniform liquidity across all bins, the safe default. curve = liquidity concentrated near the current price: max fees while in range but bleeds fastest once out of range — use only with strong consolidation conviction. bidask = liquidity weighted toward the range edges (lower edge for our SOL-below deploys): a dip-accumulator for an expected retrace. Overrides the strategy field's shape when set."
+            enum: ["spot", "curve", "bid_ask", "bidask"],
+            description: "Optional bin-distribution shape (intra-range liquidity curve). Omit for the default (spot). bid_ask and bidask are the same shape. spot = uniform liquidity across all bins, the safe default. curve = liquidity concentrated near the current price: max fees while in range but bleeds fastest once out of range — use only with strong consolidation conviction. bidask = liquidity weighted toward the range edges (lower edge for our SOL-below deploys): a dip-accumulator for an expected retrace. Overrides the strategy field's shape when set."
           },
           bins_below: {
             type: "number",
@@ -332,7 +332,7 @@ WARNING: This executes a real on-chain transaction. Cannot be undone.`,
     function: {
       name: "rebalance_position",
       description: `Rebalance an open position into a fresh active bin range (zero-swap re-centering).
-Withdraws liquidity and closes the old account (recovering rent), then re-deposits the exact tokens into a new single-account range (<= 69 total bins) centered on the active price.
+Withdraws liquidity and closes the old account (recovering rent), then re-deposits the exact tokens into a new single-account range (<= 69 total bins) at the active price: centered on it when both tokens come back, or the whole width on ONE side when only one does — all SOL → bins_below + bins_above bins below the active bin, all base token → that many above it.
 Zero Jupiter swap slippage.
 
 Use when:
@@ -348,7 +348,7 @@ Use when:
           target_strategy: {
             type: "string",
             enum: ["spot", "curve", "bid_ask"],
-            description: "Target shape for the new re-centered range. Default: 'curve'"
+            description: "Target shape for the new range: spot, curve or bid_ask (bidask accepted; any other word is refused). Default: 'curve'"
           },
           bins_below: {
             type: "number",
@@ -457,7 +457,7 @@ Non-GMGN changes persist to user-config.json; GMGN tuning persists to gmgn-confi
 VALID KEYS (use EXACTLY these key names, nothing else):
 Screening: minFeeActiveTvlRatio, minVolumeTvlRatio, minTxPerMin, minTvl, maxTvl, minHolders, minMcap, maxMcap, minBinStep, maxBinStep, timeframe, category, minTokenFeesSol, excludeHighSupplyConcentration, avoidPvpSymbols, blockPvpSymbols, maxBundlePct, maxBotHoldersPct, maxTop10Pct, allowedLaunchpads, blockedLaunchpads, minTokenAgeHours, maxTokenAgeHours, freshLaneMode (off|shadow — fresh top-performer lane paper capture, never trades), freshLanePollSec (≥ 30), freshLaneTrackHours (1–24)
 GMGN token-info client (persisted to gmgn-config.json): gmgnApiKey, gmgnBaseUrl, gmgnFeeSource, gmgnRequestDelayMs, gmgnMaxRetries
-Management: minClaimAmount, autoSwapAfterClaim, outOfRangeBinsToClose, outOfRangeWaitMinutes, outOfRangeWaitMinutesAbove, outOfRangeWaitMinutesBelow, oorCooldownTriggerCount, oorCooldownHours, minVolumeToRebalance, stopLossPct, takeProfitPct, takeProfitFeePct, trailingTakeProfit, trailingTriggerPct, trailingDropPct, pnlSanityMaxDiffPct, pnlExtremeDivergencePct, postAdoptionValidTicks, solMode, deployAmountSol, gasReserve, positionSizePct, minAgeBeforeYieldCheck, lowYieldClaimQuietMinutes, lowYieldPersistMinutes, lowYieldVerifyMinutes, lowYieldCooldownHours (pool cooldown in hours after a low-yield close, 0–72, 0 = none), toxicConversionEnabled, toxicConversionThresholdPct, toxicConversionMaxAgeMinutes, toxicConversionMaxFeeYieldPct, surgeDecayExitEnabled, surgeDecayThresholdPct, surgeDecayMinAgeMinutes, profitGraceStopLossMode (paused|active), graceLockShadowMode (off|shadow — grace profit lock, log only), graceLockShadowArmPct, graceLockShadowDropPct, readingGuardMode (off|shadow — reading guard on non-held positions, log only), trailRereadShadowMode (off|shadow — trailing re-read confirmation, log only), postCloseTrackEnabled (true|false — post-close pool price capture, never trades), postCloseTrackHours (1–24), firstEntryProbationMode (off|shadow|enforce), firstEntryProbationPct, firstEntryProbationMin (outOfRangeWaitMinutesAbove/Below accept literal null = disable OOR auto-close for that direction; 0 also disables)
+Management: minClaimAmount, autoSwapAfterClaim, outOfRangeBinsToClose, outOfRangeWaitMinutes, outOfRangeWaitMinutesAbove, outOfRangeWaitMinutesBelow, oorCooldownTriggerCount, oorCooldownHours, minVolumeToRebalance, stopLossPct, takeProfitPct, takeProfitFeePct, trailingTakeProfit, trailingTriggerPct, trailingDropPct, pnlSanityMaxDiffPct, pnlExtremeDivergencePct, postAdoptionValidTicks, solMode, deployAmountSol, gasReserve, positionSizePct, minAgeBeforeYieldCheck, lowYieldClaimQuietMinutes, lowYieldPersistMinutes, lowYieldVerifyMinutes, lowYieldCooldownHours (pool cooldown in hours after a low-yield close, 0–72, 0 = none), toxicConversionEnabled, toxicConversionThresholdPct, toxicConversionMaxAgeMinutes, toxicConversionMaxFeeYieldPct, surgeDecayExitEnabled, surgeDecayThresholdPct, surgeDecayMinAgeMinutes, profitGraceStopLossMode (paused|active), graceBackstopStopMode (off|shadow — a −20 % stop inside the paused profit grace; enforce and its threshold are operator-only in user-config.json), graceLockShadowMode (off|shadow — grace profit lock, log only), graceLockShadowArmPct, graceLockShadowDropPct, readingGuardMode (off|shadow — reading guard on non-held positions, log only), trailRereadShadowMode (off|shadow — trailing re-read confirmation; enforce is operator-only in user-config.json), postCloseTrackEnabled (true|false — post-close pool price capture, never trades), postCloseTrackHours (1–24), firstEntryProbationMode (off|shadow|enforce), firstEntryProbationPct, firstEntryProbationMin (outOfRangeWaitMinutesAbove/Below accept literal null = disable OOR auto-close for that direction; 0 also disables)
 Risk: maxPositions, maxDeployAmount
 Schedule: managementIntervalMin, screeningIntervalMin, healthCheckIntervalMin
 Models: managementModel, screeningModel, generalModel, temperature, maxTokens, maxSteps

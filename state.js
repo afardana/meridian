@@ -21,6 +21,7 @@ import { advanceTvlFloorLiquidity, tvlFloorLiquidityConfig } from "./tvl-floor-l
 import { handsOffActive, handsOffRefusal, validateHandsOffUntil, handsOffUntilLabel } from "./hands-off.js";
 import { advanceHoldThinLimitDual, holdThinLimitConfig, thinPoolEntry, shouldWarnThinPoolAdoption, holdThinLimitPnl, avgCostBasisEnabled, youngTokenStatus, holdThinYoungTokenHours, advanceYoungTokenRecord, tokenCreatedFromPoolRow, validTokenCreatedMs } from "./hold-thin-limit.js";
 import { mergeEntryCost } from "./net-cost.js";
+import { mergeStraddleLeftover } from "./straddle-flow.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
 import { evaluateMaxHold, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
 import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
@@ -28,10 +29,11 @@ import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailSt
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
-import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose } from "./trail-reread-shadow.js";
+import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
+import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
@@ -107,8 +109,9 @@ export const EXIT_FAMILY_BY_ACTION = Object.freeze({
   HOLD_TAKE_PROFIT: "take_profit", // built in the hold branches (hold-take-profit.js): the fixed take-profit on a held position; NOT urgent
   FLOW_GUARD: "flow_guard", // flow-guard.js: operator-armed per-position flow stop, built in the management cycle (also on HOLD / hands-off)
   MAX_HOLD: "max_hold", // max-hold.js: a bot position held maxHoldMinutes (shadow by default; not urgent)
+  GRACE_BACKSTOP_STOP: "grace_backstop", // grace-backstop.js: graceBackstopStopPct (−20) inside a paused profit grace (enforce only)
 });
-export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
+export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "GRACE_BACKSTOP_STOP", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
 export function finalizeExit(exit) {
   if (!exit || typeof exit !== "object") return exit;
   if (!exit.family) exit.family = EXIT_FAMILY_BY_ACTION[exit.action] || "other";
@@ -192,7 +195,7 @@ export function noteStraddleGate(position_address, gate) {
   return true;
 }
 
-export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null } = {}) {
+export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null, leftover = null } = {}) {
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos) return null;
@@ -213,6 +216,12 @@ export function recordInPlaceStraddle(position_address, { bin_range, strategy, a
   // Display only (net-cost.js): what stage B's purchase cost above the active-bin price.
   if (buy_premium_sol != null && Number.isFinite(Number(buy_premium_sol))) {
     Object.assign(pos, mergeEntryCost(pos, { kind: "straddle", cost_sol: Number(buy_premium_sol), events: 1, at: pos.straddled_at }));
+  }
+  // Base tokens stage C left in the wallet (straddle-flow.js, 2026-12-18): outside the position's
+  // books, summed over straddles; record + modelled net only, no rule reads it.
+  if (leftover && Number(leftover.tokens) > 0) {
+    const merged = mergeStraddleLeftover(pos.straddle_leftover, { tokens: leftover.tokens, solPerBase: leftover.sol_per_base, source: leftover.source, at: pos.straddled_at });
+    if (merged) pos.straddle_leftover = merged;
   }
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(`Straddled in place #${pos.straddle_count}: ${strategy || pos.strategy} ${pos.bin_range?.min}..${pos.bin_range?.max}, ◎${Number(swapped_sol).toFixed(4)} → ${amount_x} base (${reason})`);
@@ -485,10 +494,57 @@ export function clearPendingFlow(position_address, why = "indexer caught up") {
 
 /**
  * Infer a clearly-shaped DLMM distribution from normalized per-bin values.
- * Conservative by design: sparse/single-sided or ambiguous shapes remain
- * `manual` rather than receiving an invented strategy label.
+ * Conservative by design: sparse or ambiguous shapes remain `manual` rather than
+ * receiving an invented strategy label. Two-sided shapes and spot are judged first,
+ * exactly as before 2026-12-18; a ONE-SIDED ladder (every funded bin holds the same
+ * asset) is then judged by its trend from the active-bin end to the far end
+ * (inferOneSidedShape) — before that date one-sided curve / bid-ask read as manual.
  */
 export function inferPositionStrategyFromBins(bins) {
+  return inferSymmetricShape(bins) ?? inferOneSidedShape(bins);
+}
+
+/**
+ * One-sided curve / bid-ask (2026-12-18). The SDK's one-sided distributions (1.9.14,
+ * toAmountIntoBins): a SOL ladder below the price is highest at the active bin for Curve and
+ * at the far (lowest) bin for BidAsk; a token ladder above the price mirrors it. Only a
+ * ladder whose funded bins all hold one asset (`s` "y" = SOL side → the active end is the
+ * highest bin; "x" → the lowest; the active bin may hold both) is judged — a partly converted
+ * ladder is not guessed. Bins are ordered by bin id when `b` is given. Values are the per-bin
+ * value at the bin's own price (constant under conversion), normalized to the largest.
+ */
+function inferOneSidedShape(bins) {
+  if (!Array.isArray(bins) || bins.length < 9) return null;
+  const rows = bins.map((bin) => ({ b: Number(bin?.b), v: Number(bin?.v), s: bin?.s }));
+  if (rows.some((r) => !Number.isFinite(r.v) || r.v < 0)) return null;
+  if (rows.every((r) => Number.isFinite(r.b))) rows.sort((a, b) => a.b - b.b);
+  const funded = rows.filter((r) => r.v > 0);
+  const hasX = funded.some((r) => r.s === "x");
+  const hasY = funded.some((r) => r.s === "y");
+  if (hasX === hasY) return null; // two assets (or no side known): not a one-sided ladder
+  const values = rows.map((r) => r.v);
+  if (values.filter((v) => v > 0.02).length < Math.ceil(values.length * 0.7)) return null;
+  const fromActive = hasY ? [...values].reverse() : values; // index 0 = the active-bin end
+  const band = Math.max(2, Math.floor(fromActive.length * 0.3));
+  const avg = (xs) => xs.reduce((sum, v) => sum + v, 0) / xs.length;
+  const near = avg(fromActive.slice(0, band));
+  const far = avg(fromActive.slice(-band));
+  const dir = near >= far * 1.35 ? -1 : far >= near * 1.35 ? 1 : 0; // -1 falls away from the active end
+  if (dir === 0) return null;
+  // Mostly monotone in that direction (steps smaller than 0.5 % of the peak are flat).
+  let along = 0;
+  let steps = 0;
+  for (let i = 1; i < fromActive.length; i++) {
+    const d = fromActive[i] - fromActive[i - 1];
+    if (Math.abs(d) < 0.005) continue;
+    steps++;
+    if (Math.sign(d) === dir) along++;
+  }
+  if (steps === 0 || along / steps < 0.75) return null;
+  return dir < 0 ? "curve" : "bid_ask";
+}
+
+function inferSymmetricShape(bins) {
   if (!Array.isArray(bins) || bins.length < 9) return null;
   const values = bins
     .map((bin) => Number(bin?.v))
@@ -1844,6 +1900,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
     if (existing.hold_take_profit != null) existing.hold_take_profit = null; // take profit on HOLD: streak, stamp and record start over
+    if (existing.grace_backstop != null) existing.grace_backstop = null; // grace backstop: the reopened row starts a new grace (new adopted_at), so a later record carries only its own
     // Same-range re-deposit (redeposit-basis.js): the counted re-deposits are a fact about this
     // account (kept, like rebalance_count); only an open split half is dropped, and the basis-switch
     // flag so the first reading after the reopen re-judges it.
@@ -2043,6 +2100,17 @@ export function syncConfiguredManagementProfiles() {
  * deployment provenance. Returns the resolved strategy or null when ambiguous.
  */
 export function reconcileAdoptedPositionStrategy(positionAddress, bins) {
+  // Write-once per range (2026-12-18): this runs on every scan, and the shape a ladder reads as
+  // can drift (fees, a partly converted ladder whose bins now hold both assets), which flipped a
+  // stored spot to curve / bid_ask and back. Once inferred for a range the label stays until the
+  // range changes (a re-range: the account's lower / upper bin moved).
+  const rangeKey = binsRangeKey(bins);
+  const peek = peekTrackedPosition(positionAddress);
+  if (peek?.adopted && peek.strategy_source === "onchain_shape" && peek.strategy && peek.strategy !== "manual"
+      && rangeKey && (peek.strategy_inferred_range == null || peek.strategy_inferred_range === rangeKey)) {
+    if (peek.strategy_inferred_range == null) noteStrategyInferredRange(positionAddress, rangeKey);
+    return peek.strategy;
+  }
   const inferred = inferPositionStrategyFromBins(bins);
   if (!inferred) return null;
   const pos = getTrackedPosition(positionAddress);
@@ -2054,10 +2122,29 @@ export function reconcileAdoptedPositionStrategy(positionAddress, bins) {
   if (pos.strategy !== inferred || source !== "onchain_shape") {
     repairPositionStrategy(positionAddress, inferred, {
       source: "onchain_shape",
-      reason: "inferred from normalized on-chain bin distribution",
+      reason: rangeKey && pos.strategy_inferred_range && pos.strategy_inferred_range !== rangeKey
+        ? `re-inferred after a re-range (${pos.strategy_inferred_range} → ${rangeKey})`
+        : "inferred from normalized on-chain bin distribution",
     });
   }
+  if (rangeKey) noteStrategyInferredRange(positionAddress, rangeKey);
   return inferred;
+}
+
+/** "lo:hi" bin ids of a normalized bin list (null without bin ids). */
+function binsRangeKey(bins) {
+  if (!Array.isArray(bins) || !bins.length) return null;
+  const ids = bins.map((bin) => Number(bin?.b));
+  if (!ids.every(Number.isFinite)) return null;
+  return `${Math.min(...ids)}:${Math.max(...ids)}`;
+}
+
+function noteStrategyInferredRange(positionAddress, rangeKey) {
+  const state = load();
+  const pos = posAt(state, positionAddress);
+  if (!pos || pos.strategy_inferred_range === rangeKey) return;
+  pos.strategy_inferred_range = rangeKey;
+  save(state);
 }
 
 /**
@@ -2821,6 +2908,60 @@ export function noteTrailRereadResult(position_address, firstAt, result) {
     save(state);
     return out;
   } catch { return null; /* log only */ }
+}
+
+/**
+ * Trailing re-read ENFORCE (2026-12-17, trail-reread-enforce.js): the state side of a close on an
+ * agreeing re-read. `consume` false: check only — null = the state allows the close, else why not
+ * (trailRereadEnforceBlocker). `consume` true: the same check and, when clean, in ONE synchronous
+ * step clear the live trailing streak exactly as registerExitSignal does when it fires, and mark
+ * the open episode `enforced` / `fired_by_reread`; returns null then. Never throws (a throw reads
+ * as a refusal).
+ */
+export function claimTrailRereadEnforce(position_address, { firstAt, startedAt, consume = false, mgmtConfig = config.management, nowMs = Date.now() } = {}) {
+  try {
+    const mode = trailRereadConfig(mgmtConfig).mode;
+    const ctxFor = (pos) => (pos ? {
+      firstAt, startedAt, mode,
+      graceRemainingMin: profitGraceRemainingMin(pos, mgmtConfig),
+      profitSuppressed: isProfitExitSuppressed(pos, "TRAILING_TP", mgmtConfig),
+      handsOff: handsOffActive(pos, nowMs),
+      pendingFlow: pendingFlowFor(pos, nowMs) != null,
+    } : { firstAt, startedAt, mode });
+    const peek = peekTrackedPosition(position_address);
+    const why = trailRereadEnforceBlocker(peek, ctxFor(peek));
+    if (why || !consume) return why;
+    const state = load();
+    const pos = posAt(state, position_address);
+    const again = trailRereadEnforceBlocker(pos, ctxFor(pos));
+    if (again) return again;
+    pos.pending_exit_action = null;
+    pos.pending_exit_count = 0;
+    pos.pending_exit_started_at = null;
+    pos.pending_exit_context = null;
+    if (!markTrailRereadEnforceFire(pos, firstAt, nowMs)) return "the episode is no longer open (the live rule ended it)";
+    save(state);
+    log("state", `Position ${position_address} exit signal "TRAILING_TP" confirmed (independent re-read)`);
+    return null;
+  } catch (e) {
+    return `state check failed: ${e?.message || e}`;
+  }
+}
+
+/**
+ * Trailing re-read ENFORCE bookkeeping on the episode `firstAt` (a decline reason, a failed close).
+ * Never writes a closed row. Never throws.
+ */
+export function noteTrailRereadEnforce(position_address, firstAt, fields = {}) {
+  try {
+    const peek = peekTrackedPosition(position_address);
+    if (!peek || peek.closed) return false;
+    const state = load();
+    const pos = posAt(state, position_address);
+    if (!setTrailRereadEnforceFields(pos, firstAt, fields)) return false;
+    save(state);
+    return true;
+  } catch { return false; }
 }
 
 /** Trailing re-read, LOG ONLY: an episode still open when the position closed ends `superseded`. */
@@ -5670,6 +5811,42 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   } else if (pos.stop_loss_violated_since) {
     pos.stop_loss_violated_since = null;
     save(state);
+  }
+
+  // ── 2b. Grace backstop stop (grace-backstop.js, 2026-12-18) ───────────
+  // Only while the profit grace holds the stops back (stopPaused: grace active AND
+  // profitGraceStopLossMode=paused). Reads the stop loss's own figure (effectivePnlPct, not
+  // suspect) and, in addition, needs no pending capital re-base (a straddle's pending_flow does
+  // NOT block it — the plain stop has no such condition either). At or under the threshold in
+  // force (graceBackstopStopPct −20, never tighter than stopLossPct): enforce →
+  // GRACE_BACKSTOP_STOP through gateExit (TWAP guard), urgent, confirm_ticks null (the poller's
+  // distinct-valuation streak confirms, as for the stop loss); shadow → one would-close line per
+  // grace + `grace_backstop` (one record per grace); off → nothing.
+  if (stopPaused) {
+    const gb = graceBackstopConfig(mgmtConfig);
+    const gbPct = effectiveGraceBackstopPct(gb.pct, mgmtConfig.stopLossPct);
+    const gbReady = gb.mode !== "off" && !pnlSuspect && effectivePnlPct != null && Number.isFinite(Number(effectivePnlPct)) &&
+      !pos.capital_rebase_pending;
+    if (gbReady && Number(effectivePnlPct) <= gbPct) {
+      const v = Number(effectivePnlPct);
+      const win = graceWindow(pos, mgmtConfig, nowMs);
+      const graceStartedAt = win && Number.isFinite(win.start_ms) ? new Date(win.start_ms).toISOString() : null;
+      const hit = noteGraceBackstopHit(pos.grace_backstop, { pnlPct: v, pct: gbPct, mode: gb.mode, graceKind: win?.kind ?? null, graceStartedAt, remainingMin: profitGraceMin, nowIso: new Date(nowMs).toISOString() });
+      if (hit.first) pos.grace_backstop = hit.rec;
+      if (hit.changed) save(state);
+      if (gb.mode === "shadow") {
+        if (hit.first) log("grace_backstop_shadow", graceBackstopShadowLine(pos.pool_name || position_address, v, gbPct, profitGraceMin));
+      } else {
+        const exit = gateExit({ action: "GRACE_BACKSTOP_STOP", rule: "grace_backstop", reason: graceBackstopReason(v, gbPct, profitGraceMin) });
+        if (exit) {
+          pos.grace_backstop.last_signal_at = new Date(nowMs).toISOString(); // the last reading the evaluator returned the exit on (confirmed or not)
+          save(state);
+          return exit;
+        }
+      }
+    } else if (gbReady && noteGraceBackstopAbove(pos.grace_backstop)) {
+      save(state);
+    }
   }
 
   // ── 3. Trailing TP ────────────────────────────────────────────────────

@@ -53,7 +53,7 @@ test("funding refusals are recognised in all three observed shapes; other errors
 test("stage C wiring: headroom on the top-up and on the position's own X/Y, one retry, config key", () => {
   const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
   const c = dlmm.slice(dlmm.indexOf("// ── C: top up the base"), dlmm.indexOf('noteFlow(respC, solPerBase, "deposit");'));
-  assert.match(c, /straddleTopUpRaw\(boughtX, decX, headroomBps, feeBpsX\)/);
+  assert.match(c, /straddleTopUpRaw\(straddleX, decX, headroomBps, feeBpsX\)/); // bought + stage A's returned base (2026-12-18)
   assert.match(c, /simulateRebalancePositionWithBalancedStrategy\(posPk, pd, strategyType, new BN\(topUpRaw\), new BN\(0\), new BN\(headroomBps\), new BN\(headroomBps\)\)/);
   assert.match(c, /if \(attempt >= 2 \|\| !isStraddleFundingError\(e\.message\)\) throw e;/);
   assert.match(c, /pos = await pool\.getPosition\(posPk\);/, "re-reads the position before each attempt");

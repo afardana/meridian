@@ -1,7 +1,7 @@
 ---
 id: fresh-top-lane
 config_key: freshLaneMode / freshLanePollSec / freshLaneTrackHours
-status: registered — capture starting
+status: dropped 2026-12-14 (not_met at 89 ended entries / 15.6 d; decisions.json)
 mode: shadow (paper capture only; no transaction, no LLM, no live rule touched)
 registered_at: 2026-11-27
 enforce_built: false
@@ -220,3 +220,55 @@ run whose newest paper entry is at or after 2026-12-11 16:35 UTC). For informati
 −1.199, fees halved Σ −◎2.089 — checks 2–5 all fail, so the expected verdict on 12-12 is `drop`.
 0 entries without a buy quote, 0 fee gaps; 3 still open (LAURA ×2, BITCOINER), not graded. Shape S
 primary Σ −◎0.849 (6 at ≤ −10 %). Operator lane (50, not counted) Σ −◎1.847.
+
+### 2026-12-09 — daily re-evaluation (status only, not a grade)
+`fresh_lane_sim.js` on the 2026-12-09 export (122 lane trades, 57,624 ticks). Paper, shape P,
+primary: 61 ended entries over 11.0 days (first entry 2026-11-27 16:35 UTC; need ≥ 40 over ≥ 14
+days) → check 1 fails on the span only → **insufficient**, action wait; the registered rule is
+applied at the first run whose newest paper entry is at or after 2026-12-11 16:35 UTC (the
+2026-12-12 daily run). For information only (not a grade): Σ net −◎2.403 on ◎1 units (−◎2.561
+without the two best), 20 / 61 at ≤ −10 % (32.8 %), halves −0.558 / −1.846, fees halved Σ −◎2.637
+(−2.755 without the two best, 20 disasters, halves −0.664 / −1.973) — checks 2–5 all fail, so the
+expected verdict on 12-12 is `drop`. 0 entries without a buy quote, 0 fee gaps; 2 still open
+(RUMORS, Clownflare), not graded. Shape S primary Σ −◎1.048 (7 at ≤ −10 % over 63 rows). Operator
+lane (59, not counted) Σ −◎2.012.
+
+### 2026-12-10 09:20 WIB — **insufficient** (1,660-record export)
+`fresh_lane_sim.js` on the 2026-12-10 export (133 lane trades, 61,428 ticks). Paper, shape P,
+primary: 65 ended entries over 11.9 days (need ≥ 40 over ≥ 14 days) → check 1 fails on the span
+only → **insufficient**, action wait; the registered rule applies at the 2026-12-12 run. For
+information only: Σ net −◎2.463 (−◎2.635 without the two best), 21 / 65 at ≤ −10 % (32.3 %), halves
+−0.809 / −1.654, fees halved Σ −◎2.735 — checks 2–5 all fail, expected verdict on 12-12 `drop`.
+0 entries without a buy quote, 0 fee gaps; 2 still open (QEPE, TWO), not graded.
+
+### 2026-12-11 10:30 WIB — **insufficient** (1,702-record export)
+`fresh_lane_sim.js` on the 2026-12-11 export (160 lane trades, 74,690 ticks). Paper, shape P,
+primary: 71 ended entries over 13.2 days (need ≥ 40 over ≥ 14 days) → check 1 fails on the span
+only → **insufficient**, action wait; the registered rule applies at the 2026-12-12 run (newest
+entry ≥ 2026-12-11 16:35 UTC). For information only: Σ net −◎2.646 (−◎2.818 without the two best),
+23 / 71 at ≤ −10 % (32.4 %), halves −0.899 / −1.747, fees halved Σ −◎2.881 — checks 2–5 all fail,
+expected verdict on 12-12 `drop`. 2 entries without a buy quote, 0 fee gaps; 2 still open.
+
+### 2026-12-12 09:00 WIB — **insufficient** (1,720-record export)
+`fresh_lane_sim.js` on the 2026-12-12 export (173 lane trades, 79,735 ticks). Paper, shape P,
+primary: 74 ended entries over 13.9 days (need ≥ 40 over ≥ 14 days) → check 1 fails on the span
+by ≈ 2 h (the span is first to last ENDED entry, so it trails the capture start) → **insufficient**,
+action wait. For information only: Σ net −◎2.694 (−◎2.866 without the two best), 24 / 74 at ≤ −10 %
+(32.4 %), halves −0.993 / −1.701, fees halved Σ −◎3.055 — checks 2–5 all fail; the 12-13 run will
+find the span past 14 days and the rule then gives `drop`. 2 entries without a buy quote, 0 fee gaps;
+3 still open.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **not_met → drop** (rule applied)
+`fresh_lane_sim.js --trades … --ticks …` on the export (199 lane trades, 95,022 ticks). Paper, shape P, primary:
+89 ended entries over 15.6 days (2 without a buy quote, 0 fee gaps, 0 open). 1. sample PASS (≥ 40 over ≥ 14 d).
+2. fail: Σ net −◎2.571 on ◎1 units, −◎2.807 without the two best. 3. fail: 26 / 89 = 29.2 % at ≤ −10 %.
+4. fail: halves −◎1.291 / −◎1.280. 5. fail with fees halved (Σ −◎3.219, 28 disasters, halves −1.447 / −1.772).
+Every variant is negative (best S:stop15:1 −◎1.206); operator-lane entries likewise (P primary −◎3.129 over 110).
+The registered rule says drop. This weekly run does not write decisions.json; recording the drop is left to
+the daily loop / operator. Not covered: live fills, real slippage beyond the quotes, ◎ sizes other than 1.
+
+### 2026-12-14 15:05 WIB — drop recorded (daily loop)
+The 14:45 verdict (not_met → drop) is recorded in `scripts/experiments/decisions.json` as dropped. No Phase 3. `freshLaneMode` stays at shadow (paper capture only) until the operator decides whether to switch it off — its cost is one discovery request per 45 s and ≤ 4 read-only Jupiter quotes a minute on the shared key.
+
+### 2026-12-17 09:10 WIB — capture switched off (operator)
+`freshLaneMode=off` in prod user-config.json since 09:06 WIB (backup `user-config.json.20261217-090559.fresh-lane-off`, bot restarted idle; no lane tick after 09:06:00). The stored `lane_paper_trades` / `lane_paper_ticks` stay; one paper entry is left with status `open` (never ended).

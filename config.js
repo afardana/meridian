@@ -6,11 +6,13 @@ import { normalizeReauditSince } from "./close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "./first-entry-probation.js";
 import { maxHoldConfig, MAX_HOLD_MODES, nearestGridMinutes } from "./max-hold.js";
 import { modeFor } from "./rule-mode.js";
+import { canonicalShape } from "./bin-shape.js";
 import { holdTakeProfitConfig } from "./hold-take-profit.js";
 import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch latch (leaf module)
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
 import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
+import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { log } from "./logger.js";
@@ -24,8 +26,18 @@ export { REPO_ROOT, repoPath };
 const USER_CONFIG_PATH = dataPath("user-config.json");
 /** One-line config warning (invalid stored values); logging never breaks the config load. */
 function warnConfig(msg) { try { log("config_warn", msg); } catch { /* ignore */ } }
+// Bin-distribution shape keys through the shared normaliser (bin-shape.js, 2026-12-18): canonical
+// spot | curve | bid_ask; an unknown word is warned once at load / reload and reads as `fallback`.
+function shapeSetting(key, raw, fallback = "spot") {
+  if (raw == null) return fallback;
+  const shape = canonicalShape(raw);
+  if (shape) return shape;
+  warnConfig(`${key} '${String(raw).slice(0, 40)}' is not a bin shape (spot | curve | bid_ask) — using ${fallback}`);
+  return fallback;
+}
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
+setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
 const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
@@ -481,9 +493,10 @@ export const config = {
     // hold limit's proof, simulate closing on the first 5 % bounce (30 min limit, −15 pp floor)
     // instead; one record on the perf record. off | shadow; "enforce" reads as shadow (logged once).
     holdLimitBounceMode:        HOLD_LIMIT_BOUNCE_STORED_MODES.includes(u.holdLimitBounceMode) ? u.holdLimitBounceMode : "shadow",
-    // Trailing re-read confirmation, LOG ONLY (trail-reread-shadow.js, 2026-12-01, efficiency E4): at
-    // a trailing TP's first breach, one isolated re-read of the position; records whether it agrees
-    // and how the live confirmation ended. off | shadow; "enforce" reads as shadow (logged once).
+    // Trailing re-read confirmation (trail-reread-shadow.js, 2026-12-01, efficiency E4): at a
+    // trailing TP's first breach, one isolated re-read of the position; records whether it agrees
+    // and how the live confirmation ended. off | shadow | enforce (2026-12-17, trail-reread-enforce.js:
+    // an agreeing re-read closes the position); anything else reads as shadow.
     trailRereadShadowMode:      TRAIL_REREAD_STORED_MODES.includes(u.trailRereadShadowMode) ? u.trailRereadShadowMode : "shadow",
     // /burn Telegram menu (2026-09-26): a wallet token may be burned only when it is worth
     // at most this many USD (and is not SOL/USDC or an open position's base token).
@@ -604,8 +617,8 @@ export const config = {
     // pool still trending up, swap `ratio` of the proceeds to base and open a symmetric
     // ±bins range (spot|curve) instead of cashing out. "shadow" logs [STRADDLE_SHADOW].
     harvestStraddleMode:          u.harvestStraddleMode          ?? "shadow",
-    harvestStraddleShape:         u.harvestStraddleShape         ?? "spot",
-    harvestStraddleBins:          u.harvestStraddleBins          ?? 34,
+    harvestStraddleShape:         shapeSetting("harvestStraddleShape", u.harvestStraddleShape), // spot | curve | bid_ask (balanced builder supports all three)
+    harvestStraddleBins:          u.harvestStraddleBins          ?? 34,    // ±bins of the CLOSE-AND-REOPEN variant only (harvestStraddleInPlace=false); in place keeps the account's width
     harvestStraddleRatio:         u.harvestStraddleRatio         ?? 0.5,
     harvestStraddleTrendCandles:  u.harvestStraddleTrendCandles  ?? 3,
     harvestStraddleTrendTimeframe:u.harvestStraddleTrendTimeframe?? "5m",
@@ -626,6 +639,13 @@ export const config = {
     // thin-pool hold limit are unaffected.
     // paused (default) | active (the stop runs inside the grace — the behaviour before 10-17).
     profitGraceStopLossMode: modeFor("profitGraceStopLossMode", u.profitGraceStopLossMode),
+    // Grace backstop stop (grace-backstop.js, 2026-12-18): while the grace pauses the stops, a
+    // reading at or under graceBackstopStopPct (−20; −60 … −5, invalid → −20 + one warning) still
+    // counts (never tighter than stopLossPct: min of the two). off | shadow (default; logs a
+    // would-close + `grace_backstop`) | enforce (closes; operator only — update_config takes
+    // off | shadow). The pct is operator-only (no update_config key). Absent / unknown mode → shadow.
+    graceBackstopStopMode:   graceBackstopConfig(u).mode,
+    graceBackstopStopPct:    graceBackstopConfig(u).pct,
     // First-entry probation (first-entry-probation.js, 2026-10-17, SHADOW): a pool's first entry
     // (no bot close there in the prior 12 h) closes at firstEntryProbationPct within
     // firstEntryProbationMin of the deploy. off | shadow | enforce; pct must be < 0; min ≥ 10.
@@ -808,14 +828,14 @@ export const config = {
     defaultBinsBelow: strategyDefaultBinsBelow,
     dynamicVolatilityThreshold: u.dynamicVolatilityThreshold ?? 2.5,
     targetDownsidePct: u.targetDownsidePct ?? null,
-    // Bin-distribution SHAPE fallback when the SCREENER opts into shape selection
-    // but names no shape. "spot" = uniform (today's behavior). Only consulted when
-    // a `shape` is being resolved — an omitted shape arg leaves the existing
-    // strategy→StrategyType resolution untouched, so the default deploy path is
-    // byte-identical regardless of this value. Not tied to playstyle: playstyle
+    // Bin-distribution SHAPE fallback (2026-12-18, resolveDeployShape in bin-shape.js): used for
+    // a deploy that names neither `shape` nor `strategy`, and only when it is a NON-spot shape —
+    // "spot" (the default, prod unset) keeps the legacy strategy→StrategyType resolution
+    // byte-identical (an explicit spot would override a configured strategy such as bid_ask or
+    // dynamic). Before 2026-12-18 it was read only when a shape was already given, i.e. never. Not tied to playstyle: playstyle
     // governs range WIDTH (bins), shape governs the intra-range liquidity CURVE —
     // orthogonal axes, so no shapeByPlaystyle mapping (would conflate the two).
-    defaultShape: u.defaultShape ?? "spot",
+    defaultShape: shapeSetting("defaultShape", u.defaultShape),
   },
 
   // ─── Scheduling ─────────────────────────
@@ -1131,6 +1151,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.tvlDrainEnabled !== undefined) s.tvlDrainEnabled = fresh.tvlDrainEnabled;
     if (fresh.strategy != null) config.strategy.strategy = fresh.strategy;
     if (fresh.playstyle != null) config.strategy.playstyle = fresh.playstyle;
+    if (fresh.defaultShape != null) config.strategy.defaultShape = shapeSetting("defaultShape", fresh.defaultShape);
     if (fresh.dynamicVolatilityThreshold != null) {
       config.strategy.dynamicVolatilityThreshold = Number(fresh.dynamicVolatilityThreshold);
     }
@@ -1140,6 +1161,12 @@ export function reloadScreeningThresholds(overrides = null) {
     // Explicit null = disabled (see the management block comment); absent = untouched.
     if (fresh.adoptedProfitGraceMinutes != null) config.management.adoptedProfitGraceMinutes = Number(fresh.adoptedProfitGraceMinutes);
     if (["paused", "active"].includes(fresh.profitGraceStopLossMode)) config.management.profitGraceStopLossMode = fresh.profitGraceStopLossMode;
+    // Same reader as the startup load (absent / unknown mode → shadow; invalid pct → −20 + one warning).
+    {
+      const gb = graceBackstopConfig(fresh);
+      if (overrides == null || fresh.graceBackstopStopMode !== undefined) config.management.graceBackstopStopMode = gb.mode;
+      if (overrides == null || fresh.graceBackstopStopPct !== undefined) config.management.graceBackstopStopPct = gb.pct;
+    }
     if (FIRST_ENTRY_PROBATION_MODES.includes(fresh.firstEntryProbationMode)) config.management.firstEntryProbationMode = fresh.firstEntryProbationMode;
     if (fresh.firstEntryProbationPct != null && Number(fresh.firstEntryProbationPct) < 0) config.management.firstEntryProbationPct = Number(fresh.firstEntryProbationPct);
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;
@@ -1209,14 +1236,15 @@ export function reloadScreeningThresholds(overrides = null) {
     if (TVL_RELATIVE_STORED_MODES.includes(fresh.tvlRelativeExitMode)) config.management.tvlRelativeExitMode = fresh.tvlRelativeExitMode;
     // Same parse as the startup load: a stored value outside off | shadow | enforce (garbage included) → shadow.
     if (overrides == null || fresh.holdLimitBounceMode !== undefined) config.management.holdLimitBounceMode = HOLD_LIMIT_BOUNCE_STORED_MODES.includes(fresh.holdLimitBounceMode) ? fresh.holdLimitBounceMode : "shadow";
-    // Same parse as the startup load: a stored value outside off | shadow | enforce → shadow.
+    // Same parse as the startup load: a stored value outside off | shadow | enforce → shadow (enforce is live since 2026-12-17).
     if (overrides == null || fresh.trailRereadShadowMode !== undefined) config.management.trailRereadShadowMode = TRAIL_REREAD_STORED_MODES.includes(fresh.trailRereadShadowMode) ? fresh.trailRereadShadowMode : "shadow";
     if (fresh.tvlRelativeExitPct != null) config.management.tvlRelativeExitPct = tvlRelativeExitConfig(fresh).pct;
     if (fresh.tvlRelativeExitMinReadings != null) config.management.tvlRelativeExitMinReadings = tvlRelativeExitConfig(fresh).minReadings;
     if (fresh.tvlRelativeExitMinMinutes != null) config.management.tvlRelativeExitMinMinutes = tvlRelativeExitConfig(fresh).minMinutes;
     if (fresh.burnMaxUsd != null) config.management.burnMaxUsd = Number(fresh.burnMaxUsd);
     if (fresh.autoSwapRateLimitExtraAttempts != null) config.management.autoSwapRateLimitExtraAttempts = Number(fresh.autoSwapRateLimitExtraAttempts);
-    for (const k of ["harvestStraddleMode", "harvestStraddleShape", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    for (const k of ["harvestStraddleMode", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    if (fresh.harvestStraddleShape != null) config.management.harvestStraddleShape = shapeSetting("harvestStraddleShape", fresh.harvestStraddleShape);
     for (const k of ["harvestStraddleMaxTrendNetPct", "harvestStraddleBins", "harvestStraddleRatio", "harvestStraddleTrendCandles", "harvestStraddleMinProceedsSol", "harvestStraddleMaxImpactPct", "harvestStraddleGraceMinutes", "harvestStraddleHeadroomBps"]) if (fresh[k] != null) config.management[k] = Number(fresh[k]);
     if (fresh.harvestStraddleInPlace != null) config.management.harvestStraddleInPlace = fresh.harvestStraddleInPlace !== false;
     if (fresh.outOfRangeBinsToCloseUnfilled !== undefined) {

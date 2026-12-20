@@ -374,7 +374,7 @@ function checkTakePairing(src) {
   });
   assert.deepEqual(takes.map((c) => `${c.expression.expression.getText(sf)}:${c.arguments[0]?.getText(sf)}`).sort(), [
     '_busyFlag:"agy"', '_busyFlag:"agy"', '_busyFlag:"dashboard_close"', '_busyFlag:"repl"', '_busyFlag:"repl_startup"', '_busyFlag:"telegram_agent"',
-    '_managementFlag:"health_check"', '_managementFlag:"management_cycle"', '_managementFlag:"poller_exit_close"', '_managementFlag:"poller_hold_limit_close"',
+    '_managementFlag:"health_check"', '_managementFlag:"management_cycle"', '_managementFlag:"poller_exit_close"', '_managementFlag:"poller_hold_limit_close"', '_managementFlag:"trail_reread_close"',
   ]);
   const callsRelease = (st, rel) => ts.isExpressionStatement(st) && ts.isCallExpression(st.expression) && st.expression.expression.getText(sf) === rel && st.expression.arguments.length === 0;
   const passesRelease = (st, rel) => { let f = false; walk(st, (n) => { if (ts.isPropertyAssignment(n) && n.name.getText(sf) === "release" && n.initializer.getText(sf) === rel) f = true; }); return f; };
@@ -421,6 +421,7 @@ function checkTakePairing(src) {
 const CHECK_TAKE_SITES = [
   { flag: "_managementBusy", take: '_managementFlag.take("management_cycle")' },
   { flag: "_managementBusy", take: '_managementFlag.take("health_check")' },
+  { flag: "_managementBusy", take: '_managementFlag.take("trail_reread_close")' }, // trail-reread-enforce.js runExclusive (2026-12-17)
   { flag: "busy", take: '_busyFlag.take("repl")' },
   { flag: "busy", take: '_busyFlag.take("telegram_agent")' },
   { flag: "_screeningBusy", take: "_screeningBusy = true" },

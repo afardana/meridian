@@ -22,6 +22,7 @@ import { countPositionsTowardCap } from "../position-cap.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
 import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor-distress.js";
+import { canonicalShape } from "../bin-shape.js";
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
 import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES } from "../state.js";
@@ -58,6 +59,7 @@ import { log, logAction } from "../logger.js";
 import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
+import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
@@ -922,6 +924,9 @@ const toolMap = {
       adoptedProfitGraceMinutes: ["management", "adoptedProfitGraceMinutes"],
       // A profit grace pauses the stop loss / young stop / first-entry probation too. paused | active.
       profitGraceStopLossMode: ["management", "profitGraceStopLossMode"],
+      // Grace backstop stop (grace-backstop.js) — off | shadow only here (enforce is operator-only,
+      // user-config.json). graceBackstopStopPct is operator-only too: not an update_config key.
+      graceBackstopStopMode: ["management", "graceBackstopStopMode"],
       // First-entry probation (first-entry-probation.js) — off | shadow | enforce; pct < 0; minutes (min 10).
       firstEntryProbationMode: ["management", "firstEntryProbationMode"],
       firstEntryProbationPct: ["management", "firstEntryProbationPct"],
@@ -1194,12 +1199,24 @@ const toolMap = {
         if (!isValidExitFeeFloor(val)) { unknown.push(key); continue; }
         normalizedVal = Math.round(Number(val));
       }
+      // Bin-distribution shapes through the shared normaliser (bin-shape.js, 2026-12-18): an unknown
+      // word is refused, an alias (bidask, any case) is stored canonical (spot | curve | bid_ask).
+      if (match[0] === "defaultShape" || match[0] === "harvestStraddleShape") {
+        const shape = canonicalShape(val);
+        if (!shape) { unknown.push(key); continue; }
+        normalizedVal = shape;
+      }
       if (match[0] === "profitGraceStopLossMode" && !PROFIT_GRACE_STOP_LOSS_MODES.includes(val)) { unknown.push(key); continue; }
+      // off | shadow only: enforce (a close inside the profit grace, 2026-12-18) is set by the operator in
+      // user-config.json, never by a model — like trailRereadShadowMode.
+      if (match[0] === "graceBackstopStopMode" && !GRACE_BACKSTOP_UPDATE_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "holdLimitBounceMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
-      if (match[0] === "trailRereadShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
+      // off | shadow only: enforce (an exit-timing rule, 2026-12-17) is set by the operator in user-config.json
+      // (read at startup and on hot reload), never by a model — like the other operator-only exit keys.
+      if (match[0] === "trailRereadShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; }
       if (match[0] === "tvlFloorExitDistressMode" && !isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
       if (TVL_DISTRESS_NUMERIC_KEYS.includes(match[0])) {
         if (!isValidTvlDistressValue(match[0], val)) { unknown.push(key); continue; }
@@ -2299,9 +2316,11 @@ async function runSafetyChecks(name, args) {
       if (topHint) {
         if (args.bins_below == null && args.downside_pct == null) args.bins_below = topHint.bins_below ?? 69;
         if (args.bins_above == null && args.upside_pct == null) args.bins_above = topHint.bins_above ?? 0;
-        if (args.shape == null) args.shape = topHint.shape ?? "spot";
+        // An explicit strategy is the caller's shape choice (shape beats strategy in deployPosition),
+        // so the hint's shape is not added on top of it (2026-12-18).
+        if (args.shape == null && (args.strategy == null || String(args.strategy).trim() === "")) args.shape = topHint.shape ?? "spot";
         args.lane = "top_performer";
-        log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} shape=${args.shape}`);
+        log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} ${args.shape != null ? `shape=${args.shape}` : `strategy=${args.strategy} kept (no hint shape)`}`);
       }
       if (args.bins_below != null && Number(args.bins_below) > MAX_SAFE_BINS_BELOW) {
         log("executor", `Clamping args.bins_below from ${args.bins_below} to ${MAX_SAFE_BINS_BELOW} to preserve single position account (<= 70 total bins)`);

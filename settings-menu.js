@@ -1,7 +1,7 @@
 /**
  * Telegram /settings menu (moved out of index.js 2026-11-28 so it can be tested).
  *
- * Pages: main, risk, strategy, screen, tvl. Every item and its explanation lives in ONE table,
+ * Pages: main, risk, strategy, screen, tvl, llm. Every item and its explanation lives in ONE table,
  * settings-help.js (SETTINGS_HELP). Every change goes through `update_config` (tools/executor.js,
  * its validators and its persistence) via the injected `executeTool` — this module never writes
  * config itself.
@@ -9,7 +9,8 @@
  * Callback data (unchanged from the index.js version, so buttons on menu messages already in the
  * chat keep working): cfg:page:<page> · cfg:toggle:<key> · cfg:input:<key> · cfg:set:<key>:<value>
  * · cfg:step:<key>:<delta> · cfg:noop · cfg:show · cfg:close. New: cfg:page:tvl and
- * cfg:help:<page>. An unknown page renders Main; an unknown action or key answers
+ * cfg:help:<page>; cfg:page:llm (2026-12-09, LLM models; its choice buttons carry the full model
+ * id, ≤ 52 bytes). An unknown page renders Main; an unknown action or key answers
  * "Menu outdated — reopen /settings" and changes nothing.
  *
  * Messages are HTML: every dynamic piece goes through escapeHTML exactly once, and the send
@@ -90,8 +91,28 @@ export function settingValue(key, cfg = config) {
     trailingOvershootPct: m.trailingOvershootPct,
     managementIntervalMin: cfg.schedule?.managementIntervalMin,
     screeningIntervalMin: cfg.schedule?.screeningIntervalMin,
+    // LLM page: what agent.js gets for each role (config.js already resolved user-config →
+    // LLM_MODEL → default, so this is both the effective and the stored value).
+    screeningModel: cfg.llm?.screeningModel,
+    managementModel: cfg.llm?.managementModel,
+    generalModel: cfg.llm?.generalModel,
   };
   return values[key];
+}
+
+/** For an entry with choiceLabels: the friendly label of a value, or null when it is not one of them. */
+function choiceLabelOf(entry, value) {
+  const labels = entry?.choiceLabels;
+  if (!labels || typeof value !== "string") return null;
+  return Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : null;
+}
+
+/** A value of a labelled-choice item: "Opus 5.5" / "custom: <id>" (withId adds the full id). */
+function labelledChoiceText(entry, value, { withId }) {
+  if (value == null || value === "") return "not set";
+  const label = choiceLabelOf(entry, value);
+  if (label) return withId ? `${label} (${value})` : label;
+  return `custom: ${String(value)}`;
 }
 
 function trimNumber(n, digits = 2) {
@@ -101,6 +122,7 @@ function trimNumber(n, digits = 2) {
 /** Value as shown on a button (no unit; "off" for null, as before). */
 export function fmtButtonValue(key, value) {
   const entry = helpOf(key) || {};
+  if (entry.choiceLabels) return labelledChoiceText(entry, value, { withId: false });
   if (value == null) return "off";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (Array.isArray(value)) return value.join(",");
@@ -115,6 +137,7 @@ export function fmtButtonValue(key, value) {
 /** Value with its unit, as shown in prompts, notes and the Help message. Plain text. */
 export function fmtValueWithUnit(key, value) {
   const entry = helpOf(key) || {};
+  if (entry.choiceLabels) return labelledChoiceText(entry, value, { withId: true });
   if (value == null) return "off";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (typeof value === "number" || (value !== "" && Number.isFinite(Number(value)))) {
@@ -168,7 +191,20 @@ function choiceRow(key, cfg) {
   const current = settingValue(key, cfg);
   // No entry (so no choices known): one inert button that still names the key.
   if (!Array.isArray(e.choices) || !e.choices.length) return [btn(`${key}: ${fmtButtonValue(key, current)}`, `cfg:noop:${key}`)];
-  return e.choices.map((c) => btn(`${e.button ? `${e.button}: ` : ""}${c}${c === current ? " ✓" : ""}`, `cfg:set:${key}:${c}`));
+  return e.choices.map((c) => btn(`${e.button ? `${e.button}: ` : ""}${choiceLabelOf(e, c) ?? c}${c === current ? " ✓" : ""}`, `cfg:set:${key}:${c}`));
+}
+
+/**
+ * A labelled-choice item (LLM page): an inert row naming the item and its current value
+ * ("Screening model: Opus 5.5", or "custom: <id>" for a value outside the choices), then
+ * one button per choice. The label row carries cfg:noop:<key> so the key stays reachable.
+ */
+function labelledChoiceRows(key, cfg) {
+  const e = entryFor(key, "choice");
+  return [
+    [btn(`${e.label}: ${fmtButtonValue(key, settingValue(key, cfg))}`, `cfg:noop:${key}`)],
+    choiceRow(key, cfg),
+  ];
 }
 
 /** The item rows of a page (no navigation / footer). Unknown page → main. */
@@ -224,12 +260,18 @@ function pageRows(page, cfg) {
         choiceRow("tvlFloorExitLiquidityMode", cfg),
         i("tvlFloorExitLiquidityLeftPct"),
       ];
+    case "llm":
+      return [
+        ...labelledChoiceRows("screeningModel", cfg),
+        ...labelledChoiceRows("managementModel", cfg),
+        ...labelledChoiceRows("generalModel", cfg),
+      ];
     default:
       return [
         t("solMode"),
         t("trailingTakeProfit"),
         [btn("Risk / deploy", "cfg:page:risk"), btn("Screening", "cfg:page:screen")],
-        [btn("Show config", "cfg:show")],
+        [btn("LLM models", "cfg:page:llm"), btn("Show config", "cfg:show")],
       ];
   }
 }
@@ -312,6 +354,24 @@ function summaryLines(cfg) {
   ];
 }
 
+const LLM_PAGE_KEYS = ["screeningModel", "managementModel", "generalModel"];
+
+/** The LLM page's block: each role's model with its full id, and the fallback. HTML. */
+function llmPageLines(cfg) {
+  const lines = LLM_PAGE_KEYS.map((key) => {
+    const e = entryFor(key, "choice", null, "llm");
+    const v = settingValue(key, cfg);
+    const label = choiceLabelOf(e, v);
+    const shown = label
+      ? `${escapeHTML(label)} · <code>${escapeHTML(v)}</code>`
+      : `custom · <code>${escapeHTML(v == null || v === "" ? "not set" : String(v))}</code>`;
+    return `${escapeHTML(e.label)}: ${shown}`;
+  });
+  const fb = cfg.llm?.claudeCliFallbackModel;
+  lines.push(`<i>Fallback when the Claude CLI fails or is rate-limited: <code>${escapeHTML(fb == null ? "none" : String(fb))}</code> (not changed here).</i>`);
+  return lines;
+}
+
 /**
  * The menu message for a page: { text (HTML), keyboard }. `note` is an HTML line shown under the
  * summary (already escaped — build it with changeNote()).
@@ -320,12 +380,15 @@ export function renderSettingsMenu(page = "main", { cfg = config, note = null } 
   const p = normalizePage(page);
   const title = p === "main" ? "Settings menu" : `Settings: ${SETTINGS_PAGES[p]}`;
   const lines = [`<b>${escapeHTML(title)}</b>`, "", ...summaryLines(cfg).map(escapeHTML)];
+  if (p === "llm") lines.push("", ...llmPageLines(cfg));
   if (note) lines.push("", note);
-  lines.push("", "<i>✏ = tap to edit (the prompt explains the setting) · ℹ️ Help explains every item on this page.</i>");
+  lines.push("", p === "llm"
+    ? "<i>Tap a model to use it for that role (✓ = current) · ℹ️ Help explains every item on this page.</i>"
+    : "<i>✏ = tap to edit (the prompt explains the setting) · ℹ️ Help explains every item on this page.</i>");
 
   const nav = [
     [btn("Main", "cfg:page:main"), btn("Risk", "cfg:page:risk"), btn("Strategy", "cfg:page:strategy")],
-    [btn("Screen", "cfg:page:screen"), btn("TVL exit", "cfg:page:tvl")],
+    [btn("Screen", "cfg:page:screen"), btn("TVL exit", "cfg:page:tvl"), btn("LLM", "cfg:page:llm")],
   ];
   const footer = [[btn("Refresh", `cfg:page:${p}`), btn("ℹ️ Help", `cfg:help:${p}`), btn("Close", "cfg:close")]];
   return { text: lines.join("\n"), keyboard: [...nav, ...pageRows(p, cfg), ...footer] };

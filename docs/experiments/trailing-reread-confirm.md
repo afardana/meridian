@@ -1,10 +1,10 @@
 ---
 id: trailing-reread-confirm
 config_key: trailRereadShadowMode
-status: insufficient
-mode: shadow (capture from the ship date)
+status: met
+mode: shadow (capture from the ship date); enforce built 2026-12-17
 registered_at: 2026-12-01
-enforce_built: false
+enforce_built: true
 ---
 
 # Trailing re-read confirmation (one independent re-read instead of a second changed valuation)
@@ -88,8 +88,8 @@ management cycle already have — no extra read):
   episode stayed open 15 min.
 
 ## Shadow capture (ships with this registration)
-`trailRereadShadowMode` off | **shadow** (no enforce exists; a stored "enforce" runs as shadow and
-is logged once). Per position → perf record: `trail_reread_shadow` = { episodes, recent: last 12
+`trailRereadShadowMode` off | **shadow** (at registration no enforce existed and a stored "enforce"
+ran as shadow; enforce was built 2026-12-17 — see "Enforce" below). Per position → perf record: `trail_reread_shadow` = { episodes, recent: last 12
 episodes { first_at, first_pnl_pct, threshold_pct, peak_pct, active_bin, first_slot, capital_sol,
 reread_at, reread_pnl_pct, reread_slot, reread_lag_ms, reread_status, endpoint_differs, agrees,
 gap_pp, live_outcome, live_signal_at, live_signal_pnl_pct, delay_ms, … }, counts }. Changes no
@@ -195,8 +195,65 @@ only HOW the slot and the endpoint are obtained differs from the Definitions abo
   `unresolved:save_failed` (the save right after the episode opened failed; no re-read was
   started). No record keeps `pending`.
 
+## Enforce (built 2026-12-17, operator approval of the 2026-12-14 proposal)
+`trailRereadShadowMode` = **enforce** — set only by the operator in user-config.json (read at
+startup and on hot reload; `update_config` accepts off | shadow only; never promoted
+automatically, a met verdict stays a proposal). Code: `trail-reread-enforce.js`, wired in index.js. When the
+poller's first trailing registration opens an episode and its re-read comes back usable and
+agreeing (as defined above, slot not behind), the trailing exit closes at once through the poller's
+own close path (the breach tick's exit object, the close-efficiency gate again on the re-read's
+figure, the management flag, the normal close and its Telegram / perf record). It closes only when,
+in one synchronous step: the position is open, tracked, not on HOLD, not hands-off, in no profit
+grace, has no capital re-base, bot flow or hold-release re-base pending, trailing is still armed,
+the episode is still open and the live streak is still that episode's pending TRAILING_TP at its
+first reading; the process is not draining; no close of this position and no dashboard /
+limit-order / skim close is in flight; and the poller would be allowed to run now (no management
+cycle, no screening cycle outside Q1 enforce, no discovery read, no skim broadcast; a running
+poller tick or discovery read is waited for at most 3 s). Otherwise the live rule decides, as in
+shadow. The episode then carries `enforced: true`, `fired_by_reread: true`, `enforce_fired_at` and
+ends `fired_by_reread`; a decline is recorded as `enforce_declined`; a close that was sent but
+whose row was not closed at the check keeps `fired_by_reread: true` with `close_confirmed: false`
+and `enforce_close_failed` (only a close that was never sent gets `fired_by_reread: false`). Enforced episodes are not in the shadow sums.
+
 ## Revert rule
-None yet — no enforce path exists.
+Written 2026-12-17, before any enforced data (the mode is shadow in production on this date).
+**Amended 2026-12-17 before any enforced data, after review:** the spurious-agreement test needs 2
+closes instead of 1 (a single close can be a real price bounce while the close lands); the
+early-exit test gets a control group; a close that was sent but not yet confirmed at the check
+counts as a close by the rule. It applies once the mode is `enforce` (promotion time = when the
+operator set the key in user-config.json; enforce is never set automatically — a met verdict is a
+proposal). The rule's closes keep exit_family `trailing_tp`, so "closes by the rule" are the perf
+records carrying a `trail_reread_shadow` episode with `fired_by_reread: true` (or
+`live_outcome: "fired_by_reread"`; `close_confirmed: false` = sent, not confirmed at the check —
+counted), closed after promotion, population `bot_and_operator` (rebalance legs out). The
+**control** = the live-confirmed trailing closes of the same window: exit_family `trailing_tp`
+records without such an episode. Back to `shadow` when EITHER:
+1. **Spurious agreement:** at least **2** such closes whose record `pnl_pct` is more than **1 pp
+   above** the episode's `threshold_pct` (the threshold in force at the first breach) — the first
+   reading and the re-read both said "under the threshold" and the close realised well above it
+   (the shared Meteora deposit record / SOL price is the known blind spot); or
+2. **Early exits against the control:** ≥ **8** such closes with a scored
+   `post_close.exit_quality`, `early_exit` outnumbering `good_exit`, AND their `early_exit` share
+   at least **20 pp** higher than the control's scored `early_exit` share in the same window.
+With ≥ 8 scored and neither → keep. Under 8 scored (or no scored control close) and fewer than 2
+spurious agreements → insufficient (keep enforcing). Graded by `scripts/experiments/lib.js`
+`revertCheck` (`revertCloses: "trail_reread_fired"`, `revertMaxAboveThresholdPp: 1`,
+`revertMinAboveThreshold: 2`, `revertEarlyShareMarginPp: 20`).
 
 ## Grading log
 (none yet)
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **met → build_enforce (proposal)**, verdict changed from insufficient
+37 usable episodes (≥ 30). 1. Σ Δ◎ +◎0.109 PASS (90 % CI +0.025 … +0.225). 2. without the largest (MOONCAT
+12-11 +◎0.063) +◎0.045 PASS. 3. cancelled +◎0.067 vs −0.5 × confirmed +◎0.042 PASS. 4. disagreement 0 / 37 PASS.
+Robust re-run without MOONCAT passes every check. Per the rule: `met` → a proposal to the operator to build the
+enforce mode, never automatic. Caveat from the design: the re-read shares the first reading's Meteora deposit record
+and SOL price, so independence is partial — 0 disagreements in 37 is consistent with that as much as with a
+quiet market; the prize is ≈ ◎0.003 per episode.
+
+### 2026-12-18 09:31 WIB — **enforced by the operator**
+On the operator's instruction ("Yes please switch the trailing enforcement"). Status at the switch: 55 usable episodes,
+55 agree (0 disagreements), Σ Δ +◎0.278, +◎0.162 without the largest. `trailRereadShadowMode=enforce` in prod
+`user-config.json` (backup `user-config.json.20261218-093100.trail-reread-enforce`), bot restarted idle 09:31 WIB,
+mode verified enforce, poller writing. Revert check from now on: `grade.js --promoted trailing-reread-confirm=2026-12-18T02:31:00Z`
+(the amended revert rule). Rollback: set the key to `shadow` (hot-reloaded) or `update_config trailRereadShadowMode=shadow`.

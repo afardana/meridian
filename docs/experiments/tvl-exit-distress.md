@@ -1,13 +1,19 @@
 ---
 id: tvl-exit-distress
 config_key: tvlFloorExitDistressMode
-status: registered (operator instruction, live 2026-11-28; forward records only)
+status: kept by the operator 2026-12-17 (report at 18 / 10; decisions.json)
 mode: live (the distress gate is in effect; every hold-back is recorded)
 registered_at: 2026-11-28
 enforce_built: true
 ---
 
 # TVL exit closes only when the pool also shows distress
+
+## Claim
+The TVL exit closes positions whose pool only drifted under the minimum (false closes, WLFI / Snowball 2026-11-28); requiring a sign of distress as well (a loss, a deep price drop, or heavy selling) holds those back while real collapses still close.
+
+## Pass rule
+None: this is a live rule the operator instructed (2026-11-28), not a shadow test. It has a fixed report rule (below) and the operator decides on the report.
 
 ## What is live
 Operator instruction of 2026-11-28 ("Please make the thin TVL exit depend on other factors too,
@@ -101,3 +107,19 @@ Turnover is one window of one API field (`volume` at the screening timeframe).
 
 ### 2026-12-06 — data-reading note: the shared bar moved to $5,000 (operator config change)
 The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was the $10,000 default). Held-back records from this time are streaks under $5,000, not $10,000: fewer and deeper. Report records before and after 2026-12-06T00:06Z separately.
+
+### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — **report rule reached (18 / 10)** (operator)
+18 held-back records closed ≥ 2026-11-28T15:00Z, all operator positions. Δ = (pnl_pct − raw/first pnl) / 100 × amount_sol.
+- All: Σ Δ **+◎3.446**, without the largest |Δ| (CONCENTRIC DeVQJw6P +◎1.637) +◎1.809; better 13 / worse 3 / tie 2;
+  **0 ended ≤ −30 %**; worst single Δ RUMORS-SOL 6dAsAx18 −◎0.357 (−0.61 → −14.27 %, closed by hand).
+- Before the $5,000 bar (first hold-back < 2026-12-06T00:06Z): n 9, Σ +◎1.324 (+◎0.702 w/o Fortnite2 6LpXANNJ),
+  6 / 2; worst Jesus goRhWhEw −◎0.114 (closed by the TVL exit itself at −26.73 %, worst −28.49 %).
+- After: n 9, Σ +◎2.123 (+◎0.485 w/o CONCENTRIC DeVQJw6P), 7 / 1; seven of the nine are CONCENTRIC-SOL positions
+  of one pool on 12-13 (one episode, not independent).
+- Capital changes: 9 records carry a `capital_rebase` stamp (8 before, 1 after); the stamp does not say whether the
+  change came after the first hold-back, so those cases are not split out here (not covered).
+No record ending ≤ −30 % → the "gate let a collapse through" branch does not apply; reported as it is. Nothing changes
+automatically (operator decision).
+
+### 2026-12-17 09:10 WIB — operator decision: keep the gate as it is
+On the 12-14 report (18 held back, Σ Δ +◎3.45, 13 better / 3 worse, none ≤ −30 %) the operator decided to keep `tvlFloorExitDistressMode` at enforce with the current thresholds. Recorded in `scripts/experiments/decisions.json`. Records continue; a change to the gate needs a new registration.

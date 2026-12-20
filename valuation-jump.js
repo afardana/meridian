@@ -1,4 +1,5 @@
 // valuation-jump.js — is the step between two valuations physically plausible?
+import { maxExplainedDropPp } from "./hold-thin-limit.js";
 //
 // Returns the suspect direction ("up" | "down") or null.
 //   up    — a rise > capPp in one valuation (fake peaks), OR a rise ≥ riseOnFallPp while the
@@ -10,8 +11,14 @@
 //           trailing TP then fired on the real value (knightcat closed at −5.39 %). The size
 //           of the error (≈ bins fallen × the base share) says the position's new token
 //           amounts were valued at the price from before the drop.
-//   down  — a drop > capPp while the active bin did not fall (an indexer catching up).
-export function classifyPnlJump({ lastPnl, lastBin, pnl, bin, capPp = 15, riseOnFallPp = 2, riseOnFallBins = 3 } = {}) {
+//   down  — a drop > capPp while the active bin did not fall (an indexer catching up). With the
+//           pool's bin step known (`binStep`, optional), a drop is also "down" when the bin DID
+//           fall but the fall explains far less than the drop: −jump > explained + capPp, where
+//           explained = (100 + lastPnl) × (1 − (1 + binStep/1e4)^−fell) (all-base worst case,
+//           hold-thin-limit.js maxExplainedDropPp). TWO-SOL BjQhMMwv 2026-12-09 22:43: −2.75 %
+//           → −38.04 % with the bin −578 → −580 (bin step 100: explains ≤ 1.9 pp) was trusted
+//           under the old "bin did not fall" test. Bin step unknown → the old test only.
+export function classifyPnlJump({ lastPnl, lastBin, pnl, bin, capPp = 15, riseOnFallPp = 2, riseOnFallBins = 3, binStep = null } = {}) {
   const a = Number(lastPnl), b = Number(pnl);
   if (lastPnl == null || pnl == null || !Number.isFinite(a) || !Number.isFinite(b)) return null;
   const jump = b - a;
@@ -20,7 +27,11 @@ export function classifyPnlJump({ lastPnl, lastBin, pnl, bin, capPp = 15, riseOn
   const cap = Number(capPp);
   if (cap > 0 && jump > cap) return "up";
   if (Number(riseOnFallPp) > 0 && jump >= Number(riseOnFallPp) && fell >= Number(riseOnFallBins)) return "up";
-  if (cap > 0 && jump < -cap && binsOk && fell <= 0) return "down";
+  if (cap > 0 && jump < -cap && binsOk) {
+    if (fell <= 0) return "down";
+    const bs = Number(binStep);
+    if (binStep != null && Number.isFinite(bs) && bs > 0 && -jump > maxExplainedDropPp(a, fell, bs) + cap) return "down";
+  }
   return null;
 }
 
