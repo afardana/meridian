@@ -251,6 +251,10 @@ test("raising Min bins above Max bins never blocks a later Max bins change; the 
   await ok("minBinsBelow", 60);
   assert.equal(stored("maxBinsBelow"), 60, "raised with it in memory");
   assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).maxBinsBelow, 50, "the file keeps what was sent");
+  const same = await ok("maxBinsBelow", 60);
+  assert.equal(same.unchanged, undefined, "the file still held 50");
+  assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).maxBinsBelow, 60, "saved, so a restart keeps it");
+  assert.equal((await ok("maxBinsBelow", 60)).unchanged, true);
   await ok("maxBinsBelow", 65);
   const low = await ok("minBinsBelow", 20);
   assert.equal(low.stored, stored("minBinsBelow"), "limited by the bot, and said so");

@@ -6116,7 +6116,7 @@ export async function handleCommandSettingsChange(req, res) {
       return commandJson(res, 409, { success: false, label: p.entry.label, error: `${p.entry.label} not changed: user-config.json holds ${JSON.stringify(inFile)} but the running bot uses ${JSON.stringify(held)} (the file was edited, or an earlier save failed). Set it in Telegram /settings; or, if the file is right, restart the bot to load it` });
     }
     if (unsaved) { if (inFile !== undefined) p.from = inFile; } // what the file moves from
-    else if (p.unchanged) {
+    else if (p.unchanged && (inFile === undefined || inFile === held)) { // (bins: the file may still need it)
       return commandJson(res, 200, { success: true, unchanged: true, key: p.key, from: p.from, to: p.from });
     }
     let backup;
@@ -6136,7 +6136,7 @@ export async function handleCommandSettingsChange(req, res) {
     const nowRaw = servedValueForEntry(p.entry, settingValue(p.key, config));
     const to = nowRaw === undefined ? null : nowRaw;
     if (!result?.success) {
-      const applied = snap() !== memBefore || (unsaved && p.value === held); // (an unsaved value sent again was applied before)
+      const applied = snap() !== memBefore || p.value === held; // (a value the bot already ran with, sent to be saved)
       if (applied) {
         const saved = readFileText() !== fileBefore; // the file is rewritten (with a new _lastAgentTune) on every applied save
         if (saved) _settingsUnsaved.delete(p.key);
