@@ -468,7 +468,10 @@ const _txGuard = createTxUnindexedGuard();
 const _latestSigTxFailed = new Map(); // position -> the latest signature's transaction failed (signature fallback only)
 /** The bot is sending / has sent a transaction on this position: an episode it causes is explained. */
 export function noteOwnPositionTx(positionAddress) {
-  try { if (positionAddress) _txGuard.noteOwnTx(String(positionAddress), Date.now()); } catch { /* never into a send */ }
+  try {
+    if (!positionAddress || txUnindexedGuardMode(config.management) === "off") return; // off: nothing is kept
+    _txGuard.noteOwnTx(String(positionAddress), Date.now());
+  } catch { /* never into a send */ }
 }
 function emitTxUnindexedEvents(events, mode) {
   for (const ev of events || []) {
@@ -1299,6 +1302,9 @@ async function getMeteoraData(walletAddress, flat) {
   const txGuardMode = txUnindexedGuardMode(config.management);
   const txGuardOn = txGuardMode !== "off";
   const txEvents = [];
+  // Off: the tracker holds nothing, so a later switch to shadow / enforce starts from first sight
+  // instead of comparing against stamps and totals from before the switch.
+  if (!txGuardOn && _txGuard.size() > 0) _txGuard.reset();
   if (txGuardOn) {
     try {
       _txGuard.prune(activePositions);
@@ -1336,11 +1342,12 @@ async function getMeteoraData(walletAddress, flat) {
     // An open not-indexed episode refetches the record every TX_UNINDEXED_RETRY_MS instead of
     // serving the cached one for the whole TTL (a failed refresh still waits out its back-off).
     const txRetryDue = txGuardOn && positionAddrs.some((a) => _txGuard.retryDue(a, Date.now()));
+    const cacheHit = !!(ageOk && sigsMatch);
 
     let data;
-    if (ageOk && sigsMatch && !txRetryDue) {
+    if (cacheHit && !txRetryDue) {
       data = cached.byPosition;
-    } else if (cached && Date.now() < (cached.retryAt || 0)) {
+    } else if (!cacheHit && cached && Date.now() < (cached.retryAt || 0)) {
       // A failed refresh is retried after METEORA_PNL_RETRY_MS, not on every 5 s tick.
       data = meteoraFallbackRecords(cached, sigsMatch && sigsConfirmed, ttlMs);
     } else {
@@ -1353,6 +1360,14 @@ async function getMeteoraData(walletAddress, flat) {
         if (txGuardOn) {
           try { for (const a of positionAddrs) txEvents.push(..._txGuard.noteFetch(a, recordTotals(data?.[a]), at)); } catch { /* guard only */ }
         }
+      } else if (cacheHit) {
+        // Only the guard's retry asked for this fetch; the cache entry is healthy (inside its
+        // lifetime, signatures match). A failure leaves the entry exactly as it was — no
+        // retryAt, so readPositionValuationIsolated / peekDepositRecordForReread still see a
+        // plain cache entry — and this read is served the cache hit it would have had without
+        // the guard. The next retry waits out the C3 back-off.
+        data = cached.byPosition;
+        try { for (const a of positionAddrs) _txGuard.noteFetchFailed(a, Date.now(), METEORA_PNL_RETRY_MS); } catch { /* guard only */ }
       } else {
         if (txGuardOn) { try { for (const a of positionAddrs) _txGuard.noteFetchFailed(a, Date.now()); } catch { /* guard only */ } }
         // C3 (2026-12-01): a failed or timed-out refresh used to be cached as an EMPTY answer for
@@ -1373,6 +1388,9 @@ async function getMeteoraData(walletAddress, flat) {
       }
     }
     for (const addr of positionAddrs) byPosition[addr] = data[addr] || null;
+    // A position with no totals held yet (first sight on a warm cache, re-seen after a read
+    // without it) takes them from the record this read is served, cache hit included.
+    if (txGuardOn) { try { for (const a of positionAddrs) _txGuard.seedTotals(a, recordTotals(data?.[a])); } catch { /* guard only */ } }
   }));
 
   if (txGuardOn) {

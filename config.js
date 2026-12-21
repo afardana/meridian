@@ -412,9 +412,11 @@ export const config = {
     readingGuardMode: modeFor("readingGuardMode", u.readingGuardMode),
     // Transaction-not-indexed guard (tx-unindexed.js, 2026-12-21): after a transaction on a
     // position that the bot did not send (Meteora-UI rebalance / top-up / withdrawal / claim) the
-    // on-chain value moves at once and Meteora's deposit record minutes later; until the record
-    // shows it the reading is not management-ready (pnl_quality "tx_unindexed") and the record is
-    // refetched every 20 s (≤ 10 min). off | shadow (fast retry + logs, readings trusted) | enforce.
+    // on-chain value moves at once and Meteora's deposit record minutes later. off | shadow
+    // (default: the record is refetched every 20 s for ≤ 10 min, one log line at the start and
+    // the end, readings stay trusted) | enforce (also: the reading is not management-ready,
+    // pnl_quality "tx_unindexed" — operator only, set here in user-config.json; update_config
+    // takes off | shadow).
     txUnindexedGuardMode: modeFor("txUnindexedGuardMode", u.txUnindexedGuardMode),
     // Same-range withdraw + re-deposit (redeposit-basis.js, 2026-12-06): a Meteora-UI "Rebalance"
     // that keeps the bin range doubles Meteora's gross deposits without moving any re-range
@@ -1206,7 +1208,9 @@ export function reloadScreeningThresholds(overrides = null) {
     if (Number(fresh.graceLockShadowArmPct) > 0) config.management.graceLockShadowArmPct = Number(fresh.graceLockShadowArmPct);
     if (Number(fresh.graceLockShadowDropPct) > 0) config.management.graceLockShadowDropPct = Number(fresh.graceLockShadowDropPct);
     if (["off", "shadow"].includes(fresh.readingGuardMode)) config.management.readingGuardMode = fresh.readingGuardMode;
-    if (fresh.txUnindexedGuardMode !== undefined) config.management.txUnindexedGuardMode = modeFor("txUnindexedGuardMode", fresh.txUnindexedGuardMode);
+    // Same parser as the startup load; a key removed from the file falls back to the default
+    // (shadow). A partial override (update_config of another key) leaves it alone.
+    if (overrides == null || fresh.txUnindexedGuardMode !== undefined) config.management.txUnindexedGuardMode = modeFor("txUnindexedGuardMode", fresh.txUnindexedGuardMode);
     if (["off", "shadow"].includes(fresh.flowGuardShadowMode)) config.management.flowGuardShadowMode = fresh.flowGuardShadowMode;
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);
