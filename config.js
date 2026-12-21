@@ -429,6 +429,11 @@ export const config = {
     // Alert when a held position's trusted reading reaches the stop level (once per hold, with
     // the [HOLD_DOWNSIDE_SHADOW] line). Nothing is closed.
     holdDownsideAlertEnabled: u.holdDownsideAlertEnabled ?? true,
+    // One daemon per data directory (instance-lock.js): off | warn (default: log + Telegram on a
+    // second live daemon, start anyway) | enforce (wait up to 100 s for the other to exit, then
+    // refuse the start). Absent / unknown → warn. Operator only: user-config.json, read at
+    // startup — deliberately NOT an update_config key.
+    singleInstanceLockMode: modeFor("singleInstanceLockMode", u.singleInstanceLockMode),
     // One Telegram line when the daemon starts and one when it begins to stop
     // (lifecycle-notify.js; fire-and-forget, the PM2 / non-TTY daemon only). false = none.
     lifecycleNotifyEnabled: u.lifecycleNotifyEnabled !== false && u.lifecycleNotifyEnabled !== "false",

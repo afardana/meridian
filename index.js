@@ -3,6 +3,7 @@ process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakar
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order: complete flush before the socket monitor stop
+import { INSTANCE_LOCK_BASENAME, INSTANCE_LOCK_WAIT_MS, instanceLockMode, acquireInstanceLock, releaseInstanceLock, instanceLockNoticeDue, instanceLockLogLine, instanceLockTelegramText } from "./instance-lock.js"; // one daemon per data dir
 import { lifecycleNotifyEnabled, startNoticeText, stopNoticeText, positionCounts, readGitShortCommit, sendLifecycleNotice } from "./lifecycle-notify.js"; // start / stop Telegram notices
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
@@ -323,9 +324,40 @@ const indexPath = fileURLToPath(import.meta.url);
 const isMain = process.env.pm_id != null
   || (entrypointPath ? path.resolve(entrypointPath) === indexPath : false);
 
+// Single-instance lock (instance-lock.js): the file, and whether THIS process holds it (set only
+// by the main block below; released in shutdown's exit step if it still names this pid).
+const INSTANCE_LOCK_FILE = dataPath(INSTANCE_LOCK_BASENAME);
+let _instanceLockHeld = false;
+
 if (isMain) {
   log("startup", "DLMM LP Agent starting...");
   log("startup", `Repo: ${REPO_ROOT} | cwd: ${process.cwd()}${process.env.pm_id ? ` | PM2 id: ${process.env.pm_id}` : ""}`);
+  // One daemon per data directory — checked before any state is initialised. Every doubt starts
+  // (fail open); only mode enforce can refuse, after waiting for the other process to exit.
+  {
+    const lockMode = instanceLockMode(config.management.singleInstanceLockMode);
+    const fmtLockTime = (t) => fmtWib(t, "datetime") || String(t);
+    const lock = await acquireInstanceLock({
+      mode: lockMode, file: INSTANCE_LOCK_FILE, selfPid: process.pid, selfScript: indexPath,
+      startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString(),
+      onWaitStart: (c) => log("startup_warn", instanceLockLogLine("waiting", c, { mode: lockMode, waitMs: INSTANCE_LOCK_WAIT_MS, fmtTime: fmtLockTime })),
+    });
+    _instanceLockHeld = lock.held;
+    for (const note of lock.notes) log("startup", note);
+    if (lock.conflict) {
+      log(lock.outcome === "waited" ? "startup" : "startup_warn", instanceLockLogLine(lock.outcome, lock.conflict, { mode: lockMode, waitedMs: lock.waited_ms, fmtTime: fmtLockTime }));
+      const notice = instanceLockTelegramText(lock.outcome, lock.conflict, { mode: lockMode, selfPid: process.pid, fmtTime: fmtLockTime, escape: escapeHTML });
+      if (notice && instanceLockNoticeDue(INSTANCE_LOCK_FILE)) {
+        const sent = sendHTML(notice).catch(() => {}); // fire-and-forget
+        // A refused start exits right away: give the one line up to 3 s to leave first.
+        if (!lock.proceed) await Promise.race([sent, new Promise((r) => setTimeout(r, 3000))]);
+      }
+    }
+    if (!lock.proceed) {
+      // No state was initialised and nothing is running: a plain exit, not the shutdown sequence.
+      process.exit(1);
+    }
+  }
   if (path.resolve(process.cwd()) !== path.resolve(REPO_ROOT)) {
     log("startup_warn", `process.cwd() differs from repo root — use "npm run pm2:start" (not "pm2 start index.js" from another directory)`);
   }
@@ -4152,7 +4184,11 @@ async function shutdown(signal) {
       // lane's own 3 s bound, so the shutdown's worst case does not grow.
       ["capture stores", () => Promise.all([_freshLaneStore?.flush(), _postCloseStore?.flush()]), 3000],
     ],
-    exit: (code) => process.exit(code),
+    exit: (code) => {
+      // Clean shutdown: remove the instance lock if it still names this pid (sync, never throws).
+      if (_instanceLockHeld) releaseInstanceLock(INSTANCE_LOCK_FILE, process.pid);
+      process.exit(code);
+    },
   });
 }
 
