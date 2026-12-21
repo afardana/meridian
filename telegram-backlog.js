@@ -15,9 +15,14 @@
 // none of these rules apply.
 //   1. A text message whose Telegram `date` is more than 30 s before the process start is not
 //      handled.
-//   2. The update that was being handled when the previous process stopped (its update_id was
-//      written to .telegram-inflight.json before its handler ran) is not handled again, whatever
-//      its date — a fast restart puts a `/restart` inside the 30 s of rule 1.
+//   2. HIGH-WATER MARK: every update whose update_id is at or below the last id this bot started
+//      handling (written to .telegram-inflight.json before each handler runs) is not handled
+//      again, whatever its date — the one that was in flight when the previous process stopped
+//      (a fast restart puts a `/restart` inside the 30 s of rule 1) and every earlier one of the
+//      same unconfirmed batch, which already ran ([`/close 2`, `/restart`]: re-running the
+//      `/close 2` after the list changed would close another position). The mark counts only
+//      while it is at most 24 h old (INFLIGHT_MARK_MAX_AGE_MS): Telegram may restart its update
+//      ids after about a week without updates, and an old mark must not swallow new ones.
 //   3. A callback query (button tap) has no date of its own (its `message.date` is the menu's),
 //      so EVERY callback query delivered in the backlog phase is dropped and answered with
 //      "Bot restarted — reopen the menu". A tap made in the second or two between the process
@@ -30,6 +35,8 @@
 import fs from "fs";
 
 export const PRE_START_GRACE_MS = 30_000;
+/** How long the high-water mark of handled updates is trusted (Telegram can restart its ids after ~a week idle). */
+export const INFLIGHT_MARK_MAX_AGE_MS = 24 * 3600_000;
 export const BACKLOG_MAX_BATCHES = 20;
 export const STALE_CALLBACK_ANSWER = "Bot restarted — reopen the menu";
 
@@ -39,11 +46,17 @@ const finiteNum = (v) => (v != null && v !== "" && Number.isFinite(Number(v)) ? 
  * What to do with one update delivered in the backlog phase. Pure.
  * → { action: "handle" | "ignore" | "drop_callback" | "skip", reason?, text?, dateMs? }
  *   handle         a text message from within the grace (or without a usable date)
- *   ignore         reason "old" (rule 1) or "in_flight" (rule 2)
+ *   ignore         reason "old" (rule 1), "in_flight" (rule 2: the marked update itself) or
+ *                  "handled_before" (rule 2: an earlier update of the same unconfirmed batch)
  *   drop_callback  rule 3
  *   skip           not a text message and not a usable callback (as the steady state skips it)
  */
-export function classifyBacklogUpdate(update, { startMs, graceMs = PRE_START_GRACE_MS, inflightUpdateId = null } = {}) {
+export function classifyBacklogUpdate(update, {
+  startMs, graceMs = PRE_START_GRACE_MS, inflightUpdateId = null,
+  // when the mark was written (ms) and the clock: a mark older than markMaxAgeMs is not used.
+  // `inflightAt` undefined = a caller that passes only the id (the mark counts).
+  inflightAt = undefined, nowMs = Date.now(), markMaxAgeMs = INFLIGHT_MARK_MAX_AGE_MS,
+} = {}) {
   const cb = update?.callback_query;
   if (cb?.data && cb?.message) return { action: "drop_callback", callbackId: cb.id ?? null };
   const msg = update?.message;
@@ -51,11 +64,24 @@ export function classifyBacklogUpdate(update, { startMs, graceMs = PRE_START_GRA
   const dateSec = finiteNum(msg.date);
   const dateMs = dateSec != null && dateSec > 0 ? dateSec * 1000 : null;
   const base = { text: String(msg.text), dateMs };
-  const inflight = finiteNum(inflightUpdateId);
-  if (inflight != null && finiteNum(update.update_id) === inflight) return { action: "ignore", reason: "in_flight", ...base };
+  // Rule 1 first (an old message is reported as old, whatever the mark says), then the mark.
   const start = finiteNum(startMs);
   if (dateMs != null && start != null && dateMs < start - Math.max(0, Number(graceMs) || 0)) return { action: "ignore", reason: "old", ...base };
+  const mark = finiteNum(inflightUpdateId);
+  const id = finiteNum(update.update_id);
+  if (mark != null && id != null && id <= mark && inflightMarkFresh(inflightAt, nowMs, markMaxAgeMs)) {
+    return { action: "ignore", reason: id === mark ? "in_flight" : "handled_before", ...base };
+  }
   return { action: "handle", ...base };
+}
+
+/** Is the high-water mark recent enough to be used? `at` undefined → yes (id-only callers); unreadable → no. */
+export function inflightMarkFresh(at, nowMs = Date.now(), maxAgeMs = INFLIGHT_MARK_MAX_AGE_MS) {
+  if (at === undefined) return true;
+  const t = finiteNum(at);
+  const now = finiteNum(nowMs);
+  if (t == null || now == null) return false;
+  return now - t <= maxAgeMs && t - now <= 5 * 60_000; // not older than the bound, not from the future
 }
 
 /** Collects what the phase ignored, for the one summary. */
@@ -64,7 +90,7 @@ export function createBacklogTally() {
   return {
     note(verdict) {
       if (verdict?.action === "drop_callback") t.callbacks++;
-      else if (verdict?.action === "ignore" && verdict.reason === "in_flight") t.inFlight.push({ text: verdict.text, dateMs: verdict.dateMs });
+      else if (verdict?.action === "ignore" && (verdict.reason === "in_flight" || verdict.reason === "handled_before")) t.inFlight.push({ text: verdict.text, dateMs: verdict.dateMs });
       else if (verdict?.action === "ignore") t.old.push({ text: verdict.text, dateMs: verdict.dateMs });
     },
     batch() { t.batches++; return t.batches; },
@@ -106,7 +132,7 @@ export function backlogSummaryText(tally, { nowMs = Date.now(), sanitize = (t) =
     parts.push(`Ignored ${old.length} message(s) sent before the restart${oldest}: ${quoteHeads(old, sanitize)} — send again if still wanted`);
   }
   if (inFlight.length) {
-    parts.push(`${old.length ? "not" : "Not"} run again: ${quoteHeads(inFlight, sanitize)} (it was being handled when the bot stopped)`);
+    parts.push(`${old.length ? "not" : "Not"} run again: ${quoteHeads(inFlight, sanitize)} (already handled, or being handled, when the bot stopped)`);
   }
   if (callbacks > 0) {
     parts.push(`${parts.length ? "" : "Ignored "}${callbacks} button tap(s) from before the restart${parts.length ? " dropped" : ""} — reopen the menu`);
@@ -120,19 +146,45 @@ export function backlogLogLine(tally, { nowMs = Date.now(), sanitize = (t) => t 
   return s ? `[TELEGRAM_BACKLOG] ${s.replace(/^⏸\s*/, "")}` : null;
 }
 
-// ─── The in-flight marker (rule 2) ──────────────────────────────────────────────────────────
+// ─── The high-water mark (rule 2) ───────────────────────────────────────────────────────────
 // { update_id, at } of the last update whose handler was started. Written before the handler
-// runs; never cleared (an update that was fully handled and confirmed is not delivered again,
-// so a stale marker matches nothing). Best effort both ways: an unreadable marker is "none".
+// runs, so it covers that update and — ids ascend — every one handled before it; never cleared
+// (updates that were confirmed are not delivered again). Best effort both ways: an unreadable
+// mark is "none".
 
-export function readInflightUpdateId(filePath, fsImpl = fs) {
+/** → { update_id, at } (at null when the file carries none), or null. */
+export function readInflightMark(filePath, fsImpl = fs) {
   try {
     const v = JSON.parse(fsImpl.readFileSync(filePath, "utf8"));
     const id = finiteNum(v?.update_id);
-    return id != null && Number.isInteger(id) ? id : null;
+    if (id == null || !Number.isInteger(id)) return null;
+    return { update_id: id, at: finiteNum(v?.at) };
   } catch {
     return null;
   }
+}
+
+export function readInflightUpdateId(filePath, fsImpl = fs) {
+  return readInflightMark(filePath, fsImpl)?.update_id ?? null;
+}
+
+/**
+ * Send `text` and, if that fails, once more after `delayMs` (the summary of what the backlog
+ * phase ignored must not exist only in the log). Fire-and-forget: returns nothing, never throws,
+ * leaves no unhandled rejection. `send` resolves to a truthy value on success (the Telegram
+ * answer) and to null / a rejection on failure.
+ */
+export function sendWithOneRetry(send, text, { delayMs = 5000, setTimer = setTimeout, onGiveUp = () => {} } = {}) {
+  const attempt = () => {
+    try { return Promise.resolve(send(text)).then((r) => !!r && r.ok !== false, () => false); } catch { return Promise.resolve(false); }
+  };
+  attempt().then((ok) => {
+    if (ok) return;
+    const t = setTimer(() => {
+      attempt().then((ok2) => { if (!ok2) { try { onGiveUp(); } catch { /* log only */ } } });
+    }, delayMs);
+    if (typeof t?.unref === "function") t.unref();
+  });
 }
 
 export function writeInflightUpdateId(filePath, updateId, fsImpl = fs, now = Date.now()) {

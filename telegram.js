@@ -7,7 +7,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { tuneTelegramNetwork, describeFetchError } from "./telegram-net.js";
 import {
   classifyBacklogUpdate, createBacklogTally, backlogSummaryText, backlogLogLine,
-  readInflightUpdateId, writeInflightUpdateId, BACKLOG_MAX_BATCHES, STALE_CALLBACK_ANSWER,
+  readInflightMark, writeInflightUpdateId, sendWithOneRetry, BACKLOG_MAX_BATCHES, STALE_CALLBACK_ANSWER,
 } from "./telegram-backlog.js";
 
 // Process-wide: lets a slow TCP handshake to Telegram finish instead of failing at 250 ms.
@@ -756,11 +756,12 @@ export function buildCallbackMessage(callback) {
 
 async function poll(onMessage, { sanitize = (t) => t } = {}) {
   // Backlog phase (telegram-backlog.js, 2026-12-21): until the first EMPTY getUpdates answer the
-  // calls are short polls (timeout=0 → only what Telegram already holds), old text messages and
-  // the update that was in flight when the previous process stopped are not handled, and every
-  // button tap is dropped. After it: the unchanged 30 s long poll, none of these rules.
+  // calls are short polls (timeout=0 → only what Telegram already holds); old text messages and
+  // every update at or below the high-water mark of the previous process (the one in flight when
+  // it stopped, and those it had already handled) are not handled, and every button tap is
+  // dropped. After it: the unchanged 30 s long poll, none of these rules.
   const processStartMs = Date.now() - Math.round(process.uptime() * 1000);
-  const inflightUpdateId = readInflightUpdateId(INFLIGHT_PATH);
+  const inflightMark = readInflightMark(INFLIGHT_PATH); // high-water mark: { update_id, at }
   const backlog = createBacklogTally();
   let backlogPhase = true;
   const endBacklogPhase = (why) => {
@@ -769,7 +770,8 @@ async function poll(onMessage, { sanitize = (t) => t } = {}) {
       const line = backlogLogLine(backlog.get(), { sanitize });
       if (line) log("telegram", `${line}${why ? ` (${why})` : ""}`);
       const summary = backlogSummaryText(backlog.get(), { sanitize });
-      if (summary) sendMessage(summary).catch(() => {}); // one message, fire-and-forget
+      // one message, fire-and-forget; one retry 5 s later if the send fails
+      if (summary) sendWithOneRetry(sendMessage, summary, { onGiveUp: () => log("telegram_warn", "[TELEGRAM_BACKLOG] summary could not be sent (two attempts) — see the line above") });
     } catch (e) {
       log("telegram_warn", `backlog summary failed: ${e?.message || e}`);
     }
@@ -787,7 +789,7 @@ async function poll(onMessage, { sanitize = (t) => t } = {}) {
       for (const update of updates) {
         _offset = update.update_id + 1;
         if (backlogPhase) {
-          const verdict = classifyBacklogUpdate(update, { startMs: processStartMs, inflightUpdateId });
+          const verdict = classifyBacklogUpdate(update, { startMs: processStartMs, inflightUpdateId: inflightMark?.update_id ?? null, inflightAt: inflightMark ? inflightMark.at : undefined });
           if (verdict.action === "drop_callback") {
             if (!isAuthorizedIncomingMessage(buildCallbackMessage(update.callback_query))) continue;
             backlog.note(verdict);
