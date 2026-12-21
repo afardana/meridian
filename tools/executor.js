@@ -1852,6 +1852,18 @@ export function afterCloseSwapCall(hint, args, swapFn = _afterCloseSwapForTests 
 }
 
 /**
+ * Options of an after-claim swap: the pool's active-bin reference price for the BASE mint (the
+ * claim result's claim_ref_price_sol, SOL per whole base token), so a claimed token without a
+ * market price is valued at the pool price and the usual tiers apply — as after a close. Any
+ * other mint (the non-SOL Y leg), or a claim result without the price → no options (an unpriced
+ * token is then sold as urgent). Pure.
+ */
+export function afterClaimSwapOptions(mint, claimResult) {
+  const px = Number(claimResult?.claim_ref_price_sol);
+  return mint === claimResult?.base_mint && Number.isFinite(px) && px > 0 ? { refPriceSol: px } : {};
+}
+
+/**
  * After an exit swap: what is left of the mint in the wallet, and is it above the dust-sweeper
  * ceiling (which never sells it)? Warns once (log + one Telegram line) and returns
  * { usd, tokens } then; null otherwise or when the reading / price is unavailable.
@@ -2305,7 +2317,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
         const claimMints = [...new Set(result.asset_mints || [result.base_mint])]
           .filter((mint) => mint && mint !== solMint && mint !== "SOL");
         for (const mint of claimMints) {
-          await swapBaseToSolWithRetry(mint, "after claim");
+          await swapBaseToSolWithRetry(mint, "after claim", afterClaimSwapOptions(mint, result));
         }
       } else if (name === "rebalance_position" && result.success && result.rebalanced && !result.dry_run) {
         notifyRebalance({

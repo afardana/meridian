@@ -2927,6 +2927,22 @@ export async function claimFees({ position_address }) {
     });
     recordClaim(position_address, claimed);
 
+    // Pool reference price of the base token (SOL per whole token at the active bin) for the
+    // after-claim swap: a claimed token the price feed has no price for is then valued here and
+    // the usual dust / impact-guard / slippage-cap tiers apply (2026-12-21). No extra read: the
+    // pool was created fresh a moment ago (cache dropped above), so lbPair.activeId is that
+    // read's. Null for a pool that is not SOL-quoted or when anything is missing.
+    let claimRefPriceSol = null;
+    try {
+      claimRefPriceSol = exitRefPriceSolPerBase({
+        activeId: pool.lbPair.activeId,
+        binStep: pool.lbPair.binStep,
+        decX: pool.tokenX?.mint?.decimals,
+        decY: pool.tokenY?.mint?.decimals,
+        quoteMint: pool.lbPair.tokenYMint.toString(),
+      });
+    } catch { /* the swap falls back to selling an unpriced token as urgent */ }
+
     return {
       success: true,
       position: position_address,
@@ -2934,6 +2950,7 @@ export async function claimFees({ position_address }) {
       base_mint: pool.lbPair.tokenXMint.toString(),
       asset_mints: [pool.lbPair.tokenXMint.toString(), pool.lbPair.tokenYMint.toString()],
       gas_cost_sol: claim_gas_sol,
+      ...(claimRefPriceSol != null ? { claim_ref_price_sol: claimRefPriceSol } : {}),
     };
   } catch (error) {
     log("claim_error", error.message);

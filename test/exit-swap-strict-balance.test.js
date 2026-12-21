@@ -11,7 +11,7 @@ import fs from "node:fs";
 
 import { resolveExitSwapToken, STRICT_EXIT_SWAP_LABELS, EXIT_SWAP_DUST_USD } from "../exit-swap-wait.js";
 
-const { swapBaseToSolWithRetry } = await import("../tools/executor.js");
+const { swapBaseToSolWithRetry, afterClaimSwapOptions } = await import("../tools/executor.js");
 const { config } = await import("../config.js");
 
 const MINT = "STRiCTMintxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -196,6 +196,39 @@ test("after close: unpriced token with a pool reference price is valued there an
   assert.equal(c.calls.swaps.length, 0);
 });
 
+test("after claim: the claim's pool reference price values an unpriced base token, so the usual tiers apply", async () => {
+  // the option builder: base mint only, and only with a usable price
+  assert.deepEqual(afterClaimSwapOptions(MINT, { base_mint: MINT, claim_ref_price_sol: 0.00004 }), { refPriceSol: 0.00004 });
+  assert.deepEqual(afterClaimSwapOptions("OtherMint", { base_mint: MINT, claim_ref_price_sol: 0.00004 }), {});
+  for (const r of [{ base_mint: MINT }, { base_mint: MINT, claim_ref_price_sol: null }, { base_mint: MINT, claim_ref_price_sol: 0 }, { base_mint: MINT, claim_ref_price_sol: "x" }, null, undefined]) {
+    assert.deepEqual(afterClaimSwapOptions(MINT, r), {});
+  }
+  // $20 at the pool price: guard quote made, slippage cap applied (not sold as urgent)
+  const tok = [{ mint: MINT, symbol: "NEW", balance: 5000, usd: null }];
+  const a = makeDeps({ pooledSeq: [ok(tok)], quote: { out_amount: 0.19 * 1e9 } });
+  let cap = captureLogs();
+  let out;
+  try { out = await swapBaseToSolWithRetry(MINT, "after claim", { ...afterClaimSwapOptions(MINT, { base_mint: MINT, claim_ref_price_sol: 0.00004 }), deps: a.deps }); } finally { cap.restore(); }
+  assert.equal(out.swapped, true);
+  assert.equal(a.calls.quotes, 1);
+  assert.equal(a.calls.swaps[0].slippage_bps, 500);
+  assert.equal(out.token.usd, 20);
+  assert.equal(out.token.usd_source, "pool_price");
+  // no reference price obtainable (not SOL-quoted, the Y leg): the urgent fallback stays
+  const b = makeDeps({ pooledSeq: [ok(tok)] });
+  cap = captureLogs();
+  try { out = await swapBaseToSolWithRetry(MINT, "after claim", { ...afterClaimSwapOptions(MINT, { base_mint: MINT }), deps: b.deps }); } finally { cap.restore(); }
+  assert.equal(out.swapped, true);
+  assert.equal(b.calls.quotes, 0);
+  assert.equal(b.calls.swaps[0].slippage_bps, null);
+  // wiring: claimFees takes the price from the pool it just created — no extra read
+  const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
+  const fn = dlmm.slice(dlmm.indexOf("export async function claimFees("), dlmm.indexOf("// ─── Close Position"));
+  assert.match(fn, /claimRefPriceSol = exitRefPriceSolPerBase\(\{\s*activeId: pool\.lbPair\.activeId,/);
+  assert.match(fn, /\.\.\.\(claimRefPriceSol != null \? \{ claim_ref_price_sol: claimRefPriceSol \} : \{\}\),/);
+  assert.doesNotMatch(fn.slice(fn.indexOf("recordClaim(position_address, claimed);")), /getActiveBin\(|refetchStates\(|callRpc\(/, "no read after the claim for the price");
+});
+
 test("after close: the fresh primary-RPC reading survives a failed pooled snapshot", async () => {
   const { deps, calls } = makeDeps({ pooledSeq: [FAILED], fresh: 2755.78 });
   const cap = captureLogs();
@@ -256,7 +289,7 @@ test("wiring: the three after-close / after-claim call sites use the strict labe
   assert.deepEqual([...STRICT_EXIT_SWAP_LABELS].sort(), ["after claim", "after close"]);
   assert.match(src, /return swapFn\(hint\.base_mint, "after close", \{/);
   assert.match(src, /await swapBaseToSolWithRetry\(mint, "after close", \{ urgent: args\.urgent === true \}\);/);
-  assert.match(src, /await swapBaseToSolWithRetry\(mint, "after claim"\);/);
+  assert.match(src, /await swapBaseToSolWithRetry\(mint, "after claim", afterClaimSwapOptions\(mint, result\)\);/);
   assert.match(src, /await swapBaseToSolWithRetry\(t\.mint, "dust sweep"\);/);
   // the old test is kept for non-strict labels only
   assert.match(src, /if \(!strict && \(!token \|\| token\.usd < 0\.10\)\) \{/);
