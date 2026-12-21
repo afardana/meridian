@@ -147,3 +147,68 @@ export function remainderAboveCeilingMessage({ symbol, pair = null, usd, tokens,
   const who = pair ? `${escape(pair)} — ` : "";
   return `⚠️ <b>Exit remainder left unsold</b> ${who}${escape(symbol)} ${fmtTokens(tokens)} ($${Number(usd).toFixed(2)}) is above the $${Number(ceilingUsd).toFixed(0)} dust-sweeper ceiling, so nothing will sell it automatically — sell it by hand or with swap_token.`;
 }
+
+// ─── Which balance does an after-close / after-claim swap sell? (2026-12-21) ─────────────────
+//
+// swapBaseToSolWithRetry read `getWalletBalances()` and treated `!token || token.usd < 0.10` as
+// "nothing left to swap". Two readings fell into that by accident: a FAILED snapshot
+// ({ tokens: [], error } — the function does not throw) and a token the price feed has no price
+// for (`usd: null`, and `null < 0.10` is true). Either left a close's base tokens in the wallet
+// with no warning, and the dust sweeper never sells an unpriced token (it reads the same null as
+// $0). For the callers named here the reading is resolved explicitly; every other caller (the
+// dust sweeper) keeps the old test.
+
+/** Labels of swapBaseToSolWithRetry calls that must not read a failed / unpriced balance as dust. */
+export const STRICT_EXIT_SWAP_LABELS = new Set(["after close", "after claim"]);
+
+/** Below this USD value a remainder is dust (the swap's own long-standing threshold). */
+export const EXIT_SWAP_DUST_USD = 0.10;
+
+const shortReason = (text) => String(text ?? "").replace(/\b(?:https?|wss?):\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, 160);
+
+/**
+ * One balance attempt of a strict exit swap → what to do with it. Pure.
+ *   { kind: "unreadable", reason }  the snapshot failed and no fresh reading of the mint exists:
+ *                                   a failed attempt (the caller retries; never "nothing to swap")
+ *   { kind: "nothing" }             a successful reading shows no balance, or a KNOWN value under $0.10
+ *   { kind: "sell", token, valueKnown, valueSource }
+ * `mintOverride` = { mint, balance } is the fresh primary-RPC reading of the mint (at or after the
+ * close's slot); it stands when the pooled snapshot failed — balance 0 there is "nothing", a
+ * positive one is sold. A token without a market price is valued at the pool's reference price
+ * (`refPriceSol` × SOL/USD: the snapshot's, else `solPriceFallback`) when both are known —
+ * `valueSource: "pool_price"`, the usual tiers then apply — and otherwise is of UNKNOWN value
+ * (`valueKnown: false`, `token.usd` null): the caller sells it as an urgent remainder (no impact
+ * hold, no slippage cap), because nothing else would ever sell it.
+ */
+export function resolveExitSwapToken({ balances, baseMint, mintOverride = null, symbol = null, refPriceSol = null, solPriceFallback = null } = {}) {
+  const snapshotFailed = !balances || typeof balances !== "object" || !!balances.error || !Array.isArray(balances.tokens);
+  const ov = mintOverride && mintOverride.mint === baseMint ? finite(mintOverride.balance) : null;
+  const solPrice = (!snapshotFailed && finite(balances.sol_price) > 0 ? finite(balances.sol_price) : null)
+    ?? (finite(solPriceFallback) > 0 ? finite(solPriceFallback) : null);
+  let token = null;
+  if (snapshotFailed) {
+    if (ov == null || ov < 0) {
+      const why = !balances || typeof balances !== "object" ? "no balance result"
+        : balances.error ? shortReason(typeof balances.error === "string" ? balances.error : balances.error?.message) || "read failed"
+        : "token list missing";
+      return { kind: "unreadable", reason: why, solPrice };
+    }
+    if (!(ov > 0)) return { kind: "nothing", solPrice };
+    token = { mint: baseMint, symbol: symbol || String(baseMint).slice(0, 8), balance: ov, usd: null };
+  } else {
+    token = balances.tokens.find((t) => t?.mint === baseMint) || null;
+    if (!token || !(finite(token.balance) > 0)) return { kind: "nothing", solPrice };
+  }
+  const usd = finite(token.usd);
+  if (usd != null) {
+    if (usd < EXIT_SWAP_DUST_USD) return { kind: "nothing", solPrice };
+    return { kind: "sell", token, valueKnown: true, valueSource: "market", solPrice, snapshotFailed };
+  }
+  const px = finite(refPriceSol);
+  if (px != null && px > 0 && solPrice != null) {
+    const est = Math.round(Number(token.balance) * px * solPrice * 100) / 100;
+    if (est < EXIT_SWAP_DUST_USD) return { kind: "nothing", solPrice };
+    return { kind: "sell", token: { ...token, usd: est, usd_source: "pool_price" }, valueKnown: true, valueSource: "pool_price", solPrice, snapshotFailed };
+  }
+  return { kind: "sell", token: { ...token, usd: null }, valueKnown: false, valueSource: null, solPrice, snapshotFailed };
+}

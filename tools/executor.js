@@ -15,7 +15,8 @@ import {
 } from "./dlmm.js";
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
-import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens } from "../exit-swap-wait.js";
+import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens, STRICT_EXIT_SWAP_LABELS, resolveExitSwapToken } from "../exit-swap-wait.js";
+import { getSolPriceUsd } from "../sol-price.js";
 import { getCachedSymbol } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
 import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
@@ -1493,6 +1494,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * `checkRemainder` reads the
  * wallet once more after the swap and warns (log + one Telegram line) when what is left is
  * worth more than dustSweepMaxUsd — the sweeper never sells that. `deps` is for tests.
+ *
+ * Strict labels (2026-12-21, STRICT_EXIT_SWAP_LABELS: "after close", "after claim"): a FAILED
+ * wallet snapshot ({ tokens: [], error }) is a failed attempt — retried by this loop, and after
+ * the last one the result carries `balance_unreadable: true` (never "nothing to swap") — unless
+ * the fresh primary-RPC reading of the mint exists, which is then sold; a token WITHOUT a market
+ * price is valued at the pool reference price when known, else sold as an urgent remainder of
+ * unknown value (no impact hold, no slippage cap: the dust sweeper never sells an unpriced
+ * token). Every other label (the dust sweeper) keeps the old `!token || token.usd < 0.10` test.
  */
 export async function swapBaseToSolWithRetry(baseMint, label, {
   urgent = false, expectedTokens = null, expectedSource = null, minContextSlot = null, refPriceSol = null,
@@ -1512,9 +1521,10 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
     return { swapped: false, result: null, token: null, base_is_sol: true };
   }
   const d = {
-    getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, sleep, sendHTML,
+    getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, sleep, sendHTML, getSolPriceUsd,
     now: () => Date.now(), ...(deps || {}),
   };
+  const strict = STRICT_EXIT_SWAP_LABELS.has(label);
   const sym0 = symbol || getCachedSymbol(baseMint) || String(baseMint).slice(0, 8);
   // One shadow chain per call (= per swap attempt chain): its hook fires for the attempt that sold.
   let shadowChain = null;
@@ -1547,6 +1557,8 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
     let lastErr = null;
     let rateLimitStreak = 0;
     let maxAttempts = attempts;
+    let swapSent = false;        // strict labels: a swap was actually attempted by this call
+    let balanceUnreadable = null; // strict labels: why the LAST attempt could not read the balance
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         // The fresh primary-RPC reading of the mint (at or after the close's slot) replaces the
@@ -1567,13 +1579,41 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
           if (fresh != null && Number.isFinite(Number(fresh))) mintOverride = { mint: baseMint, balance: Number(fresh) };
         }
         const balances = await d.getWalletBalances(mintOverride ? { mintOverride } : {});
-        const token = balances.tokens?.find((t) => t.mint === baseMint);
+        let token = balances.tokens?.find((t) => t.mint === baseMint);
+        // Strict labels: an unknown value is sold like an urgent exit (no hold, no cap) — see the header.
+        let valueUnknown = false;
+        if (strict) {
+          let solFallback = 0;
+          try { solFallback = Number(d.getSolPriceUsd?.()) || 0; } catch { /* display cache only */ }
+          const r = resolveExitSwapToken({ balances, baseMint, mintOverride, symbol: sym0, refPriceSol, solPriceFallback: solFallback });
+          if (r.solPrice > 0) lastSolPrice = r.solPrice;
+          if (r.kind === "unreadable") {
+            balanceUnreadable = r.reason;
+            throw new Error(`wallet balance read failed (${r.reason})`);
+          }
+          balanceUnreadable = null;
+          if (r.kind === "nothing") {
+            // A successful reading: nothing left (already sold, or a known value under $0.10).
+            return { swapped: swapSent, result: null, token: null };
+          }
+          token = r.token;
+          valueUnknown = !r.valueKnown;
+          if (r.snapshotFailed) {
+            log("executor_warn", `[EXIT_SWAP] ${token.symbol || sym0}: wallet snapshot failed (${balances?.error ? "read error" : "no token list"}) — selling the fresh reading of ${fmtTokens(token.balance)} tokens`);
+          }
+          if (valueUnknown) {
+            log("executor_warn", `[EXIT_SWAP] ${token.symbol || sym0}: ${fmtTokens(token.balance)} tokens with no market or pool price — value unknown, selling as an urgent remainder (no impact hold, no slippage cap)`);
+          } else if (r.valueSource === "pool_price") {
+            log("executor", `[EXIT_SWAP] ${token.symbol || sym0}: no market price — valued at the pool price ($${token.usd.toFixed(2)})`);
+          }
+        }
         if (token) lastToken = token;
         if (Number(balances?.sol_price) > 0) lastSolPrice = Number(balances.sol_price);
-        if (!token || token.usd < 0.10) {
+        if (!strict && (!token || token.usd < 0.10)) {
           // Nothing left to swap (already sold or dust) — treat as done.
           return { swapped: attempt > 1, result: null, token: null };
         }
+        const urgentNow = urgent || valueUnknown;
         // Exit-swap price-impact guard: quote first, compare against market value
         // (the same metric recordExitSwapOutcome measures post-hoc).
         // Checked on attempt 1 only (impact won't recover within the retry delay).
@@ -1590,7 +1630,7 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
             // Urgent exits (stop / crash / rug) never hold: the token is collapsing and the sweeper
             // would re-quote a falling price (P(DOOM)-SOL 2026-09-26: a $24.25 stop-loss remainder
             // was held at 6.7% impact while the token kept dumping).
-            if (!urgent && maxImpact > 0 && solPrice > 0 && token.usd > 0 && token.usd <= sweeperCeiling) {
+            if (!urgentNow && maxImpact > 0 && solPrice > 0 && token.usd > 0 && token.usd <= sweeperCeiling) {
               const quote = await d.getSwapQuote({ input_mint: baseMint, output_mint: "SOL", amount: token.balance });
               if (quote?.out_amount != null) {
                 const quotedUsd = (quote.out_amount / 1e9) * solPrice;
@@ -1630,7 +1670,7 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
         {
           const cap = Number(config.management.swapSlippageCapBps ?? 500);
           const sweepCeil = Number(config.management.dustSweepMaxUsd ?? 25);
-          if (!urgent && cap > 0 && token.usd <= sweepCeil) {
+          if (!urgentNow && cap > 0 && token.usd <= sweepCeil) {
             if (config.management.swapSlippageCapEnabled) {
               capBps = cap;
             } else if (attempt === 1) {
@@ -1638,7 +1678,8 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
             }
           }
         }
-        log("executor", `Auto-swapping ${label} ${token.symbol || baseMint.slice(0, 8)} ($${token.usd.toFixed(2)}) back to SOL (attempt ${attempt}/${attempts})${capBps ? ` [slippage cap ${capBps} bps]` : ""}`);
+        log("executor", `Auto-swapping ${label} ${token.symbol || baseMint.slice(0, 8)} (${valueUnknown ? "value unknown" : `$${token.usd.toFixed(2)}`}) back to SOL (attempt ${attempt}/${attempts})${capBps ? ` [slippage cap ${capBps} bps]` : ""}`);
+        swapSent = true;
         const swapArgs = { input_mint: baseMint, output_mint: "SOL", amount: token.balance, slippage_bps: capBps };
         // called by swapToken only when /execute accepted the swap; `attempt` = this attempt (1-based)
         if (shadowChain) swapArgs.after_execute = (ctx) => shadowChain.afterExecute({ ...ctx, attempt });
@@ -1667,17 +1708,31 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
         await d.sleep(wait);
       }
     }
+    if (strict && balanceUnreadable) {
+      // Not "nothing to swap": the wallet could not be read. The caller reports it as not sold;
+      // checkRemainder below (after close) still reads the mint on the primary RPC and warns.
+      log("executor_warn", `Auto-swap ${label} failed after ${maxAttempts} attempts — wallet balance could not be read (${balanceUnreadable}); base token may be left unsold (${baseMint.slice(0, 8)})`);
+      return { swapped: false, result: null, token: null, balance_unreadable: true, error: `wallet balance read failed (${balanceUnreadable})` };
+    }
     log("executor_warn", `Auto-swap ${label} failed after ${maxAttempts} attempts — base token left unsold (${baseMint.slice(0, 8)})`);
     return { swapped: false, result: null, token: null };
   })();
   if (checkRemainder && !out.skipped_high_impact) {
     const rem = await checkExitRemainder({
       baseMint, label, pair, symbol: lastToken?.symbol || sym0, minContextSlot, refPriceSol,
-      swapTx: out.result?.tx || null, swappedToken: out.token || lastToken, solPriceUsd: lastSolPrice, d,
+      swapTx: out.result?.tx || null, swappedToken: out.token || lastToken, solPriceUsd: lastSolPrice ?? (strict ? strictSolPriceFallback(d) : null), d,
     });
     if (rem) out.remainder_above_ceiling = rem;
   }
   return out;
+}
+
+// Strict labels only: the shared display SOL price, when the swap's own snapshots gave none.
+function strictSolPriceFallback(d) {
+  try {
+    const p = Number(d.getSolPriceUsd?.());
+    return Number.isFinite(p) && p > 0 ? p : null;
+  } catch { return null; }
 }
 
 // Tests only (efficiency S3): the swap function behind afterCloseSwapCall, and a tool of toolMap.
@@ -2097,7 +2152,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           // An early swap (started by closePosition after the landing) is the same call; its
           // outcome — or its throw — lands here exactly where the late one's does.
           const earlySwap = earlyExitSwap?.take() ?? null;
-          const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling } = earlySwap
+          const { swapped, result: swapResult, token, balances, skipped_high_impact, impact_pct, remainder_above_ceiling, balance_unreadable, error: swapReadError } = earlySwap
             ? unwrapSettled(await earlySwap)
             : await afterCloseSwapCall(result, args);
           let exitSwapRecorded = false;
@@ -2108,6 +2163,11 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
             // at the same bad quote (mechanical closes never read this; agent closes do).
             result.auto_swapped = false;
             result.auto_swap_note = `Auto-swap intentionally SKIPPED: quoted price impact ${impact_pct.toFixed(1)}% exceeds the ${config.management.exitSwapMaxImpactPct}% cap. The base token is held for a better exit (dust sweeper re-quotes later). Do NOT call swap_token now.`;
+          }
+          if (balance_unreadable && !swapped) {
+            // The wallet could not be read on any attempt: not sold, and not "nothing to sell".
+            result.auto_swapped = false;
+            result.auto_swap_note = `Auto-swap did NOT run: ${swapReadError || "the wallet balance could not be read"}. The position is closed; its base token may still be in the wallet (the dust sweeper sells a priced remainder up to $${config.management.dustSweepMaxUsd ?? 25} on a later pass). Do NOT call close_position again.`;
           }
           if (swapped) {
             // Tell the model the swap already happened so it doesn't call swap_token again
