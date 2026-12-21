@@ -28,6 +28,10 @@ const { config } = await imp("config.js");
 await state.ensureStateInitialized?.();
 config.management.redepositBasisMode = cfg.mode;
 config.management.marketPnlDisplayEnabled = false;
+// The tx-unindexed guard (2026-12-21) did not exist in the base tree and this driver changes the
+// signature of a fake position (no account stamp): off, so the differential stays about the
+// re-deposit module — and pins that the guard off leaves rows, exits and state as the base's.
+config.management.txUnindexedGuardMode = "off";
 config.pnl.signatureCheckIntervalSec = 1;
 
 const SOL = config.tokens.SOL;

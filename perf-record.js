@@ -210,6 +210,8 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     ...closeScoringStamp(source, tracked, { rebaseSkipped: close.adoption_rebase_skipped }),
     rebalance_count: tracked.rebalance_count ?? 0,
     rebalance_events: Array.isArray(tracked.rebalance_events) ? tracked.rebalance_events : null,
+    // tx_unindexed (tx-unindexed.js): unexplained "not yet in Meteora's record" episodes; key absent without one
+    ...(tracked?.tx_unindexed && typeof tracked.tx_unindexed === "object" ? { tx_unindexed: tracked.tx_unindexed } : {}),
     ...redepositRecordFields(tracked), // redeposit_basis (redeposit-basis.js): same-range re-deposits counted, null; absent in mode off with none
     straddle_gate_events: Array.isArray(tracked.straddle_gate_events) ? tracked.straddle_gate_events : null,
     parent_position: tracked.parent_position ?? null,

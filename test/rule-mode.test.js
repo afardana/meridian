@@ -57,6 +57,7 @@ const KEYS = {
   tvlFloorExitDistressMode:        [["off", "shadow", "enforce"],        "enforce",   "enforce",  false],
   tvlFloorExitLiquidityMode:       [["off", "shadow", "enforce"],        "enforce",   "enforce",  false],
   holdTakeProfitMode:              [["off", "shadow", "enforce"],        "off",       "shadow",   false],
+  txUnindexedGuardMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   pumpGateMode:                    [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   reentryGateMode:                 [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   postStopCooldownMode:            [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
