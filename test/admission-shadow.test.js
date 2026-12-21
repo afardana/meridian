@@ -140,7 +140,7 @@ test("SOL-quote rule is wired into every layer", () => {
   assert.ok(fn.indexOf("quoteTokenRejectReason(detail)") > 0 && fn.indexOf("quoteTokenRejectReason(detail)") < fn.indexOf("poolDetailTvl(detail)"));
   // Deployer and the close-and-reopen straddle: last-line checks on the on-chain mint.
   const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
-  const dep = dlmm.slice(dlmm.indexOf("export async function deployPosition("), dlmm.indexOf("const activeBin = await pool.getActiveBin();", dlmm.indexOf("export async function deployPosition(")));
+  const dep = dlmm.slice(dlmm.indexOf("export async function deployPosition("), dlmm.indexOf("freshActiveBinId = await refreshedActiveBinId(pool);", dlmm.indexOf("export async function deployPosition(")));
   assert.match(dep, /if \(quoteMint !== config\.tokens\.SOL\) \{/);
   assert.match(dlmm, /if \(straddle && pool\.lbPair\.tokenYMint\.toString\(\) !== config\.tokens\.SOL\)/);
 });

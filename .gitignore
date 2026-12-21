@@ -53,6 +53,12 @@ test-*.js
 .telegram-rolling.json
 .telegram-marker.json.*.tmp
 .telegram-rolling.json.*.tmp
+# Single-instance lock of the daemon (instance-lock.js; ephemeral)
+.meridian-daemon.lock
+.meridian-daemon.lock.*
+# update_id of the Telegram update being handled (telegram-backlog.js; ephemeral)
+.telegram-inflight.json
+.telegram-inflight.json.*.tmp
 
 # Shadow-replay generated dataset (offline analysis artifact — scripts/replay/)
 scripts/replay/dataset.json

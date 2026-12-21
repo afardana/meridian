@@ -70,6 +70,7 @@ const KEYS = {
   redepositBasisMode:              [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   jupiterBuildShadowMode:          [["off", "shadow"],                   "off",       "off",      false],
   screeningPollerMode:             [["off", "shadow", "enforce"],        "off",       "off",      false],
+  singleInstanceLockMode:          [["off", "warn", "enforce"],          "warn",      "warn",     false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
   criFilterMode:                   [["off", "log_only", "enforce"],      "log_only",  "log_only", true],
 };
@@ -131,6 +132,8 @@ const LEGACY = {
   redepositBasisMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-12-01 (jupiter-build-shadow.js): no earlier parse; anything but "shadow" → off
   jupiterBuildShadowMode: (x) => (x === "shadow" ? "shadow" : "off"),
+  // added 2026-12-21 (instance-lock.js): no earlier parse; absent and unknown → warn
+  singleInstanceLockMode: (x) => (["off", "warn", "enforce"].includes(x) ? x : "warn"),
   // added 2026-12-01 (screening-poller.js, efficiency review Q1): no earlier parse; anything outside the set → off
   screeningPollerMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "off"),
   // added 2026-12-06 (hold-take-profit.js): no earlier parse; absent → off, any other unknown → shadow
