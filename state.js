@@ -433,6 +433,42 @@ export function noteRedepositReading(position_address, { mode, counted = null, t
 }
 
 /**
+ * Record-only (tx-unindexed.js, 2026-12-21): a finished "transaction not yet in Meteora's record"
+ * episode that the bot could not explain. `tx_unindexed` = { episodes, flagged_readings, last:
+ * { started_at, ended_at, end (indexed | timeout), duration_s (to the first move), open_s (the
+ * whole episode), changes, trigger, mode, moved (which of deposits / withdrawals / fees moved
+ * first, null on a timeout), from, to (the three totals before → after), moves: [{ at_s, moved,
+ * from, to }] (every move; more than one = indexed in steps), settled } } on the position → perf
+ * record. No rule reads it. One save per episode.
+ */
+export function noteTxUnindexedEpisode(position_address, summary, mode = null) {
+  if (!position_address || !summary || typeof summary !== "object") return false;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed) return false;
+  const prev = pos.tx_unindexed && typeof pos.tx_unindexed === "object" ? pos.tx_unindexed : null;
+  const iso = (ms) => (Number.isFinite(Number(ms)) ? new Date(Number(ms)).toISOString() : null);
+  pos.tx_unindexed = {
+    episodes: (Number(prev?.episodes) || 0) + 1,
+    flagged_readings: (Number(prev?.flagged_readings) || 0) + (Number(summary.flagged_readings) || 0),
+    last: {
+      started_at: iso(summary.started_at), ended_at: iso(summary.ended_at), end: summary.end ?? null,
+      duration_s: Number.isFinite(Number(summary.duration_s)) ? Number(summary.duration_s) : null,
+      changes: Number(summary.changes) || 1, trigger: summary.trigger ?? null, mode,
+      moved: Array.isArray(summary.moved) ? [...summary.moved] : null,
+      from: summary.from && typeof summary.from === "object" ? { ...summary.from } : null,
+      to: summary.to && typeof summary.to === "object" ? { ...summary.to } : null,
+      // every move of the totals (a second entry = Meteora booked the transaction(s) in steps)
+      moves: Array.isArray(summary.moves) ? summary.moves.slice(0, 8).map((m) => ({ at_s: m.at_s, moved: [...(m.moved || [])], from: { ...m.from }, to: { ...m.to } })) : [],
+      settled: summary.settled ?? null,
+      open_s: Number.isFinite(Number(summary.open_s)) ? Number(summary.open_s) : null,
+    },
+  };
+  save(state);
+  return true;
+}
+
+/**
  * Perf-record field of the same-range re-deposit tracker: `redeposit_basis` (null when nothing was
  * counted) — absent altogether while the mode is off and nothing was counted, so off records are
  * byte-identical to before.
@@ -5360,6 +5396,51 @@ export function noteHoldRangeReading(position_address, positionData, mgmtConfig 
 }
 
 /**
+ * Range bookkeeping for a NON-held position on a reading the tx-unindexed guard marked unverified
+ * (pnl_quality "tx_unindexed", 2026-12-21). The evaluator does not run on a not-ready reading, and
+ * the range sync lives in it — so without this an operator re-range would be recorded only on the
+ * first TRUSTED reading, i.e. after Meteora's deposits have already doubled while rebalance_count
+ * is still 0: that one reading would be measured on the doubled gross deposits (−1.69 % for a true
+ * −3.06 %), a figure the code never produced before the guard, and the peak re-based on it.
+ * Here: the same syncExternalRange as the evaluator (range, rebalance event, rebalance_count,
+ * notes), with the reading treated as SUSPECT — no peak is set from it — and nothing else: no
+ * peak confirmation, no exit signal, no exit. When the range changed, the peak re-base the
+ * evaluator would have done is left to the first trusted reading (hold_resume_rebase, reason
+ * "tx_unindexed"; trailing cannot arm or fire before it).
+ * Returns { rangeChanged }.
+ */
+export function noteUnverifiedRangeReading(position_address, positionData, mgmtConfig = {}) {
+  const none = { rangeChanged: false };
+  const p = positionData;
+  if (!p || p.pnl_management_ready !== false || p.pnl_quality !== "tx_unindexed") return none;
+  const lower = p.lower_bin;
+  const upper = p.upper_bin;
+  if (lower == null || upper == null || !Number.isFinite(Number(lower)) || !Number.isFinite(Number(upper))) return none;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed || pos.hold_mode === true) return none; // HOLD: noteHoldRangeReading
+  const sync = syncExternalRange(state, pos, position_address, {
+    lower_bin: lower,
+    upper_bin: upper,
+    active_bin: p.active_bin,
+    currentPnlPct: p.pnl_pct,
+    suspect: true,
+    mgmtConfig,
+    held: false,
+  });
+  if (sync.rangeChanged) {
+    pos.trailing_active = false;
+    pos.pending_peak_pnl_pct = null;
+    pos.pending_peak_confirm_count = 0;
+    pos.hold_resume_rebase = true;
+    pos.hold_resume_rebase_reason = "tx_unindexed";
+    log("state", `[TX_UNINDEXED] ${pos.pool_name || position_address}: re-range recorded on an unverified reading (re-range count ${pos.rebalance_count}) — peak not set from it; the trailing reference is re-based on the first verified reading`);
+  }
+  if (sync.changed) save(state);
+  return { rangeChanged: sync.rangeChanged };
+}
+
+/**
  * Check all exit conditions for a position (trailing TP, stop loss, OOR, low yield).
  * Updates peak_pnl_pct, trailing_active, and OOR state.
  * @param {string} position_address
@@ -5493,6 +5574,9 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     if (pos.hold_resume_rebase_reason === "redeposit_basis") {
       delete pos.hold_resume_rebase_reason;
       log("state", `[REDEPOSIT_BASIS] ${pos.pool_name || position_address}: trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% on the new PnL % basis`);
+    } else if (pos.hold_resume_rebase_reason === "tx_unindexed") {
+      delete pos.hold_resume_rebase_reason;
+      log("state", `[TX_UNINDEXED] ${pos.pool_name || position_address}: first verified reading after a re-range — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}%`);
     } else {
       log("state", `[HOLD_RESUME] ${pos.pool_name || position_address}: operator hold released — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak from before or during the hold is not actionable)`);
     }

@@ -207,10 +207,29 @@ describe("M1: stale-served Meteora record carries only BASIS fields", () => {
   });
 
   test("(c) Meteora refresh fails, signature read shows a NEW signature (external change): no copy", async () => {
-    const r = await staleReadAfter({ sigReader: async () => "sigB", now: 2_800_000_000 });
-    assert.equal(r.meteora_basis_stale_sec ?? null, null);
-    assert.equal(r.lifetime_deposits_sol, 0);
-    assert.equal(r.pnl_management_ready, true);
+    // The cache rule under test is independent of the tx-unindexed guard (2026-12-21): off = as before.
+    const savedMode = config.management.txUnindexedGuardMode;
+    try {
+      config.management.txUnindexedGuardMode = "off";
+      const r = await staleReadAfter({ sigReader: async () => "sigB", now: 2_800_000_000 });
+      assert.equal(r.meteora_basis_stale_sec ?? null, null);
+      assert.equal(r.lifetime_deposits_sol, 0);
+      assert.equal(r.pnl_management_ready, true);
+      // enforce (default), signature fallback (this fake position carries no account stamp): an
+      // unexplained new transaction that Meteora's record cannot show → unverified, same record served.
+      config.management.txUnindexedGuardMode = "enforce";
+      const e = await staleReadAfter({ sigReader: async () => "sigB", now: 2_850_000_000 });
+      assert.equal(e.meteora_basis_stale_sec ?? null, null);
+      assert.equal(e.lifetime_deposits_sol, 0);
+      assert.equal(e.pnl_quality, "tx_unindexed");
+      assert.equal(e.pnl_management_ready, false);
+      // a failed transaction (err on the signature) changes nothing on chain: never flagged
+      const f = await staleReadAfter({ sigReader: async () => ({ signature: "sigB", err: { InstructionError: [0, "Custom"] } }), now: 2_900_000_000 });
+      assert.equal(f.pnl_quality, "valid");
+      assert.equal(f.pnl_management_ready, true);
+    } finally {
+      config.management.txUnindexedGuardMode = savedMode;
+    }
   });
 
   test("the copy holds exactly the BASIS fields; the cached original keeps its fetch stamp", async () => {

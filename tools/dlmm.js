@@ -58,6 +58,7 @@ import {
   getJupiterPrices,
   invalidatePositionPnlCache,
   invalidatePositionDiscovery,
+  noteOwnPositionTx,
   pnlPctBasisSol,
   rescalePctToCapital,
 } from "./pnl.js";
@@ -495,6 +496,9 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
   const attemptSigs = [];
   let attemptSigsComplete = true;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    // Caller's per-attempt hook (ownTxSendOpts: the tx-unindexed guard's own-transaction note is
+    // renewed at every attempt, so a send that takes several attempts is still the bot's own).
+    try { opts?.onAttempt?.(attempt); } catch { /* never into a send */ }
     try {
       if (attempt > 0) {
         // Before resubmitting, check whether the prior attempt's tx already landed.
@@ -649,6 +653,18 @@ export async function closeLandedDespiteUnknownOutcome(error, conn, positionPubK
 }
 
 /** sendAndConfirmWithRetry for the transaction that closes the position account (see above). */
+/**
+ * Send options that renew the tx-unindexed guard's own-transaction note (tools/pnl.js
+ * noteOwnPositionTx) at every send attempt of a transaction on `positionAddress`: a note is dropped
+ * by a reading more than 120 s after it that still shows the account unchanged, and a send with
+ * retries can take longer than that while the poller keeps reading. Used for the fee claim —
+ * the one own transaction that is sent while the poller runs (a Telegram / dashboard claim) and
+ * leaves the position open. Straddle stages are sent with the management flag held (no poller
+ * read in between, so the note cannot lapse) and are noted before and after each stage; a close
+ * or the first step of a rebalance removes the account, so there is nothing left to read.
+ */
+const ownTxSendOpts = (positionAddress, opts) => ({ ...(opts || {}), onAttempt: () => noteOwnPositionTx(positionAddress) });
+
 async function sendCloseTx(conn, tx, signers, label, positionPubKey, opts) {
   try {
     return await sendAndConfirmWithRetry(conn, tx, signers, label, undefined, opts);
@@ -2866,8 +2882,9 @@ export async function claimFees({ position_address }) {
 
     const txHashes = [];
     let totalGasLamports = 0;
+    noteOwnPositionTx(position_address); // tx-unindexed guard: this claim is the bot's own
     for (const tx of txs) {
-      const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "claim:fees");
+      const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "claim:fees", undefined, ownTxSendOpts(position_address));
       txHashes.push(txHash);
       totalGasLamports += fee;
     }
@@ -3041,6 +3058,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     }
 
     if (!alreadyClosed) {
+      noteOwnPositionTx(position_address); // tx-unindexed guard: the close's transactions are the bot's own
       // ─── Step 1: Claim Fees (only when it cannot be skipped) ───
       // Step 2's removeLiquidity({shouldClaimAndClose:true}) claims the same fees
       // in-transaction, so a standalone claim first is redundant latency on the exit
@@ -3773,6 +3791,7 @@ export async function rebalancePosition({
     }
 
     // Step 1: Remove liquidity & close old position account (recovers account rent)
+    noteOwnPositionTx(position_address); // tx-unindexed guard: the rebalance's transactions are the bot's own
     if (hasLiquidity) {
       log("rebalance", `Rebalance step 1: removing liquidity and closing account ${position_address}`);
       const removeTx = await pool.removeLiquidity({
@@ -4222,7 +4241,9 @@ export async function straddlePositionInPlace({
       const { initBinArrayInstructions, rebalancePositionInstruction } = await pool.rebalancePosition(resp, new BN(3), wallet.publicKey, 100);
       const tx = new Transaction().add(...initBinArrayInstructions, ...rebalancePositionInstruction);
       tx.feePayer = wallet.publicKey;
+      noteOwnPositionTx(position_address); // tx-unindexed guard: a straddle stage is the bot's own
       const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl, undefined, { keepTx: true });
+      noteOwnPositionTx(position_address);
       txHashes.push(txHash);
       gasLamports += fee;
       if (landedTx) landedTxFor.set(resp, landedTx);
