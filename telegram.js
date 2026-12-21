@@ -26,6 +26,31 @@ export function fmtSolUsd(sol, usd = null, { solDec = 4, usdDec = 2 } = {}) {
   return u != null ? `${solStr} ($${u.toFixed(usdDec)})` : solStr;
 }
 
+/**
+ * Signed variant (plan 18): "+◎0.0412 (+$5.81)" / "−◎0.0412 (−$5.81)" — the sign goes in front of
+ * the currency symbol on both sides (fmtSolUsd on a negative printed "◎-0.0412 ($-5.81)").
+ */
+export function fmtSignedSolUsd(sol, usd = null, opts = {}) {
+  const s = Number(sol);
+  if (!Number.isFinite(s)) return "?";
+  const u = Number(usd);
+  const solSign = s < 0 ? "−" : "+";
+  // The USD side keeps its own sign: a true-USD PnL can differ in sign when the SOL price moved.
+  const usdKnown = Number.isFinite(u) && u !== 0;
+  const usdSign = usdKnown ? (u < 0 ? "−" : "+") : solSign;
+  const abs = fmtSolUsd(Math.abs(s), usdKnown ? Math.abs(u) : null, opts);
+  return solSign + abs.replace("($", `(${usdSign}$`);
+}
+
+/** Token amount for a message: 1,234,567 / 12.35 / 0.001234 (no raw 9-digit floats). */
+export function fmtTokenAmount(n) {
+  const v = Number(n);
+  if (n == null || n === "" || !Number.isFinite(v)) return n == null || n === "" ? "?" : escapeHTML(String(n));
+  const a = Math.abs(v);
+  const digits = a >= 1000 ? 0 : a >= 1 ? 2 : 6;
+  return v.toLocaleString("en-US", { maximumFractionDigits: digits });
+}
+
 const USER_CONFIG_PATH = dataPath("user-config.json");
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || null;
@@ -848,31 +873,27 @@ export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceR
  */
 export async function notifyClose({ pair, pnlUsd, pnlSol, pnlPct, deployedUsd, deployedSol, feesUsd, feesSol, holdTime, strategy, reason, pool, tx, outcome, gasSol, peakPnlPct, position = null, owner = null }) {
   if (isCoveredByLiveMessage("close_position", pair, position)) return;
-  const sign = (pnlSol ?? 0) >= 0 ? "+" : "";
   const pctSign = (pnlPct ?? 0) >= 0 ? "+" : "";
   const outcomeEmoji = outcome === "success" ? "🟢"
     : outcome === "failure" ? "🔴"
     : outcome === "neutral" ? "⚪"
     : (pnlSol ?? 0) >= 0 ? "🟢" : "🔴"; // fallback: sign-based
   const receivedSol = (deployedSol ?? 0) + (pnlSol ?? 0);
-  // Peak-vs-exit line only when there was a meaningful peak above the exit —
-  // instant read on exit efficiency (how much of the run we kept).
-  const peakLine = peakPnlPct != null && pnlPct != null && peakPnlPct > Math.max(pnlPct + 0.25, 0.5)
-    ? `\n• <b>Peak:</b> <code>+${peakPnlPct.toFixed(2)}%</code> → exit <code>${pctSign}${pnlPct.toFixed(2)}%</code>`
+  // Peak-vs-exit only when there was a meaningful peak above the exit — how much of the run we kept.
+  const peakStr = peakPnlPct != null && pnlPct != null && peakPnlPct > Math.max(pnlPct + 0.25, 0.5)
+    ? ` · peak +${peakPnlPct.toFixed(2)}%`
     : "";
-  const gasStr = gasSol > 0 ? ` · ⛽ <code>◎${gasSol.toFixed(5)}</code>` : "";
-  const stratStr = strategy && strategy !== "unknown" ? ` · <code>${escapeHTML(strategy)}</code>` : "";
   const links = [
     pool ? `<a href="${meteoraPool(pool)}">pool</a>` : null,
     tx ? `<a href="${solscanTx(tx)}">tx</a>` : null,
   ].filter(Boolean).join(" · ");
+  // Plan 18 (2026-12-08): 4–5 lines instead of 6 — the result right under the title, capital and
+  // fees on one line, reason last. Gas and the strategy name dropped (they are on the dashboard).
   await sendHTML(
     `🏁 <b>Closed Position</b> · ${tagPair(`<code>${escapeHTML(pair)}</code>`, owner)}\n` +
-    `• <b>PnL:</b> ${outcomeEmoji} <code>${sign}${fmtSolUsd(pnlSol ?? 0, pnlUsd)}</code> (<code>${pctSign}${(pnlPct ?? 0).toFixed(2)}%</code>)\n` +
-    `• <b>Capital:</b> <code>◎${(deployedSol ?? 0).toFixed(4)}</code> deployed → <code>◎${receivedSol.toFixed(4)}</code> received\n` +
-    `• <b>Fees:</b> <code>${fmtSolUsd(feesSol ?? 0, feesUsd)}</code> · ⏱️ <code>${fmtDuration(holdTime)}</code>${gasStr}${stratStr}` +
-    peakLine +
-    `\n• <b>Reason:</b> <i>${escapeHTML(reason || "agent decision")}</i>` +
+    `${outcomeEmoji} <b>${fmtSignedSolUsd(pnlSol ?? 0, pnlUsd)}</b> (${pctSign}${(pnlPct ?? 0).toFixed(2)}%) · ⏱️ ${fmtDuration(holdTime)}${peakStr}\n` +
+    `• ◎${(deployedSol ?? 0).toFixed(4)} → ◎${receivedSol.toFixed(4)} · fees ${fmtSolUsd(feesSol ?? 0, feesUsd)}\n` +
+    `• <i>${escapeHTML(reason || "agent decision")}</i>` +
     (links ? `\n🔗 ${links}` : "")
   );
 }
@@ -881,19 +902,18 @@ export async function notifyClose({ pair, pnlUsd, pnlSol, pnlPct, deployedUsd, d
  * Swap notification. `valueSol`/`valueUsd` add value context (what the output
  * is worth); `slippageUsd`/`slippagePct` surface exit-swap cost vs the
  * pre-swap market quote when the caller has it (auto-swap after close does).
+ * `slippageUsd` >= 0 is a cost (worse than market).
  */
 export async function notifySwap({ inputSymbol, outputSymbol, amountIn, amountOut, tx, valueSol, valueUsd, slippageUsd, slippagePct, owner = null }) {
   if (isSwapCoveredByLiveMessage(inputSymbol)) return;
-  const valueLine = valueSol != null || valueUsd != null
-    ? `\n• <b>Value:</b> <code>${fmtSolUsd(valueSol ?? 0, valueUsd)}</code>`
-    : "";
-  const slipLine = slippageUsd != null
-    ? `\n• <b>Slippage:</b> <code>${slippageUsd >= 0 ? "-" : "+"}$${Math.abs(slippageUsd).toFixed(2)}${slippagePct != null ? ` (${Math.abs(slippagePct).toFixed(2)}%)` : ""}</code>`
+  const value = valueSol != null || valueUsd != null ? ` · ${fmtSolUsd(valueSol ?? 0, valueUsd)}` : "";
+  const slip = slippageUsd != null
+    ? `\n• ${slippageUsd >= 0 ? "slippage cost" : "better than market by"} $${Math.abs(slippageUsd).toFixed(2)}${slippagePct != null ? ` (${Math.abs(slippagePct).toFixed(2)}%)` : ""}`
     : "";
   await sendHTML(
     `🔄 <b>Swapped</b> ${tagPair(`<code>${escapeHTML(inputSymbol)} → ${escapeHTML(outputSymbol)}</code>`, owner)}\n` +
-    `• <b>Amount:</b> <code>${amountIn ?? "?"} ${escapeHTML(inputSymbol)}</code> → <code>${amountOut ?? "?"} ${escapeHTML(outputSymbol)}</code>` +
-    valueLine + slipLine +
+    `• ${fmtTokenAmount(amountIn)} ${escapeHTML(inputSymbol)} → ${fmtTokenAmount(amountOut)} ${escapeHTML(outputSymbol)}${value}` +
+    slip +
     (tx ? `\n🔗 <a href="${solscanTx(tx)}">tx</a>` : "")
   );
 }

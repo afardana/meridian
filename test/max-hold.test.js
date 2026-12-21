@@ -346,7 +346,7 @@ test("runMaxHoldEvolution: shadow changes nothing; enforce steps, records, then 
   assert.deepEqual(writes, [["maxHoldMinutes", 360]]);
   assert.equal(cfgE.management.maxHoldMinutes, 360);
   assert.equal(cfgE.management.maxHoldMode, "shadow", "the evolver never changes the mode");
-  assert.equal(sent.length, 1); assert.match(sent[0], /maxHoldMinutes 240 → 360/);
+  assert.equal(sent.length, 1); assert.match(sent[0], /Max hold changed<\/b>: 240 → 360 min/);
   const st = getMaxHoldEvolveState();
   assert.equal(st.step.status, "pending"); assert.equal(st.step.to, 360); assert.equal(st.last_step_at, new Date(NOW).toISOString());
   // Next evaluation: the step awaits its check — nothing moves.
