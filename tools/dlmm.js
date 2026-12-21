@@ -83,6 +83,7 @@ import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
 import { straddleStageFlow, stageCLeftover } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
+import { deploySlippagePctFrom, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
 
 // HTTP deadlines (2026-12-01, efficiency review T1). Reads on the close path and the position
 // read (pool name, exit market row, closed record, portfolio fallback) — 4–5 s; the LLM's pool
@@ -1184,7 +1185,18 @@ export async function deployPosition({
     log("deploy", `Base mint ${baseMint.slice(0, 8)} is on cooldown — skipping deploy for pool ${pool_address.slice(0, 8)}`);
     return { success: false, error: "Token on cooldown — recently closed out-of-range too many times. Try a different token." };
   }
-  const activeBin = await pool.getActiveBin();
+  // Fresh pool state (deploy-slippage.js, 2026-12-21). The SDK sends `activeId` from its cached
+  // `lbPair` (this pool instance is cached ~5 min; getActiveBin() does not update it), and the
+  // program refuses the deposit when the pool's active bin is more than the tolerance away from
+  // that id. So the state is refreshed here and the range below is derived from the SAME active
+  // bin the SDK will send.
+  let freshActiveBinId;
+  try {
+    freshActiveBinId = await refreshedActiveBinId(pool);
+  } catch (e) {
+    throw new Error(`Pool state refresh failed before deploy: ${e.message}`);
+  }
+  const activeBin = { binId: freshActiveBinId };
   const actualBinStep = pool.lbPair.binStep;
   const activePrice = Number(getPriceOfBinByBinId(activeBin.binId, actualBinStep).toString());
 
@@ -1382,6 +1394,16 @@ export async function deployPosition({
   log("deploy", `Amount: ${finalAmountX} X, ${finalAmountY} Y`);
   log("deploy", `Position: ${newPosition.publicKey.toString()}`);
 
+  // Price tolerance of the deposit (percent → bins inside the SDK; deploy-slippage.js).
+  const deploySlippagePct = deploySlippagePctFrom(config.tx?.deploySlippagePct);
+  // The pool instance is shared: if anything refreshed it since the range was derived, the
+  // `activeId` the SDK would send is no longer the bin this range ends at. Nothing is sent.
+  if (Number(pool.lbPair?.activeId) !== activeBin.binId) {
+    log("deploy", `Refusing deploy into ${pool_name || pool_address.slice(0, 8)}: the pool's active bin changed while the deploy was being built (${activeBin.binId} → ${pool.lbPair?.activeId})`);
+    return { success: false, error: `Deploy refused — the pool's active bin changed while the deploy was being built (${activeBin.binId} → ${pool.lbPair?.activeId}); nothing was sent.` };
+  }
+  log("deploy", toleranceLogLine({ pct: deploySlippagePct, binStep: actualBinStep, activeBin: activeBin.binId, what: "deploy" }));
+
   const deployTxHashes = [];
   try {
     const txHashes = deployTxHashes;
@@ -1395,7 +1417,7 @@ export async function deployPosition({
       totalXAmount: totalXLamports,
       totalYAmount: totalYLamports,
       strategy: { maxBinId, minBinId, strategyType },
-      slippage: 1000, // 10% in bps
+      slippage: deploySlippagePct, // PERCENT of price (the SDK turns it into bins); activeId = the refreshed lbPair's
     });
     const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "deploy:initAndAdd");
     txHashes.push(txHash);
@@ -1573,6 +1595,14 @@ export async function deployPosition({
         amount_y: finalAmountY,
         note: "Deploy reported failure but the position landed on-chain — adopted into state.",
       };
+    }
+    // The program refused the deposit by the bin tolerance (simulation or on chain): the
+    // transaction is atomic, so nothing was opened and nothing is tracked. Not retried here —
+    // the same transaction would carry the same stale activeId; the next cycle decides afresh.
+    if (isBinSlippageToleranceError(error)) {
+      const refusal = binSlippageRefusalText({ pct: deploySlippagePct, binStep: actualBinStep, what: "Deploy" });
+      log("deploy", `${pool_name || pool_address.slice(0, 8)}: ${refusal}`);
+      return { success: false, price_tolerance_refused: true, error: refusal };
     }
     return { success: false, error: error.message };
   }
@@ -3891,42 +3921,69 @@ export async function rebalancePosition({
       throw new Error("Zero token balances available to re-deposit after close.");
     }
 
-    // Step 3: Compute new active bin and bin range (centered around active bin)
-    const activeBin = await pool.getActiveBin();
-    let minBinId = activeBin.binId - bBelow;
-    let maxBinId = activeBin.binId + bAbove;
-
+    // Step 3: Compute new active bin and bin range (centered around active bin), build and send.
+    // Price tolerance (deploy-slippage.js, 2026-12-21): the pool state is refreshed inside each
+    // build, so the range and the `activeId` the SDK sends are the same fresh bin. The old leg
+    // is already closed here, so a refusal by the bin tolerance gets ONE rebuild around the new
+    // active bin (same position keypair: had the first transaction landed after all, the second
+    // would fail at initializePosition instead of depositing twice) before the failure handler.
     const strategyType = strategyTypeOf(target_strategy, StrategyType);
-
-    // Single-sided edge cases: the whole width goes to the one side that holds tokens.
-    // The recorded bins_below / bins_above are what was deployed (rebalanceDeployedSides),
-    // not the requested 35 / 34 (2026-12-18).
-    if (totalXLamports.gt(new BN(0)) && totalYLamports.isZero()) {
-      minBinId = activeBin.binId;
-      maxBinId = activeBin.binId + Math.min(69, bAbove + bBelow);
-    } else if (totalXLamports.isZero() && totalYLamports.gt(new BN(0))) {
-      minBinId = activeBin.binId - Math.min(69, bAbove + bBelow);
-      maxBinId = activeBin.binId;
-    }
-    const deployedSides = rebalanceDeployedSides({ minBinId, maxBinId, activeBinId: activeBin.binId });
-
-    log("rebalance", `Rebalance step 2: deploying new position account ${minBinId}..${maxBinId} (${target_strategy})`);
     const newPosition = Keypair.generate();
     const newPositionAddress = newPosition.publicKey.toString();
-
-    const addTx = await pool.initializePositionAndAddLiquidityByStrategy({
-      positionPubKey: newPosition.publicKey,
-      user: wallet.publicKey,
-      totalXAmount: totalXLamports,
-      totalYAmount: totalYLamports,
-      strategy: { maxBinId, minBinId, strategyType },
-      slippage: 1000,
-    });
-
-    for (const tx of Array.isArray(addTx) ? addTx : [addTx]) {
-      const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "rebalance:initAndAdd");
-      txHashes.push(txHash);
-      rebalanceGasLamports += fee;
+    const deploySlippagePct = deploySlippagePctFrom(config.tx?.deploySlippagePct);
+    let redepositLanded = 0;
+    // Set by each build (the last one is what was sent): the range, its active bin, the transaction.
+    let activeBin, minBinId, maxBinId, deployedSides, addTx;
+    const buildRedeposit = async () => {
+      activeBin = { binId: await refreshedActiveBinId(pool) };
+      minBinId = activeBin.binId - bBelow;
+      maxBinId = activeBin.binId + bAbove;
+      // Single-sided edge cases: the whole width goes to the one side that holds tokens.
+      // The recorded bins_below / bins_above are what was deployed (rebalanceDeployedSides),
+      // not the requested 35 / 34 (2026-12-18).
+      if (totalXLamports.gt(new BN(0)) && totalYLamports.isZero()) {
+        minBinId = activeBin.binId;
+        maxBinId = activeBin.binId + Math.min(69, bAbove + bBelow);
+      } else if (totalXLamports.isZero() && totalYLamports.gt(new BN(0))) {
+        minBinId = activeBin.binId - Math.min(69, bAbove + bBelow);
+        maxBinId = activeBin.binId;
+      }
+      deployedSides = rebalanceDeployedSides({ minBinId, maxBinId, activeBinId: activeBin.binId });
+      log("rebalance", `Rebalance step 2: deploying new position account ${minBinId}..${maxBinId} (${target_strategy})`);
+      log("rebalance", toleranceLogLine({ pct: deploySlippagePct, binStep: pool.lbPair.binStep, activeBin: activeBin.binId, what: "rebalance re-deposit" }));
+      addTx = await pool.initializePositionAndAddLiquidityByStrategy({
+        positionPubKey: newPosition.publicKey,
+        user: wallet.publicKey,
+        totalXAmount: totalXLamports,
+        totalYAmount: totalYLamports,
+        strategy: { maxBinId, minBinId, strategyType },
+        slippage: deploySlippagePct, // PERCENT of price; activeId = the refreshed lbPair's
+      });
+    };
+    try {
+      await depositWithToleranceRebuild({
+        build: buildRedeposit,
+        send: async () => {
+          for (const tx of Array.isArray(addTx) ? addTx : [addTx]) {
+            const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "rebalance:initAndAdd");
+            redepositLanded++;
+            txHashes.push(txHash);
+            rebalanceGasLamports += fee;
+          }
+        },
+        landedCount: () => redepositLanded,
+        log: (m) => log("rebalance_warn", `Rebalance re-deposit: ${m}`),
+      });
+    } catch (redepositErr) {
+      if (isBinSlippageToleranceError(redepositErr)) {
+        // Still refused after the rebuild: name it for the failure handler's message.
+        const refusal = binSlippageRefusalText({ pct: deploySlippagePct, binStep: pool.lbPair.binStep, what: "Rebalance re-deposit" });
+        const named = new Error(`${refusal} (after one rebuild)`);
+        named.cause = redepositErr;
+        for (const k of ["confirmedSignature", "attemptSignatures", "attemptSignaturesComplete"]) if (redepositErr?.[k] !== undefined) named[k] = redepositErr[k];
+        throw named;
+      }
+      throw redepositErr;
     }
 
     const rebalance_gas_sol = rebalanceGasLamports / 1e9;

@@ -19,6 +19,7 @@ import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
 import { postCloseTrackConfig } from "./post-close-track-config.js";
+import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -38,6 +39,7 @@ function shapeSetting(key, raw, fallback = "spot") {
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
+setDeploySlippageWarn(warnConfig); // deploy price tolerance reader: invalid / clamped values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
 const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
@@ -933,6 +935,13 @@ export const config = {
     //    not be able to change how exits are sent).
     closeResendEnabled:             u.closeResendEnabled             ?? false,
     closeResendIntervalMs:          u.closeResendIntervalMs          ?? 1100,
+    // ── Price tolerance of a deposit that opens a position (deploy-slippage.js, 2026-12-21):
+    //    PERCENT of price the pool's active bin may move between the build and the landing of a
+    //    deploy / the close-and-reopen rebalance re-deposit (the SDK turns it into bins:
+    //    ceil(pct ÷ bin step %), 5 % = 5 bins at bin step 100). Default 5; clamped to 0.5–50;
+    //    invalid → 5 with one config_warn. Operator only: user-config.json, read at startup and
+    //    on hot reload, deliberately NOT an update_config key (a model must not widen it).
+    deploySlippagePct:              deploySlippagePctFrom(u.deploySlippagePct),
   },
 
   // ─── Common Token Mints ────────────────
@@ -1167,6 +1176,8 @@ export function reloadScreeningThresholds(overrides = null) {
       if (overrides == null || fresh.graceBackstopStopMode !== undefined) config.management.graceBackstopStopMode = gb.mode;
       if (overrides == null || fresh.graceBackstopStopPct !== undefined) config.management.graceBackstopStopPct = gb.pct;
     }
+    // Deploy price tolerance: same reader as the startup load (absent → 5). Operator only.
+    if (overrides == null || fresh.deploySlippagePct !== undefined) config.tx.deploySlippagePct = deploySlippagePctFrom(fresh.deploySlippagePct);
     if (FIRST_ENTRY_PROBATION_MODES.includes(fresh.firstEntryProbationMode)) config.management.firstEntryProbationMode = fresh.firstEntryProbationMode;
     if (fresh.firstEntryProbationPct != null && Number(fresh.firstEntryProbationPct) < 0) config.management.firstEntryProbationPct = Number(fresh.firstEntryProbationPct);
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;
