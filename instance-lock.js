@@ -20,7 +20,8 @@
 // Modes (management.singleInstanceLockMode, rule-mode.js; operator only, read at startup):
 //   off      nothing read, nothing written
 //   warn     (default; absent / unknown value) on a conflict: one log line + one Telegram line,
-//            the lock is taken and the daemon starts anyway
+//            the daemon starts anyway and the lock file is LEFT ALONE — it keeps naming the
+//            live holder, and this process neither rewrites it nor removes it at exit
 //   enforce  on a conflict: wait up to 100 s for the other process to exit (a restart whose old
 //            process is still draining must not turn into a crash loop), re-checking every
 //            second; if it is gone the lock is taken and the daemon starts; if it is still there
@@ -124,7 +125,8 @@ export function probeInstanceHolder(pid, selfScript, deps = {}) {
  * → { action: "skip" | "start" | "warn" | "wait", take: boolean, why }
  *   skip   mode off: no lock at all
  *   start  no conflict (or not provable): take the lock and start
- *   warn   conflict, mode warn: take the lock and start; the caller logs + notifies
+ *   warn   conflict, mode warn: start WITHOUT taking the lock (the live holder keeps it); the
+ *          caller logs + notifies
  *   wait   conflict, mode enforce: the caller waits for the holder to exit, then refuses
  */
 export function decideInstanceLock({ mode, lock, selfPid, selfScript, holder = null } = {}) {
@@ -140,7 +142,7 @@ export function decideInstanceLock({ mode, lock, selfPid, selfScript, holder = n
   if (holder.verified !== true) return start(`pid ${lock.pid} is running but is not verifiably a Meridian daemon (${holder.how || "unverified"})`);
   return mode === "enforce"
     ? { action: "wait", take: false, why: `pid ${lock.pid} is a running Meridian daemon` }
-    : { action: "warn", take: true, why: `pid ${lock.pid} is a running Meridian daemon` };
+    : { action: "warn", take: false, why: `pid ${lock.pid} is a running Meridian daemon` };
 }
 
 /**
@@ -178,7 +180,8 @@ export function releaseInstanceLock(file, selfPid, fsImpl = fs) {
 /**
  * Take the lock at daemon start. Never throws.
  * → { proceed, held, outcome, conflict, waited_ms, notes }
- *   outcome: "off" | "taken" | "warned" | "waited" (a holder exited during the enforce wait) |
+ *   outcome: "off" | "taken" | "warned" (started beside a live holder; held false, file untouched) |
+ *            "waited" (a holder exited during the enforce wait) |
  *            "refused" (enforce, the holder is still running: proceed false) |
  *            "not_taken" (the file could not be written: started without the lock)
  *   conflict: { pid, started_at } of the other daemon for warned / waited / refused, else null
@@ -211,15 +214,18 @@ export async function acquireInstanceLock({
         await sleep(pollMs);
         continue;
       }
-      if (d.action === "warn") conflict = { pid: lock.pid, started_at: lock.started_at };
-      else if (lock.status !== "missing" || waitedFor) notes.push(`instance lock: ${d.why} — taking the lock`);
+      if (d.action === "warn") {
+        // The live, verified holder keeps its lock: nothing is written, nothing is held, and the
+        // exit step removes nothing (it only ever removes a file naming this pid).
+        return result(true, false, "warned", { pid: lock.pid, started_at: lock.started_at }, now() - t0);
+      }
+      if (lock.status !== "missing" || waitedFor) notes.push(`instance lock: ${d.why} — taking the lock`);
       const w = writeInstanceLock(file, { pid: selfPid, startedAt, script: selfScript }, fsImpl, { exclusive: lock.status === "missing" });
       if (!w.ok && w.exists && exclusiveRetries < 2) { exclusiveRetries++; continue; } // another start created it first: decide again
       if (!w.ok) {
         notes.push(`instance lock: could not write ${path.basename(file)} (${w.error}) — starting without it`);
-        return result(true, false, d.action === "warn" ? "warned" : "not_taken", conflict, now() - t0);
+        return result(true, false, "not_taken", conflict, now() - t0);
       }
-      if (d.action === "warn") return result(true, true, "warned", conflict, now() - t0);
       return result(true, true, waitedFor ? "waited" : "taken", waitedFor, now() - t0);
     }
   } catch (e) {

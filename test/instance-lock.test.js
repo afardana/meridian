@@ -34,7 +34,7 @@ test("decision: a conflict needs a live, verified, foreign Meridian daemon — e
   const d = (over) => decideInstanceLock({ mode: "enforce", lock: okLock(), selfPid: SELF, selfScript: SCRIPT, holder: { alive: true, verified: true, how: "cmdline" }, ...over });
   // the conflict
   assert.deepEqual(d({}), { action: "wait", take: false, why: `pid ${OTHER} is a running Meridian daemon` });
-  assert.deepEqual(d({ mode: "warn" }), { action: "warn", take: true, why: `pid ${OTHER} is a running Meridian daemon` });
+  assert.deepEqual(d({ mode: "warn" }), { action: "warn", take: false, why: `pid ${OTHER} is a running Meridian daemon` });
   // off: nothing at all
   assert.deepEqual(d({ mode: "off" }), { action: "skip", take: false, why: "singleInstanceLockMode=off" });
   // fail open, in both modes
@@ -177,14 +177,20 @@ test("acquire: no file → taken; off → nothing touched; self / dead / foreign
   }
 });
 
-test("acquire, warn: a live verified daemon → starts anyway, lock taken, conflict reported", async () => {
+test("acquire, warn: a live verified daemon → starts anyway, conflict reported, and the holder's lock is left alone", async () => {
   const s = setup({ lock: heldBy });
   try {
+    const before = fs.readFileSync(s.file, "utf8");
     const r = await acquireInstanceLock({ ...s.base, mode: "warn", probe: liveDaemon });
-    assert.deepEqual([r.proceed, r.held, r.outcome], [true, true, "warned"]);
+    assert.deepEqual([r.proceed, r.held, r.outcome], [true, false, "warned"]);
     assert.deepEqual(r.conflict, { pid: OTHER, started_at: heldBy.started_at });
-    assert.equal(readInstanceLock(s.file).pid, SELF);
+    assert.equal(fs.readFileSync(s.file, "utf8"), before, "the file is not rewritten: it still names the live holder");
     assert.equal(s.sleeps.length, 0);
+    // the warned instance's clean exit removes nothing (held is false; and the file names another pid)
+    assert.equal(releaseInstanceLock(s.file, SELF), false);
+    assert.equal(readInstanceLock(s.file).pid, OTHER);
+    // the holder's own clean exit still removes it
+    assert.equal(releaseInstanceLock(s.file, OTHER), true);
   } finally { s.cleanup(); }
 });
 
@@ -234,8 +240,9 @@ test("acquire: two simultaneous starts — the loser of the exclusive create dec
       },
     };
     const r = await acquireInstanceLock({ ...s.base, mode: "warn", fsImpl: fsRace, probe: liveDaemon });
-    assert.deepEqual([r.proceed, r.held, r.outcome], [true, true, "warned"]);
+    assert.deepEqual([r.proceed, r.held, r.outcome], [true, false, "warned"]);
     assert.deepEqual(r.conflict, { pid: OTHER, started_at: heldBy.started_at });
+    assert.equal(readInstanceLock(s.file).pid, OTHER, "the winner of the exclusive create keeps the file");
   } finally { s.cleanup(); }
   // The data directory cannot be written: fail open.
   s = setup();
@@ -287,6 +294,7 @@ test("wiring: taken only in the main block, before state init; refusal exits wit
   // released on the clean-shutdown exit step, only when this process took it
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
   assert.match(sd, /exit: \(code\) => \{\s*\/\/[^\n]*\n\s*if \(_instanceLockHeld\) releaseInstanceLock\(INSTANCE_LOCK_FILE, process\.pid\);\s*process\.exit\(code\);/);
+  assert.match(block, /_instanceLockHeld = lock\.held;/, "held only when this process wrote the file (never in a warned start)");
   // cli.js never takes it
   const cli = fs.readFileSync(new URL("../cli.js", import.meta.url), "utf8");
   assert.doesNotMatch(cli, /instance-lock|acquireInstanceLock/);
