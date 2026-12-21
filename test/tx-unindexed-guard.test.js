@@ -157,12 +157,85 @@ describe("tracker", () => {
     assert.equal(evs[0].ms, 20_000);
     assert.deepEqual(evs[0].from, totals());
     assert.deepEqual(evs[0].moved, ["withdrawals"], "a one-sided move is recognisable");
-    assert.deepEqual(evs[0].summary, {
-      started_at: T0 + 5000, ended_at: T0 + 25_000, end: "indexed", duration_s: 20, changes: 1, trigger: "chain", flagged_readings: 2,
+    assert.equal(evs[0].summary, undefined, "not the end: the record is watched for three more fetches");
+    // settling: still open (flagged), still retried every 20 s
+    assert.equal(g.status("P")?.flag, true);
+    assert.equal(g.retryDue("P", T0 + 44_999), false);
+    assert.equal(g.retryDue("P", T0 + 45_000), true);
+    assert.deepEqual(g.noteFetch("P", totals(6, 3.1, 0.4), T0 + 45_000), []);
+    assert.deepEqual(g.noteFetch("P", totals(6, 3.1, 0.4), T0 + 65_000), []);
+    assert.equal(g.status("P")?.flag, true, "two of three");
+    const end = g.noteFetch("P", totals(6, 3.1, 0.4), T0 + 85_000);
+    assert.deepEqual(types(end), ["settled"]);
+    assert.equal(G.txUnindexedLine(end[0], "X-SOL"), null, "no log line for the end of the settling");
+    assert.deepEqual(end[0].summary, {
+      started_at: T0 + 5000, ended_at: T0 + 85_000, end: "indexed", duration_s: 20, open_s: 80, changes: 1, trigger: "chain", flagged_readings: 2,
       moved: ["withdrawals"], from: totals(), to: totals(6, 3.1, 0.4),
+      moves: [{ at_s: 20, moved: ["withdrawals"], from: totals(), to: totals(6, 3.1, 0.4) }], settled: true,
     });
     assert.equal(g.status("P"), null);
-    assert.deepEqual(g.observe("P", { stamp: stamp(1), now: T0 + 30_000 }), [], "no new episode on the same stamp");
+    assert.equal(g.retryDue("P", T0 + 105_000), false, "back to the normal cache lifetime");
+    assert.deepEqual(g.observe("P", { stamp: stamp(1), now: T0 + 90_000 }), [], "no new episode on the same stamp");
+  });
+
+  test("settling: a further move (indexed in steps) is reported and restarts the three fetches; a failed fetch does not count; a new change goes back to waiting; the bound ends it silently", () => {
+    let g = seeded();
+    g.observe("P", { stamp: stamp(1), now: T0 });
+    g.noteFetch("P", totals(), T0);
+    g.announce("P");
+    assert.deepEqual(types(g.noteFetch("P", totals(6, 5.4, 0.4), T0 + 20_000)), ["indexed"]); // the withdrawal half
+    assert.deepEqual(g.noteFetch("P", totals(6, 5.4, 0.4), T0 + 40_000), []);
+    g.noteFetchFailed("P", T0 + 60_000, 60_000);
+    assert.equal(g.retryDue("P", T0 + 119_000), false, "a failed settling fetch waits the caller's back-off");
+    assert.equal(g.retryDue("P", T0 + 120_000), true);
+    const further = g.noteFetch("P", totals(8.4, 5.4, 0.45), T0 + 120_000); // the re-deposit half
+    assert.deepEqual(types(further), ["indexed_further"]);
+    assert.deepEqual(further[0].moved, ["deposits", "fees"]);
+    assert.deepEqual(further[0].from, totals(6, 5.4, 0.4));
+    assert.equal(G.txUnindexedLine(further[0], "X-SOL", "shadow"), "[TX_UNINDEXED] X-SOL: indexed further after 120 s (deposits 6.000000 → 8.400000, withdrawals 5.400000 → 5.400000, fees 0.400000 → 0.450000; moved: deposits, fees) (txUnindexedGuardMode=shadow)");
+    assert.deepEqual(g.noteFetch("P", totals(8.4, 5.4, 0.45), T0 + 140_000), []);
+    assert.deepEqual(g.noteFetch("P", totals(8.4, 5.4, 0.45), T0 + 160_000), [], "the count restarted at the further move");
+    const end = g.noteFetch("P", totals(8.4, 5.4, 0.45), T0 + 180_000);
+    assert.deepEqual(types(end), ["settled"]);
+    assert.equal(end[0].summary.moves.length, 2);
+    assert.deepEqual(end[0].summary.moves.map((m) => [m.at_s, m.moved.join("+")]), [[20, "withdrawals"], [120, "deposits+fees"]]);
+    assert.deepEqual(end[0].summary.to, totals(8.4, 5.4, 0.45));
+    assert.equal(end[0].summary.settled, true);
+    // totals held afterwards are the latest: the same account stamp opens nothing, a new change compares against them
+    g.observe("P", { stamp: stamp(2), now: T0 + 400_000 });
+    assert.deepEqual(g.noteFetch("P", totals(8.4, 5.4, 0.45), T0 + 400_000), [], "unchanged vs the latest totals: not indexed");
+
+    // a new change of the account during settling → waiting for a move again (no settling countdown)
+    g = seeded();
+    g.observe("P", { stamp: stamp(1), now: T0 });
+    g.noteFetch("P", totals(), T0); g.announce("P");
+    g.noteFetch("P", totals(6, 3.1, 0.4), T0 + 20_000);
+    g.observe("P", { stamp: stamp(2), now: T0 + 30_000 });
+    for (let t = 30_000; t <= 200_000; t += 20_000) assert.deepEqual(g.noteFetch("P", totals(6, 3.1, 0.4), T0 + t), [], "no end while the second transaction is not shown");
+    assert.equal(g.status("P")?.flag, true);
+    assert.deepEqual(types(g.noteFetch("P", totals(6.5, 3.1, 0.4), T0 + 210_000)), ["indexed_further"]);
+
+    // the bound during settling: a silent end, flagged as not settled (settling never extends the caps)
+    g = seeded();
+    g.observe("P", { stamp: stamp(1), now: T0 });
+    g.noteFetch("P", totals(), T0); g.announce("P");
+    g.noteFetch("P", totals(6, 3.1, 0.4), T0 + G.TX_UNINDEXED_MAX_MS - 30_000);
+    g.noteFetch("P", totals(6, 3.1, 0.4), T0 + G.TX_UNINDEXED_MAX_MS - 10_000);
+    const capped = g.observe("P", { stamp: stamp(1), now: T0 + G.TX_UNINDEXED_MAX_MS });
+    assert.deepEqual(types(capped), ["settled"]);
+    assert.equal(capped[0].summary.end, "indexed");
+    assert.equal(capped[0].summary.settled, false);
+    assert.equal(g.status("P"), null);
+
+    // an explained episode settles the same way, silently
+    g = seeded();
+    g.noteOwnTx("P", T0);
+    g.observe("P", { stamp: stamp(1), now: T0 + 1000 });
+    assert.deepEqual(g.noteFetch("P", totals(6, 3, 0.5), T0 + 1000), []);
+    assert.equal(g.status("P")?.explained, true, "still open: settling");
+    for (const t of [21_000, 41_000]) assert.deepEqual(g.noteFetch("P", totals(6, 3, 0.5), T0 + t), []);
+    assert.deepEqual(g.noteFetch("P", totals(6, 3, 0.5), T0 + 61_000), []);
+    assert.equal(g.status("P"), null);
   });
 
   test("totals never move → ends at the 10-min bound", () => {
@@ -202,14 +275,18 @@ describe("tracker", () => {
   test("a regressed read, a lastUpdatedAt-only change and a range-only resize start nothing", () => {
     const g = seeded();
     g.observe("P", { stamp: stamp(5), now: T0 });
-    assert.deepEqual(g.noteFetch("P", totals(7), T0), [], "indexed on the read that saw it: no line, no record");
-    assert.deepEqual(g.announce("P"), []);
+    const atOnce = g.noteFetch("P", totals(7), T0);
+    assert.deepEqual(types(atOnce), ["indexed"], "Meteora already shows it on the read that saw the change");
+    assert.equal(atOnce[0].ms, 0);
+    assert.deepEqual(g.announce("P"), [], "no start line: 'indexed after 0 s' is the first line");
+    for (const t of [20_000, 40_000]) assert.deepEqual(g.noteFetch("P", totals(7), T0 + t), []);
+    assert.deepEqual(types(g.noteFetch("P", totals(7), T0 + 60_000)), ["settled"], "it settles like any other");
     assert.equal(g.status("P"), null);
-    assert.deepEqual(g.observe("P", { stamp: stamp(0), now: T0 + 5000 }), [], "older stamp ignored");
-    assert.deepEqual(g.observe("P", { stamp: stamp(5), now: T0 + 10_000 }), [], "and the newer one again is not a change");
-    g.observe("P", { stamp: { ...stamp(5), updatedAt: 2000 }, now: T0 + 15_000 });
+    assert.deepEqual(g.observe("P", { stamp: stamp(0), now: T0 + 65_000 }), [], "older stamp ignored");
+    assert.deepEqual(g.observe("P", { stamp: stamp(5), now: T0 + 70_000 }), [], "and the newer one again is not a change");
+    g.observe("P", { stamp: { ...stamp(5), updatedAt: 2000 }, now: T0 + 75_000 });
     assert.equal(g.status("P"), null, "claim of zero fees");
-    g.observe("P", { stamp: { ...stamp(5), updatedAt: 2100, lower: -700, upper: -500 }, now: T0 + 20_000 });
+    g.observe("P", { stamp: { ...stamp(5), updatedAt: 2100, lower: -700, upper: -500 }, now: T0 + 80_000 });
     assert.equal(g.status("P"), null, "the range grew over empty bins: same shares, nothing Meteora's totals would show");
   });
 
@@ -286,7 +363,9 @@ describe("tracker", () => {
     g.observe("P", { sig: "C", now: T0 + 15_000 });
     g.noteFetch("P", totals(), T0 + 15_000);
     assert.deepEqual(types(g.announce("P")), ["start"]);
-    assert.equal(g.noteFetch("P", totals(6.5), T0 + 35_000)[0].summary.trigger, "signature");
+    assert.deepEqual(types(g.noteFetch("P", totals(6.5), T0 + 35_000)), ["indexed"]);
+    for (const t of [55_000, 75_000]) g.noteFetch("P", totals(6.5), T0 + t);
+    assert.equal(g.noteFetch("P", totals(6.5), T0 + 95_000)[0].summary.trigger, "signature");
     // with a chain stamp the signature alone never starts one (anyone can name the account in a transaction)
     const h = seeded();
     h.observe("P", { stamp: stamp(0), sig: "A", now: T0 });
@@ -329,7 +408,7 @@ describe("FROGBOY-SOL replay", () => {
   const PAID_OUT = 0.0986;     // claimed fees ◎0.065959 + net withdrawal ◎0.032641, to the wallet
   const T_START = Date.parse("2026-12-21T00:26:11Z"); // 07:26:11 WIB
   const T_TX = Date.parse("2026-12-21T00:29:05Z");    // first reading after the rebalance
-  const T_INDEXED = Date.parse("2026-12-21T00:31:30Z"); // when Meteora's record shows it (not known; the bot saw it at 07:32:41)
+  const T_INDEXED = Date.parse("2026-12-21T00:31:15Z"); // when Meteora's record shows it (not known; the bot saw it at 07:32:41)
   const T_LAST_BAD = Date.parse("2026-12-21T00:32:36Z");
   const T_GOOD = Date.parse("2026-12-21T00:32:41Z");
 
@@ -412,7 +491,7 @@ describe("FROGBOY-SOL replay", () => {
   }
   const at = (rows, t) => rows.find((r) => r.at === t)?.row;
 
-  test("enforce: 07:29:05 … 07:32:36 are not management-ready, 07:32:41 is trusted again", async () => {
+  test("enforce: unverified from 07:29:05 until Meteora's record has shown the transaction and held for three more fetches; trusted again by 07:32:41", async () => {
     const pos = "FrgEnf1111111111111111111111111111111111111";
     const { rows, calls, tracked } = await replay("enforce", { pool: "FrgPoolEnf11111111111111111111111111111111", pos });
     const r0 = rows[0].row;
@@ -435,9 +514,13 @@ describe("FROGBOY-SOL replay", () => {
       assert.equal(r.row.pnl_quality, "tx_unindexed");
       assert.equal(r.row.pnl_pct, -6.47);
     }
-    // trusted again at the first 20-s retry after Meteora's record shows the transaction
+    // the record shows the transaction at the first 20-s retry after Meteora indexed it (the figure is
+    // right from there), and is trusted after three more fetches 20 s apart showed the same totals
+    const firstRight = rows.find((r) => r.at >= T_TX && r.row.pnl_pct === -3.18);
+    assert.ok(firstRight.at >= T_INDEXED && firstRight.at - T_INDEXED <= G.TX_UNINDEXED_RETRY_MS, `shown ${firstRight.at - T_INDEXED} ms after indexing`);
+    assert.equal(firstRight.row.pnl_management_ready, false, "settling: not trusted on the first look");
     const firstGood = rows.find((r) => r.at >= T_TX && r.row.pnl_management_ready === true);
-    assert.ok(firstGood.at >= T_INDEXED && firstGood.at - T_INDEXED <= G.TX_UNINDEXED_RETRY_MS, `trusted ${firstGood.at - T_INDEXED} ms after indexing`);
+    assert.equal(firstGood.at, firstRight.at + G.TX_UNINDEXED_SETTLE_FETCHES * G.TX_UNINDEXED_RETRY_MS);
     assert.equal(firstGood.row.pnl_pct, -3.18);
     for (const r of rows.filter((x) => x.at >= firstGood.at)) {
       assert.equal(r.row.pnl_quality, "valid");
@@ -448,11 +531,11 @@ describe("FROGBOY-SOL replay", () => {
     assert.equal(good.pnl_pct, -3.18);
     assert.equal(good.lifetime_deposits_sol, 8.422);
 
-    // requests: the first read, then one every 20 s from the change until indexed — nothing per tick
+    // requests: the first read, then one every 20 s from the change until indexed, then three more — nothing per tick
     const episodeCalls = calls.filter((t) => t >= T_TX);
     assert.equal(episodeCalls[0], T_TX, "refetched on the very read that saw the change");
-    for (let i = 1; i < episodeCalls.length; i++) assert.ok(episodeCalls[i] - episodeCalls[i - 1] >= G.TX_UNINDEXED_RETRY_MS, "≥ 20 s apart");
-    assert.equal(episodeCalls.length, Math.floor((T_INDEXED - T_TX) / 20_000) + 2);
+    for (let i = 1; i < episodeCalls.length; i++) assert.equal(episodeCalls[i] - episodeCalls[i - 1], G.TX_UNINDEXED_RETRY_MS, "20 s apart");
+    assert.equal(episodeCalls.length, Math.floor((T_INDEXED - T_TX) / 20_000) + 2 + G.TX_UNINDEXED_SETTLE_FETCHES);
     assert.equal(calls.length, 1 + episodeCalls.length);
 
     // the evaluator never acts on such a reading; the poller clears a pending confirmation as for any not-ready reading
@@ -462,6 +545,9 @@ describe("FROGBOY-SOL replay", () => {
     assert.equal(tracked.tx_unindexed.episodes, 1);
     assert.equal(tracked.tx_unindexed.last.end, "indexed");
     assert.equal(tracked.tx_unindexed.last.mode, "enforce");
+    assert.equal(tracked.tx_unindexed.last.settled, true);
+    assert.deepEqual(tracked.tx_unindexed.last.moves.map((m) => m.moved), [["deposits", "withdrawals", "fees"]], "one move: indexed in one step");
+    assert.equal(tracked.tx_unindexed.last.duration_s, Math.round((firstRight.at - T_TX) / 1000));
     assert.equal(tracked.tx_unindexed.flagged_readings, rows.filter((r) => r.row.pnl_quality === "tx_unindexed").length);
     const rec = buildPerfRecord({ source: "closed_api", tracked, close: { pnl_sol: 0, pnl_pct: 0 }, extra: {} });
     assert.deepEqual(rec.tx_unindexed, tracked.tx_unindexed);
@@ -731,14 +817,18 @@ describe("review round 1", () => {
       assert.equal((await read(pool, [[pos, 1, 2.4]]))[0].pnl_quality, "tx_unindexed");   // tx1
       mock.timers.tick(60_000);
       assert.equal((await read(pool, [[pos, 2, 1.9]]))[0].pnl_quality, "tx_unindexed");   // tx2
-      mock.timers.tick(100_000); // past T_IDX1 and past the 20-s retry
+      mock.timers.tick(100_000); // past T_IDX1 and past the 20-s retry: the record shows tx1 → settling
+      assert.equal((await read(pool, [[pos, 2, 1.9]]))[0].pnl_quality, "tx_unindexed", "the first look at a moved record is not trusted");
+      for (let k = 0; k < 2; k++) { mock.timers.tick(20_000); assert.equal((await read(pool, [[pos, 2, 1.9]]))[0].pnl_quality, "tx_unindexed"); }
+      mock.timers.tick(20_000); // three more fetches showed the same totals: the episode ends
       const r = (await read(pool, [[pos, 2, 1.9]]))[0];
-      assert.equal(r.pnl_quality, "valid", "known limit: the end condition is the FIRST move of any total");
+      assert.equal(r.pnl_quality, "valid", "known limit: the totals moved once and then held — tx2 is simply not in them yet");
       assert.equal(r.pnl_management_ready, true);
       assert.ok(r.pnl_pct < r0.pnl_pct - 10, `trusted ${r.pnl_pct}% vs true ${r0.pnl_pct}% (off by the 0.5 SOL not yet indexed) — the same figure the code gave before the guard`);
       // what makes it recognisable afterwards: the record says only withdrawals moved, over 2 changes
       const last = state.getTrackedPosition(pos).tx_unindexed.last;
       assert.deepEqual(last.moved, ["withdrawals"]);
+      assert.equal(last.moves.length, 1);
       assert.equal(last.changes, 2);
       assert.equal(last.from.withdrawals, PRE.withdrawals);
       assert.equal(last.to.withdrawals, PRE.withdrawals + 0.1);
@@ -889,6 +979,110 @@ describe("review round 1", () => {
       mock.timers.tick(5000);
       assert.equal((await read(pool, [[pos, 2, 2.3]]))[0].pnl_quality, "tx_unindexed", "a change after the switch is seen (no stale own note explains it)");
     } finally { teardown(); }
+  });
+
+  // ── review round 2: a record Meteora indexes in steps ──────────────────────────────────────
+  // One external UI rebalance at T0+400 s: ◎2.5 out, ◎2.4 back in (◎0.1 to the wallet).
+  const T_TX2 = T0 + 400_000, T_IDXA = T0 + 460_000;
+  const HALF = { ...PRE, withdrawals: PRE.withdrawals + 2.5 };                                   // the withdrawal booked, the re-deposit not yet
+  const FULL = { deposits: PRE.deposits + 2.4, withdrawals: PRE.withdrawals + 2.5, fees: PRE.fees };
+  async function indexing(mode, tag, { stepMs }) {
+    const pos = `RevH${tag}11111111111111111111111111111111111111`.slice(0, 43), pool = `RevPoolH${tag}1111111111111111111111111111111111`.slice(0, 43);
+    const calls = setup((now) => [record(pos, pool, now >= T_IDXA + stepMs ? FULL : now >= T_IDXA ? HALF : PRE)], { mode });
+    const lines = [];
+    const realError = console.error;
+    console.error = (...a) => { const l = a.join(" "); if (l.includes("[TX_UNINDEXED]")) lines.push(l.replace(/^\[[^\]]+\] \[PNL_WARN\] /, "")); };
+    const rows = [];
+    try {
+      track(pos, pool);
+      for (let t = T0; t <= T_IDXA + 500_000; t += 5000) {
+        mock.timers.tick(t - Date.now());
+        const after = t >= T_TX2;
+        rows.push({ t: (t - T0) / 1000, row: (await read(pool, [[pos, after ? 1 : 0, after ? 2.4 : 2.5]]))[0] });
+      }
+      return { rows, calls: calls.map((c) => (c - T0) / 1000), lines, last: state.getTrackedPosition(pos).tx_unindexed?.last ?? null };
+    } finally { console.error = realError; teardown(); }
+  }
+  const TRUE_PCT = -3.88; // (2.4 + 5.498 + 0.385149 − 8.3996) / 2.998 — the same before the rebalance: ◎0.1 left as a withdrawal
+
+  test("(a) half-indexed record (withdrawals first, deposits 25 s later): shadow serves the completed record ≤ 20 s after it exists and logs both lines; enforce never trusts the half record", async () => {
+    const sh = await indexing("shadow", "s", { stepMs: 25_000 });
+    const half = sh.rows.filter((x) => x.row.pnl_pct > 50);
+    assert.ok(half.length > 0, "the half record reads the whole withdrawn amount as profit (what the base shows for up to 5 min when its refresh lands there)");
+    for (const x of half) assert.ok(x.t >= 460 && x.t < 485 + 20, `half record served at ${x.t} s`);
+    const firstFull = sh.rows.find((x) => x.t >= 460 && x.row.pnl_pct === TRUE_PCT);
+    assert.ok(firstFull.t - 485 <= 20, `completed record served ${firstFull.t - 485} s after it existed`);
+    for (const x of sh.rows.filter((y) => y.t >= firstFull.t)) assert.equal(x.row.pnl_pct, TRUE_PCT);
+    for (const x of sh.rows) assert.equal(x.row.pnl_management_ready, true, "shadow never flags");
+    assert.deepEqual(sh.lines, [
+      "[TX_UNINDEXED] FROGBOY-SOL: new transaction on the position not yet in Meteora's record — readings would be unverified (retrying every 20 s, ≤ 10 min) (txUnindexedGuardMode=shadow)",
+      "[TX_UNINDEXED] FROGBOY-SOL: indexed after 60 s (deposits 5.999600 → 5.999600, withdrawals 2.998000 → 5.498000, fees 0.385149 → 0.385149; moved: withdrawals) (txUnindexedGuardMode=shadow)",
+      "[TX_UNINDEXED] FROGBOY-SOL: indexed further after 100 s (deposits 5.999600 → 8.399600, withdrawals 5.498000 → 5.498000, fees 0.385149 → 0.385149; moved: deposits) (txUnindexedGuardMode=shadow)",
+    ]);
+    assert.deepEqual(sh.last.moves.map((m) => [m.at_s, m.moved]), [[60, ["withdrawals"]], [100, ["deposits"]]], "the record shows the two steps");
+    assert.equal(sh.last.settled, true);
+    // fetches: every 20 s from the change, through both moves, three more after the last, then the normal lifetime
+    assert.deepEqual(sh.calls, [0, 300, 400, 420, 440, 460, 480, 500, 520, 540, 560, 860], "(300: the base's own refresh at the cache lifetime)");
+
+    const enf = await indexing("enforce", "e", { stepMs: 25_000 });
+    const trusted = enf.rows.filter((x) => x.t >= 400 && x.row.pnl_management_ready !== false);
+    assert.ok(trusted.length > 0);
+    assert.equal(trusted[0].t, 560, "trusted once three fetches after the LAST move agreed");
+    for (const x of trusted) assert.equal(x.row.pnl_pct, TRUE_PCT, "never the half record, never the unindexed one");
+    for (const x of enf.rows.filter((y) => y.t >= 400 && y.t < 560)) assert.equal(x.row.pnl_quality, "tx_unindexed");
+    assert.deepEqual(enf.calls, sh.calls, "same requests in both modes");
+    assert.equal(enf.lines.length, 3);
+  });
+
+  test("(b) atomic indexing: one 'indexed' line, three more fetches 20 s apart, then the normal cache lifetime", async () => {
+    const sh = await indexing("shadow", "a", { stepMs: 0 });
+    assert.equal(sh.lines.length, 2);
+    assert.match(sh.lines[1], /indexed after 60 s \(.*; moved: deposits, withdrawals\) \(txUnindexedGuardMode=shadow\)$/);
+    assert.ok(!sh.lines.some((l) => l.includes("indexed further")));
+    assert.deepEqual(sh.calls, [0, 300, 400, 420, 440, 460, 480, 500, 520, 820], "…460 shows it; 480 / 500 / 520 settle; the next is 300 s after the last");
+    assert.deepEqual(sh.last.moves.map((m) => m.moved), [["deposits", "withdrawals"]]);
+    for (const x of sh.rows.filter((y) => y.t >= 460)) assert.equal(x.row.pnl_pct, TRUE_PCT);
+    for (const x of sh.rows.filter((y) => y.t < 400)) assert.equal(x.row.pnl_pct, TRUE_PCT, "the rebalance kept the PnL: ◎0.1 went to the wallet as a withdrawal");
+  });
+
+  test("review round 2, item 2: the own-transaction note is renewed at every send attempt of a fee claim", async () => {
+    const { limitOrderCloseAccess } = await import("../tools/dlmm.js");
+    const send = limitOrderCloseAccess().send;
+    const { Keypair, SystemProgram, Transaction } = await import("@solana/web3.js");
+    const bs58 = (await import("bs58")).default;
+    const savedRpc = process.env.RPC_URL;
+    process.env.RPC_URL = "disabled-in-tests";
+    const payer = Keypair.generate();
+    const blockhash = () => Keypair.generate().publicKey.toBase58();
+    let sends = 0;
+    const conn = {
+      commitment: "confirmed",
+      async getLatestBlockhash() { return { blockhash: blockhash(), lastValidBlockHeight: 1000 }; },
+      async sendTransaction(tx, signers) { sends++; if (sends === 1) throw new Error("Blockhash not found"); tx.recentBlockhash = blockhash(); tx.lastValidBlockHeight = 1000; tx.sign(...signers); return bs58.encode(tx.signature); },
+      async confirmTransaction() { return { context: { slot: 1 }, value: { err: null } }; },
+      async getSignatureStatuses() { return { context: { slot: 1 }, value: [null] }; },
+      async getTransaction() { return { meta: { fee: 5000 } }; },
+    };
+    const tx = new Transaction().add(SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: Keypair.generate().publicKey, lamports: 1 }));
+    tx.feePayer = payer.publicKey;
+    const attempts = [];
+    try {
+      const out = await send(conn, tx, [payer], "claim:fees", 2, { onAttempt: (n) => { attempts.push(n); if (n === 1) throw new Error("a hook that throws never reaches the send"); } });
+      assert.ok(out.txHash);
+      assert.deepEqual(attempts, [0, 1], "once per attempt, before it is sent");
+    } finally { if (savedRpc === undefined) delete process.env.RPC_URL; else process.env.RPC_URL = savedRpc; }
+    const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
+    assert.match(dlmm, /const ownTxSendOpts = \(positionAddress, opts\) => \(\{ \.\.\.\(opts \|\| \{\}\), onAttempt: \(\) => noteOwnPositionTx\(positionAddress\) \}\);/);
+    assert.match(dlmm, /"claim:fees", undefined, ownTxSendOpts\(position_address\)\)/, "the fee claim: the own send made while the poller runs");
+    assert.match(dlmm, /try \{ opts\?\.onAttempt\?\.\(attempt\); \} catch \{/);
+  });
+
+  test("review round 2, item 3: the trail re-read enforce refusal names why a re-base is pending", async () => {
+    const T = await import("../trail-reread-shadow.js");
+    const ctx = { mode: "enforce", firstAt: "x", startedAt: "S" };
+    const base = { hold_resume_rebase: true, trailing_active: true };
+    assert.equal(T.trailRereadEnforceBlocker({ ...base, hold_resume_rebase_reason: "tx_unindexed" }, ctx), "a re-base after an unverified re-range is pending");
+    assert.equal(T.trailRereadEnforceBlocker({ ...base }, ctx), "a hold-release re-base is pending");
   });
 });
 

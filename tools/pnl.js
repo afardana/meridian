@@ -1394,7 +1394,8 @@ async function getMeteoraData(walletAddress, flat) {
   }));
 
   if (txGuardOn) {
-    // Announced only when still open after this read's fetch: a transaction Meteora already shows is silent.
+    // The start line only for an episode still waiting for a move after this read's fetch (one that
+    // Meteora already shows gets "indexed after 0 s" from noteFetch instead).
     try { for (const address of positionAddresses) txEvents.push(..._txGuard.announce(address)); } catch { /* guard only */ }
     emitTxUnindexedEvents(txEvents, txGuardMode);
   }

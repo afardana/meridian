@@ -435,10 +435,11 @@ export function noteRedepositReading(position_address, { mode, counted = null, t
 /**
  * Record-only (tx-unindexed.js, 2026-12-21): a finished "transaction not yet in Meteora's record"
  * episode that the bot could not explain. `tx_unindexed` = { episodes, flagged_readings, last:
- * { started_at, ended_at, end (indexed | timeout), duration_s, changes, trigger, mode, moved
- * (which of deposits / withdrawals / fees moved at the end, null on a timeout), from, to (the
- * three totals before → after) } } on the position → perf record. No rule reads it. One save
- * per episode.
+ * { started_at, ended_at, end (indexed | timeout), duration_s (to the first move), open_s (the
+ * whole episode), changes, trigger, mode, moved (which of deposits / withdrawals / fees moved
+ * first, null on a timeout), from, to (the three totals before → after), moves: [{ at_s, moved,
+ * from, to }] (every move; more than one = indexed in steps), settled } } on the position → perf
+ * record. No rule reads it. One save per episode.
  */
 export function noteTxUnindexedEpisode(position_address, summary, mode = null) {
   if (!position_address || !summary || typeof summary !== "object") return false;
@@ -457,6 +458,10 @@ export function noteTxUnindexedEpisode(position_address, summary, mode = null) {
       moved: Array.isArray(summary.moved) ? [...summary.moved] : null,
       from: summary.from && typeof summary.from === "object" ? { ...summary.from } : null,
       to: summary.to && typeof summary.to === "object" ? { ...summary.to } : null,
+      // every move of the totals (a second entry = Meteora booked the transaction(s) in steps)
+      moves: Array.isArray(summary.moves) ? summary.moves.slice(0, 8).map((m) => ({ at_s: m.at_s, moved: [...(m.moved || [])], from: { ...m.from }, to: { ...m.to } })) : [],
+      settled: summary.settled ?? null,
+      open_s: Number.isFinite(Number(summary.open_s)) ? Number(summary.open_s) : null,
     },
   };
   save(state);
