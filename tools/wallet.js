@@ -27,6 +27,7 @@ import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRef
 import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
 import { closedAccounts } from "../ata-close-ledger.js";
 import { fetchWithDeadline } from "../http-deadline.js";
+import { parsedTokenQuantity, sumTokenQuantities, rawToNumber, toRawBigInt, isScaledUiBalance } from "../token-amount.js"; // real quantity = raw ÷ 10^decimals (2026-12-21)
 
 let _connection = null;
 let _wallet = null;
@@ -86,29 +87,45 @@ export async function fetchRpcWalletSnapshot(walletAddress, { mintOverride = nul
   ]);
 
   const tokenAccounts = [...(legacyAccounts?.value || []), ...(token2022Accounts?.value || [])];
-  const byMint = new Map();
+  // Per mint: the REAL quantity (raw ÷ 10^decimals, token-amount.js) as `balance`, the raw sum
+  // and decimals, and the RPC's UI figure as `ui_balance` (the same number unless the mint has
+  // the Token-2022 ScaledUiAmount extension). An account without a usable raw amount falls back
+  // to the UI figure, as before.
+  const partsByMint = new Map();
   let recoverableRentSol = 0;
   for (const { account } of tokenAccounts) {
     recoverableRentSol += (Number(account?.lamports) || 0) / LAMPORTS_PER_SOL;
     const info = account?.data?.parsed?.info;
     const mint = info?.mint;
-    const amount = Number(info?.tokenAmount?.uiAmountString ?? info?.tokenAmount?.uiAmount ?? 0);
-    if (!mint || !Number.isFinite(amount) || amount <= 0) continue;
-    byMint.set(mint, (byMint.get(mint) || 0) + amount);
+    const q = parsedTokenQuantity(info?.tokenAmount);
+    if (!mint) continue;
+    if (q.raw != null ? q.raw <= 0n : !(q.ui > 0)) continue;
+    if (!partsByMint.has(mint)) partsByMint.set(mint, []);
+    partsByMint.get(mint).push(q);
   }
+  const byMint = new Map();
+  for (const [mint, parts] of partsByMint) byMint.set(mint, sumTokenQuantities(parts));
 
   // A fresher reading of ONE mint (the after-close auto-swap's primary-RPC read at or after
   // the close's slot — readWalletMintBalance) replaces the pooled read's figure for it, so
   // the token is priced and listed at its real balance. See the 2026-10-18 CLAUDIA entry.
   if (mintOverride?.mint && Number.isFinite(Number(mintOverride.balance)) && Number(mintOverride.balance) >= 0) {
-    if (Number(mintOverride.balance) > 0) byMint.set(mintOverride.mint, Number(mintOverride.balance));
-    else byMint.delete(mintOverride.mint);
+    if (Number(mintOverride.balance) > 0) {
+      const ovRaw = toRawBigInt(mintOverride.amount_raw);
+      const ovUi = Number(mintOverride.ui_balance);
+      byMint.set(mintOverride.mint, {
+        balance: Number(mintOverride.balance),
+        amount_raw: ovRaw != null && Number.isInteger(mintOverride.decimals) ? ovRaw.toString() : null,
+        decimals: ovRaw != null && Number.isInteger(mintOverride.decimals) ? mintOverride.decimals : null,
+        ui_balance: Number.isFinite(ovUi) && ovUi > 0 ? ovUi : Number(mintOverride.balance),
+      });
+    } else byMint.delete(mintOverride.mint);
   }
 
   const solBalance = (Number(lamports) || 0) / LAMPORTS_PER_SOL;
   // A wrapped-SOL token account is still SOL economically. Merge it with the
   // native balance so it is counted once and excluded from held-token AUM.
-  const wrappedSol = byMint.get(config.tokens.SOL) || 0;
+  const wrappedSol = byMint.get(config.tokens.SOL)?.balance || 0;
   byMint.delete(config.tokens.SOL);
 
   const pricedMints = [config.tokens.SOL, ...byMint.keys()];
@@ -132,14 +149,20 @@ export async function fetchRpcWalletSnapshot(walletAddress, { mintOverride = nul
     pricePerToken: solPrice,
     usdValue: (solBalance + wrappedSol) * solPrice,
   }];
-  for (const [mint, balance] of byMint) {
+  for (const [mint, q] of byMint) {
     const pricePerToken = Number(prices[mint]) || 0;
     balances.push({
       mint,
       symbol: mint === config.tokens.USDC ? "USDC" : (getCachedSymbol(mint) || mint.slice(0, 8)),
-      balance,
+      balance: q.balance,
+      amountRaw: q.amount_raw,
+      decimals: q.decimals,
+      uiBalance: q.ui_balance,
       pricePerToken,
-      usdValue: balance * pricePerToken,
+      // USD stays UI figure × price (today's number): whether the price feed quotes a
+      // scaled-UI mint per scaled or per raw unit is not established, and USD only feeds the
+      // dust / tier decisions. For every other mint the UI figure IS the balance.
+      usdValue: q.ui_balance * pricePerToken,
     });
   }
 
@@ -189,12 +212,21 @@ export async function readWalletMintBalance(mint, { minContextSlot = null, after
   if (minSlot && Number.isFinite(answeredSlot) && answeredSlot < minSlot) {
     return { balance: null, behind: true, slot: answeredSlot, min_slot: minSlot };
   }
-  let balance = 0;
+  // Real quantity (raw ÷ 10^decimals): this figure is compared with the close's expected base
+  // tokens (raw-based) and sold as is. `amount_raw` / `decimals` accompany it when every account
+  // carried a raw amount; `ui_balance` only when the RPC's UI figure differs (ScaledUiAmount).
+  const parts = [];
   for (const { account } of response?.result?.value || []) {
-    const amt = Number(account?.data?.parsed?.info?.tokenAmount?.uiAmountString ?? account?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0);
-    if (Number.isFinite(amt) && amt > 0) balance += amt;
+    const q = parsedTokenQuantity(account?.data?.parsed?.info?.tokenAmount);
+    if (q.raw != null ? q.raw > 0n : q.ui > 0) parts.push(q);
   }
-  return { balance, behind: false, slot: Number(response?.result?.context?.slot) || null, min_slot: minSlot };
+  const sum = sumTokenQuantities(parts);
+  return {
+    balance: sum.balance,
+    ...(sum.amount_raw != null ? { amount_raw: sum.amount_raw, decimals: sum.decimals } : {}),
+    ...(isScaledUiBalance(sum.balance, sum.ui_balance) ? { ui_balance: sum.ui_balance } : {}),
+    behind: false, slot: Number(response?.result?.context?.slot) || null, min_slot: minSlot,
+  };
 }
 
 /** The agent's wallet public key (base58), or null if the key isn't configured. */
@@ -269,10 +301,15 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
       const usdcBalance = usdcEntry?.balance || 0;
 
       // ─── Map all tokens ───────────────────────────────────────
+      // `balance` = real quantity (raw ÷ 10^decimals); `amount_raw` (string) + `decimals` are
+      // what a sell-all passes to swapToken; `ui_balance` appears only when the RPC's UI figure
+      // differs (a Token-2022 ScaledUiAmount mint).
       const enrichedTokens = balances.map(b => ({
         mint: b.mint,
         symbol: b.symbol || b.mint.slice(0, 8),
         balance: b.balance,
+        ...(b.amountRaw != null ? { amount_raw: b.amountRaw, decimals: b.decimals } : {}),
+        ...(isScaledUiBalance(b.balance, b.uiBalance) ? { ui_balance: b.uiBalance } : {}),
         usd: b.usdValue ? Math.round(b.usdValue * 100) / 100 : null,
       }));
 
@@ -545,6 +582,13 @@ async function orderBodyText(res) {
   }
 }
 
+/** A raw amount given as a digit string or a bigint → its exact decimal string; anything else → null. */
+function exactRawAmountString(amountRaw) {
+  if (typeof amountRaw !== "string" && typeof amountRaw !== "bigint") return null;
+  const r = toRawBigInt(amountRaw);
+  return r != null ? r.toString() : null;
+}
+
 export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw, skip_taker = false }) {
   input_mint = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -554,7 +598,9 @@ export async function getSwapQuote({ input_mint, output_mint, amount, amount_raw
 
   let amountStr;
   if (amount_raw != null) {
-    amountStr = Math.floor(Number(amount_raw)).toString();
+    // A digit string / bigint (a wallet balance's raw amount) is sent exactly; a number (a prior
+    // quote's out_amount) is floored as before.
+    amountStr = exactRawAmountString(amount_raw) ?? Math.floor(Number(amount_raw)).toString();
   } else {
     let decimals = 9;
     if (input_mint !== config.tokens.SOL) {
@@ -680,6 +726,12 @@ async function swapTokenInner({
   input_mint,
   output_mint,
   amount,
+  // The input amount in the mint's smallest units (digit string or bigint), sent to /order
+  // exactly — what a sell-all passes (the wallet balance's raw amount), so no UI figure and no
+  // float round trip is involved and no decimals lookup is made (2026-12-21; a Token-2022
+  // ScaledUiAmount mint's UI balance × 10^decimals exceeds what the wallet holds). When absent,
+  // `amount` (whole tokens) is converted as before.
+  amount_raw = null,
   // Optional fixed slippage cap in basis points. When finite, sent as
   // `slippageBps` on the /order call — Jupiter docs: "If you pass slippageBps
   // to /order, it overrides RTSE with a fixed value." When null/omitted the
@@ -697,23 +749,32 @@ async function swapTokenInner({
   if (process.env.DRY_RUN === "true") {
     return {
       dry_run: true,
-      would_swap: { input_mint, output_mint, amount },
+      would_swap: { input_mint, output_mint, amount, ...(amount_raw != null ? { amount_raw: String(amount_raw) } : {}) },
       message: "DRY RUN — no transaction sent",
     };
   }
 
   try {
-    log("swap", `${amount} of ${input_mint} → ${output_mint}`);
+    const exactRaw = amount_raw != null ? exactRawAmountString(amount_raw) : null;
+    if (amount_raw != null && (exactRaw == null || exactRaw === "0")) {
+      throw new Error(`Invalid amount_raw ${String(amount_raw).slice(0, 40)} — a positive integer string of the mint's smallest units is expected`);
+    }
+    log("swap", `${exactRaw != null ? `${amount ?? "?"} (raw ${exactRaw})` : amount} of ${input_mint} → ${output_mint}`);
     const wallet = getWallet();
     const connection = getConnection();
 
     // ─── Convert to smallest unit ──────────────────────────────
-    let decimals = 9; // SOL default
-    if (input_mint !== config.tokens.SOL) {
-      const mintInfo = await connection.getParsedAccountInfo(new PublicKey(input_mint));
-      decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
+    let amountStr;
+    if (exactRaw != null) {
+      amountStr = exactRaw;
+    } else {
+      let decimals = 9; // SOL default
+      if (input_mint !== config.tokens.SOL) {
+        const mintInfo = await connection.getParsedAccountInfo(new PublicKey(input_mint));
+        decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
+      }
+      amountStr = Math.floor(amount * Math.pow(10, decimals)).toString();
     }
-    const amountStr = Math.floor(amount * Math.pow(10, decimals)).toString();
 
     // ─── Get Swap V2 order (unsigned tx + requestId) ───────────
     const search = buildJupiterOrderQuery({
@@ -1236,7 +1297,9 @@ async function burnAndCloseTokenAccountInner(mintAddress) {
 
     const amountRaw = BigInt(balanceInfo.value.amount || "0");
     const decimals = balanceInfo.value.decimals ?? 0;
-    const uiAmount = balanceInfo.value.uiAmount ?? 0;
+    // Reported quantity = what is burned (raw ÷ 10^decimals); the RPC's uiAmount is scaled for a
+    // ScaledUiAmount mint and is only the fallback.
+    const uiAmount = rawToNumber(amountRaw, decimals) ?? balanceInfo.value.uiAmount ?? 0;
 
     const tx = new Transaction();
 
@@ -1280,6 +1343,16 @@ async function burnAndCloseTokenAccountInner(mintAddress) {
 }
 
 /**
+ * Is a jsonParsed token account empty? The raw amount decides when present (a ScaledUiAmount
+ * multiplier of 0 would make uiAmount 0 on a funded account, and one such account fails a whole
+ * batch close); uiAmount only when the answer carries no raw amount.
+ */
+export function isZeroTokenAmount(amt) {
+  if (typeof amt?.amount === "string") return amt.amount === "0";
+  return amt?.uiAmount === 0;
+}
+
+/**
  * List empty (balance-0) token accounts across both the classic and
  * Token-2022 programs. Read-only — used by janitor passes that decide
  * per-mint whether/how to reclaim rent (e.g. sweepWalletDust's ATA janitor).
@@ -1295,7 +1368,7 @@ export async function listEmptyTokenAccounts() {
     for (const { pubkey, account } of res.value) {
       if (closedAccounts.has(pubkey.toString())) continue; // closed a moment ago: the listing is stale
       const amt = account.data.parsed.info.tokenAmount;
-      if (amt.amount === "0" || amt.uiAmount === 0) {
+      if (isZeroTokenAmount(amt)) {
         empties.push({
           mint: account.data.parsed.info.mint,
           ata: pubkey.toString(),
@@ -1334,7 +1407,7 @@ async function sweepEmptyTokenAccountsInner({ max = 25 } = {}) {
         if (closedAccounts.has(pubkey.toString())) continue; // closed a moment ago: the listing is stale
         const info = account.data.parsed.info;
         const amt = info.tokenAmount;
-        if (amt.amount === "0" || amt.uiAmount === 0) {
+        if (isZeroTokenAmount(amt)) {
           empties.push({ pubkey, programId, lamports: account.lamports, mint: new PublicKey(info.mint), withheld: withheldTransferFee(info) });
         }
       }

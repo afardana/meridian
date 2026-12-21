@@ -92,7 +92,14 @@ export async function waitForCloseTokens({
   const start = now();
   const secs = () => Math.round((now() - start) / 1000);
   let last = null;
+  let lastReading = null; // the reading `last` came from: its raw amount travels with the balance
   let waited = false;
+  // amount_raw / decimals / ui_balance of the reading (readWalletMintBalance, 2026-12-21) — only
+  // when the reading carried them, so a result without them has exactly the old shape.
+  const rawOf = (r) => ({
+    ...(r?.amount_raw != null ? { amount_raw: r.amount_raw, decimals: r.decimals } : {}),
+    ...(r?.ui_balance != null ? { ui_balance: r.ui_balance } : {}),
+  });
   for (let i = 1; i <= tries; i++) {
     let reading = null;
     let note = null;
@@ -102,15 +109,15 @@ export async function waitForCloseTokens({
       note = `unreadable (${e?.message || e})`;
     }
     const bal = finite(reading?.balance);
-    if (bal != null) last = bal;
+    if (bal != null) { last = bal; lastReading = reading; }
     if (bal != null && bal >= target) {
       if (waited) log("executor", `[EXIT_SWAP] ${sym} balance caught up after ${secs()} s: wallet ${fmtTokens(bal)} vs expected ≈ ${fmtTokens(expected)}`);
-      return { balance: bal, caught_up: true, final_at_slot: false, tries: i, waited_ms: now() - start, waited };
+      return { balance: bal, ...rawOf(reading), caught_up: true, final_at_slot: false, tries: i, waited_ms: now() - start, waited };
     }
     const slot = finite(reading?.slot);
     if (bal != null && !reading?.behind && minSlot != null && slot != null && slot >= minSlot) {
       log("executor", `[EXIT_SWAP] ${sym}: close returned ${fmtTokens(bal)} vs ≈ ${fmtTokens(expected)} read before the send (slot ${slot} ≥ close ${minSlot}) — price moved while the close landed; selling what is there`);
-      return { balance: bal, caught_up: false, final_at_slot: true, tries: i, waited_ms: now() - start, waited };
+      return { balance: bal, ...rawOf(reading), caught_up: false, final_at_slot: true, tries: i, waited_ms: now() - start, waited };
     }
     if (note == null) note = reading?.behind ? "RPC behind the close's slot" : `wallet ${fmtTokens(bal)}`;
     const readMin = finite(reading?.min_slot);
@@ -121,7 +128,7 @@ export async function waitForCloseTokens({
     if (i < tries) await sleep(intervalMs);
   }
   log("executor_warn", `[EXIT_SWAP] ${sym} balance did not catch up after ${secs()} s (wallet ${fmtTokens(last)} vs expected ≈ ${fmtTokens(expected)}) — swapping what is there`);
-  return { balance: last, caught_up: false, final_at_slot: false, tries, waited_ms: now() - start, waited };
+  return { balance: last, ...rawOf(lastReading), caught_up: false, final_at_slot: false, tries, waited_ms: now() - start, waited };
 }
 
 /**
@@ -194,7 +201,13 @@ export function resolveExitSwapToken({ balances, baseMint, mintOverride = null, 
       return { kind: "unreadable", reason: why, solPrice };
     }
     if (!(ov > 0)) return { kind: "nothing", solPrice };
-    token = { mint: baseMint, symbol: symbol || String(baseMint).slice(0, 8), balance: ov, usd: null };
+    token = {
+      mint: baseMint, symbol: symbol || String(baseMint).slice(0, 8), balance: ov,
+      // the fresh reading's raw amount (what a sell-all sends), when it carried one
+      ...(mintOverride.amount_raw != null ? { amount_raw: mintOverride.amount_raw, decimals: mintOverride.decimals } : {}),
+      ...(mintOverride.ui_balance != null ? { ui_balance: mintOverride.ui_balance } : {}),
+      usd: null,
+    };
   } else {
     token = balances.tokens.find((t) => t?.mint === baseMint) || null;
     if (!token || !(finite(token.balance) > 0)) return { kind: "nothing", solPrice };

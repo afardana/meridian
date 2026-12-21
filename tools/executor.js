@@ -1571,17 +1571,26 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
         let mintOverride = null;
         if (useFresh) {
           let fresh = null;
+          let freshReading = null; // carries the reading's raw amount (amount_raw / decimals / ui_balance)
           if (attempt === 1 && waitResult) {
             fresh = waitResult.balance;
+            freshReading = waitResult;
           } else {
             try {
               const r = await d.readWalletMintBalance(baseMint, { minContextSlot });
               fresh = r?.balance ?? null;
+              freshReading = r;
             } catch (e) {
               log("executor_warn", `[EXIT_SWAP] fresh balance read failed (using the pooled read): ${e.message}`);
             }
           }
-          if (fresh != null && Number.isFinite(Number(fresh))) mintOverride = { mint: baseMint, balance: Number(fresh) };
+          if (fresh != null && Number.isFinite(Number(fresh))) {
+            mintOverride = {
+              mint: baseMint, balance: Number(fresh),
+              ...(freshReading?.amount_raw != null ? { amount_raw: freshReading.amount_raw, decimals: freshReading.decimals } : {}),
+              ...(freshReading?.ui_balance != null ? { ui_balance: freshReading.ui_balance } : {}),
+            };
+          }
         }
         const balances = await d.getWalletBalances(mintOverride ? { mintOverride } : {});
         let token = balances.tokens?.find((t) => t.mint === baseMint);
@@ -1618,7 +1627,18 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
           // Nothing left to swap (already sold or dust) — treat as done.
           return { swapped: attempt > 1, result: null, token: null };
         }
-        const urgentNow = urgent || valueUnknown;
+        // Sell-all amount in the mint's smallest units (token-amount.js, 2026-12-21): the wallet
+        // balance's raw amount goes to /order exactly; `token.balance` (whole tokens) is the
+        // fallback when the reading carried none.
+        const sellRaw = typeof token.amount_raw === "string" && /^\d+$/.test(token.amount_raw) && token.amount_raw !== "0" ? token.amount_raw : null;
+        // A Token-2022 ScaledUiAmount mint: the RPC's UI figure differs from the real quantity, and
+        // `token.usd` is UI figure × price with the price's unit unverified — so the USD-based
+        // impact hold and slippage cap are not applied to it (it is sold like an urgent remainder).
+        const scaledMint = token.ui_balance != null && Number(token.ui_balance) !== Number(token.balance);
+        if (scaledMint && attempt === 1) {
+          log("executor", `[EXIT_SWAP] ${token.symbol || sym0}: scaled-UI mint (RPC UI figure ${fmtTokens(token.ui_balance)} vs ${fmtTokens(token.balance)} tokens held${sellRaw ? `, raw ${sellRaw}` : ""}) — selling the real quantity; impact hold and slippage cap not applied (USD basis unverified)`);
+        }
+        const urgentNow = urgent || valueUnknown || scaledMint;
         // Exit-swap price-impact guard: quote first, compare against market value
         // (the same metric recordExitSwapOutcome measures post-hoc).
         // Checked on attempt 1 only (impact won't recover within the retry delay).
@@ -1636,7 +1656,7 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
             // would re-quote a falling price (P(DOOM)-SOL 2026-09-26: a $24.25 stop-loss remainder
             // was held at 6.7% impact while the token kept dumping).
             if (!urgentNow && maxImpact > 0 && solPrice > 0 && token.usd > 0 && token.usd <= sweeperCeiling) {
-              const quote = await d.getSwapQuote({ input_mint: baseMint, output_mint: "SOL", amount: token.balance });
+              const quote = await d.getSwapQuote({ input_mint: baseMint, output_mint: "SOL", amount: token.balance, ...(sellRaw ? { amount_raw: sellRaw } : {}) });
               if (quote?.out_amount != null) {
                 const quotedUsd = (quote.out_amount / 1e9) * solPrice;
                 const impactPct = ((token.usd - quotedUsd) / token.usd) * 100;
@@ -1685,7 +1705,7 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
         }
         log("executor", `Auto-swapping ${label} ${token.symbol || baseMint.slice(0, 8)} (${valueUnknown ? "value unknown" : `$${token.usd.toFixed(2)}`}) back to SOL (attempt ${attempt}/${attempts})${capBps ? ` [slippage cap ${capBps} bps]` : ""}`);
         swapSent = true;
-        const swapArgs = { input_mint: baseMint, output_mint: "SOL", amount: token.balance, slippage_bps: capBps };
+        const swapArgs = { input_mint: baseMint, output_mint: "SOL", amount: token.balance, ...(sellRaw ? { amount_raw: sellRaw } : {}), slippage_bps: capBps };
         // called by swapToken only when /execute accepted the swap; `attempt` = this attempt (1-based)
         if (shadowChain) swapArgs.after_execute = (ctx) => shadowChain.afterExecute({ ...ctx, attempt });
         const swapResult = await d.swapToken(swapArgs);
