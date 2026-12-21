@@ -25,7 +25,17 @@ import {
   syncClaimedFeesFloor,
   noteMeteoraFlowTotals,
   noteRedepositReading,
+  noteTxUnindexedEpisode,
 } from "../state.js";
+import {
+  chainStampOf,
+  createTxUnindexedGuard,
+  recordTotals,
+  txUnindexedGuardMode,
+  txUnindexedLine,
+  TX_UNINDEXED_QUALITY,
+  TX_UNINDEXED_REASON,
+} from "../tx-unindexed.js";
 import { pctBasisSol, redepositBasisMode, meteoraFlowTotals } from "../redeposit-basis.js";
 import {
   callRpc,
@@ -452,6 +462,25 @@ export function meteoraFetchedAt(meteora) {
   return meteora && typeof meteora === "object" ? (_meteoraFetchedAt.get(meteora) ?? null) : null;
 }
 let _pollCount = 0;
+// Transaction-not-indexed guard (tx-unindexed.js, 2026-12-21): per position, whether a
+// transaction on its account is not yet in the Meteora record the valuation is built on.
+const _txGuard = createTxUnindexedGuard();
+const _latestSigTxFailed = new Map(); // position -> the latest signature's transaction failed (signature fallback only)
+/** The bot is sending / has sent a transaction on this position: an episode it causes is explained. */
+export function noteOwnPositionTx(positionAddress) {
+  try { if (positionAddress) _txGuard.noteOwnTx(String(positionAddress), Date.now()); } catch { /* never into a send */ }
+}
+function emitTxUnindexedEvents(events, mode) {
+  for (const ev of events || []) {
+    try {
+      const pair = getTrackedPosition(ev.address)?.pool_name || String(ev.address).slice(0, 8);
+      const line = txUnindexedLine(ev, pair, mode);
+      if (line) log("pnl_warn", line);
+      if (ev.summary) noteTxUnindexedEpisode(ev.address, ev.summary, mode);
+    } catch { /* logging / record only */ }
+  }
+}
+export function resetTxUnindexedGuardForTests() { _txGuard.reset(); _latestSigTxFailed.clear(); }
 // C3 (efficiency review, 2026-12-01): after a failed /pnl refresh the next try waits this long,
 // and the last good records are served while their signatures still match, up to this age.
 export const METEORA_PNL_RETRY_MS = 60_000;
@@ -649,6 +678,7 @@ export function invalidatePositionPnlCache(positionAddress, {
     _signatureReadFailed.delete(address);
     _signatureInvalidated.delete(address);
     _directSignatureAt.set(address, Date.now());
+    noteOwnPositionTx(address); // a signature handed in is the bot's own confirmed transaction
   } else {
     _signatureInvalidated.add(address);
     _directSignatureAt.delete(address);
@@ -1189,12 +1219,19 @@ async function readPositionMap(addresses, { requireOwner = null, requireOwnerFor
 let _latestSigReaderForTests = null; // test seam: (addr) => signature | null | undefined (undefined = read failed)
 export function setLatestSigReaderForTests(fn) { _latestSigReaderForTests = typeof fn === "function" ? fn : null; }
 async function getLatestSig(addr) {
-  if (_latestSigReaderForTests) return _latestSigReaderForTests(addr);
+  if (_latestSigReaderForTests) {
+    // The seam may answer { signature, err } to model a failed transaction.
+    const got = await _latestSigReaderForTests(addr);
+    if (got && typeof got === "object") { _latestSigTxFailed.set(addr, !!got.err); return got.signature ?? null; }
+    if (got !== undefined) _latestSigTxFailed.set(addr, false);
+    return got;
+  }
   try {
     const sigs = await callRpc(
       (conn) => conn.getSignaturesForAddress(new PublicKey(addr), { limit: 1 }),
       { method: "getSignaturesForAddress", itemCount: 1 },
     );
+    _latestSigTxFailed.set(addr, !!sigs?.[0]?.err); // same answer: no request
     return sigs?.[0]?.signature ?? null;
   } catch {
     // Preserve the previous value on a transient RPC failure. Treating an
@@ -1226,6 +1263,9 @@ async function getMeteoraData(walletAddress, flat) {
   for (const address of _signatureReadFailed) {
     if (!activePositions.has(address)) _signatureReadFailed.delete(address);
   }
+  for (const address of _latestSigTxFailed.keys()) {
+    if (!activePositions.has(address)) _latestSigTxFailed.delete(address);
+  }
   const signatureIntervalMs = Math.max(1, Number(config.pnl.signatureCheckIntervalSec ?? 300)) * 1000;
   const periodicRefreshDue = Date.now() - _lastSignatureCheckAt >= signatureIntervalMs;
   const periodicRefreshBaseline = _lastSignatureCheckAt;
@@ -1254,6 +1294,31 @@ async function getMeteoraData(walletAddress, flat) {
   // detection forever while still avoiding the redundant immediate lookup.
   if (periodicRefreshDue) _lastSignatureCheckAt = Date.now();
 
+  // Transaction-not-indexed guard (tx-unindexed.js): judge each position's account stamp of THIS
+  // read against the last one. Off: nothing below runs and the cache logic is as before.
+  const txGuardMode = txUnindexedGuardMode(config.management);
+  const txGuardOn = txGuardMode !== "off";
+  const txEvents = [];
+  if (txGuardOn) {
+    try {
+      _txGuard.prune(activePositions);
+      const now = Date.now();
+      for (const f of flat) {
+        if (!f.position) continue;
+        const tracked = getTrackedPosition(f.position);
+        txEvents.push(..._txGuard.observe(f.position, {
+          stamp: f.chain ?? null,
+          sig: _latestSignatureByPosition.get(f.position),
+          sigTxFailed: _latestSigTxFailed.get(f.position) === true,
+          ownFlow: !!(tracked && pendingFlowFor(tracked)),
+          now,
+        }));
+      }
+    } catch (e) {
+      log("pnl_warn", `[TX_UNINDEXED] guard error: ${e.message}`);
+    }
+  }
+
   const byPosition = {};
   await Promise.all([...positionsByPool.entries()].map(async ([pool, positionAddrs]) => {
     const cached = _meteoraCache.get(pool);
@@ -1268,8 +1333,12 @@ async function getMeteoraData(walletAddress, flat) {
     // record must not be served (the whole-record cache hit above is unchanged).
     const sigsConfirmed = !positionAddrs.some((a) => _signatureReadFailed.has(a));
 
+    // An open not-indexed episode refetches the record every TX_UNINDEXED_RETRY_MS instead of
+    // serving the cached one for the whole TTL (a failed refresh still waits out its back-off).
+    const txRetryDue = txGuardOn && positionAddrs.some((a) => _txGuard.retryDue(a, Date.now()));
+
     let data;
-    if (ageOk && sigsMatch) {
+    if (ageOk && sigsMatch && !txRetryDue) {
       data = cached.byPosition;
     } else if (cached && Date.now() < (cached.retryAt || 0)) {
       // A failed refresh is retried after METEORA_PNL_RETRY_MS, not on every 5 s tick.
@@ -1281,7 +1350,11 @@ async function getMeteoraData(walletAddress, flat) {
         const at = Date.now();
         _meteoraCache.set(pool, { at, byPosition: data, sigByPosition });
         for (const obj of Object.values(data || {})) if (obj && typeof obj === "object") _meteoraFetchedAt.set(obj, at);
+        if (txGuardOn) {
+          try { for (const a of positionAddrs) txEvents.push(..._txGuard.noteFetch(a, recordTotals(data?.[a]), at)); } catch { /* guard only */ }
+        }
       } else {
+        if (txGuardOn) { try { for (const a of positionAddrs) _txGuard.noteFetchFailed(a, Date.now()); } catch { /* guard only */ } }
         // C3 (2026-12-01): a failed or timed-out refresh used to be cached as an EMPTY answer for
         // the whole TTL (300 s), so the deposit basis fell back for five minutes. Now the last
         // good entry is kept (its fetch time and signatures unchanged) and served while the
@@ -1302,12 +1375,17 @@ async function getMeteoraData(walletAddress, flat) {
     for (const addr of positionAddrs) byPosition[addr] = data[addr] || null;
   }));
 
+  if (txGuardOn) {
+    // Announced only when still open after this read's fetch: a transaction Meteora already shows is silent.
+    try { for (const address of positionAddresses) txEvents.push(..._txGuard.announce(address)); } catch { /* guard only */ }
+    emitTxUnindexedEvents(txEvents, txGuardMode);
+  }
   return byPosition;
 }
 
 /** Test hooks for the deposit-history cache (efficiency review C3). */
 export const getMeteoraDataForTests = (walletAddress, flat) => getMeteoraData(walletAddress, flat);
-export function resetMeteoraCacheForTests() { _meteoraCache.clear(); _signatureReadFailed.clear(); }
+export function resetMeteoraCacheForTests() { _meteoraCache.clear(); _signatureReadFailed.clear(); _txGuard.reset(); _latestSigTxFailed.clear(); }
 export const buildPositionsFromMapForTests = (walletAddress, map) => buildPositionsFromMap(walletAddress, map);
 
 function mapEntries(map) {
@@ -1661,6 +1739,23 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     }
   }
   const value = calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked);
+  // A transaction on the position that Meteora's record does not show yet, and that the bot did
+  // not send (tx-unindexed.js): the on-chain half moved, the deposit basis did not, so the
+  // reading is off by what the transaction moved. enforce: not management-ready, through the
+  // same path as extreme_divergence / missing_price. shadow: counted, reading unchanged.
+  const txGuardMode = txUnindexedGuardMode(config.management);
+  if (txGuardMode !== "off") {
+    try {
+      if (_txGuard.status(f.position)?.flag) {
+        _txGuard.noteFlaggedReading(f.position);
+        if (txGuardMode === "enforce" && value.quality === "valid") {
+          value.quality = TX_UNINDEXED_QUALITY;
+          value.qualityReason = TX_UNINDEXED_REASON;
+          value.pnlPctSuspicious = true;
+        }
+      }
+    } catch { /* never into a valuation */ }
+  }
   if (tracked && !tracked.closed) {
     try {
       noteRedepositReading(f.position, {
@@ -1696,7 +1791,7 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     settlePendingFlow(f.position, { ...(value.flowSettle || {}), why: pendingFlowFor(tracked) ? "indexer caught up" : "expired" });
   }
 
-  if (pnlPctSuspicious) {
+  if (pnlPctSuspicious && quality !== TX_UNINDEXED_QUALITY) { // the guard logs its own episode start / end
     log("pnl_warn", `${f.position.slice(0, 8)} unsafe valuation — quality=${quality} reason=${qualityReason || "unknown"} ` +
       `(solUsd=${solUsd ?? 0}, priceX=${priceX}, priceY=${priceY}, pnlPctDiff=${pnlPctDiff ?? "n/a"})`);
   }
@@ -1972,6 +2067,9 @@ export function flattenPositionMap(map) {
         yRaw: d.totalYAmount,
         feeXRaw: d.feeX?.toString?.() ?? d.feeX ?? 0,
         feeYRaw: d.feeY?.toString?.() ?? d.feeY ?? 0,
+        // What a transaction on the position changes in its account (tx-unindexed.js); read by
+        // getMeteoraData only, never copied to a row.
+        chain: chainStampOf(d),
         // Per-bin liquidity breakdown (raw-unit strings from the SDK), capped at
         // 160 bins — above the max configured range width — so the flat item
         // stays bounded regardless of how wide a position gets deployed.

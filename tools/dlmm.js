@@ -58,6 +58,7 @@ import {
   getJupiterPrices,
   invalidatePositionPnlCache,
   invalidatePositionDiscovery,
+  noteOwnPositionTx,
   pnlPctBasisSol,
   rescalePctToCapital,
 } from "./pnl.js";
@@ -2866,6 +2867,7 @@ export async function claimFees({ position_address }) {
 
     const txHashes = [];
     let totalGasLamports = 0;
+    noteOwnPositionTx(position_address); // tx-unindexed guard: this claim is the bot's own
     for (const tx of txs) {
       const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "claim:fees");
       txHashes.push(txHash);
@@ -3041,6 +3043,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     }
 
     if (!alreadyClosed) {
+      noteOwnPositionTx(position_address); // tx-unindexed guard: the close's transactions are the bot's own
       // ─── Step 1: Claim Fees (only when it cannot be skipped) ───
       // Step 2's removeLiquidity({shouldClaimAndClose:true}) claims the same fees
       // in-transaction, so a standalone claim first is redundant latency on the exit
@@ -3773,6 +3776,7 @@ export async function rebalancePosition({
     }
 
     // Step 1: Remove liquidity & close old position account (recovers account rent)
+    noteOwnPositionTx(position_address); // tx-unindexed guard: the rebalance's transactions are the bot's own
     if (hasLiquidity) {
       log("rebalance", `Rebalance step 1: removing liquidity and closing account ${position_address}`);
       const removeTx = await pool.removeLiquidity({
@@ -4222,7 +4226,9 @@ export async function straddlePositionInPlace({
       const { initBinArrayInstructions, rebalancePositionInstruction } = await pool.rebalancePosition(resp, new BN(3), wallet.publicKey, 100);
       const tx = new Transaction().add(...initBinArrayInstructions, ...rebalancePositionInstruction);
       tx.feePayer = wallet.publicKey;
+      noteOwnPositionTx(position_address); // tx-unindexed guard: a straddle stage is the bot's own
       const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl, undefined, { keepTx: true });
+      noteOwnPositionTx(position_address);
       txHashes.push(txHash);
       gasLamports += fee;
       if (landedTx) landedTxFor.set(resp, landedTx);

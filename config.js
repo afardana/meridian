@@ -410,6 +410,12 @@ export const config = {
     // reading that moved > 5 pp beyond what the active-bin move explains is recorded as an
     // episode on the position (perf record); nothing is changed. off | shadow (no enforce).
     readingGuardMode: modeFor("readingGuardMode", u.readingGuardMode),
+    // Transaction-not-indexed guard (tx-unindexed.js, 2026-12-21): after a transaction on a
+    // position that the bot did not send (Meteora-UI rebalance / top-up / withdrawal / claim) the
+    // on-chain value moves at once and Meteora's deposit record minutes later; until the record
+    // shows it the reading is not management-ready (pnl_quality "tx_unindexed") and the record is
+    // refetched every 20 s (≤ 10 min). off | shadow (fast retry + logs, readings trusted) | enforce.
+    txUnindexedGuardMode: modeFor("txUnindexedGuardMode", u.txUnindexedGuardMode),
     // Same-range withdraw + re-deposit (redeposit-basis.js, 2026-12-06): a Meteora-UI "Rebalance"
     // that keeps the bin range doubles Meteora's gross deposits without moving any re-range
     // counter, so the PnL % halves. off | shadow (detect + record + log) | enforce (counted
@@ -1200,6 +1206,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (Number(fresh.graceLockShadowArmPct) > 0) config.management.graceLockShadowArmPct = Number(fresh.graceLockShadowArmPct);
     if (Number(fresh.graceLockShadowDropPct) > 0) config.management.graceLockShadowDropPct = Number(fresh.graceLockShadowDropPct);
     if (["off", "shadow"].includes(fresh.readingGuardMode)) config.management.readingGuardMode = fresh.readingGuardMode;
+    if (fresh.txUnindexedGuardMode !== undefined) config.management.txUnindexedGuardMode = modeFor("txUnindexedGuardMode", fresh.txUnindexedGuardMode);
     if (["off", "shadow"].includes(fresh.flowGuardShadowMode)) config.management.flowGuardShadowMode = fresh.flowGuardShadowMode;
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);

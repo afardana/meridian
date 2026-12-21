@@ -433,6 +433,32 @@ export function noteRedepositReading(position_address, { mode, counted = null, t
 }
 
 /**
+ * Record-only (tx-unindexed.js, 2026-12-21): a finished "transaction not yet in Meteora's record"
+ * episode that the bot could not explain. `tx_unindexed` = { episodes, flagged_readings, last:
+ * { started_at, ended_at, end (indexed | timeout), duration_s, changes, trigger, mode } } on the
+ * position → perf record. No rule reads it. One save per episode.
+ */
+export function noteTxUnindexedEpisode(position_address, summary, mode = null) {
+  if (!position_address || !summary || typeof summary !== "object") return false;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed) return false;
+  const prev = pos.tx_unindexed && typeof pos.tx_unindexed === "object" ? pos.tx_unindexed : null;
+  const iso = (ms) => (Number.isFinite(Number(ms)) ? new Date(Number(ms)).toISOString() : null);
+  pos.tx_unindexed = {
+    episodes: (Number(prev?.episodes) || 0) + 1,
+    flagged_readings: (Number(prev?.flagged_readings) || 0) + (Number(summary.flagged_readings) || 0),
+    last: {
+      started_at: iso(summary.started_at), ended_at: iso(summary.ended_at), end: summary.end ?? null,
+      duration_s: Number.isFinite(Number(summary.duration_s)) ? Number(summary.duration_s) : null,
+      changes: Number(summary.changes) || 1, trigger: summary.trigger ?? null, mode,
+    },
+  };
+  save(state);
+  return true;
+}
+
+/**
  * Perf-record field of the same-range re-deposit tracker: `redeposit_basis` (null when nothing was
  * counted) — absent altogether while the mode is off and nothing was counted, so off records are
  * byte-identical to before.

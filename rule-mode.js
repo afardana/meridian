@@ -114,6 +114,11 @@ export const RULE_MODE_SPECS = Object.freeze({
   tvlFloorExitLiquidityMode: spec({ allowed: OSE, fallback: "enforce", normalize: "strict", missing: "nullish" }),
   // hold-thin-limit.js holdThinLimitConfig(). Same rule as the TVL exit.
   holdThinPoolLimitMode: spec({ allowed: OSE, fallback: "enforce", unknown: "shadow", normalize: "strict", missing: "nullish" }),
+  // tx-unindexed.js txUnindexedGuardMode() + config.js load (2026-12-21; no earlier parse). A reading
+  // taken while a transaction on the position is not yet in Meteora's record is not
+  // management-ready: absent → enforce (the guard only ever makes a reading LESS trusted), any
+  // other value outside the set → shadow (fast retry + logs, readings stay trusted).
+  txUnindexedGuardMode: spec({ allowed: OSE, fallback: "enforce", unknown: "shadow", normalize: "strict", missing: "nullish" }),
   // hold-take-profit.js holdTakeProfitConfig() + config.js load (2026-12-06; no earlier parse). The
   // fixed take-profit on HOLD: absent (null / undefined) → off (ships off); any other value outside
   // the set ("" included) → shadow (log only — a typo never closes a held position). Operator only.

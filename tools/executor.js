@@ -872,6 +872,7 @@ const toolMap = {
       graceLockShadowArmPct: ["management", "graceLockShadowArmPct"], // % confirmed in-grace peak that arms it (> 0)
       graceLockShadowDropPct: ["management", "graceLockShadowDropPct"], // pp under that peak that fires it (> 0)
       readingGuardMode: ["management", "readingGuardMode"], // off | shadow — reading guard on non-held positions (log only)
+      txUnindexedGuardMode: ["management", "txUnindexedGuardMode"], // off | shadow | enforce — readings unverified while a transaction on the position is not yet in Meteora's record
       flowGuardShadowMode: ["management", "flowGuardShadowMode"], // off | shadow — flow guard shadow on non-armed positions (log only)
       holdDownsideAlertEnabled: ["management", "holdDownsideAlertEnabled"],
       // Thin-pool hold limit (hold-thin-limit.js) — closes a HELD thin-pool position at the limit. off | shadow | enforce.
@@ -1215,6 +1216,7 @@ const toolMap = {
       if (match[0] === "graceBackstopStopMode" && !GRACE_BACKSTOP_UPDATE_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
+      if (match[0] === "txUnindexedGuardMode" && !["off", "shadow", "enforce"].includes(val)) { unknown.push(key); continue; }
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "holdLimitBounceMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       // off | shadow only: enforce (an exit-timing rule, 2026-12-17) is set by the operator in user-config.json
