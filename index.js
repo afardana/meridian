@@ -56,14 +56,15 @@ import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, PERF_RECORD_CHANGED } from "./lessons.js";
-import { executeTool, registerCronRestarter, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { configKeySaves, executeTool, registerCronRestarter, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
 import { createSkimAddressChangeStore, createSkimAddressCommands, skimAddressHoldHours, SKIM_DEST_SOURCE_LABEL, skimDestinationLineText } from "./skim-destination.js";
 import { randomBytes } from "node:crypto";
 import { commandTokenMatches } from "./command-auth.js"; // constant-time x-meridian-token check (every /command/* handler)
-import { buildSettingsDoc } from "./settings-command.js"; // GET /command/settings (read-only, for the dashboard)
+import { buildSettingsDoc, fileSettingValue, parseSettingsChange, servedValueForEntry } from "./settings-command.js"; // GET / POST /command/settings (the dashboard's Settings page)
+import { backupUserConfig } from "./user-config-io.js"; // a user-config.json backup before each dashboard settings change
 import {
   startPolling,
   stopPolling,
@@ -115,7 +116,7 @@ import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
-import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict } from "./settings-menu.js";
+import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
@@ -6060,7 +6061,7 @@ async function handleCommandCloseLimitOrder(req, res) {
 // GET /command/settings (2026-11-30, dashboard Settings page, read-only): the Telegram /settings
 // table — label, explanation, accepted input and current value of every menu item — built by
 // settings-command.js from the menu's own functions. Token auth as the other endpoints. Writes
-// nothing; there is no settings write endpoint.
+// nothing (the write endpoint is POST /command/settings below).
 export async function handleCommandSettings(req, res) {
   if (!COMMAND_TOKEN) {
     return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
@@ -6069,6 +6070,111 @@ export async function handleCommandSettings(req, res) {
     return commandJson(res, 401, { success: false, error: "Unauthorized" });
   }
   return commandJson(res, 200, { success: true, ...buildSettingsDoc(config, { draining: isDraining() }) });
+}
+
+// POST /command/settings (2026-11-30, dashboard Settings page step 4; operator decisions D4, D9):
+// ONE change from the dashboard, through the SAME path as Telegram /settings —
+// parseSettingsChange (settings-command.js: offered key, expect-conflict check, the menu's own
+// parser) → a backup of user-config.json (config-backups/, newest 50) → update_config (its
+// validators, persistence and cron restart) — then a Telegram line. Token auth as the other
+// endpoints. Refused while the bot is shutting down (not while a cycle runs, as in Telegram);
+// one change at a time. Sends no transaction.
+let _settingsChangeInFlight = false;
+// Keys whose last change runs in memory but could not be saved: key → { mem, file, saves } as they
+// were then. While all still hold (nobody saved the key since), the same value sent again is written
+// (not "unchanged") and the difference from the file is not taken for somebody else's edit.
+const _settingsUnsaved = new Map();
+// Min / max bins limit each other: raising the minimum also raises the maximum in memory, and
+// config.js does the same at load, while the file keeps what was sent. Memory and file then differ
+// without any edit, so these two are not compared with the file.
+const SETTINGS_FILE_MAY_DIFFER = new Set(["minBinsBelow", "maxBinsBelow"]);
+const SETTINGS_INTERVAL_KEYS = new Set(["managementIntervalMin", "screeningIntervalMin"]);
+export async function handleCommandSettingsChange(req, res) {
+  if (!COMMAND_TOKEN) {
+    return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
+  }
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
+    return commandJson(res, 401, { success: false, error: "Unauthorized" });
+  }
+  let body;
+  try {
+    body = JSON.parse((await readCommandBody(req)) || "{}");
+  } catch {
+    return commandJson(res, 400, { success: false, error: "Invalid JSON body" });
+  }
+  if (isDraining()) return commandJson(res, 503, { success: false, error: "The bot is restarting — nothing changed; try again in a minute" });
+  if (_settingsChangeInFlight) return commandJson(res, 409, { success: false, error: "Another settings change is being applied — nothing changed; try again" });
+  _settingsChangeInFlight = true;
+  try {
+    const p = parseSettingsChange(body, config);
+    if (!p.ok) {
+      const { ok, status, ...rest } = p;
+      return commandJson(res, status, { success: false, ...rest });
+    }
+    const readFileText = () => { try { return fs.readFileSync(dataPath("user-config.json"), "utf8"); } catch { return null; } };
+    const fileBefore = readFileText();
+    const held = servedValueForEntry(p.entry, storedSettingValue(p.key, config)) ?? null; // the running bot's stored value
+    const inFile = fileSettingValue(p.entry, p.key, fileBefore);
+    const un = _settingsUnsaved.get(p.key);
+    const unsaved = !!un && un.mem === held && un.file === inFile && un.saves === configKeySaves.get(p.key);
+    // The file was edited (by hand, cli.js) after the bot read it: never overwrite that silently.
+    if (!unsaved && inFile !== undefined && inFile !== held && !SETTINGS_FILE_MAY_DIFFER.has(p.key)) {
+      return commandJson(res, 409, { success: false, label: p.entry.label, error: `${p.entry.label} not changed: user-config.json holds ${JSON.stringify(inFile)} but the running bot uses ${JSON.stringify(held)} (the file was edited, or an earlier save failed). Set it in Telegram /settings; or, if the file is right, restart the bot to load it` });
+    }
+    if (unsaved) { if (inFile !== undefined) p.from = inFile; } // what the file moves from
+    else if (p.unchanged && (inFile === undefined || inFile === held)) { // (bins: the file may still need it)
+      return commandJson(res, 200, { success: true, unchanged: true, key: p.key, from: p.from, to: p.from });
+    }
+    let backup;
+    try {
+      backup = backupUserConfig(dataPath("user-config.json"), dataPath("config-backups"));
+    } catch (err) {
+      log("command_error", `settings change ${p.key}: backup failed (${err.code || err.message}) — nothing changed`);
+      return commandJson(res, 500, { success: false, error: "The config backup could not be written — nothing changed" });
+    }
+    // A fixed reason: it becomes a [SELF-TUNED] lesson (model prompts; the hive when enabled),
+    // so the operator's name stays out of it — it goes only to the local log and Telegram.
+    // What update_config did, judged afterwards (it applies to the live config, then writes the
+    // file, then the lesson / cron restart — an error can come after either step).
+    const snap = () => JSON.stringify([storedSettingValue(p.key, config), settingValue(p.key, config)]);
+    const memBefore = snap();
+    const result = await executeTool("update_config", { changes: { [p.key]: p.value }, reason: "dashboard settings page" });
+    const nowRaw = servedValueForEntry(p.entry, settingValue(p.key, config));
+    const to = nowRaw === undefined ? null : nowRaw;
+    if (!result?.success) {
+      const applied = snap() !== memBefore || p.value === held; // (a value the bot already ran with, sent to be saved)
+      if (applied) {
+        const saved = readFileText() !== fileBefore; // the file is rewritten (with a new _lastAgentTune) on every applied save
+        if (saved) _settingsUnsaved.delete(p.key);
+        else _settingsUnsaved.set(p.key, { mem: servedValueForEntry(p.entry, storedSettingValue(p.key, config)) ?? null, file: inFile, saves: configKeySaves.get(p.key) });
+        const outcome = saved ? "applied_saved_followup_failed" : "applied_not_saved";
+        const what = saved
+          ? `is now ${JSON.stringify(to)} and saved, but a follow-up step failed (${result?.error || "update_config error"})`
+          : `is now ${JSON.stringify(to)} in the running bot, but saving it failed (${result?.error || "update_config error"}); it may not survive a restart`;
+        log("command_error", `settings change ${p.key}: ${outcome} (${result?.error || "no detail"}) — now ${JSON.stringify(to)} (dashboard: ${p.actor})`);
+        sendHTML(`⚠️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> from the dashboard (${escapeHTML(p.actor)}) ${saved ? "is applied and saved, but a follow-up step failed" : "is running, but saving it failed — it may not survive a restart"}. Check the bot log.`).catch(() => {});
+        return commandJson(res, 500, { success: false, outcome, key: p.key, from: p.from, to, error: `${p.entry.label} ${what}`, update_config: result ?? null });
+      }
+      const detail = result?.error ? `update_config refused it (${result.error})` : `update_config refused ${p.key} = ${JSON.stringify(p.value)}`;
+      log("command", `settings change ${p.key} refused by update_config (dashboard: ${p.actor})`);
+      return commandJson(res, 400, { success: false, error: `${p.entry.label} not changed: ${detail}`, accepts: p.entry.accepts, update_config: result ?? null });
+    }
+    _settingsUnsaved.delete(p.key);
+    // The timers are replaced only when cronStarted is set (Telegram /resume); at a PM2 start it is not.
+    const cronRestarted = SETTINGS_INTERVAL_KEYS.has(p.key) && cronStarted;
+    const later = SETTINGS_INTERVAL_KEYS.has(p.key) && !cronRestarted ? ". Saved, not in use yet: it applies after a bot restart or /resume. After /resume, intervals the model sets also apply at once" : "";
+    log("command", `settings change ${p.key}: ${JSON.stringify(p.from)} → ${JSON.stringify(to)} (dashboard: ${p.actor})${backup ? "" : " (no user-config.json to back up)"}`);
+    sendHTML(`⚙️ <b>${escapeHTML(p.entry.label)}</b> (<code>${escapeHTML(p.key)}</code>): ${escapeHTML(fmtValueWithUnit(p.key, p.from))} → <b>${escapeHTML(fmtValueWithUnit(p.key, to))}</b> — changed on the dashboard by ${escapeHTML(p.actor)}${later}`).catch(() => {});
+    return commandJson(res, 200, {
+      success: true, key: p.key, from: p.from, to,
+      stored: servedValueForEntry(p.entry, storedSettingValue(p.key, config)) ?? null, // what the next `expect` must be
+      cron_restarted: cronRestarted,
+      backup: !backup ? "none (no user-config.json yet)" : backup.reused ? "kept (identical to the newest backup)" : "written",
+      update_config: result,
+    });
+  } finally {
+    _settingsChangeInFlight = false;
+  }
 }
 
 // The command server's request handler (exported for tests; startCommandServer binds it).
@@ -6091,6 +6197,10 @@ export async function handleCommandRequest(req, res) {
     }
     if (req.method === "GET" && url === "/command/settings") {
       return await handleCommandSettings(req, res);
+    }
+    if (req.method === "POST" && url === "/command/settings") {
+      log("command", "POST /command/settings");
+      return await handleCommandSettingsChange(req, res);
     }
     if (req.method === "POST" && url === "/command/close") {
       log("command", "POST /command/close");
