@@ -3,6 +3,7 @@ process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakar
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order: complete flush before the socket monitor stop
+import { lifecycleNotifyEnabled, startNoticeText, stopNoticeText, positionCounts, readGitShortCommit, sendLifecycleNotice } from "./lifecycle-notify.js"; // start / stop Telegram notices
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
@@ -4057,6 +4058,9 @@ export function startCronJobs() {
 //  GRACEFUL SHUTDOWN
 // ═══════════════════════════════════════════
 let _shuttingDown = false;
+// Lifecycle notices (lifecycle-notify.js): armed only by the daemon's own start (the non-TTY main
+// branch) — never by cli.js importing this module, the REPL or a test.
+let _lifecycleNoticeArmed = false;
 
 function withTimeout(promise, ms) {
   let timer = null;
@@ -4084,6 +4088,13 @@ async function shutdown(signal) {
   const shutdownStartedAt = Date.now(); // PM2's kill_timeout clock starts with the signal
 
   log("shutdown", `Received ${signal}. Shutting down...`);
+  // Stop notice: fire-and-forget — not awaited, not a shutdown step, no time added to the budget
+  // (lifecycle-notify.js). On a fast idle shutdown the process may exit before it is delivered.
+  if (_lifecycleNoticeArmed && lifecycleNotifyEnabled(config.management)) {
+    let opInFlight = false;
+    try { opInFlight = !!walletOpInFlight(); } catch { /* the notice is best effort */ }
+    sendLifecycleNotice(sendHTML, stopNoticeText({ signal, walletOpInFlight: opInFlight, escape: escapeHTML }), (e) => log("telegram_error", `stop notice failed: ${e?.message || e}`));
+  }
   // The order lives in shutdown-sequence.js: draining first (D2); every scheduler stop, each
   // isolated; the early state + doc-store flush; the D2 wait; the snapshot; the FINAL state +
   // doc-store flush; only then the socket monitor (isolated, never awaited); the capture flushes; exit.
@@ -9174,6 +9185,20 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
 } else if (isMain) {
   // Non-TTY: start immediately
   log("startup", "Non-TTY mode — starting cron cycles immediately.");
+  // Start notice (lifecycle-notify.js): one fire-and-forget line, the daemon only. Counts come
+  // from the position registry loaded above (no chain read); the commit from the .git files.
+  _lifecycleNoticeArmed = true;
+  try {
+    if (lifecycleNotifyEnabled(config.management)) {
+      const counts = positionCounts(getTrackedPositions(true));
+      sendLifecycleNotice(sendHTML, startNoticeText({
+        commit: readGitShortCommit(REPO_ROOT), openPositions: counts.open, heldPositions: counts.held,
+        dryRun: process.env.DRY_RUN === "true", escape: escapeHTML,
+      }), (e) => log("telegram_error", `start notice failed: ${e?.message || e}`));
+    }
+  } catch (e) {
+    log("startup_warn", `start notice skipped: ${e?.message || e}`);
+  }
   startCronJobs();
   maybeRunMissedBriefing().catch(() => { });
   startPolling(telegramHandler);

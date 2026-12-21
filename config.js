@@ -429,6 +429,9 @@ export const config = {
     // Alert when a held position's trusted reading reaches the stop level (once per hold, with
     // the [HOLD_DOWNSIDE_SHADOW] line). Nothing is closed.
     holdDownsideAlertEnabled: u.holdDownsideAlertEnabled ?? true,
+    // One Telegram line when the daemon starts and one when it begins to stop
+    // (lifecycle-notify.js; fire-and-forget, the PM2 / non-TTY daemon only). false = none.
+    lifecycleNotifyEnabled: u.lifecycleNotifyEnabled !== false && u.lifecycleNotifyEnabled !== "false",
     // Thin-pool hold limit (hold-thin-limit.js, 2026-10-11, operator): a HELD position whose
     // pool TVL at entry was under holdThinPoolTvlUsd is closed once its PnL on capital is
     // confirmed (2 valuations, holdThinPoolLimitConfirmSec) at or under holdThinPoolLimitPct.
@@ -1215,6 +1218,7 @@ export function reloadScreeningThresholds(overrides = null) {
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);
     if (fresh.holdDownsideAlertEnabled !== undefined) config.management.holdDownsideAlertEnabled = fresh.holdDownsideAlertEnabled !== false;
+    if (fresh.lifecycleNotifyEnabled !== undefined) config.management.lifecycleNotifyEnabled = fresh.lifecycleNotifyEnabled !== false && fresh.lifecycleNotifyEnabled !== "false";
     if (fresh.adoptThinPoolWarnEnabled !== undefined) config.management.adoptThinPoolWarnEnabled = fresh.adoptThinPoolWarnEnabled !== false;
     if (HOLD_THIN_LIMIT_MODES.includes(fresh.holdThinPoolLimitMode)) config.management.holdThinPoolLimitMode = fresh.holdThinPoolLimitMode;
     if (fresh.holdThinPoolLimitPct != null && Number(fresh.holdThinPoolLimitPct) < 0) config.management.holdThinPoolLimitPct = Number(fresh.holdThinPoolLimitPct);

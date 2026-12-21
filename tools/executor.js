@@ -875,6 +875,7 @@ const toolMap = {
       readingGuardMode: ["management", "readingGuardMode"], // off | shadow — reading guard on non-held positions (log only)
       flowGuardShadowMode: ["management", "flowGuardShadowMode"], // off | shadow — flow guard shadow on non-armed positions (log only)
       holdDownsideAlertEnabled: ["management", "holdDownsideAlertEnabled"],
+      lifecycleNotifyEnabled: ["management", "lifecycleNotifyEnabled"], // true | false — Telegram start / stop notices
       // Thin-pool hold limit (hold-thin-limit.js) — closes a HELD thin-pool position at the limit. off | shadow | enforce.
       holdThinPoolLimitMode: ["management", "holdThinPoolLimitMode"],
       holdThinPoolLimitPct: ["management", "holdThinPoolLimitPct"],
@@ -1305,6 +1306,10 @@ const toolMap = {
         normalizedVal = val === true || val === "true";
       }
       if (match[0] === "marketPnlDisplayEnabled") {
+        if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
+        normalizedVal = val === true || val === "true";
+      }
+      if (match[0] === "lifecycleNotifyEnabled") {
         if (![true, false, "true", "false"].includes(val)) { unknown.push(key); continue; }
         normalizedVal = val === true || val === "true";
       }
