@@ -709,7 +709,8 @@ const toolMap = {
   close_position: closePosition,
   rebalance_position: rebalancePosition,
   get_wallet_balance: getWalletBalances,
-  swap_token: swapToken,
+  // The model-facing tool: internal-only options are removed first (sanitizeSwapToolArgs).
+  swap_token: (args) => swapToken(sanitizeSwapToolArgs(args)),
   get_top_lpers: studyTopLPers,
   study_top_lpers: studyTopLPers,
   set_position_note: ({ position_address, instruction }) => {
@@ -1470,6 +1471,20 @@ const toolMap = {
     return { success: true, applied: redactAppliedConfig(applied), unknown, reason };
   },
 };
+
+/**
+ * swap_token arguments as a tool caller (the model, Telegram, the CLI) may pass them: the
+ * internal-only options of swapToken are removed — `amount_raw` (a raw sell amount is for the
+ * bot's own sell-all paths, which call swapToken directly) and `after_execute` (a log-only hook).
+ * Everything else is passed on unchanged. Pure.
+ */
+export const SWAP_TOOL_INTERNAL_ONLY_ARGS = Object.freeze(["amount_raw", "after_execute"]);
+export function sanitizeSwapToolArgs(args) {
+  if (!args || typeof args !== "object") return args;
+  const out = { ...args };
+  for (const k of SWAP_TOOL_INTERNAL_ONLY_ARGS) delete out[k];
+  return out;
+}
 
 // Tools that modify on-chain state (need extra safety checks)
 const WRITE_TOOLS = new Set([

@@ -22,7 +22,7 @@ import {
 import { waitForCloseTokens, resolveExitSwapToken } from "../exit-swap-wait.js";
 
 const wallet = await import("../tools/wallet.js");
-const { swapBaseToSolWithRetry } = await import("../tools/executor.js");
+const { swapBaseToSolWithRetry, executeTool, sanitizeSwapToolArgs, SWAP_TOOL_INTERNAL_ONLY_ARGS } = await import("../tools/executor.js");
 const { config } = await import("../config.js");
 
 // The production reading (jsonParsed tokenAmount of the wallet's token account).
@@ -232,6 +232,27 @@ test("swapToken: amount_raw goes to /order exactly, with no decimals lookup; a t
       assert.equal(calls.orders.length, 0);
     }
   } finally { cap.restore(); globalThis.fetch = realFetch; proto.getParsedAccountInfo = realProto.getParsedAccountInfo; }
+});
+
+test("swap_token tool: a model cannot pass amount_raw (or any internal-only option) — only internal callers can", async () => {
+  assert.deepEqual([...SWAP_TOOL_INTERNAL_ONLY_ARGS], ["amount_raw", "after_execute"]);
+  assert.deepEqual(sanitizeSwapToolArgs({ input_mint: "A", output_mint: "B", amount: 1.5, amount_raw: "999999999999", after_execute: () => {}, slippage_bps: 50 }), { input_mint: "A", output_mint: "B", amount: 1.5, slippage_bps: 50 });
+  assert.deepEqual(sanitizeSwapToolArgs({ input_mint: "A", output_mint: "B", amount: 1 }), { input_mint: "A", output_mint: "B", amount: 1 });
+  assert.equal(sanitizeSwapToolArgs(null), null);
+  const args = { input_mint: "A", amount_raw: "5" };
+  sanitizeSwapToolArgs(args);
+  assert.equal(args.amount_raw, "5", "the caller's object is not mutated");
+  // through the real tool dispatch: the /order amount is the token amount × 10^decimals, not the supplied raw
+  const cap = captureLogs();
+  try {
+    const calls = jupiter();
+    await executeTool("swap_token", { input_mint: PLAIN_MINT, output_mint: "SOL", amount: 2.5, amount_raw: "999999999999" });
+    assert.equal(calls.orders.length, 1);
+    assert.equal(calls.orders[0].amount, "2500000", "2.5 tokens at 6 decimals — the model-supplied amount_raw was dropped");
+    assert.equal(calls.decimalsLookups, 1);
+  } finally { cap.restore(); globalThis.fetch = realFetch; proto.getParsedAccountInfo = realProto.getParsedAccountInfo; }
+  const src = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
+  assert.match(src, /swap_token: \(args\) => swapToken\(sanitizeSwapToolArgs\(args\)\),/);
 });
 
 test("getSwapQuote: a raw digit string is sent exactly; a numeric amount_raw is floored as before", async () => {
