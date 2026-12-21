@@ -480,7 +480,7 @@ export function trailRereadEnforceBlocker(pos, ctx = {}) {
   if (ctx.profitSuppressed === true) return "profit exits are suppressed for this position";
   if (pos.capital_rebase_pending) return "a capital re-base is pending";
   if (ctx.pendingFlow) return "a bot flow is pending";
-  if (pos.hold_resume_rebase) return "a hold-release re-base is pending";
+  if (pos.hold_resume_rebase) return pos.hold_resume_rebase_reason === "tx_unindexed" ? "a re-base after an unverified re-range is pending" : pos.hold_resume_rebase_reason === "redeposit_basis" ? "a re-base after a PnL % basis switch is pending" : "a hold-release re-base is pending";
   if (pos.trailing_active !== true) return "trailing is no longer armed";
   const ep = pos.trail_reread_shadow?.open;
   if (!ep || ep.first_at !== ctx.firstAt) return "the episode is no longer open (the live rule ended it)";

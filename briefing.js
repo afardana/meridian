@@ -13,6 +13,12 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { formatLedgerTruthLine, flowsBetween } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { fmtWib } from "./wib-time.js";
+
+/** "◎1.2345 ($172.80)" — $ only from the cached SOL price (never a SOL-valued *_usd field). */
+function fmtSolWithPrice(sol) {
+  const px = getSolPriceUsd();
+  return `◎${Number(sol || 0).toFixed(4)}${px > 0 ? ` ($${(sol * px).toFixed(2)})` : ""}`;
+}
 import { usePg, query } from "./db/pool.js";
 
 /**
@@ -196,13 +202,18 @@ export async function generateBriefingData() {
   }
 
   // 4b. Live portfolio value (best-effort — never let an RPC hiccup break the briefing)
-  let liveByPos = null, liveValUsd = null, liveFeeUsd = null;
+  let liveByPos = null, liveValUsd = null, liveFeeUsd = null, liveValSol = null, liveFeeSol = null;
   try {
     const live = await getMyPositions({ force: false, silent: true });
     const lp = live?.positions || [];
     liveByPos = new Map(lp.map(p => [p.position, p]));
     liveValUsd = lp.reduce((s, p) => s + (p.total_value_true_usd ?? p.total_value_usd ?? 0), 0);
     liveFeeUsd = lp.reduce((s, p) => s + (p.unclaimed_fees_true_usd ?? p.unclaimed_fees_usd ?? 0), 0);
+    // Display only (plan 18): in solMode the *_usd fields carry SOL — show ◎, $ from the SOL price.
+    if (config.management.solMode) {
+      liveValSol = lp.reduce((s, p) => s + (Number(p.total_value_usd) || 0), 0);
+      liveFeeSol = lp.reduce((s, p) => s + (Number(p.unclaimed_fees_usd) || 0), 0);
+    }
   } catch (e) {
     log("briefing_warn", `Live portfolio value unavailable: ${e.message}`);
   }
@@ -300,9 +311,11 @@ export async function generateBriefingData() {
     ranked.length >= 2 ? `💔 Worst: ${fmtPerf(ranked[ranked.length - 1])}` : null,
     "",
     `<b>Portfolio (now)</b>`,
-    liveValUsd != null
-      ? `💼 Value: $${liveValUsd.toFixed(2)} · 💵 Unclaimed: $${(liveFeeUsd ?? 0).toFixed(2)} · 📂 Open: ${openPositions.length}`
-      : `📂 Open Positions: ${openPositions.length}`,
+    liveValSol != null
+      ? `💼 In positions: ${fmtSolWithPrice(liveValSol)} · 💵 Unclaimed: ◎${(liveFeeSol ?? 0).toFixed(4)} · 📂 Open: ${openPositions.length}`
+      : liveValUsd != null
+        ? `💼 Value: $${liveValUsd.toFixed(2)} · 💵 Unclaimed: $${(liveFeeUsd ?? 0).toFixed(2)} · 📂 Open: ${openPositions.length}`
+        : `📂 Open Positions: ${openPositions.length}`,
     ...openLines,
     ...(heldLine ? [heldLine] : []),
     perfSummary

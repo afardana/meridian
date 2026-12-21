@@ -873,6 +873,7 @@ const toolMap = {
       graceLockShadowArmPct: ["management", "graceLockShadowArmPct"], // % confirmed in-grace peak that arms it (> 0)
       graceLockShadowDropPct: ["management", "graceLockShadowDropPct"], // pp under that peak that fires it (> 0)
       readingGuardMode: ["management", "readingGuardMode"], // off | shadow — reading guard on non-held positions (log only)
+      txUnindexedGuardMode: ["management", "txUnindexedGuardMode"], // off | shadow — transaction not yet in Meteora's record (enforce: operator only, user-config.json)
       flowGuardShadowMode: ["management", "flowGuardShadowMode"], // off | shadow — flow guard shadow on non-armed positions (log only)
       holdDownsideAlertEnabled: ["management", "holdDownsideAlertEnabled"],
       lifecycleNotifyEnabled: ["management", "lifecycleNotifyEnabled"], // true | false — Telegram start / stop notices
@@ -1217,6 +1218,9 @@ const toolMap = {
       if (match[0] === "graceBackstopStopMode" && !GRACE_BACKSTOP_UPDATE_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
+      // off | shadow only: enforce makes readings not management-ready (pauses exits) and is set by the
+      // operator in user-config.json (read at startup and on hot reload), never by a model.
+      if (match[0] === "txUnindexedGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; }
       if (match[0] === "tvlRelativeExitMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "holdLimitBounceMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       // off | shadow only: enforce (an exit-timing rule, 2026-12-17) is set by the operator in user-config.json

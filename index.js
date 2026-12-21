@@ -104,7 +104,7 @@ import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
 import { parseShape } from "./bin-shape.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -131,6 +131,7 @@ import { noteScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
+import { formatMgmtWalletHeader } from "./mgmt-header.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getCachedLpStudy, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
@@ -1800,6 +1801,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       if (valuationUnsafe && !operatorHold) {
         registerExitSignal(p.position, null, 1);
         trailRereadAfter(p, { source: "management", notReady: true }); // log only: the live streak was just cleared
+        // tx-unindexed guard: the range bookkeeping the evaluator would do, without peak or exit (state.js)
+        try { noteUnverifiedRangeReading(p.position, p, config.management); } catch (e) { log("state_warn", `[TX_UNINDEXED] ${p.pair}: ${e.message}`); }
         log("pnl_safety", `Automatic exits suppressed for ${p.pair}: valuation is not management-ready (${p.pnl_quality || "unknown"}${p.pnl_quality_reason ? `; ${p.pnl_quality_reason}` : ""})`);
       }
       if (!operatorHold && !valuationUnsafe) {
@@ -1984,8 +1987,9 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
         }
       }
 
-      const val = dualCur(p.total_value_usd, p.total_value_true_usd);
-      const unclaimed = dualCur(p.unclaimed_fees_usd, p.unclaimed_fees_true_usd);
+      // Plan 18: no per-row $ in solMode — the header carries the wallet total in $.
+      const val = dualCur(p.total_value_usd, null);
+      const unclaimed = dualCur(p.unclaimed_fees_usd, null);
       const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : (act.hold_mode ? `On Hold${handsOffRowSuffix(getTrackedPosition(p.position))}` : act.action) + flowGuardRowSuffix(getTrackedPosition(p.position));
       // pnl_pct is the API's (lags fee accrual); pnl_pct_derived is the local
       // fee-inclusive total (balance + unclaimed fees − deposit). Show Σ when
@@ -1997,12 +2001,12 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       pnlStr += netPnlSuffix(p); // two-sided positions: estimated net of entry + exit swap costs
       const pnlNum = p.pnl_pct_derived ?? p.pnl_pct ?? 0;
       const pnlEmoji = pnlNum >= 0 ? "📈" : "📉";
-      const yieldStr = p.fee_per_tvl_24h != null ? `${p.fee_per_tvl_24h.toFixed(2)}%` : "?%";
+      const yieldStr = p.fee_per_tvl_24h != null ? `${p.fee_per_tvl_24h.toFixed(1)}%` : "?%";
 
       // Two compact lines per position: identity/status/action, then the numbers.
       const ageStr = p.age_minutes != null ? fmtDuration(p.age_minutes) : "?";
       let line = `<b>${index + 1}.</b> <a href="https://app.meteora.ag/dlmm/${p.pool}"><b>${tagPair(escapeHTML(p.pair), ownerOf(p))}</b></a> ${trendArrow} · ${statusText} · <b>${statusLabel}</b>` +
-                 `\n   💰<code>${val}</code> · ${pnlEmoji} ${pnlStr} · ⏱️ ${ageStr} · 💎<code>${unclaimed}</code> (${yieldStr}/24h)` +
+                 `\n   💰<code>${val}</code> · ${pnlEmoji} ${pnlStr} · ⏱️ ${ageStr} · 💎<code>${unclaimed}</code> · ${yieldStr}/24h` +
                  OorDetail;
 
       if (p.instruction) line += `\n   └ 📝 <i>"${escapeHTML(p.instruction)}"</i>`;
@@ -2036,7 +2040,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     const displayUnclaimed = config.management.solMode
       ? `${totalUnclaimed.toFixed(4)}${totalUnclaimedTrueUsd > 0 ? ` ($${totalUnclaimedTrueUsd.toFixed(2)})` : ""}`
       : totalUnclaimed.toFixed(2);
-    await liveMessage?.note(`📊 Evaluating ${positions.length} active position(s) · ${cur}${displayValue} AUM...`);
+    await liveMessage?.note(`📊 Evaluating ${positions.length} active position(s) · ${cur}${displayValue} in positions...`);
     
     // Calculate countdown remaining for next screening
     const timeSinceLastScreen = Date.now() - _screeningLastTriggered;
@@ -2048,10 +2052,23 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Bubbles are edited in place, so the Telegram timestamp is frozen at creation
     // — surface the actual refresh time in the content (WIB, whatever the host zone).
     const updatedAt = fmtWib(Date.now(), "time_s");
-    mgmtReport = `💼 <b>${cur}${displayValue}</b> · 💵 fees <b>${cur}${displayUnclaimed}</b> · ⏱️ next screen <code>${nextScreenText}</code>` +
+    // solMode (prod): the wallet total — positions + idle + fees + rent — from this
+    // cycle's rows and the last balance sample, no extra RPC (mgmt-header.js, plan 18).
+    const header = config.management.solMode
+      ? formatMgmtWalletHeader({
+          positionsSol: totalValue,
+          unclaimedSol: totalUnclaimed,
+          positionCount: positionData.length,
+          aum: _lastSampledAum,
+          orders: _lastSampledOrders,
+          solPriceUsd: getSolPriceUsd(),
+          nextScreenText,
+        })
+      : `💼 <b>${cur}${displayValue}</b> · 💵 fees <b>${cur}${displayUnclaimed}</b> · ⏱️ next screen <code>${nextScreenText}</code>`;
+    mgmtReport = header +
                  `\n\n` +
                  reportLines.join("\n\n") +
-                 `\n\n<b>${positions.length} position(s)</b> · ${actionSummary} · 🕐 updated <code>${updatedAt}</code>` +
+                 `\n\n<b>${positions.length} position${positions.length === 1 ? "" : "s"}</b> · ${actionSummary} · 🕐 updated <code>${updatedAt}</code>` +
                  `\n${formatLlmStatusLine({ roleModel: config.llm.managementModel })}`;
 
     // Publish the same data to the dashboard-report doc (single source of
@@ -2979,6 +2996,9 @@ function positionsTowardCap(positions) {
 // dashboard-report publish so it can carry the held-token list without making its
 // own (network) wallet call. See the assignment in recordBalanceHistory().
 let _lastSampledAum = null;
+// The same sample's open-limit-order read ({ sol, count } | null) — shown beside the
+// management header's wallet total, never in it (mgmt-header.js).
+let _lastSampledOrders = null;
 // Previous sample's total, to spot a deposit/withdrawal-sized step between two samples.
 let _lastSampledTotalSol = null;
 let _baselineScanInFlight = false;
@@ -3079,6 +3099,7 @@ async function recordBalanceHistory({ freshPositions = true } = {}) {
     // totalSol excludes order escrow by contract (the dashboard adds open orders on
     // top of it). null when the feed is down and no recent value is cached.
     const orders = await getOpenLimitOrderValue(wallet.wallet).catch(() => null);
+    _lastSampledOrders = orders;
 
     await recordBalanceEntry({
       ts: new Date().toISOString(),
@@ -3619,6 +3640,8 @@ export function startCronJobs() {
         if (p.pnl_management_ready === false) {
           registerExitSignal(p.position, null, confirmTicks);
           trailRereadAfter(p, { source: "poller", notReady: true }); // log only: the live streak was just cleared
+          // tx-unindexed guard: the range bookkeeping the evaluator would do, without peak or exit (state.js)
+          try { noteUnverifiedRangeReading(p.position, p, config.management); } catch (e) { log("state_warn", `[TX_UNINDEXED] ${p.pair}: ${e.message}`); }
           recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
           continue;
         }
@@ -4473,8 +4496,7 @@ export function tvlFloorExitAlertText({ pairHtml, held, streak, spanMin, chainTv
     (liquidity ? `Liquidity: ${escapeHTML(liquidity)} (valued at the entry price).\n` : "") +
     (held
       ? "This position was On Hold. The TVL floor is the one rule that closes a held position; closing now and selling the remainder to SOL."
-      : "Closing now and selling the remainder to SOL.") +
-    "\n<i>Switch off with tvlFloorExitMode=off (or shadow).</i>";
+      : "Closing now and selling the remainder to SOL.");
 }
 
 /**
@@ -4934,8 +4956,7 @@ export function holdThinLimitAlertText({ pair, pnlPct, heldSec, valuations, entr
   const basisNote = rawPnlPct != null && Number.isFinite(Number(rawPnlPct)) ? ` on the cost basis of what is left after a partial withdrawal (${fmtPct(rawPnlPct)} on net capital)` : "";
   return `🚨 <b>Thin-pool hold limit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)}${basisNote} has been at or under the ${cfg.limitPct}% limit for ${Math.round(heldSec)}s (${valuations} valuations). ` +
     `Pool TVL at entry ${usdInt(entryTvlUsd)}, under the ${usdInt(cfg.tvlUsd)} thin-pool bar.\n` +
-    "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL." +
-    "\n<i>Switch: holdThinPoolLimitMode (enforce | shadow | off).</i>";
+    "This position was On Hold. A held position in a thin pool is closed at this level; closing now and selling the remainder to SOL.";
 }
 
 // ── Take profit on HOLD (hold-take-profit.js, 2026-12-06) ────────────────────────────────────
@@ -5033,8 +5054,7 @@ export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
 /** Telegram text when the take profit on HOLD closes a held position (one per streak). */
 export function holdTakeProfitAlertText({ pair, pnlPct, heldSec, valuations, levelPct, owner = null }) {
   return `🎯 <b>Take profit — HOLD overridden</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(pnlPct)} has been at or over the ${levelPct}% take-profit level for ${Math.round(heldSec)}s (${valuations} valuations), each reading explained by the price move within 5 pp and confirmed by Meteora's own figure. ` +
-    "This position was On Hold; closing now and selling the remainder to SOL." +
-    "\n<i>Switch: holdTakeProfitMode (enforce | shadow | off) in user-config.json, restart to change.</i>";
+    "This position was On Hold; closing now and selling the remainder to SOL.";
 }
 
 /**
@@ -5046,33 +5066,46 @@ export function avgCostBasisAlertText({ pair, from_sol, to_sol, flows = 1, basis
   const several = Number(flows) > 1;
   return `🧮 <b>Held position — ${several ? "capital changes (net withdrawal)" : "partial withdrawal"}</b>\n${tagPair(escapeHTML(pair), owner)}: capital ${sol(from_sol)} → ${sol(to_sol)}${several ? ` over ${Number(flows)} changes` : ""}. ` +
     `The card now shows ${fmtPct(plain_pnl_pct)} on net capital; the thin-pool hold limit measures ${fmtPct(limit_pnl_pct)} on the cost of what is left (${sol(basis_sol)}) ` +
-    `and closes only when both figures are at or under the ${limit_pct}% limit.` +
-    "\n<i>Switch: holdThinPoolAvgCostBasis (true | false).</i>";
+    `and closes only when both figures are at or under the ${limit_pct}% limit.`;
 }
 
-/** Alert B text: a held position's trusted reading reached the stop level (once per hold). */
+/**
+ * Alert B text: a held position's trusted reading reached the stop level (once per hold).
+ * Trimmed 2026-12-08 (plan 18): the thin-pool line appears only while that limit is in
+ * enforce, in one short sentence; no config key names.
+ */
 export function holdDownsideAlertText({ pair, verdict, heldMin, tracked, mgmt, owner = null }) {
   const cfg = holdThinLimitConfig(mgmt);
   const entry = thinPoolEntry(tracked, cfg);
   const level = verdict.rule === "young_stop" ? "young-token stop" : "stop loss";
-  return `🧊 <b>Held position at the stop level</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(verdict.pnl_pct)} reached the ${level} level (${verdict.threshold_pct}%)` +
+  let thinLine = "";
+  if (entry.thin && cfg.mode === "enforce") {
+    const y = youngTokenStatus(tracked, mgmt);
+    thinLine = tracked?.hold_thin_limit_exempt === true
+      ? `\nThin pool: exempt from the ${cfg.limitPct}% thin-pool limit.`
+      : (y.young === true
+        ? `\nThin pool: the ${cfg.limitPct}% thin-pool limit skips this young token.`
+        : `\nThin pool: the limit closes it at ${cfg.limitPct}% — exempt it on the dashboard card to keep holding.`);
+  }
+  return `🧊 <b>Held position at the stop level</b>\n${tagPair(escapeHTML(pair), owner)}: PnL ${fmtPct(verdict.pnl_pct)} hit the ${level} (${verdict.threshold_pct}%)` +
     `${heldMin != null ? `, ${heldMin} min into the hold` : ""}. Held — nothing closed.` +
-    (entry.thin && cfg.mode === "enforce"
-      ? (tracked?.hold_thin_limit_exempt === true
-        ? `\nThin pool (TVL at entry ${usdInt(entry.entry_tvl_usd)}): exempt from the ${cfg.limitPct}% thin-pool limit (dashboard card) — it will not be closed there.`
-        : (youngTokenStatus(tracked, mgmt).young === true
-          ? `\nThin pool (TVL at entry ${usdInt(entry.entry_tvl_usd)}): the ${cfg.limitPct}% thin-pool hold limit does NOT apply to this position (${youngTokenLabel(youngTokenStatus(tracked, mgmt))}) — it will not be closed there${tvlFloorExitConfig(mgmt).mode === "enforce" ? `; the TVL exit still applies (pool TVL under ${usdInt(tvlFloorExitConfig(mgmt).floorUsd)}${tvlExitDistressClause(mgmt)})` : ""}.`
-          : `\nThin pool (TVL at entry ${usdInt(entry.entry_tvl_usd)}): the thin-pool limit closes it at ${cfg.limitPct}% — exempt it from the dashboard card to keep holding.`))
-      : "") +
-    "\n<i>/unset hands it back to the rules. Switch: holdDownsideAlertEnabled.</i>";
+    thinLine +
+    "\n<i>/unset hands it back to the rules.</i>";
 }
 
 /**
  * Alert A text: an adopted operator position sits in a pool under the thin-pool bar and/or
- * already under the TVL exit's minimum (2026-11-24). Every rule is described by its actual
- * mode: the TVL exit closes a position under its minimum whether it is held or not (and has
- * no per-position exemption), so a pool that is already under it gets a plain warning; in
- * shadow it only logs; off → the TVL exit is not mentioned. Text only — no rule reads it.
+ * already under the TVL exit's minimum (2026-11-24). Trimmed 2026-12-08 (plan 18, operator:
+ * "too much details on reports regarding thin pool"): only what the operator can act on.
+ *  - Pool already under the TVL-exit minimum, TVL exit enforce → 🚨, the close condition in one
+ *    sentence and the per-position override (hands-off, on HOLD).
+ *  - Same, TVL exit shadow → one line: it only logs.
+ *  - Thin pool and the thin-pool hold limit in ENFORCE → one line: on HOLD it closes at the
+ *    limit (exempt on the dashboard card); a young token, which the limit skips, gets nothing.
+ *  - A rule that is off / shadow is not explained; the generic "the TVL exit closes it if TVL
+ *    falls under the minimum" reminder is gone (true of every position).
+ * Returns null when nothing is left to say — the caller then sends nothing (the one-off latch
+ * is already written, so it never retries). Text only — no rule reads it.
  */
 export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, owner = null, young = null }) {
   const cfg = holdThinLimitConfig(mgmt);
@@ -5083,46 +5116,21 @@ export function thinPoolAdoptionAlertText({ pair, amountSol, entryTvlUsd, mgmt, 
   const thin = known && tvl < cfg.tvlUsd;
   const underFloor = known && tvl < tvlExit.floorUsd;
   const floor = usdInt(tvlExit.floorUsd);
-  const urgent = underFloor && tvlExit.mode === "enforce";
-  // Distress gate (2026-11-28): in enforce TVL alone no longer closes; off / shadow keep the old text.
-  const distressOn = tvlFloorDistressConfig(mgmt).mode === "enforce";
-  // Liquidity gate (2026-11-29): in enforce the pool's liquidity must also have left.
-  const liqCfg = tvlFloorLiquidityConfig(mgmt, { warn: null });
-  const liquidityOn = liqCfg.mode === "enforce";
-  const conds = [...(distressOn ? [distressTriggerText(tvlFloorDistressConfig(mgmt))] : []), ...(liquidityOn ? [liquidityTriggerText(liqCfg)] : [])];
-  const gateKeys = ["tvlFloorExitMode", ...(distressOn ? ["tvlFloorExitDistressMode"] : []), ...(liquidityOn ? ["tvlFloorExitLiquidityMode"] : [])];
-  const keyList = gateKeys.length === 2 ? gateKeys.join(" and ") : `${gateKeys.slice(0, -1).join(", ")} and ${gateKeys[gateKeys.length - 1]}`;
-  const title = urgent
-    ? "🚨 <b>Pool already under the TVL-exit minimum — adopted position</b>"
-    : "⚠️ <b>Thin pool — adopted position</b>";
-  const lines = [
-    `${tagPair(escapeHTML(pair), owner)}${size}: pool TVL at entry ${usdInt(entryTvlUsd)}` +
-      (thin ? ` — under the bot's own ${usdInt(cfg.tvlUsd)} entry bar.` : "."),
-  ];
-  if (tvlExit.mode === "enforce") {
-    lines.push(underFloor
-      ? (conds.length
-        ? `It is already under the ${floor} TVL-exit minimum: the bot closes this position only if, on about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min while pool TVL stays under ${floor} (one per management cycle, checked against the on-chain reserves), ${conds.join(", and ")}. HOLD does not prevent that close, and there is no per-position exemption — the switches are the ${keyList} config keys.`
-        : `It is already under the ${floor} TVL-exit minimum: the bot will close this position after about ${tvlExit.minReadings} readings over at least ${tvlExit.minMinutes} min (one per management cycle, checked against the on-chain reserves) unless pool TVL rises back above ${floor}. HOLD does not prevent this, and there is no per-position exemption — the only switch is the tvlFloorExitMode config key.`)
-      : (conds.length
-        ? `Held or not (HOLD does not prevent it), the TVL exit closes it if pool TVL falls under ${floor} and ${conds.join(", and ")}.`
-        : `Held or not, the TVL exit closes it if pool TVL falls under ${floor} (HOLD does not prevent it).`));
-  } else if (tvlExit.mode === "shadow") {
-    lines.push(underFloor
-      ? `It is already under the ${floor} TVL-exit minimum, but tvlFloorExitMode=shadow: the TVL exit only logs a would-close and will not close it.`
-      : `If pool TVL falls under ${floor} the TVL exit only logs a would-close (tvlFloorExitMode=shadow).`);
+  const head = `${tagPair(escapeHTML(pair), owner)}${size}`;
+  const limitLine = thin && cfg.mode === "enforce" && young?.young !== true
+    ? `On HOLD the thin-pool limit closes it at ${cfg.limitPct}% — exempt it on the dashboard card to keep holding.`
+    : null;
+  if (underFloor && tvlExit.mode === "enforce") {
+    return `🚨 <b>Adopted pool is under the TVL-exit minimum</b>\n${head}: pool TVL at entry ${usdInt(entryTvlUsd)}, minimum ${floor}.\n` +
+      `The TVL exit closes it even on HOLD after about ${tvlExit.minReadings} readings over ${tvlExit.minMinutes}+ min under ${floor}${tvlExitDistressClause(mgmt)}. ` +
+      "Per-position override: hands-off (on HOLD)." +
+      (limitLine ? `\n${limitLine}` : "");
   }
-  // Young-token exemption (2026-11-28): only when the creation time is known; else today's text.
-  const youngHere = thin && cfg.mode === "enforce" && young?.young === true;
-  if (thin) {
-    lines.push(cfg.mode === "enforce"
-      ? (youngHere
-        ? `If you put it on hold: the ${cfg.limitPct}% thin-pool hold limit does NOT apply to this position (${youngTokenLabel(young)})${tvlExit.mode === "enforce" ? `; the TVL exit still does (pool TVL under ${floor}${tvlExitDistressClause(mgmt)})` : ""}.`
-        : `If you put it on hold: the thin-pool limit closes it at ${cfg.limitPct}% PnL (you can exempt it from the dashboard card).`)
-      : `If you put it on hold: the thin-pool limit (${cfg.limitPct}%) is NOT closing anything (holdThinPoolLimitMode=${cfg.mode}${cfg.mode === "shadow" ? " — it only logs a would-close" : ""}).`);
-  }
-  const switches = [...(thin ? ["holdThinPoolLimitMode"] : []), ...(youngHere ? ["holdThinPoolYoungTokenHours"] : []), ...(tvlExit.mode !== "off" ? ["tvlFloorExitMode"] : []), ...(tvlExit.mode === "enforce" && distressOn ? ["tvlFloorExitDistressMode"] : []), ...(tvlExit.mode === "enforce" && liquidityOn ? ["tvlFloorExitLiquidityMode"] : []), "adoptThinPoolWarnEnabled"];
-  return `${title}\n${lines.join("\n")}\n<i>Switches: ${switches.join(", ")}.</i>`;
+  const shadowFloor = underFloor && tvlExit.mode === "shadow";
+  if (!shadowFloor && !limitLine) return null;
+  return `⚠️ <b>Thin pool — adopted position</b>\n${head}: pool TVL at entry ${usdInt(entryTvlUsd)}` +
+    (shadowFloor ? `, under the ${floor} TVL-exit minimum (the TVL exit is log-only — it will not close it).` : ".") +
+    (limitLine ? `\n${limitLine}` : "");
 }
 
 /**
@@ -5139,8 +5147,10 @@ function warnThinPoolAdoption(positionAddress) {
     ...(w.thin ? [`thin pool (TVL at entry ${usdInt(w.entry_tvl_usd)} < ${usdInt(holdThinLimitConfig(config.management).tvlUsd)})`] : []),
     ...(w.under_tvl_exit_floor ? [`already under the ${usdInt(tvlFloorExitConfig(config.management).floorUsd)} TVL-exit minimum (tvlFloorExitMode=${w.tvl_exit_mode})`] : []),
   ].join("; ");
-  log("state", `[THIN_POOL_ADOPT] ${pos.pool_name || positionAddress.slice(0, 8)}: adopted — ${why} — operator warned`);
-  sendHTML(thinPoolAdoptionAlertText({ pair: pos.pool_name || positionAddress.slice(0, 8), amountSol: pos.amount_sol, entryTvlUsd: w.entry_tvl_usd, mgmt: config.management, owner: pos, young: youngTokenStatus(pos, config.management) })).catch(() => {});
+  const text = thinPoolAdoptionAlertText({ pair: pos.pool_name || positionAddress.slice(0, 8), amountSol: pos.amount_sol, entryTvlUsd: w.entry_tvl_usd, mgmt: config.management, owner: pos, young: youngTokenStatus(pos, config.management) });
+  // null = nothing the operator can act on (rules off / shadow): logged, no message.
+  log("state", `[THIN_POOL_ADOPT] ${pos.pool_name || positionAddress.slice(0, 8)}: adopted — ${why} — ${text ? "operator warned" : "no rule can act, no message"}`);
+  if (text) sendHTML(text).catch(() => {});
   return true;
 }
 

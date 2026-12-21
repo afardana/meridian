@@ -500,6 +500,9 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
           tokens_usd: Math.round(heldTokensUsd * 100) / 100,
           held_tokens: heldTokens,
           untracked_position_count: aumUntrackedPositionCount,
+          // Positions valued in this sample (display only: the management header uses it to
+          // tell whether the sample's idle SOL still matches the open set — mgmt-header.js).
+          position_count: positionPubkeys.length,
           valuation_complete: aumValuationComplete,
           total_sol: Math.round(totalSol * 1e6) / 1e6,
           total_usd: Math.round(totalUsdVal * 100) / 100,

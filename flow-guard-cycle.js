@@ -17,6 +17,7 @@ import {
   FLOW_SHADOW_MAX_MINTS, FLOW_START_ALERT_INTERVAL_MS, FLOW_BLIND_REPEAT_MS, flowGuardMintOf, flowGuardShadowMode, flowGuardMode,
   storedFlowGuardParams, buildFlowGuardExit, conditionText, FLOW_GUARD_DEFAULT_PARAMS,
 } from "./flow-guard.js";
+import { fmtWib } from "./wib-time.js";
 
 export const FLOW_PREFETCH_BOUND_MS = 4_000;
 const LOG_ONCE_MS = 10 * 60_000;
@@ -188,7 +189,7 @@ export function checkFlowGuard(p, inputs, deps) {
         `🛡 <b>Flow guard — closing${held ? " (HOLD overridden)" : ""}${handsOff ? " (hands-off overridden)" : ""}</b>\n` +
         `${deps.tagPair(deps.escapeHTML(pair), deps.ownerOf(p))}: ${deps.escapeHTML(exit.reason)}\n` +
         `PnL ${deps.escapeHTML(deps.fmtPct(p.pnl_pct))}. Closing now and selling the remainder to SOL.\n` +
-        `<i>Armed by the operator ${deps.escapeHTML(String(tracked.flow_guard.armed_at))}.</i>`,
+        `<i>Armed by the operator ${deps.escapeHTML(fmtWib(tracked.flow_guard.armed_at, "datetime") ?? String(tracked.flow_guard.armed_at))}.</i>`,
       );
     }
     return exit;
