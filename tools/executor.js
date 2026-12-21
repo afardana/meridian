@@ -19,7 +19,7 @@ import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAb
 import { getCachedSymbol } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
 import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
-import { countPositionsTowardCap } from "../position-cap.js";
+import { countPositionsTowardCap, positionReadProblem } from "../position-cap.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
 import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor-distress.js";
@@ -2386,6 +2386,16 @@ async function runSafetyChecks(name, args) {
 
       // Check position count limit + duplicate pool guard — force fresh scan to avoid stale cache
       const positions = await getMyPositions({ force: true });
+      // A FAILED read answers { positions: [], error }: the slot count and both duplicate checks
+      // below would pass on the empty list (2026-12-21). Fail closed — the next cycle reads again.
+      const positionsProblem = positionReadProblem(positions);
+      if (positionsProblem) {
+        log("executor_warn", `[DEPLOY_GUARD] ${args.pool_name || args.pool_address}: position read unavailable (${positionsProblem}) — deploy refused`);
+        return {
+          pass: false,
+          reason: `Position read unavailable (${positionsProblem}) — deploy refused`,
+        };
+      }
       const excludeHold = config.risk.maxPositionsExcludeHold === true;
       const countedPositions = countPositionsTowardCap(positions.positions, {
         excludeHold,

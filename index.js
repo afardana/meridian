@@ -109,7 +109,7 @@ import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, f
 import { recordLiquidityTicks, flushLiquidityTicks, setLiquidityTickCadenceMs } from "./db/liquidity-tick-store.js";
 import { latestBalanceTs, recordBalanceEntry } from "./balance-history.js";
 import { isBalanceJump } from "./balance-jump.js";
-import { countPositionsTowardCap } from "./position-cap.js";
+import { countPositionsTowardCap, positionReadProblem } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
 import { resolveBinStep } from "./bin-step-scale.js";
 import { snapshotAgeMs } from "./position-read-coordinator.js";
@@ -2212,6 +2212,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
       appendDecision({ type: "skip", actor: "SCREENER", summary: `SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}` });
       releaseScreeningBusy();
       return screenReport;
+    }
+
+    // A failed position read answers { positions: [], error } — not "no positions". Handled like
+    // the balance failure below: the cycle stops in the pre-check catch (2026-12-21).
+    const prePositionsProblem = positionReadProblem(prePositions);
+    if (prePositionsProblem) {
+      throw new Error(`Position read failed: ${prePositionsProblem}`);
     }
 
     const excludeHold = config.risk.maxPositionsExcludeHold === true;
