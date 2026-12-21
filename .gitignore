@@ -53,6 +53,9 @@ test-*.js
 .telegram-rolling.json
 .telegram-marker.json.*.tmp
 .telegram-rolling.json.*.tmp
+# update_id of the Telegram update being handled (telegram-backlog.js; ephemeral)
+.telegram-inflight.json
+.telegram-inflight.json.*.tmp
 
 # Shadow-replay generated dataset (offline analysis artifact — scripts/replay/)
 scripts/replay/dataset.json

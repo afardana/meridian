@@ -8965,7 +8965,7 @@ if (isMain && isTTY) {
   launchCron();
   maybeRunMissedBriefing().catch(() => { });
 
-  startPolling(telegramHandler);
+  startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();
 
   console.log(`
@@ -9201,7 +9201,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
   }
   startCronJobs();
   maybeRunMissedBriefing().catch(() => { });
-  startPolling(telegramHandler);
+  startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();
   (async () => {
     try {
