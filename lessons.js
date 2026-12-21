@@ -320,7 +320,7 @@ export function exitSwapSlippageSol({ tokens_swapped, ref_price_sol, sol_receive
   return slip;
 }
 
-export function recordExitSwapOutcome(position, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, value_usd = null, tokens_swapped = null, ref_price_sol = null, fee_bps = null, router = null } = {}) {
+export function recordExitSwapOutcome(position, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, market_usd_source = null, value_usd = null, tokens_swapped = null, ref_price_sol = null, fee_bps = null, router = null } = {}) {
   if (!position) return false;
   const data = load();
   let rec = null;
@@ -328,7 +328,7 @@ export function recordExitSwapOutcome(position, { sol_received = null, sol_recei
     if (data.performance[i].position === position) { rec = data.performance[i]; break; }
   }
   if (!rec) return false; // recordPerformance may have skipped (suspicious record) — nothing to amend
-  applyExitSwapOutcome(rec, { sol_received, sol_received_source, sol_received_quoted, gas_sol, market_usd, value_usd, tokens_swapped, ref_price_sol, fee_bps, router });
+  applyExitSwapOutcome(rec, { sol_received, sol_received_source, sol_received_quoted, gas_sol, market_usd, market_usd_source, value_usd, tokens_swapped, ref_price_sol, fee_bps, router });
   save(data);
   return true;
 }
@@ -362,7 +362,7 @@ export function amendExitSwapBuildShadow(position, field) {
  * `pnl_sol_net_modelled` moves (the close audit runs ≥ 10 min after the close, so this is a
  * guard, not a path seen in production).
  */
-export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, value_usd = null, tokens_swapped = null, ref_price_sol = null, fee_bps = null, router = null } = {}) {
+export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_source = null, sol_received_quoted = null, gas_sol = null, market_usd = null, market_usd_source = null, value_usd = null, tokens_swapped = null, ref_price_sol = null, fee_bps = null, router = null } = {}) {
   const slippage_usd = (market_usd != null && value_usd != null)
     ? Math.round((market_usd - value_usd) * 100) / 100
     : null;
@@ -374,6 +374,9 @@ export function applyExitSwapOutcome(rec, { sol_received = null, sol_received_so
       ? { sol_received_quoted: Math.round(Number(sol_received_quoted) * 1e6) / 1e6 } : {}),
     gas_sol: gas_sol,
     market_usd: market_usd != null ? Math.round(market_usd * 100) / 100 : null,
+    // Present only when the mark is NOT the market feed's: "pool_price" = the token had no market
+    // price and was valued at the pool's active-bin price (exit-swap-wait.js, 2026-12-21).
+    ...(market_usd != null && typeof market_usd_source === "string" && market_usd_source ? { market_usd_source: market_usd_source.slice(0, 20) } : {}),
     value_usd: value_usd != null ? Math.round(value_usd * 100) / 100 : null,
     slippage_usd,
     // Jupiter's applied fee and the router that won the /order (2026-12-01, efficiency review J1);

@@ -133,7 +133,8 @@ export async function waitForCloseTokens({
 
 /**
  * USD value of the wallet's remainder of `mint` after an exit swap, priced at the swap's own
- * reading (usd ÷ balance of the token it swapped) or else the pool price × SOL price. Pure.
+ * reading (usd ÷ balance of the token it swapped) or else the pool price × SOL price — for a
+ * scaled-UI mint the pool price first (see below). Pure.
  * Null when the remainder or every price is unknown.
  */
 export function remainderUsd({ remainderTokens, swappedToken = null, refPriceSol = null, solPriceUsd = null }) {
@@ -142,11 +143,18 @@ export function remainderUsd({ remainderTokens, swappedToken = null, refPriceSol
   if (!(rem > 0)) return 0;
   const tb = finite(swappedToken?.balance);
   const tu = finite(swappedToken?.usd);
-  if (tb != null && tb > 0 && tu != null && tu > 0) return rem * (tu / tb);
   const px = finite(refPriceSol);
   const sp = finite(solPriceUsd);
-  if (px != null && px > 0 && sp != null && sp > 0) return rem * px * sp;
-  return null;
+  const poolUsd = px != null && px > 0 && sp != null && sp > 0 ? rem * px * sp : null;
+  // A scaled-UI mint (Token-2022 ScaledUiAmount: `ui_balance` differs from `balance`): the token's
+  // `usd` is the RPC's UI figure × the feed price, while `remainderTokens` and `balance` are real
+  // quantities, so usd ÷ balance carries the UI multiplier (× 1.486 on OPENAI). The pool price is
+  // per real token by construction, so it values such a remainder when it is known (2026-12-21).
+  const tui = finite(swappedToken?.ui_balance);
+  const scaled = tui != null && tb != null && tb > 0 && Math.abs(tui - tb) > 1e-9 * Math.max(tui, tb);
+  if (scaled && poolUsd != null) return poolUsd;
+  if (tb != null && tb > 0 && tu != null && tu > 0) return rem * (tu / tb);
+  return poolUsd;
 }
 
 /** The one-line Telegram text for an exit remainder the dust sweeper will never sell. Pure. */

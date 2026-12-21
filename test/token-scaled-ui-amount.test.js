@@ -19,7 +19,7 @@ import fs from "node:fs";
 import {
   toRawBigInt, rawToDecimalString, rawToNumber, parsedTokenQuantity, sumTokenQuantities, isScaledUiBalance,
 } from "../token-amount.js";
-import { waitForCloseTokens, resolveExitSwapToken } from "../exit-swap-wait.js";
+import { waitForCloseTokens, resolveExitSwapToken, remainderUsd } from "../exit-swap-wait.js";
 
 const wallet = await import("../tools/wallet.js");
 const { swapBaseToSolWithRetry, executeTool, sanitizeSwapToolArgs, SWAP_TOOL_INTERNAL_ONLY_ARGS } = await import("../tools/executor.js");
@@ -358,6 +358,32 @@ test("the wait compares the REAL quantity with the close's expectation and hands
   // the strict resolver keeps the raw amount of a fresh reading when the snapshot failed
   const t = resolveExitSwapToken({ balances: { tokens: [], error: "x" }, baseMint: OPENAI_MINT, mintOverride: { mint: OPENAI_MINT, balance: 0.007789511, amount_raw: "7789511", decimals: 9, ui_balance: 0.011576262 } });
   assert.deepEqual(t.token, { mint: OPENAI_MINT, symbol: OPENAI_MINT.slice(0, 8), balance: 0.007789511, amount_raw: "7789511", decimals: 9, ui_balance: 0.011576262, usd: null });
+});
+
+test("remainder alert figure: a scaled-UI mint is valued at the pool price, not at UI-based USD ÷ real balance", async () => {
+  // plain mint: the swap's own reading, exactly as before (with or without a pool price)
+  const plain = { balance: 2000, usd: 20 };
+  assert.equal(remainderUsd({ remainderTokens: 500, swappedToken: plain }), 5);
+  assert.equal(remainderUsd({ remainderTokens: 500, swappedToken: plain, refPriceSol: 0.0002, solPriceUsd: 100 }), 5);
+  assert.equal(remainderUsd({ remainderTokens: 500, swappedToken: { ...plain, ui_balance: 2000 }, refPriceSol: 0.0002, solPriceUsd: 100 }), 5, "ui_balance equal to balance is not a scaled mint");
+  // the OPENAI token: usd 3.47 is 0.011576262 (UI) × $300; half of the REAL balance remains
+  const scaled = { balance: 0.007789511, ui_balance: 0.011576262, usd: 3.47 };
+  const rem = 0.007789511 / 2;
+  const pool = remainderUsd({ remainderTokens: rem, swappedToken: scaled, refPriceSol: 3, solPriceUsd: 100 });
+  assert.ok(Math.abs(pool - rem * 3 * 100) < 1e-12, "pool price × SOL price per real token");
+  // no pool price: the swap's own reading is all there is (consistent with token.usd, UI multiplier included)
+  assert.ok(Math.abs(remainderUsd({ remainderTokens: rem, swappedToken: scaled }) - 3.47 / 2) < 1e-12);
+  assert.equal(remainderUsd({ remainderTokens: 0, swappedToken: scaled, refPriceSol: 3, solPriceUsd: 100 }), 0);
+  assert.equal(remainderUsd({ remainderTokens: null, swappedToken: scaled }), null);
+  // an unpriced token valued at the pool price is labelled on the record; a market-priced one is not
+  const L = await import("../lessons.js");
+  const rec = (extra) => L.applyExitSwapOutcome({ pnl_sol: 0.01, pnl_usd: 1 }, { sol_received: 0.19, sol_received_source: "quote", market_usd: 20, value_usd: 19, tokens_swapped: 5000, ref_price_sol: 0.00004, ...extra }).exit_swap;
+  assert.equal(rec({ market_usd_source: "pool_price" }).market_usd_source, "pool_price");
+  assert.equal("market_usd_source" in rec({}), false);
+  assert.equal("market_usd_source" in rec({ market_usd_source: null }), false);
+  assert.equal("market_usd_source" in rec({ market_usd: null, market_usd_source: "pool_price" }), false, "no mark, no label");
+  const src = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
+  assert.equal(src.split("market_usd_source: token?.usd_source ?? null,").length - 1, 2, "both record sites pass it");
 });
 
 test("wiring: no sell or balance path reads uiAmount as the quantity any more", () => {

@@ -1815,6 +1815,7 @@ function exitSwapOutcomeFields({ swapResult, token, balances, refPriceSol }) {
     sol_received_quoted: swapResult.amount_out != null && Number.isFinite(Number(swapResult.amount_out)) ? Number(swapResult.amount_out) / 1e9 : null,
     gas_sol: swapResult.gas_cost_sol ?? null,
     market_usd: token?.usd ?? null,
+    market_usd_source: token?.usd_source ?? null, // "pool_price" when the feed had no price
     value_usd: solPrice > 0 ? solReceived * solPrice : null,
     tokens_swapped: token?.balance ?? null,
     ref_price_sol: refPriceSol ?? null,
@@ -2255,6 +2256,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
                   sol_received_quoted: swapResult.amount_out != null && Number.isFinite(Number(swapResult.amount_out)) ? Number(swapResult.amount_out) / 1e9 : null,
                   gas_sol: swapResult.gas_cost_sol ?? null,
                   market_usd: token?.usd ?? null,
+                  market_usd_source: token?.usd_source ?? null, // "pool_price" when the feed had no price
                   value_usd: valueUsd,
                   tokens_swapped: token?.balance ?? null,
                   ref_price_sol: result.exit_ref_price_sol ?? null,
