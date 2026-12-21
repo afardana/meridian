@@ -1423,7 +1423,8 @@ export async function runMaxHoldEvolution(perfData, config, { now = Date.now(), 
     ? { last_step_at: at, step: { at, from: v.from, to: v.to, metric_before: v.row?.sum ?? null, n: v.row?.n ?? null, status: "pending" } }
     : { last_step_at: at, step: { ...st.step, status: "reverted", reverted_at: at, check_sum: v.check_sum } };
   save(data);
-  const text = `⏱️ <b>Max hold ${v.action === "revert" ? "reverted" : "evolved"}</b>: maxHoldMinutes ${v.from} → ${v.to}\n<i>${v.reason}</i>`;
+  const escR = String(v.reason ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const text = `⏱️ <b>Max hold ${v.action === "revert" ? "reverted" : "changed"}</b>: ${v.from} → ${v.to} min\n<i>${escR}</i>`;
   try {
     if (notify) await notify(text);
     else {

@@ -152,5 +152,6 @@ export function analyzePositionHealth({ position, snapshots = [], config = DEFAU
  */
 export function formatHealthAlertLines(alerts) {
   if (!Array.isArray(alerts) || alerts.length === 0) return [];
-  return alerts.map((a) => `   └ ${a.severity === "warn" ? "🟠" : "ℹ️"} <i>${a.message}</i>`);
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return alerts.map((a) => `   └ ${a.severity === "warn" ? "🟠" : "ℹ️"} <i>${esc(a.message)}</i>`);
 }

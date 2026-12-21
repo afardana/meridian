@@ -343,7 +343,7 @@ test("texts: reason clause, combined evidence, held-back line and Telegram text;
     assert.equal(sanitizeTelegramHTML(html), html, html);
     assert.match(html, /^ℹ️ <b>Pool under the TVL minimum — not closing/);
     assert.match(html, /🧑 Fortnite2-SOL: pool TVL \$8,424 \(on-chain \$8,580\) is under the \$10,000 minimum and the pool shows distress/);
-    assert.match(html, /tvlFloorExitLiquidityMode=off restores the rule without this check/);
+    assert.doesNotMatch(html, /tvlFloorExitLiquidityMode/, "plan 18: no config key names");
   }
   assert.match(liquidityHeldBackAlertText({ pairHtml: "P", poolTvlUsd: 1, chainTvlUsd: 1, floorUsd: 10000, gate: g({ verdict: "stayed", ratio: 1.31 }) }),
     /not closing: no liquidity withdrawal shown<\/b>\nP: pool TVL \$1 \(on-chain \$1\) is under the \$10,000 minimum, but less than 50% of its liquidity at entry is shown to have been withdrawn \(131% still there, valued at the entry price\)\./);
@@ -541,8 +541,7 @@ test("alert text: with no liquidity clause the 🚨 message equals the pre-chang
       const head = `🚨 <b>TVL floor exit${held ? " — HOLD overridden" : ""}</b>\n🧑 PVE-SOL: pool TVL $8,218 is below the $10,000 floor ` +
         "(3 readings over 6m; on-chain reserves $8,100). PnL -5.73%.\n" +
         (evidence ? `Pool distress: ${evidence.replace(/^with /, "")}.\n` : "") +
-        (held ? "This position was On Hold. The TVL floor is the one rule that closes a held position; closing now and selling the remainder to SOL." : "Closing now and selling the remainder to SOL.") +
-        "\n<i>Switch off with tvlFloorExitMode=off (or shadow).</i>";
+        (held ? "This position was On Hold. The TVL floor is the one rule that closes a held position; closing now and selling the remainder to SOL." : "Closing now and selling the remainder to SOL.");
       assert.equal(I.tvlFloorExitAlertText(base), head);
     }
   }

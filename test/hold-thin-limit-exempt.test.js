@@ -175,13 +175,13 @@ const sequence = (a) => [feed(a, -20, 10, 0), feed(a, -26, 3, 5), feed(a, -27, 2
   const I = await import("../index.js");
   const { sanitizeTelegramHTML } = await import("../telegram.js");
   const a = I.thinPoolAdoptionAlertText({ pair: "F-SOL", amountSol: 1, entryTvlUsd: 42622.68, mgmt: {} });
-  assert.match(a, /closes it at -25% PnL \(you can exempt it from the dashboard card\)/);
-  assert.doesNotMatch(I.thinPoolAdoptionAlertText({ pair: "F-SOL", amountSol: 1, entryTvlUsd: 42622.68, mgmt: { holdThinPoolLimitMode: "shadow" } }), /exempt/);
+  assert.match(a, /closes it at -25% — exempt it on the dashboard card to keep holding/);
+  assert.equal(I.thinPoolAdoptionAlertText({ pair: "F-SOL", amountSol: 1, entryTvlUsd: 42622.68, mgmt: { holdThinPoolLimitMode: "shadow" } }), null);
   const v = { rule: "stop_loss", threshold_pct: -15, pnl_pct: -15.4 };
   const b = I.holdDownsideAlertText({ pair: "F-SOL", verdict: v, heldMin: 3, tracked: { entry_tvl: 42622.68 }, mgmt: {} });
-  assert.match(b, /closes it at -25% — exempt it from the dashboard card to keep holding\./);
+  assert.match(b, /closes it at -25% — exempt it on the dashboard card to keep holding\./);
   const bx = I.holdDownsideAlertText({ pair: "F-SOL", verdict: v, heldMin: 3, tracked: { entry_tvl: 42622.68, hold_thin_limit_exempt: true }, mgmt: {} });
-  assert.match(bx, /exempt from the -25% thin-pool limit \(dashboard card\) — it will not be closed there\./);
+  assert.match(bx, /\nThin pool: exempt from the -25% thin-pool limit\./);
   assert.doesNotMatch(bx, /closes it at/);
   for (const t of [a, b, bx]) assert.equal(sanitizeTelegramHTML(t), t);
 }

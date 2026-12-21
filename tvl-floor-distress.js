@@ -338,8 +338,7 @@ export function distressHeldBackAlertText({ pairHtml, poolTvlUsd, chainTvlUsd, f
     why = `Not closing: no loss at or under ${c.lossPct}% and no heavy selling (${turn}, ${priceOf(cur)}).`;
   }
   return `ℹ️ <b>Pool under the TVL minimum — not closing</b>\n${pairHtml}: pool TVL ${usdTxt(poolTvlUsd)} (on-chain ${usdTxt(chainTvlUsd)}) is under the ${usdTxt(floorUsd)} minimum; ${pnlTxt}.\n` +
-    `${why}\nIt closes if, on ${tvlCfg.minReadings} readings over at least ${tvlCfg.minMinutes} min while pool TVL stays under ${usdTxt(floorUsd)}, ${distressTriggerText(c)}${liquidityText ? `, and ${liquidityText}` : ""}.` +
-    "\n<i>tvlFloorExitDistressMode=off restores the old rule (TVL alone closes).</i>";
+    `${why}\nIt closes if, on ${tvlCfg.minReadings} readings over at least ${tvlCfg.minMinutes} min while pool TVL stays under ${usdTxt(floorUsd)}, ${distressTriggerText(c)}${liquidityText ? `, and ${liquidityText}` : ""}.`;
 }
 
 /** The held-back log line's explanation (what is missing and what would close it). */

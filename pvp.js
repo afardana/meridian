@@ -132,5 +132,8 @@ function extractSymbolFromPair(pairName) {
 
 export function formatPvpAlert(pvpInfo) {
   if (!pvpInfo) return null;
-  return `⚔️ <b>PVP</b> rival <b>${pvpInfo.rival_name}</b> (${pvpInfo.rival_mint.slice(0, 8)}…) tvl=$${pvpInfo.rival_tvl} holders=${pvpInfo.rival_holders} fees=${pvpInfo.rival_fees}SOL`;
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const num = (v, opts) => (Number.isFinite(Number(v)) ? Number(v).toLocaleString("en-US", opts) : esc(v ?? "?"));
+  // Plan 18: rival_tvl is the rival pool's TVL in USD, rival_fees its token fees in SOL.
+  return `⚔️ <b>PVP</b> rival <b>${esc(pvpInfo.rival_name)}</b> (${esc(String(pvpInfo.rival_mint ?? "").slice(0, 8))}…) · TVL $${num(pvpInfo.rival_tvl, { maximumFractionDigits: 0 })} · ${num(pvpInfo.rival_holders, { maximumFractionDigits: 0 })} holders · fees ◎${num(pvpInfo.rival_fees, { maximumFractionDigits: 2 })}`;
 }

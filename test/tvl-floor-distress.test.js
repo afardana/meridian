@@ -271,7 +271,7 @@ test("texts: evidence, held-back line, Telegram alert, close reason wording", ()
   const html = distressHeldBackAlertText({ pairHtml: "🧑 WLFI-SOL", poolTvlUsd: 8936, chainTvlUsd: 9322, floorUsd: 10000, gate: calm });
   assert.equal(sanitizeTelegramHTML(html), html);
   assert.match(html, /^ℹ️ <b>Pool under the TVL minimum — not closing<\/b>\n🧑 WLFI-SOL: pool TVL \$8,936 \(on-chain \$9,322\) is under the \$10,000 minimum; PnL \+1\.78%\.\nNot closing: no loss at or under -10% and no heavy selling/);
-  assert.match(html, /tvlFloorExitDistressMode=off restores the old rule/);
+  assert.doesNotMatch(html, /tvlFloorExitDistressMode/, "plan 18: no config key names");
   // close reason: prefix unchanged, evidence after the on-chain figure, no legacy scan keywords
   const streak = { count: 3, first_at: "2026-11-26T00:33:01Z", last_at: "2026-11-26T00:39:01Z", last_tvl_usd: 8218 };
   const evs = [];
@@ -605,8 +605,8 @@ test("alert text: the 🚨 TVL floor exit message keeps its $ signs and, without
       `(3 readings over 6m; on-chain reserves $${Math.round(8100.2).toLocaleString("en-US")}). PnL -5.73%.\n` +
       (held
         ? "This position was On Hold. The TVL floor is the one rule that closes a held position; closing now and selling the remainder to SOL."
-        : "Closing now and selling the remainder to SOL.") +
-      "\n<i>Switch off with tvlFloorExitMode=off (or shadow).</i>";
+        : "Closing now and selling the remainder to SOL.");
+    // plan 18 (2026-12-08): the "Switch off with tvlFloorExitMode" footer was dropped
     assert.equal(got, head);
     assert.match(got, /pool TVL \$8,218 is below the \$10,000 floor \(3 readings over 6m; on-chain reserves \$8,100\)/);
     const withEv = I.tvlFloorExitAlertText({ pairHtml: "🧑 PVE-SOL", held, streak, spanMin: 6, chainTvlUsd: 8100, floorUsd: 10000, pnlPct: -5.73, evidence: "with heavy selling (1h turnover 5.6× pool TVL, price 36% under entry)" });

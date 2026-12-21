@@ -443,6 +443,5 @@ export function liquidityHeldBackAlertText({ pairHtml, poolTvlUsd, chainTvlUsd, 
     ? "ℹ️ <b>Pool under the TVL minimum — not closing yet: liquidity withdrawal not yet confirmed</b>"
     : "ℹ️ <b>Pool under the TVL minimum — not closing: no liquidity withdrawal shown</b>";
   return `${title}\n${head}${why}\n` +
-    `It closes once ${liquidityTriggerText(c)}, on ${TVL_LIQUIDITY_MIN_READINGS} readings at least 1 min apart, with the other TVL-exit conditions still met.` +
-    "\n<i>tvlFloorExitLiquidityMode=off restores the rule without this check.</i>";
+    `It closes once ${liquidityTriggerText(c)}, on ${TVL_LIQUIDITY_MIN_READINGS} readings at least 1 min apart, with the other TVL-exit conditions still met.`;
 }
