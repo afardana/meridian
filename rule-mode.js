@@ -154,6 +154,10 @@ export const RULE_MODE_SPECS = Object.freeze({
   // earlier parse). Whether the PnL poller runs during a screening cycle: absent and any unknown
   // value → off (today's behaviour — a typo never lets the poller overlap the cycle).
   screeningPollerMode: spec({ allowed: OSE, fallback: "off", unknown: "off", normalize: "strict" }),
+  // instance-lock.js instanceLockMode() (2026-12-21; no earlier parse). One daemon per data
+  // directory: absent and any unknown value → warn (log + Telegram, start anyway — a typo never
+  // refuses a start). Operator only; read at startup.
+  singleInstanceLockMode: spec({ allowed: Object.freeze(["off", "warn", "enforce"]), fallback: "warn", normalize: "strict" }),
   // rug-signals.js getRugFilterConfig(): String(x || "off").toLowerCase(), read as !== "off" /
   // === "enforce" — so a falsy value is off and an unknown string behaves as log_only.
   // (config.js default when the key is absent: "log_only".)

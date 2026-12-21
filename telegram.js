@@ -5,6 +5,10 @@ import { dataPath } from "./repo-root.js";
 import { recordOutboundMessage, recordRollingMessageId } from "./telegram-marker.js";
 import { getSolPriceUsd } from "./sol-price.js";
 import { tuneTelegramNetwork, describeFetchError } from "./telegram-net.js";
+import {
+  classifyBacklogUpdate, createBacklogTally, backlogSummaryText, backlogLogLine,
+  readInflightMark, writeInflightUpdateId, sendWithOneRetry, BACKLOG_MAX_BATCHES, STALE_CALLBACK_ANSWER,
+} from "./telegram-backlog.js";
 
 // Process-wide: lets a slow TCP handshake to Telegram finish instead of failing at 250 ms.
 tuneTelegramNetwork();
@@ -52,6 +56,8 @@ export function fmtTokenAmount(n) {
 }
 
 const USER_CONFIG_PATH = dataPath("user-config.json");
+// update_id of the last update whose handler was started (telegram-backlog.js, rule 2).
+const INFLIGHT_PATH = dataPath(".telegram-inflight.json");
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || null;
 const BASE  = TOKEN ? `https://api.telegram.org/bot${TOKEN}` : null;
@@ -748,29 +754,68 @@ export function buildCallbackMessage(callback) {
   };
 }
 
-async function poll(onMessage) {
+async function poll(onMessage, { sanitize = (t) => t } = {}) {
+  // Backlog phase (telegram-backlog.js, 2026-12-21): until the first EMPTY getUpdates answer the
+  // calls are short polls (timeout=0 → only what Telegram already holds); old text messages and
+  // every update at or below the high-water mark of the previous process (the one in flight when
+  // it stopped, and those it had already handled) are not handled, and every button tap is
+  // dropped. After it: the unchanged 30 s long poll, none of these rules.
+  const processStartMs = Date.now() - Math.round(process.uptime() * 1000);
+  const inflightMark = readInflightMark(INFLIGHT_PATH); // high-water mark: { update_id, at }
+  const backlog = createBacklogTally();
+  let backlogPhase = true;
+  const endBacklogPhase = (why) => {
+    backlogPhase = false;
+    try {
+      const line = backlogLogLine(backlog.get(), { sanitize });
+      if (line) log("telegram", `${line}${why ? ` (${why})` : ""}`);
+      const summary = backlogSummaryText(backlog.get(), { sanitize });
+      // one message, fire-and-forget; one retry 5 s later if the send fails
+      if (summary) sendWithOneRetry(sendMessage, summary, { onGiveUp: () => log("telegram_warn", "[TELEGRAM_BACKLOG] summary could not be sent (two attempts) — see the line above") });
+    } catch (e) {
+      log("telegram_warn", `backlog summary failed: ${e?.message || e}`);
+    }
+  };
   while (_polling) {
     try {
       const res = await fetch(
-        `${BASE}/getUpdates?offset=${_offset}&timeout=30`,
+        `${BASE}/getUpdates?offset=${_offset}&timeout=${backlogPhase ? 0 : 30}`,
         { signal: AbortSignal.timeout(35_000) }
       );
       if (!res.ok) { await sleep(5000); continue; }
       const data = await res.json();
-      for (const update of data.result || []) {
+      const updates = data.result || [];
+      if (backlogPhase && updates.length === 0) { endBacklogPhase(); continue; }
+      for (const update of updates) {
         _offset = update.update_id + 1;
+        if (backlogPhase) {
+          const verdict = classifyBacklogUpdate(update, { startMs: processStartMs, inflightUpdateId: inflightMark?.update_id ?? null, inflightAt: inflightMark ? inflightMark.at : undefined });
+          if (verdict.action === "drop_callback") {
+            if (!isAuthorizedIncomingMessage(buildCallbackMessage(update.callback_query))) continue;
+            backlog.note(verdict);
+            answerCallbackQuery(update.callback_query.id, STALE_CALLBACK_ANSWER).catch(() => {});
+            continue;
+          }
+          if (verdict.action === "ignore") {
+            if (isAuthorizedIncomingMessage(update.message)) backlog.note(verdict);
+            continue;
+          }
+        }
         const callback = update.callback_query;
         if (callback?.data && callback?.message) {
           const callbackMsg = buildCallbackMessage(callback);
           if (!isAuthorizedIncomingMessage(callbackMsg)) continue;
+          writeInflightUpdateId(INFLIGHT_PATH, update.update_id);
           await onMessage(callbackMsg);
           continue;
         }
         const msg = update.message;
         if (!msg?.text) continue;
         if (!isAuthorizedIncomingMessage(msg)) continue;
+        writeInflightUpdateId(INFLIGHT_PATH, update.update_id);
         await onMessage(msg);
       }
+      if (backlogPhase && backlog.batch() >= BACKLOG_MAX_BATCHES) endBacklogPhase(`phase ended after ${BACKLOG_MAX_BATCHES} batches`);
     } catch (e) {
       if (!e.message?.includes("aborted")) {
         log("telegram_error", `Poll error: ${describeFetchError(e)}`);
@@ -807,14 +852,14 @@ async function registerCommands() {
   }
 }
 
-export function startPolling(onMessage) {
+export function startPolling(onMessage, options = {}) {
   if (!TOKEN) return;
   loadChatId();
   if (!chatId) {
     log("telegram_warn", "TELEGRAM_CHAT_ID not set in .env or user-config.telegramChatId — outbound notifications and inbound control disabled until configured.");
   }
   _polling = true;
-  poll(onMessage); // fire-and-forget
+  poll(onMessage, options); // fire-and-forget
   registerCommands();
   log("telegram", "Bot polling started");
 }

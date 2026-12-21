@@ -3,6 +3,8 @@ process.env.TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakar
 
 import { txInFlight, activitiesInFlight, waitForTxIdle, startDraining, shutdownWaitMs, isDraining } from "./tx-activity.js"; // D2: /command/health tx_in_flight + shutdown wait
 import { runShutdownSequence } from "./shutdown-sequence.js"; // shutdown order: complete flush before the socket monitor stop
+import { INSTANCE_LOCK_BASENAME, INSTANCE_LOCK_WAIT_MS, instanceLockMode, acquireInstanceLock, releaseInstanceLock, instanceLockNoticeDue, instanceLockLogLine, instanceLockTelegramText } from "./instance-lock.js"; // one daemon per data dir
+import { lifecycleNotifyEnabled, startNoticeText, stopNoticeText, positionCounts, readGitShortCommit, sendLifecycleNotice } from "./lifecycle-notify.js"; // start / stop Telegram notices
 import { createPostCloseReads, releaseManagementCycle, pollerSkipReason } from "./management-tail.js"; // Q2: the poller no longer waits for post-close maintenance
 import { createQueueDrainer, queuedRunNoticeText, queuedExpiredNoticeText, QUEUED_MESSAGE_MAX_AGE_MS } from "./telegram-queue-drain.js"; // a queued Telegram message is drained whenever the bot becomes free
 import { createBusyFlag, bindChildHold } from "./busy-flag.js"; // `_managementBusy` / `busy` are released only by the holder that took them
@@ -109,7 +111,7 @@ import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, f
 import { recordLiquidityTicks, flushLiquidityTicks, setLiquidityTickCadenceMs } from "./db/liquidity-tick-store.js";
 import { latestBalanceTs, recordBalanceEntry } from "./balance-history.js";
 import { isBalanceJump } from "./balance-jump.js";
-import { countPositionsTowardCap } from "./position-cap.js";
+import { countPositionsTowardCap, positionReadProblem } from "./position-cap.js";
 import { classifyPnlJump, repeatCountsAsFresh } from "./valuation-jump.js";
 import { resolveBinStep } from "./bin-step-scale.js";
 import { snapshotAgeMs } from "./position-read-coordinator.js";
@@ -323,9 +325,40 @@ const indexPath = fileURLToPath(import.meta.url);
 const isMain = process.env.pm_id != null
   || (entrypointPath ? path.resolve(entrypointPath) === indexPath : false);
 
+// Single-instance lock (instance-lock.js): the file, and whether THIS process holds it (set only
+// by the main block below; released in shutdown's exit step if it still names this pid).
+const INSTANCE_LOCK_FILE = dataPath(INSTANCE_LOCK_BASENAME);
+let _instanceLockHeld = false;
+
 if (isMain) {
   log("startup", "DLMM LP Agent starting...");
   log("startup", `Repo: ${REPO_ROOT} | cwd: ${process.cwd()}${process.env.pm_id ? ` | PM2 id: ${process.env.pm_id}` : ""}`);
+  // One daemon per data directory — checked before any state is initialised. Every doubt starts
+  // (fail open); only mode enforce can refuse, after waiting for the other process to exit.
+  {
+    const lockMode = instanceLockMode(config.management.singleInstanceLockMode);
+    const fmtLockTime = (t) => fmtWib(t, "datetime") || String(t);
+    const lock = await acquireInstanceLock({
+      mode: lockMode, file: INSTANCE_LOCK_FILE, selfPid: process.pid, selfScript: indexPath,
+      startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString(),
+      onWaitStart: (c) => log("startup_warn", instanceLockLogLine("waiting", c, { mode: lockMode, waitMs: INSTANCE_LOCK_WAIT_MS, fmtTime: fmtLockTime })),
+    });
+    _instanceLockHeld = lock.held;
+    for (const note of lock.notes) log("startup", note);
+    if (lock.conflict) {
+      log(lock.outcome === "waited" ? "startup" : "startup_warn", instanceLockLogLine(lock.outcome, lock.conflict, { mode: lockMode, waitedMs: lock.waited_ms, fmtTime: fmtLockTime }));
+      const notice = instanceLockTelegramText(lock.outcome, lock.conflict, { mode: lockMode, selfPid: process.pid, fmtTime: fmtLockTime, escape: escapeHTML });
+      if (notice && instanceLockNoticeDue(INSTANCE_LOCK_FILE)) {
+        const sent = sendHTML(notice).catch(() => {}); // fire-and-forget
+        // A refused start exits right away: give the one line up to 3 s to leave first.
+        if (!lock.proceed) await Promise.race([sent, new Promise((r) => setTimeout(r, 3000))]);
+      }
+    }
+    if (!lock.proceed) {
+      // No state was initialised and nothing is running: a plain exit, not the shutdown sequence.
+      process.exit(1);
+    }
+  }
   if (path.resolve(process.cwd()) !== path.resolve(REPO_ROOT)) {
     log("startup_warn", `process.cwd() differs from repo root — use "npm run pm2:start" (not "pm2 start index.js" from another directory)`);
   }
@@ -2231,6 +2264,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
       return screenReport;
     }
 
+    // A failed position read answers { positions: [], error } — not "no positions". Handled like
+    // the balance failure below: the cycle stops in the pre-check catch (2026-12-21).
+    const prePositionsProblem = positionReadProblem(prePositions);
+    if (prePositionsProblem) {
+      throw new Error(`Position read failed: ${prePositionsProblem}`);
+    }
+
     const excludeHold = config.risk.maxPositionsExcludeHold === true;
     const activeManagedPositions = positionsTowardCap(prePositions.positions);
 
@@ -4073,6 +4113,9 @@ export function startCronJobs() {
 //  GRACEFUL SHUTDOWN
 // ═══════════════════════════════════════════
 let _shuttingDown = false;
+// Lifecycle notices (lifecycle-notify.js): armed only by the daemon's own start (the non-TTY main
+// branch) — never by cli.js importing this module, the REPL or a test.
+let _lifecycleNoticeArmed = false;
 
 function withTimeout(promise, ms) {
   let timer = null;
@@ -4091,6 +4134,18 @@ function withTimeout(promise, ms) {
 // under it (≤ 88 s; shutdown-sequence.js).
 const SHUTDOWN_TX_WAIT_MS = 40_000;
 
+// Stop notice (lifecycle-notify.js): fire-and-forget — returns nothing to await, is not a step of
+// the shutdown sequence and adds no time to its budget. On a fast idle shutdown the process may
+// exit before the message is delivered. Only after the daemon branch armed it.
+function sendStopNotice(signal) {
+  try {
+    if (!_lifecycleNoticeArmed || !lifecycleNotifyEnabled(config.management)) return;
+    let opInFlight = false;
+    try { opInFlight = !!walletOpInFlight(); } catch { /* the notice is best effort */ }
+    sendLifecycleNotice(sendHTML, stopNoticeText({ signal, walletOpInFlight: opInFlight, escape: escapeHTML }), (e) => log("telegram_error", `stop notice failed: ${e?.message || e}`));
+  } catch { /* never delays or breaks the shutdown */ }
+}
+
 async function shutdown(signal) {
   if (_shuttingDown) {
     log("shutdown", `Received ${signal} while shutdown is already in progress.`);
@@ -4100,6 +4155,7 @@ async function shutdown(signal) {
   const shutdownStartedAt = Date.now(); // PM2's kill_timeout clock starts with the signal
 
   log("shutdown", `Received ${signal}. Shutting down...`);
+  sendStopNotice(signal); // fire-and-forget: not awaited, not a shutdown step
   // The order lives in shutdown-sequence.js: draining first (D2); every scheduler stop, each
   // isolated; the early state + doc-store flush; the D2 wait; the snapshot; the FINAL state +
   // doc-store flush; only then the socket monitor (isolated, never awaited); the capture flushes; exit.
@@ -4157,7 +4213,11 @@ async function shutdown(signal) {
       // lane's own 3 s bound, so the shutdown's worst case does not grow.
       ["capture stores", () => Promise.all([_freshLaneStore?.flush(), _postCloseStore?.flush()]), 3000],
     ],
-    exit: (code) => process.exit(code),
+    exit: (code) => {
+      // Clean shutdown: remove the instance lock if it still names this pid (sync, never throws).
+      if (_instanceLockHeld) releaseInstanceLock(INSTANCE_LOCK_FILE, process.pid);
+      process.exit(code);
+    },
   });
 }
 
@@ -8957,7 +9017,7 @@ if (isMain && isTTY) {
   launchCron();
   maybeRunMissedBriefing().catch(() => { });
 
-  startPolling(telegramHandler);
+  startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();
 
   console.log(`
@@ -9177,9 +9237,23 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
 } else if (isMain) {
   // Non-TTY: start immediately
   log("startup", "Non-TTY mode — starting cron cycles immediately.");
+  // Start notice (lifecycle-notify.js): one fire-and-forget line, the daemon only. Counts come
+  // from the position registry loaded above (no chain read); the commit from the .git files.
+  _lifecycleNoticeArmed = true;
+  try {
+    if (lifecycleNotifyEnabled(config.management)) {
+      const counts = positionCounts(getTrackedPositions(true));
+      sendLifecycleNotice(sendHTML, startNoticeText({
+        commit: readGitShortCommit(REPO_ROOT), openPositions: counts.open, heldPositions: counts.held,
+        dryRun: process.env.DRY_RUN === "true", escape: escapeHTML,
+      }), (e) => log("telegram_error", `start notice failed: ${e?.message || e}`));
+    }
+  } catch (e) {
+    log("startup_warn", `start notice skipped: ${e?.message || e}`);
+  }
   startCronJobs();
   maybeRunMissedBriefing().catch(() => { });
-  startPolling(telegramHandler);
+  startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();
   (async () => {
     try {

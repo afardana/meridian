@@ -21,6 +21,8 @@ export function opportunityPositionMaxAgeMs(pollMs) {
  */
 export async function readSlotState({ getPositions, countTowardCap, maxPositions, maxAgeMs }) {
   const positions = await getPositions({ force: true, silent: true, maxAgeMs }).catch(() => null);
-  if (!positions) return { positions: null, hasSlot: false };
+  // A failed read answers { positions: [], error } (it does not throw): an empty list from it is
+  // not a free slot (2026-12-21).
+  if (!positions || positions.error || !Array.isArray(positions.positions)) return { positions: null, hasSlot: false };
   return { positions, hasSlot: countTowardCap(positions.positions) < maxPositions };
 }

@@ -19,6 +19,7 @@ import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
 import { postCloseTrackConfig } from "./post-close-track-config.js";
+import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -38,6 +39,7 @@ function shapeSetting(key, raw, fallback = "spot") {
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
+setDeploySlippageWarn(warnConfig); // deploy price tolerance reader: invalid / clamped values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
 const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
@@ -435,6 +437,14 @@ export const config = {
     // Alert when a held position's trusted reading reaches the stop level (once per hold, with
     // the [HOLD_DOWNSIDE_SHADOW] line). Nothing is closed.
     holdDownsideAlertEnabled: u.holdDownsideAlertEnabled ?? true,
+    // One daemon per data directory (instance-lock.js): off | warn (default: log + Telegram on a
+    // second live daemon, start anyway) | enforce (wait up to 100 s for the other to exit, then
+    // refuse the start). Absent / unknown → warn. Operator only: user-config.json, read at
+    // startup — deliberately NOT an update_config key.
+    singleInstanceLockMode: modeFor("singleInstanceLockMode", u.singleInstanceLockMode),
+    // One Telegram line when the daemon starts and one when it begins to stop
+    // (lifecycle-notify.js; fire-and-forget, the PM2 / non-TTY daemon only). false = none.
+    lifecycleNotifyEnabled: u.lifecycleNotifyEnabled !== false && u.lifecycleNotifyEnabled !== "false",
     // Thin-pool hold limit (hold-thin-limit.js, 2026-10-11, operator): a HELD position whose
     // pool TVL at entry was under holdThinPoolTvlUsd is closed once its PnL on capital is
     // confirmed (2 valuations, holdThinPoolLimitConfirmSec) at or under holdThinPoolLimitPct.
@@ -941,6 +951,13 @@ export const config = {
     //    not be able to change how exits are sent).
     closeResendEnabled:             u.closeResendEnabled             ?? false,
     closeResendIntervalMs:          u.closeResendIntervalMs          ?? 1100,
+    // ── Price tolerance of a deposit that opens a position (deploy-slippage.js, 2026-12-21):
+    //    PERCENT of price the pool's active bin may move between the build and the landing of a
+    //    deploy / the close-and-reopen rebalance re-deposit (the SDK turns it into bins:
+    //    ceil(pct ÷ bin step %), 5 % = 5 bins at bin step 100). Default 5; clamped to 0.5–50;
+    //    invalid → 5 with one config_warn. Operator only: user-config.json, read at startup and
+    //    on hot reload, deliberately NOT an update_config key (a model must not widen it).
+    deploySlippagePct:              deploySlippagePctFrom(u.deploySlippagePct),
   },
 
   // ─── Common Token Mints ────────────────
@@ -1175,6 +1192,8 @@ export function reloadScreeningThresholds(overrides = null) {
       if (overrides == null || fresh.graceBackstopStopMode !== undefined) config.management.graceBackstopStopMode = gb.mode;
       if (overrides == null || fresh.graceBackstopStopPct !== undefined) config.management.graceBackstopStopPct = gb.pct;
     }
+    // Deploy price tolerance: same reader as the startup load (absent → 5). Operator only.
+    if (overrides == null || fresh.deploySlippagePct !== undefined) config.tx.deploySlippagePct = deploySlippagePctFrom(fresh.deploySlippagePct);
     if (FIRST_ENTRY_PROBATION_MODES.includes(fresh.firstEntryProbationMode)) config.management.firstEntryProbationMode = fresh.firstEntryProbationMode;
     if (fresh.firstEntryProbationPct != null && Number(fresh.firstEntryProbationPct) < 0) config.management.firstEntryProbationPct = Number(fresh.firstEntryProbationPct);
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;
@@ -1215,6 +1234,7 @@ export function reloadScreeningThresholds(overrides = null) {
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);
     if (fresh.holdDownsideAlertEnabled !== undefined) config.management.holdDownsideAlertEnabled = fresh.holdDownsideAlertEnabled !== false;
+    if (fresh.lifecycleNotifyEnabled !== undefined) config.management.lifecycleNotifyEnabled = fresh.lifecycleNotifyEnabled !== false && fresh.lifecycleNotifyEnabled !== "false";
     if (fresh.adoptThinPoolWarnEnabled !== undefined) config.management.adoptThinPoolWarnEnabled = fresh.adoptThinPoolWarnEnabled !== false;
     if (HOLD_THIN_LIMIT_MODES.includes(fresh.holdThinPoolLimitMode)) config.management.holdThinPoolLimitMode = fresh.holdThinPoolLimitMode;
     if (fresh.holdThinPoolLimitPct != null && Number(fresh.holdThinPoolLimitPct) < 0) config.management.holdThinPoolLimitPct = Number(fresh.holdThinPoolLimitPct);
