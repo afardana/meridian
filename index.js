@@ -4111,6 +4111,18 @@ function withTimeout(promise, ms) {
 // under it (≤ 88 s; shutdown-sequence.js).
 const SHUTDOWN_TX_WAIT_MS = 40_000;
 
+// Stop notice (lifecycle-notify.js): fire-and-forget — returns nothing to await, is not a step of
+// the shutdown sequence and adds no time to its budget. On a fast idle shutdown the process may
+// exit before the message is delivered. Only after the daemon branch armed it.
+function sendStopNotice(signal) {
+  try {
+    if (!_lifecycleNoticeArmed || !lifecycleNotifyEnabled(config.management)) return;
+    let opInFlight = false;
+    try { opInFlight = !!walletOpInFlight(); } catch { /* the notice is best effort */ }
+    sendLifecycleNotice(sendHTML, stopNoticeText({ signal, walletOpInFlight: opInFlight, escape: escapeHTML }), (e) => log("telegram_error", `stop notice failed: ${e?.message || e}`));
+  } catch { /* never delays or breaks the shutdown */ }
+}
+
 async function shutdown(signal) {
   if (_shuttingDown) {
     log("shutdown", `Received ${signal} while shutdown is already in progress.`);
@@ -4120,13 +4132,7 @@ async function shutdown(signal) {
   const shutdownStartedAt = Date.now(); // PM2's kill_timeout clock starts with the signal
 
   log("shutdown", `Received ${signal}. Shutting down...`);
-  // Stop notice: fire-and-forget — not awaited, not a shutdown step, no time added to the budget
-  // (lifecycle-notify.js). On a fast idle shutdown the process may exit before it is delivered.
-  if (_lifecycleNoticeArmed && lifecycleNotifyEnabled(config.management)) {
-    let opInFlight = false;
-    try { opInFlight = !!walletOpInFlight(); } catch { /* the notice is best effort */ }
-    sendLifecycleNotice(sendHTML, stopNoticeText({ signal, walletOpInFlight: opInFlight, escape: escapeHTML }), (e) => log("telegram_error", `stop notice failed: ${e?.message || e}`));
-  }
+  sendStopNotice(signal); // fire-and-forget: not awaited, not a shutdown step
   // The order lives in shutdown-sequence.js: draining first (D2); every scheduler stop, each
   // isolated; the early state + doc-store flush; the D2 wait; the snapshot; the FINAL state +
   // doc-store flush; only then the socket monitor (isolated, never awaited); the capture flushes; exit.

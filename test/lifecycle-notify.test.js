@@ -139,14 +139,18 @@ test("wiring: start notice in the daemon branch only; the stop notice is not awa
   const cron = idx.indexOf("startCronJobs();", daemon);
   assert.ok(init > 0 && daemon > init && arm > daemon && startSend > arm && startSend < cron);
   assert.equal(idx.split("_lifecycleNoticeArmed = true;").length - 1, 1, "armed in one place");
-  // stop: in shutdown(), before the sequence, gated on the arm + the key
+  // stop: one un-awaited call in shutdown(), before the sequence; the helper is gated on the arm + the key
   const sd = idx.slice(idx.indexOf("async function shutdown(signal) {"), idx.indexOf('process.on("SIGINT"'));
-  const stopSend = sd.indexOf("sendLifecycleNotice(sendHTML, stopNoticeText({");
+  const stopCall = sd.indexOf("sendStopNotice(signal);");
   const seq = sd.indexOf("await runShutdownSequence({");
-  assert.ok(stopSend > 0 && seq > stopSend);
-  assert.match(sd.slice(0, stopSend), /if \(_lifecycleNoticeArmed && lifecycleNotifyEnabled\(config\.management\)\) \{/);
-  assert.doesNotMatch(sd, /await\s+sendLifecycleNotice|await\s+sendHTML/);
-  assert.doesNotMatch(sd.slice(seq), /stopNoticeText|sendLifecycleNotice/, "not inside the shutdown sequence");
+  assert.ok(stopCall > 0 && seq > stopCall);
+  assert.equal(sd.split("sendStopNotice(").length - 1, 1);
+  assert.doesNotMatch(sd, /await\s+sendStopNotice|await\s+sendLifecycleNotice|await\s+sendHTML/);
+  assert.doesNotMatch(sd.slice(seq), /sendStopNotice|stopNoticeText|sendLifecycleNotice/, "not inside the shutdown sequence");
+  const helperFn = idx.slice(idx.indexOf("function sendStopNotice(signal) {"), idx.indexOf("async function shutdown(signal) {"));
+  assert.match(helperFn, /if \(!_lifecycleNoticeArmed \|\| !lifecycleNotifyEnabled\(config\.management\)\) return;/);
+  assert.match(helperFn, /sendLifecycleNotice\(sendHTML, stopNoticeText\(\{/);
+  assert.doesNotMatch(helperFn, /\bawait\b|\basync\b/, "nothing in it can be awaited");
   // the helper itself returns nothing to await
   const leaf = fs.readFileSync(new URL("../lifecycle-notify.js", import.meta.url), "utf8");
   const helper = leaf.slice(leaf.indexOf("export function sendLifecycleNotice("), leaf.indexOf("/**", leaf.indexOf("export function sendLifecycleNotice(")));
