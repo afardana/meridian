@@ -15,6 +15,12 @@
 // a perf record that is not `adopted` and not a rebalance leg. The block runs from the latest
 // such close of the pool to that close + H.
 //
+// Operator closes count too (2026-12-22, operator: "count operator stop closes in the post-stop
+// cooldown"): SOLC-SOL F2AVFYWd was deployed 3 min after the bot's stop loss closed the operator's
+// position in the same pool, and was itself stopped at −18 %. `postStopCooldownCountsOperator`
+// (default true; false = the bot-closes-only rule above) — a stop-class close of an ADOPTED
+// position starts the same cooldown. Rebalance legs never do. No replay backs this extension.
+//
 // postStopCooldownMode: off | shadow (default) | enforce (unknown → shadow).
 // postStopCooldownHours 24 (min 1, max 72). Leaf module (imports rule-mode.js only).
 
@@ -38,7 +44,9 @@ export function postStopCooldownConfig(screening = {}) {
   const raw = screening?.postStopCooldownHours;
   const h = raw == null || raw === "" ? NaN : Number(raw);
   const hours = Number.isFinite(h) ? Math.min(POST_STOP_MAX_HOURS, Math.max(POST_STOP_MIN_HOURS, h)) : POST_STOP_DEFAULT_HOURS;
-  return { mode, hours };
+  const co = screening?.postStopCooldownCountsOperator;
+  const countOperator = !(co === false || co === "false");
+  return { mode, hours, countOperator };
 }
 
 const isRebalanceLeg = (r) =>
@@ -53,17 +61,18 @@ const closedAtMs = (r) => {
 const resolveCfg = (cfg) => (cfg && cfg.mode && Number.isFinite(cfg.hours) ? cfg : postStopCooldownConfig(cfg || {}));
 
 /**
- * The latest stop-class BOT close of `poolAddress` within the window, as
+ * The latest stop-class close (bot, and operator unless countOperator is false) of `poolAddress` within the window, as
  * { closedAtMs, family, gapHours, untilMs } — null when there is none. Pure.
  * `familyOf(record)` defaults to the stored `exit_family`; callers pass lessons.js exitFamilyOf.
  */
 export function postStopBlockingClose(records, poolAddress, nowMs = Date.now(), cfg = {}, { familyOf = (r) => r?.exit_family } = {}) {
   if (!poolAddress || !Array.isArray(records)) return null;
-  const { hours } = resolveCfg(cfg);
+  const { hours, countOperator } = resolveCfg(cfg);
+  const operatorCounts = countOperator !== false;
   const windowMs = hours * HOUR_MS;
   let best = null;
   for (const r of records) {
-    if (!r || r.pool !== poolAddress || r.adopted === true || isRebalanceLeg(r)) continue;
+    if (!r || r.pool !== poolAddress || (r.adopted === true && !operatorCounts) || isRebalanceLeg(r)) continue;
     const at = closedAtMs(r);
     if (!Number.isFinite(at) || at > nowMs || nowMs - at >= windowMs) continue;
     let family = null;

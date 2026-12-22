@@ -33,3 +33,6 @@ Entry gate: not gradable from records.
 - 50 records carry `post_stop_gate_would_skip` (43 bot, 2026-11-08 … 11-13); **0 would-skips**.
 - The pre-registered rule was therefore not met (0 of 10 would-skips; three weeks would end
   2026-11-29) when the mode went to enforce — the promotion rests on the replay alone.
+
+
+**2026-12-22 — population change (operator instruction, not a graded result).** Stop-class closes of operator (adopted) positions start the cooldown too (`postStopCooldownCountsOperator`, default true). Stamps on deploys from this date mix both populations; the registered evidence (11-08 replay) covers bot closes only.

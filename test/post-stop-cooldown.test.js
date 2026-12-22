@@ -63,9 +63,21 @@ test("HIGH-SOL: a stop loss 7.2 h ago blocks for 24 h from the close; the reason
   assert.equal(PS.postStopVerdict([], POOL, NOW, cfg24, opts).wouldSkip, false);
 });
 
-test("bot closes only: adopted (operator) closes and rebalance legs never start a cooldown", () => {
+test("operator closes count by default (2026-12-22); postStopCooldownCountsOperator=false restores bot closes only; rebalance legs never start a cooldown", () => {
   const stop = "Stop loss: PnL -16.40% <= -15%";
-  assert.equal(PS.postStopBlockUntil([rec(3, stop, { adopted: true })], POOL, NOW, cfg24, opts), null, "adopted");
+  const botOnly = { ...cfg24, postStopCooldownCountsOperator: false };
+  assert.notEqual(PS.postStopBlockUntil([rec(3, stop, { adopted: true })], POOL, NOW, cfg24, opts), null, "adopted counts by default");
+  assert.equal(PS.postStopBlockUntil([rec(3, stop, { adopted: true })], POOL, NOW, botOnly, opts), null, "adopted, key false");
+  assert.notEqual(PS.postStopBlockUntil([rec(3, stop, { adopted: false })], POOL, NOW, botOnly, opts), null, "bot close still counts with the key false");
+  assert.equal(PS.postStopBlockUntil([rec(3, "Trailing TP: fired", { adopted: true })], POOL, NOW, cfg24, opts), null, "an operator close that is not stop-class starts nothing");
+  assert.equal(PS.postStopBlockUntil([rec(3, stop, { adopted: true, rebalance_leg: true })], POOL, NOW, cfg24, opts), null, "operator rebalance leg");
+  assert.equal(PS.postStopCooldownConfig({}).countOperator, true);
+  assert.equal(PS.postStopCooldownConfig({ postStopCooldownCountsOperator: false }).countOperator, false);
+  assert.equal(PS.postStopCooldownConfig({ postStopCooldownCountsOperator: "false" }).countOperator, false);
+  assert.equal(PS.postStopCooldownConfig({ postStopCooldownCountsOperator: "nonsense" }).countOperator, true);
+  const v = PS.postStopVerdict([rec(3, stop, { adopted: true })], POOL, NOW, { postStopCooldownMode: "enforce" }, opts);
+  assert.equal(v.wouldSkip, true); assert.match(v.reason, /post-stop cooldown: stop_loss close/);
+  assert.equal(PS.postStopVerdict([rec(3, stop, { adopted: true })], POOL, NOW, { postStopCooldownMode: "enforce", postStopCooldownCountsOperator: false }, opts).wouldSkip, false);
   assert.equal(PS.postStopBlockUntil([rec(3, stop, { rebalance_leg: true })], POOL, NOW, cfg24, opts), null, "rebalance leg flag");
   assert.equal(PS.postStopBlockUntil([rec(3, "rebalance: straddle; Stop loss")], POOL, NOW, cfg24, opts), null, "rebalance: reason");
   assert.equal(PS.postStopBlockUntil([rec(3, stop, { exit_family: "rebalance_leg" })], POOL, NOW, cfg24, opts), null, "stored rebalance_leg family");
@@ -94,11 +106,11 @@ test("H comes from config (clamped 1–72, unusable → 24); the stored exit_fam
   assert.equal(PS.postStopBlockUntil(records, POOL, NOW, { postStopCooldownHours: 12 }, opts) !== null, true);
   assert.equal(PS.postStopBlockUntil(records, POOL, NOW, { postStopCooldownHours: 6 }, opts), null);
   assert.equal(PS.postStopRejectReason(records, POOL, NOW, { postStopCooldownHours: 12 }, opts), "post-stop cooldown: stop_loss close 10.0h ago (12 h rule)");
-  assert.deepEqual(PS.postStopCooldownConfig({}), { mode: "shadow", hours: 24 });
-  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownHours: 0 }), { mode: "shadow", hours: 1 });
-  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownHours: 500 }), { mode: "shadow", hours: 72 });
-  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownHours: "x" }), { mode: "shadow", hours: 24 });
-  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownMode: "enforce", postStopCooldownHours: 48 }), { mode: "enforce", hours: 48 });
+  assert.deepEqual(PS.postStopCooldownConfig({}), { mode: "shadow", hours: 24, countOperator: true });
+  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownHours: 0 }), { mode: "shadow", hours: 1, countOperator: true });
+  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownHours: 500 }), { mode: "shadow", hours: 72, countOperator: true });
+  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownHours: "x" }), { mode: "shadow", hours: 24, countOperator: true });
+  assert.deepEqual(PS.postStopCooldownConfig({ postStopCooldownMode: "enforce", postStopCooldownHours: 48 }), { mode: "enforce", hours: 48, countOperator: true });
   assert.equal(PS.postStopCooldownConfig({ postStopCooldownMode: "ENFORCE" }).mode, "shadow", "a typo never enforces");
   assert.equal(PS.postStopCooldownConfig({ postStopCooldownMode: "off" }).mode, "off");
   // Without familyOf only the stored family counts.
