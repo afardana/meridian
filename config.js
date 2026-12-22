@@ -321,10 +321,11 @@ export const config = {
     reentryGateMinGapMin:  u.reentryGateMinGapMin  ?? 60,
     reentryGateMaxGapMin:  u.reentryGateMaxGapMin  ?? 240,
     // Post-stop cooldown (post-stop-cooldown.js, 2026-11-08) — shadow: no new bot deploy into a
-    // pool within postStopCooldownHours of a bot stop-class close there (stop_loss / rug / crash /
+    // pool within postStopCooldownHours of a stop-class close there (bot, and operator since 2026-12-22; stop_loss / rug / crash /
     // probation_stop / young_stop). Replay 09-26 → 11-08: 24 blocked, Σ net −◎0.446.
     postStopCooldownMode:  postStopCooldownConfig(u).mode,  // off | shadow | enforce
     postStopCooldownHours: postStopCooldownConfig(u).hours, // 1–72
+    postStopCooldownCountsOperator: postStopCooldownConfig(u).countOperator, // true (default): a stop-class close of an operator position starts the cooldown too
     // Fresh top-performer lane (plan 16 Phase 1, fresh-lane.js / fresh-lane-paper.js, 2026-11-27):
     // CAPTURE ONLY — paper entries on Meteora's 2h Top Performers list, own timer, no transaction,
     // no LLM, no effect on any rule. off | shadow (enforce not built). Registered as
@@ -1199,6 +1200,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.firstEntryProbationMin != null) config.management.firstEntryProbationMin = firstEntryProbationConfig(fresh).min;
     if (POST_STOP_COOLDOWN_MODES.includes(fresh.postStopCooldownMode)) s.postStopCooldownMode = fresh.postStopCooldownMode;
     if (fresh.postStopCooldownHours != null) s.postStopCooldownHours = postStopCooldownConfig(fresh).hours;
+    if (overrides == null || fresh.postStopCooldownCountsOperator !== undefined) s.postStopCooldownCountsOperator = postStopCooldownConfig(fresh).countOperator;
     if (FRESH_LANE_MODES.includes(fresh.freshLaneMode)) s.freshLaneMode = fresh.freshLaneMode;
     if (fresh.freshLanePollSec != null) s.freshLanePollSec = freshLaneConfig(fresh).pollSec;
     if (fresh.freshLaneTrackHours != null) s.freshLaneTrackHours = freshLaneConfig(fresh).trackHours;

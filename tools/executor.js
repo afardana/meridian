@@ -920,6 +920,7 @@ const toolMap = {
       reentryGateMaxGapMin: ["screening", "reentryGateMaxGapMin"],
       postStopCooldownMode: ["screening", "postStopCooldownMode"],
       postStopCooldownHours: ["screening", "postStopCooldownHours"],
+      postStopCooldownCountsOperator: ["screening", "postStopCooldownCountsOperator"], // true | false
       freshLaneMode: ["screening", "freshLaneMode"], // off | shadow — fresh top-performer lane paper capture (no transactions)
       freshLanePollSec: ["screening", "freshLanePollSec"],
       freshLaneTrackHours: ["screening", "freshLaneTrackHours"],
@@ -1291,6 +1292,10 @@ const toolMap = {
       if (match[0] === "freshLaneTrackHours") {
         if (!isValidFreshLaneTrackHours(val)) { unknown.push(key); continue; } // 1–24 h
         normalizedVal = Number(val);
+      }
+      if (match[0] === "postStopCooldownCountsOperator") {
+        if (!(val === true || val === false || val === "true" || val === "false")) { unknown.push(key); continue; }
+        normalizedVal = val === true || val === "true";
       }
       if (match[0] === "postStopCooldownHours") {
         if (!Number.isFinite(Number(val))) { unknown.push(key); continue; }
