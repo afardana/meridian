@@ -1643,6 +1643,9 @@ export function rebalancePositionState({
     clearHandsOff(oldPos); // the operator's hands-off ends with the position
     clearFlowGuard(oldPos); // the operator-armed flow guard ends with the position (summary kept for the record)
     oldPos.closed_at = new Date().toISOString();
+    // Record / display only (the dashboard shows it when the leg has no perf record): no rule reads
+    // a tracked row's close_reason. The leg's perf record carries its own "rebalance: <reason>".
+    oldPos.close_reason = `rebalanced into ${new_position_address}`;
     if (exit_pnl_usd != null && Number.isFinite(Number(exit_pnl_usd))) {
       oldPos.exit_pnl_usd = Number(exit_pnl_usd);
     }
