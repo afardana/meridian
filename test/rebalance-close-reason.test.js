@@ -1,4 +1,4 @@
-// A rebalanced position's old row carries close_reason (missing between 876fc16 and 2026-12-23: only a
+// A rebalanced position's old row carries close_reason (never set by the live path before 2026-12-23: only a
 // note was pushed, so the dashboard had no reason to show when the leg's perf record was never written).
 import { test } from "node:test";
 import assert from "node:assert/strict";
