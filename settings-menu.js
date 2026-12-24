@@ -17,7 +17,8 @@
  * layer (telegram.js prepareText → sanitizeTelegramHTML, which leaves entities alone) does the rest.
  */
 
-import { config } from "./config.js";
+import { config, FALLBACK_LLM_MODEL } from "./config.js";
+import { fallbackChainModels } from "./llm-fallback.js";
 import { escapeHTML } from "./telegram.js";
 import { tvlFloorExitConfig } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
@@ -368,7 +369,11 @@ function llmPageLines(cfg) {
     return `${escapeHTML(e.label)}: ${shown}`;
   });
   const fb = cfg.llm?.claudeCliFallbackModel;
-  lines.push(`<i>Fallback when the Claude CLI fails or is rate-limited: <code>${escapeHTML(fb == null ? "none" : String(fb))}</code> (not changed here).</i>`);
+  const chain = fallbackChainModels({ configuredModel: fb, lastResortModel: FALLBACK_LLM_MODEL });
+  const shown = !chain ? `<code>${escapeHTML(fb == null ? "none" : String(fb))}</code>`
+    : chain.primary ? `<code>${escapeHTML(chain.primary)}</code>, then <code>${escapeHTML(chain.lastResort)}</code>`
+      : `<code>${escapeHTML(chain.lastResort)}</code> — the fallback gateway has no model of its own set`;
+  lines.push(`<i>Fallback when the Claude CLI fails or is rate-limited: ${shown} (not changed here).</i>`);
   return lines;
 }
 

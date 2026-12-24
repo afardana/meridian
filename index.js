@@ -7760,6 +7760,8 @@ async function runAgyCommand(promptText, isContinuation, releaseBusy = () => {})
   const cleanEnv = { ...process.env };
   delete cleanEnv.GEMINI_API_KEY;
   delete cleanEnv.LLM_API_KEY;
+  delete cleanEnv.LLM_FALLBACK_API_KEY;
+  delete cleanEnv.LLM_FALLBACK_BASE_URL;
 
   const child = spawn("/home/angga/.local/bin/agy", args, {
     cwd: REPO_ROOT,

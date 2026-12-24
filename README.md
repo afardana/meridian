@@ -150,7 +150,8 @@ All fields are optional — defaults shown. Edit `user-config.json`.
 | `managementModel` | `claude-cli/sonnet` | LLM model for position management |
 | `screeningModel` | `claude-cli/sonnet` | LLM model for pool screening (prod: `claude-cli/opus`) |
 | `generalModel` | `claude-cli/sonnet` | LLM model for REPL chat and `/learn` |
-| `claudeCliFallbackModel` | `google/gemini-3.7-flash` | OpenAI-compatible model used when the Claude CLI fails |
+| `claudeCliFallbackModel` | `google/gemini-3.7-flash` | OpenAI-compatible model used when the Claude CLI fails; the model of the `LLM_FALLBACK_BASE_URL` gateway when that is set |
+| `fallbackTimeoutMs` | `45000` | Total time for one attempt on that gateway (10 s – 5 min) |
 | `minFeeActiveTvlRatio` | `0.05` | Minimum fee/active-TVL ratio (5%) |
 | `minTvl` | `10000` | Minimum pool TVL in USD |
 | `maxTvl` | `150000` | Maximum pool TVL in USD |

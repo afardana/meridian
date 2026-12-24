@@ -114,10 +114,11 @@ test("/llm text: nothing new without records, short lines with them", () => {
   assert.match(after, /Usage 24h: SCREENER 1 steps · in 480k \(cache 92 %\) · out 6\.0k · \$0\.52/);
 });
 
-test("agent.js wiring: usage is logged from both paths, nothing else changed in the call shape", () => {
+test("agent.js wiring: usage is logged from every path, nothing else changed in the call shape", () => {
   const agent = fs.readFileSync(new URL("../agent.js", import.meta.url), "utf8");
   assert.match(agent, /recordLlmUsage\(\{ role: agentType, step, provider: "claude-cli"/);
-  assert.match(agent, /recordLlmUsage\(\{ role: agentType, step, provider: "openai-compatible"/);
+  assert.match(agent, /recordLlmUsage\(\{ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel \? "fallback-last" : "openai-compatible"/);
+  assert.match(agent, /recordLlmUsage\(\{ role: agentType, step, provider: "fallback-primary"/);
 });
 
 test("recordLlmUsage never throws: throwing logger, throwing getters and thunks", () => {

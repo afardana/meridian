@@ -67,7 +67,7 @@ export const LLM_MODEL_LABELS = Object.freeze({
   "claude-cli/claude-haiku-5-5": "Haiku 5.5",
 });
 
-const LLM_COMMON_HELP = "Applies from the next LLM call without a restart and is saved to user-config.json. If the Claude CLI fails or is rate-limited, the step runs on the OpenRouter fallback (claudeCliFallbackModel).";
+const LLM_COMMON_HELP = "Applies from the next LLM call without a restart and is saved to user-config.json. If the Claude CLI fails or is rate-limited, the step runs on the fallback (claudeCliFallbackModel, then OpenRouter).";
 const LLM_TIER_HELP = "Fable: strongest, slowest, most quota. Opus: strong. Sonnet: balanced. Haiku: fastest, cheapest, weakest judgement.";
 const LLM_ACCEPTS = `${LLM_MODEL_CHOICES.map((id) => `${LLM_MODEL_LABELS[id]} (${id})`).join(", ")}; any other stored id shows as custom until a button replaces it`;
 const llmEntry = (label, role) => ({

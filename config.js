@@ -20,6 +20,7 @@ import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-co
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
 import { postCloseTrackConfig } from "./post-close-track-config.js";
 import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.js";
+import { fallbackTimeoutFrom } from "./llm-fallback.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -903,6 +904,11 @@ export const config = {
     //                    be a claude-cli/ id.
     claudeCliTimeoutMs:     u.claudeCliTimeoutMs     ?? 240000,
     claudeCliFallbackModel: normalizeFallbackLlmModel(u.claudeCliFallbackModel) ?? FALLBACK_LLM_MODEL,
+    // Fallback gateway (llm-fallback.js; LLM_FALLBACK_BASE_URL + LLM_FALLBACK_API_KEY in .env):
+    // with both set, claudeCliFallbackModel is the GATEWAY's model and FALLBACK_LLM_MODEL the
+    // last resort. Total time for one attempt there; 10 s … 5 min, read at startup. Operator
+    // only: deliberately not an update_config key.
+    fallbackTimeoutMs:      fallbackTimeoutFrom(u.fallbackTimeoutMs),
   },
 
   // ─── Darwinian Signal Weighting ───────
