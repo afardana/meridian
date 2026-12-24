@@ -7,6 +7,8 @@ import { tools } from "./tools/definitions.js";
 // Cache unsupported model capabilities to avoid repeating API failures across cycles
 const _unsupportedRequiredModels = new Set();
 const _unsupportedToolChoiceModels = new Set();
+// Fallback models the existing endpoint refused (logged once each)
+const _refusedFallbackModels = new Set();
 const MANAGER_TOOLS  = new Set(["close_position", "claim_fees", "swap_token", "get_position_pnl", "simulate_pnl_curve", "predict_range_survival", "get_my_positions", "get_wallet_positions", "get_wallet_balance", "set_position_note"]);
 const SCREENER_TOOLS = new Set(["deploy_position", "get_active_bin", "get_top_candidates", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_pool_memory", "simulate_pool", "get_wallet_balance", "get_my_positions"]);
 const GENERAL_INTENT_ONLY_TOOLS = new Set([
@@ -111,7 +113,11 @@ import {
   recordProviderFailure,
   recordLlmUsage,
   normalizeOpenAiUsage,
+  recordGatewayDown,
+  recordGatewayBack,
+  setFallbackChainSource,
 } from "./llm-status.js";
+import { createBreaker, createFallbackGateway, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel } from "./llm-fallback.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
 // (llm-cli.js, subscription login). Everything else — and the CLI's fallback —
@@ -128,6 +134,40 @@ const client = new OpenAI({
     "Connection": "close",
   },
 });
+
+// Primary fallback gateway (llm-fallback.js): only with LLM_FALLBACK_BASE_URL AND
+// LLM_FALLBACK_API_KEY set. It answers failed claude-cli/ steps with claudeCliFallbackModel;
+// `client` above with FALLBACK_LLM_MODEL is then the last resort. Roles on a plain model id
+// never use it. PRIVACY: prompts sent there pass through that gateway's operator.
+const GATEWAY_ENV = gatewayEnv();
+const fallbackGateway = GATEWAY_ENV && createFallbackGateway({
+  ...GATEWAY_ENV,
+  timeoutMs: config.llm.fallbackTimeoutMs,
+  client: new OpenAI({
+    baseURL: GATEWAY_ENV.baseUrl,
+    apiKey: GATEWAY_ENV.apiKey,
+    timeout: config.llm.fallbackTimeoutMs,
+    maxRetries: 0,
+    defaultHeaders: { "Connection": "close" },
+  }),
+  breaker: createBreaker({
+    probeMaxMs: config.llm.fallbackTimeoutMs + FALLBACK_PROBE_GRACE_MS,
+    onDown: ({ reason, retryAt, probe }) => recordGatewayDown({ model: config.llm.claudeCliFallbackModel, lastResortModel: FALLBACK_LLM_MODEL, reason, retryAt, probe }),
+    onBack: ({ since }) => recordGatewayBack({ model: config.llm.claudeCliFallbackModel, since }),
+  }),
+});
+if (fallbackGateway) {
+  setFallbackChainSource(() => ({
+    primary: gatewayModel(config.llm.claudeCliFallbackModel, FALLBACK_LLM_MODEL),
+    lastResort: FALLBACK_LLM_MODEL,
+    ...fallbackGateway.state(),
+  }));
+  if (!gatewayModel(config.llm.claudeCliFallbackModel, FALLBACK_LLM_MODEL)) {
+    log("llm_status", `[LLM_FALLBACK] claudeCliFallbackModel is ${config.llm.claudeCliFallbackModel}, not a model of the fallback gateway — the gateway is not used until it is set`);
+  }
+} else if (process.env.LLM_FALLBACK_BASE_URL || process.env.LLM_FALLBACK_API_KEY) {
+  log("llm_status", "[LLM_FALLBACK] only one of LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY is set — the fallback gateway is not used");
+}
 
 const DEFAULT_MODEL = process.env.LLM_MODEL || DEFAULT_LLM_MODEL;
 
@@ -198,7 +238,7 @@ function messagesChars(messages) {
  * prompt, runs `claude -p`, and normalizes the reply to an OpenAI-style assistant
  * message ({ role, content, tool_calls? }) so the rest of agentLoop is unchanged.
  * See llm-cli.js. Throws on CLI failure/rate-limit so the caller can degrade to the
- * OpenRouter fallback model via the existing retry machinery.
+ * fallback (the gateway when configured, else the existing client).
  */
 async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
   const roleTools = getToolsForRole(agentType, goal);
@@ -322,11 +362,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           // ── Claude Code CLI backend ──────────────────────────────────────
           // When the resolved model is prefixed `claude-cli/`, route this
           // completion through `claude -p` instead of the OpenAI client. On
-          // CLI failure/rate-limit, degrade to the OpenRouter fallback model
-          // and let the existing retry loop re-issue via the OpenAI client
-          // (claudeCliFallbackModel default null → the same FALLBACK_MODEL the
-          // 502/529 path already uses). Dormant + byte-identical when no
-          // claude-cli/ model is configured (isClaudeCliModel === false).
+          // CLI failure/rate-limit: one attempt on the fallback gateway when it
+          // is configured and its breaker allows it, then (or directly, without
+          // a gateway) the existing retry loop re-issues via the OpenAI client.
+          // Dormant when no claude-cli/ model is configured.
           if (isClaudeCliModel(usedModel)) {
             try {
               const t0 = Date.now();
@@ -338,12 +377,32 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               // The fallback MUST be a non-CLI model, else we'd loop the CLI path
               // and never obtain a response. Ignore a misconfigured claude-cli/ fallback.
               const cfgFb = config.llm?.claudeCliFallbackModel;
-              const fb = (cfgFb && !isClaudeCliModel(cfgFb)) ? cfgFb : FALLBACK_MODEL;
+              const gwModel = fallbackGateway ? gatewayModel(cfgFb, FALLBACK_MODEL) : null;
+              const useGateway = !!gwModel && fallbackGateway.available();
+              // With a gateway configured, cfgFb is ITS model and never goes to `client`.
+              const lastResort = fallbackGateway ? FALLBACK_MODEL
+                : (cfgFb && !isClaudeCliModel(cfgFb)) ? cfgFb : FALLBACK_MODEL;
+              const fb = useGateway ? gwModel : lastResort;
               log("agent", `[CLAUDE_CLI] falling back to ${fb}: ${cliErr?.message || cliErr}`);
               recordClaudeFailure({ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
-              usedModel = fb;
               response = undefined;
-              continue; // retry this attempt against the OpenRouter fallback model
+              if (useGateway) {
+                const t0 = Date.now();
+                const gw = await fallbackGateway.attempt({
+                  model: gwModel, messages, tools: getToolsForRole(agentType, goal), toolChoice,
+                  temperature: config.llm.temperature, maxTokens: maxOutputTokens ?? config.llm.maxTokens,
+                });
+                if (gw.ok) {
+                  usedModel = gwModel;
+                  response = { choices: [{ message: gw.message }] };
+                  recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: true });
+                  recordLlmUsage({ role: agentType, step, provider: "fallback-primary", model: usedModel, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
+                  break;
+                }
+                log("agent", `[LLM_FALLBACK] ${gwModel} failed after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}${gw.outage ? "" : " (request refused, not an outage)"}; using ${lastResort}`);
+              }
+              usedModel = lastResort;
+              continue; // retry this step on the existing client
             }
           } else {
           const reqParams = {
@@ -358,7 +417,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           response = await client.chat.completions.create(reqParams);
           if (response?.choices?.length) {
             recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: usedModel !== activeModel });
-            recordLlmUsage({ role: agentType, step, provider: "openai-compatible", model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
+            recordLlmUsage({ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel ? "fallback-last" : "openai-compatible", model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
           }
           }
         } catch (error) {
@@ -385,6 +444,19 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           }
           
           const errMsg = String(error?.message || error?.error?.message || error || "");
+          // A configured fallback model this endpoint does not have (e.g. the gateway's model left in
+          // claudeCliFallbackModel after its env pair was removed): use the built-in one. Cannot
+          // loop — the condition is false once usedModel is FALLBACK_MODEL.
+          if (usedModel !== activeModel && usedModel !== FALLBACK_MODEL &&
+              (error.status === 404 || (error.status === 400 && /model/i.test(errMsg)))) {
+            if (!_refusedFallbackModels.has(usedModel)) {
+              _refusedFallbackModels.add(usedModel);
+              log("agent", `Fallback model ${usedModel} was refused (HTTP ${error.status}) — using ${FALLBACK_MODEL}; set claudeCliFallbackModel to a model this endpoint has (logged once)`);
+            }
+            usedModel = FALLBACK_MODEL;
+            attempt -= 1;
+            continue;
+          }
           const isTransient = errMsg.includes("ECONNRESET") ||
                               errMsg.includes("ETIMEDOUT") ||
                               errMsg.includes("fetch failed") ||

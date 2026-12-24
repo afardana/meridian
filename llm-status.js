@@ -15,6 +15,8 @@
  * "down" (the last step failed on every model). A single transient CLI error is
  * not a state change; CLI_ERROR_ALERT_STREAK consecutive errors are, as is any
  * rejected login or rate limit (those set a cooldown in llm-cli.js).
+ * With a fallback gateway configured (llm-fallback.js) it also sends one alert when
+ * the gateway's breaker opens and one when it answers again, and shows the chain.
  * Never throws into the agent loop.
  */
 import { log } from "./logger.js";
@@ -44,6 +46,76 @@ const _status = {
 
 let _notify = (html) => sendHTML(html);
 
+// () => { primary, lastResort, open, since, retryAt, reason } — set by agent.js only when a
+// fallback gateway is configured; null = no gateway (every text below is then unchanged).
+let _chainSource = null;
+
+export function setFallbackChainSource(fn) {
+  _chainSource = typeof fn === "function" ? fn : null;
+}
+
+function fallbackChain() {
+  try { return _chainSource?.() ?? null; } catch { return null; }
+}
+
+// A flapping gateway sends at most one unavailable / back pair per window; further outages are
+// counted and named in the next alert. Log lines are not limited.
+const GATEWAY_ALERT_WINDOW_MS = 60 * 60_000;
+const _gatewayAlerts = { lastDownAt: null, announced: false, suppressed: 0 };
+
+function suppressedNote() {
+  const n = _gatewayAlerts.suppressed;
+  _gatewayAlerts.suppressed = 0;
+  return n ? ` (${n} more flap${n === 1 ? "" : "s"} suppressed)` : "";
+}
+
+/**
+ * The gateway's breaker opened, or (`probe`) a later probe failed too. A probe only matters for
+ * an outage whose alert was suppressed: it is announced once the window is over.
+ * `reason` is describeGatewayError() text.
+ */
+export function recordGatewayDown({ model, lastResortModel, reason, retryAt, probe = false }) {
+  try {
+    log("llm_status", `[LLM_STATUS] fallback gateway ${probe ? "still " : ""}unavailable (${model}: ${reason}) — using ${lastResortModel}`);
+    const a = _gatewayAlerts;
+    if (probe && a.announced) return;
+    if (a.lastDownAt != null && Date.now() - a.lastDownAt < GATEWAY_ALERT_WINDOW_MS) {
+      if (!probe) a.suppressed += 1;
+      return;
+    }
+    if (probe && a.suppressed) a.suppressed -= 1; // this outage was counted when it opened
+    a.lastDownAt = Date.now();
+    a.announced = true;
+    send(`⚠️ <b>Fallback gateway unavailable</b> — using <code>${escapeHTML(shortModelName(lastResortModel))}</code> · ` +
+      `${escapeHTML(reason || "?")} · skipped until <code>${hhmm(retryAt)}</code>${suppressedNote()}`);
+  } catch (e) {
+    log("llm_status", `recordGatewayDown failed (ignored): ${e.message}`);
+  }
+}
+
+/** The gateway is reachable again after its breaker had opened; alerted only when the outage was. */
+export function recordGatewayBack({ model, since }) {
+  try {
+    log("llm_status", `[LLM_STATUS] fallback gateway reachable again (${model})`);
+    if (!_gatewayAlerts.announced) return;
+    _gatewayAlerts.announced = false;
+    send(`✅ <b>Fallback gateway back</b> — <code>${escapeHTML(shortModelName(model))}</code> reachable again · down since <code>${hhmm(since)}</code>${suppressedNote()}`);
+  } catch (e) {
+    log("llm_status", `recordGatewayBack failed (ignored): ${e.message}`);
+  }
+}
+
+/** "Claude ✗ → gw-general ✓ → gemini-3.7-flash": ✗ = not answering, ✓ = gave the last answer. */
+function chainText(chain) {
+  const last = _status.lastCall;
+  const name = (model, down) => {
+    const answered = last?.via === "fallback" && last.model === model;
+    return `<code>${escapeHTML(shortModelName(model))}</code>${down ? " ✗" : answered ? " ✓" : ""}`;
+  };
+  const claude = `Claude${_status.state !== "ok" ? " ✗" : last?.via === "claude" ? " ✓" : ""}`;
+  return [claude, ...(chain.primary ? [name(chain.primary, chain.open)] : []), name(chain.lastResort, false)].join(" → ");
+}
+
 /** Test hook: replace the Telegram sender. */
 export function setLlmStatusNotifier(fn) {
   _notify = typeof fn === "function" ? fn : (html) => sendHTML(html);
@@ -56,6 +128,7 @@ export function resetLlmStatus() {
     fallbackModel: null, cliErrorStreak: 0, fallbackCalls: 0, lastCall: null,
     lastDownAlertAt: 0, lastDownDetail: null, cliReason: null,
   });
+  Object.assign(_gatewayAlerts, { lastDownAt: null, announced: false, suppressed: 0 });
 }
 
 export function getLlmStatus() {
@@ -228,11 +301,17 @@ export function formatLlmStatusLine({ roleModel = null } = {}) {
       : s.reason === "rate_limit" ? "Claude rate-limited"
         : "Claude CLI failing";
     const retry = s.retryAt && s.retryAt > Date.now() ? ` · retry <code>${hhmm(s.retryAt)}</code>` : "";
+    const chain = fallbackChain();
+    if (chain) return `🤖 ⚠️ fallback ${chainText(chain)} — ${why}${retry}${last}`;
     return `🤖 ⚠️ fallback <code>${escapeHTML(shortModelName(s.fallbackModel))}</code> — ${why}${retry}${last}`;
   }
   if (!s.lastCall) return `🤖 ${escapeHTML(shortModelName(roleModel))} · no LLM call since restart`;
   const model = s.lastCall.via === "claude" ? s.lastCall.model : roleModel;
-  return `🤖 ${escapeHTML(shortModelName(model))} ✓${last}`;
+  const chain = String(model ?? "").startsWith(CLI_PREFIX) ? fallbackChain() : null;
+  const standby = chain
+    ? ` → ${[...(chain.primary ? [`${shortModelName(chain.primary)}${chain.open ? " ✗" : ""}`] : []), shortModelName(chain.lastResort)].map(escapeHTML).join(" → ")}`
+    : "";
+  return `🤖 ${escapeHTML(shortModelName(model))} ✓${standby}${last}`;
 }
 
 /** /llm command reply. */
@@ -241,13 +320,24 @@ export function formatLlmStatusReport(llmConfig = {}) {
   const header = s.state === "ok" ? "✅ <b>LLM: Claude answering</b>"
     : s.state === "degraded" ? "⚠️ <b>LLM: on the fallback</b>"
       : "🛑 <b>LLM: down</b>";
+  const chain = fallbackChain();
+  const fallbackLines = chain ? [
+    `• Chain: ${chainText(chain)}`,
+    chain.primary
+      ? `• Fallback gateway: <code>${escapeHTML(chain.primary)}</code> — ${chain.open
+        ? `unavailable since <code>${hhmm(chain.since)}</code> (${escapeHTML(chain.reason || "?")}), ${s.state === "ok" || chain.retryAt <= Date.now()
+          ? "probed on the next Claude failure" : `retried at <code>${hhmm(chain.retryAt)}</code>`}`
+        : chain.lastFailure ? `last attempt failed: ${escapeHTML(chain.lastFailure)}` : "no failure recorded"}`
+      : "• Fallback gateway: not used — claudeCliFallbackModel names no model of it",
+    `• Last resort: <code>${escapeHTML(chain.lastResort)}</code>`,
+  ] : [`• Fallback: <code>${escapeHTML(llmConfig.claudeCliFallbackModel || s.fallbackModel || "?")}</code>`];
   const lines = [
     header,
     "",
     `• Screening: <code>${escapeHTML(llmConfig.screeningModel || "?")}</code>`,
     `• Management: <code>${escapeHTML(llmConfig.managementModel || "?")}</code>`,
     `• General: <code>${escapeHTML(llmConfig.generalModel || "?")}</code>`,
-    `• Fallback: <code>${escapeHTML(llmConfig.claudeCliFallbackModel || s.fallbackModel || "?")}</code>`,
+    ...fallbackLines,
     "",
     `• State since <code>${hhmm(s.since)}</code>${s.reason ? ` (${escapeHTML(s.reason)})` : ""}`,
   ];

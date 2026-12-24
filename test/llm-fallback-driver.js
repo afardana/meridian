@@ -1,0 +1,100 @@
+// Runs agentLoop of the checkout named in argv[2] against two local fake endpoints and a fake
+// `claude` binary, and prints what was sent. argv[3] = scenario JSON:
+//   { config, gateway: "on" | "off" | "dead" | "half", last: [answers], primary: [answers],
+//     runs: [{ goal, role, model, gatewayAt?: ms }], cli: "fail" | "ok" }
+// An answer is { status?, body?, hang?, hangBody? }; the last one repeats. No live endpoint is used.
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = path.resolve(process.argv[2]);
+const sc = JSON.parse(process.argv[3]);
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmfb-"));
+
+const out = { requests: [], waits: [], results: [], alerts: [], logs: [], walls: [] };
+console.error = (...a) => { out.logs.push(a.join(" ")); };
+
+// The loop's own retry waits: recorded, not waited for.
+const LOOP_WAITS = new Set([3000, 5000, 6000, 10000, 15000, 30000]);
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...rest) => {
+  if (!LOOP_WAITS.has(ms)) return realSetTimeout(fn, ms, ...rest);
+  out.waits.push(ms);
+  return realSetTimeout(fn, 1, ...rest);
+};
+let clockShift = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + clockShift;
+const realPerfNow = performance.now.bind(performance);
+performance.now = () => realPerfNow() + clockShift; // the breaker's monotonic clock
+
+function serve(name, answers) {
+  let n = 0;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => { raw += d; });
+    req.on("end", () => {
+      const a = answers[Math.min(n++, answers.length - 1)];
+      out.requests.push({ to: name, url: req.url, auth: req.headers.authorization, body: JSON.parse(raw) });
+      if (a.hang) return;
+      res.writeHead(a.status ?? 200, { "content-type": "application/json", "retry-after-ms": "1" });
+      if (a.hangBody) { res.write('{"choices":['); return; }
+      res.end(JSON.stringify(a.body));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
+}
+
+const last = await serve("last", sc.last);
+const primary = await serve("primary", sc.primary ?? [{ hang: true }]);
+const claude = path.join(dir, "claude");
+const reply = path.join(dir, "reply.json");
+fs.writeFileSync(reply, JSON.stringify({ type: "result", is_error: false, result: JSON.stringify({ action: "respond", content: "from claude" }) }));
+fs.writeFileSync(claude, sc.cli === "ok"
+  ? `#!/bin/sh\ncat >/dev/null\ncat '${reply}'\n`
+  : "#!/bin/sh\ncat >/dev/null\necho 'scripted cli failure' >&2\nexit 1\n", { mode: 0o755 });
+
+const primaryPort = primary.address().port;
+if (sc.gateway === "dead") await new Promise((r) => primary.close(r));
+process.env.MERIDIAN_DATA_DIR = path.join(dir, "data");
+fs.mkdirSync(process.env.MERIDIAN_DATA_DIR);
+fs.writeFileSync(path.join(process.env.MERIDIAN_DATA_DIR, "user-config.json"), JSON.stringify(sc.config ?? {}));
+Object.assign(process.env, {
+  PERSIST_BACKEND: "json", DRY_RUN: "true", CLAUDE_CLI_PATH: claude,
+  LLM_BASE_URL: `http://127.0.0.1:${last.address().port}/v1`, LLM_API_KEY: "last-key",
+});
+for (const k of ["LLM_FALLBACK_BASE_URL", "LLM_FALLBACK_API_KEY", "LLM_MODEL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]) delete process.env[k];
+if (sc.gateway && sc.gateway !== "off") process.env.LLM_FALLBACK_BASE_URL = `http://api.gateway.example:${primaryPort}/v1`;
+if (sc.gateway && sc.gateway !== "off" && sc.gateway !== "half") process.env.LLM_FALLBACK_API_KEY = "gw-secret-key";
+// The gateway's fake host name resolves to this machine, so a leak of the name would be visible.
+const dns = (await import("node:dns")).default;
+const realLookup = dns.lookup;
+dns.lookup = (host, opts, cb) => {
+  if (typeof opts === "function") { cb = opts; opts = {}; }
+  if (!String(host).endsWith("gateway.example")) return realLookup(host, opts, cb);
+  if (opts?.all) return cb(null, [{ address: "127.0.0.1", family: 4 }]);
+  return cb(null, "127.0.0.1", 4);
+};
+
+const at = (f) => import(pathToFileURL(path.join(root, f)).href);
+const status = await at("llm-status.js");
+status.setLlmStatusNotifier((html) => { out.alerts.push(html); });
+const { agentLoop } = await at("agent.js");
+for (const run of sc.runs) {
+  if (run.shiftMs) clockShift += run.shiftMs;
+  const t0 = realNow();
+  try {
+    const r = await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5");
+    out.results.push(r.content);
+  } catch (e) {
+    out.results.push(`THROWN ${e.message}`);
+  }
+  out.walls.push(realNow() - t0);
+}
+out.statusLine = status.formatLlmStatusLine({ roleModel: "claude-cli/claude-opus-5-5" });
+out.report = status.formatLlmStatusReport({ claudeCliFallbackModel: sc.config?.claudeCliFallbackModel });
+await new Promise((r) => { process.stdout.write(JSON.stringify(out) + "\n", r); });
+fs.rmSync(dir, { recursive: true, force: true });
+process.exit(0);
