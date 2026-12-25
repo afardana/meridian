@@ -55,7 +55,7 @@ const fakeFetch = async (url) => {
 const STOPPED = () => ({ ok: true, reason: "test: stopped" });
 const run = (opts = {}) => {
   const lines = [];
-  return B.runBackfill({ since: SINCE, until: UNTIL, wallet: "WalletForTest", fetchImpl: fakeFetch, checkAgent: STOPPED, delayMs: 0, out: (l) => lines.push(l), ...opts })
+  return B.runBackfill({ since: SINCE, until: UNTIL, wallet: "WalletForTest", fetchImpl: fakeFetch, checkAgent: STOPPED, allowJson: true, delayMs: 0, out: (l) => lines.push(l), ...opts })
     .then((r) => ({ ...r, text: lines.join("\n") }));
 };
 const record = (position, recorded_at, extra = {}) => ({
@@ -93,7 +93,7 @@ test("dry run selects the untracked closes of the window, oldest first, and writ
   assert.deepEqual(requested.filter((u) => u.startsWith("/portfolio")).length, 5);
   assert.ok(!requested.some((u) => u.includes("PoolOld")));
   assert.match(r.text, /3 position\(s\): deposited ◎9\.3500, PnL ◎-2\.4530/);
-  assert.match(r.text, /not usable .*NoFigures/);
+  assert.match(r.text, /check by hand, not booked — no deposits.*: NoFigures/);
   assert.match(r.text, /dry run/);
 });
 
@@ -160,7 +160,7 @@ test("--apply writes row, record and pool deploy, in time order, without side ef
   const eventsBefore = JSON.stringify(JSON.parse(fs.readFileSync(path.join(DATA, "state.json"), "utf8")).recentEvents);
   const r = await run({ apply: true });
   assert.equal(r.code, 0);
-  assert.match(r.text, /written and read back: 3 registry row\(s\), 3 performance record\(s\)/);
+  assert.match(r.text, /written and read back: 3 registry row\(s\), 3 performance record\(s\), 3 pool deploy\(s\)/);
 
   const row = S.peekTrackedPosition(LOSS);
   assert.equal(row.closed, true);
@@ -214,6 +214,16 @@ test("a second run finds nothing; an interrupted run is completed", async () => 
   const repaired = await run({ apply: true });
   assert.deepEqual(repaired.items.map((i) => [i.row.position, i.needsRow]), [[WIN, false]]);
   assert.deepEqual(L.getAllPerformance().map((p) => p.position), ["SeedA", LATE, WIN, "SeedB", LOSS, "SeedC"]);
+  // pool deploy lost: only that is written again, identical to the first one
+  const poolFile = path.join(DATA, "pool-memory.json");
+  const pools = JSON.parse(fs.readFileSync(poolFile, "utf8"));
+  const lost = pools.PoolBeta111111111111111111111111111111111111.deploys.pop();
+  fs.writeFileSync(poolFile, JSON.stringify(pools));
+  const deployOnly = await run({ apply: true });
+  assert.deepEqual(deployOnly.items.map((i) => [i.row.position, i.needsRow, i.needsRecord, i.needsDeploy]), [[WIN, false, false, true]]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(poolFile, "utf8")).PoolBeta111111111111111111111111111111111111.deploys, [lost]);
+  assert.equal((await run({ apply: true })).items.length, 0);
+
   const beta = JSON.parse(fs.readFileSync(path.join(DATA, "pool-memory.json"), "utf8")).PoolBeta111111111111111111111111111111111111;
   assert.equal(beta.deploys.length, 1); // the deploy entry is not doubled
 });
@@ -230,4 +240,90 @@ test("what later readers do with the records", () => {
   const sum = summarizeLedger(perf.filter((p) => p.backfilled));
   assert.equal(Math.round(sum.net * 1e6) / 1e6, -2.453);
   assert.equal(sum.adopted_lifetime_scored, 0);
+});
+
+// ── Review follow-up: each case has one pool of its own, read from an injected answer ──────────
+const total = (sol, usd) => ({ total: { sol, ...(usd == null ? {} : { usd }) } });
+const closedEntry = (positionAddress, { dep = 1, wd = 1, fee = 0.1, pnl = 0.1, usd = true, ...extra } = {}) => ({
+  positionAddress, createdAt: 1798130000, closedAt: 1798140000,
+  allTimeDeposits: total(dep, usd ? dep * 100 : null), allTimeWithdrawals: total(wd, usd ? wd * 100 : null),
+  allTimeFees: total(fee, usd ? fee * 100 : null), pnlSol: pnl, ...(usd ? { pnlUsd: pnl * 100 } : {}), lowerBinId: -10, upperBinId: 10, ...extra,
+});
+const onePool = (poolAddress, pages) => async (url) => {
+  const u = new URL(url);
+  const page = Number(u.searchParams.get("page"));
+  const body = u.pathname === "/portfolio"
+    ? { hasNext: false, pools: [{ poolAddress, tokenX: "ONE", tokenY: "SOL", tokenXMint: `Mint${poolAddress}`, binStep: 100, lastClosedAt: 1798140000 }] }
+    : { positions: pages[page - 1] ?? [] };
+  return { ok: true, json: async () => structuredClone(body) };
+};
+
+test("an entry without a readable close time is listed for a manual check", async () => {
+  const r = await run({ fetchImpl: onePool("PoolNoTime", [[closedEntry("NoCloseTime", { closedAt: null })]]) });
+  assert.equal(r.items.length, 0);
+  assert.match(r.text, /check by hand, not booked — no readable close time: NoCloseTime/);
+});
+
+test("a record the sanity checks refuse is listed and gets no row", async () => {
+  const entries = [
+    closedEntry("UnitMix", { dep: 25, wd: 24, fee: 0.5, pnl: -0.5 }),
+    closedEntry("Absurd", { dep: 30, wd: 0, fee: 0, pnl: -30 }),
+    closedEntry("BelowGuard", { dep: 19, wd: 0, fee: 0, pnl: -19 }),
+  ];
+  const r = await run({ apply: true, fetchImpl: onePool("PoolGuard", [entries]) });
+  assert.deepEqual(r.items.map((i) => i.row.position), ["BelowGuard"]);
+  for (const p of ["UnitMix", "Absurd"]) {
+    assert.match(r.text, new RegExp(`refused by the record sanity checks: ${p}`));
+    assert.equal(S.peekTrackedPosition(p), null);
+    assert.ok(!L.getAllPerformance().some((x) => x.position === p));
+  }
+});
+
+test("the plan's sanity check agrees with lessons.js on every combination", async () => {
+  const perfs = [];
+  for (const initial of [1, 19.99, 20, 30]) for (const amount of [0.2, 0.25, 1, 30]) for (const final of [0, 1, 2, 2.01, 25, 61]) for (const fees of [0, 5]) {
+    perfs.push({ position: `G${perfs.length}`, pool: null, close_reason: B.CLOSE_REASON, recorded_at: UNTIL, initial_value_usd: initial, final_value_usd: final, fees_earned_usd: fees, amount_sol: amount, pnl_sol: 0 });
+  }
+  const { skipped } = await L.insertBackfilledPerformance(perfs);
+  assert.ok(skipped.length > 0 && skipped.length < perfs.length);
+  assert.deepEqual(perfs.filter(B.refusedBySanityChecks).map((p) => p.position), skipped.map((x) => x.position));
+});
+
+test("closed positions are paged until a page brings nothing new, whatever its size", async () => {
+  const pages = [[closedEntry("PageA")], [closedEntry("PageB")], [closedEntry("PageB")], [closedEntry("NeverRead")]];
+  const r = await run({ fetchImpl: onePool("PoolPages", pages) });
+  assert.deepEqual(r.items.map((i) => i.row.position).sort(), ["PageA", "PageB"]);
+});
+
+test("USD totals Meteora did not send are null, not 0", async () => {
+  const r = await run({ apply: true, fetchImpl: onePool("PoolNoUsd", [[closedEntry("NoUsd", { usd: false })]]) });
+  assert.equal(r.code, 0);
+  const rec = L.getAllPerformance().find((p) => p.position === "NoUsd");
+  for (const k of ["pnl_usd_true", "fees_usd_true", "deposit_usd_true"]) assert.equal(rec[k], null, k);
+  assert.equal(rec.pnl_sol, 0.1);
+  const row = S.peekTrackedPosition("NoUsd");
+  assert.equal(row.initial_value_usd, null);
+  assert.equal(row.total_fees_claimed_true_usd, null);
+  assert.equal(row.total_fees_claimed_sol, 0.1);
+});
+
+test("--apply needs the pg backend unless --allow-json is given", async () => {
+  const before = snapshot();
+  const r = await run({ apply: true, allowJson: false, checkAgent: () => { throw new Error("refused before the agent check"); } });
+  assert.equal(r.code, 3);
+  assert.match(r.text, /PERSIST_BACKEND is not pg/);
+  assert.deepEqual(snapshot(), before);
+});
+
+test("a pool-memory write that does not reach the disk is reported", async () => {
+  // the read-back sees the old file: the deploy entry is missing there
+  const file = path.join(DATA, "pool-memory.json");
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => (to === file ? undefined : realRename(from, to));
+  try {
+    await assert.rejects(run({ apply: true, fetchImpl: onePool("PoolLost", [[closedEntry("LostDeploy")]]) }), /not stored: LostDepl \(pool-memory deploy\)/);
+  } finally { fs.renameSync = realRename; }
+  const again = await run({ apply: true, fetchImpl: onePool("PoolLost", [[closedEntry("LostDeploy")]]) });
+  assert.deepEqual(again.items.map((i) => [i.needsRow, i.needsRecord, i.needsDeploy]), [[false, false, true]]);
+  assert.equal(PM.getPoolDeploys("PoolLost").length, 1);
 });
