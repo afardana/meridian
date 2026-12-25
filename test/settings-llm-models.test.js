@@ -22,8 +22,8 @@ const menu = await import("../settings-menu.js");
 const SC = await import("../settings-command.js");
 const { sanitizeTelegramHTML } = await import("../telegram.js");
 
-const OPUS = "claude-cli/claude-opus-5-5";
-const SONNET = "claude-cli/claude-sonnet-5-5";
+const OPUS = "claude-cli/claude-opus-5-6";
+const SONNET = "claude-cli/claude-sonnet-5-6";
 const HAIKU = "claude-cli/claude-haiku-5-5";
 const FABLE = "claude-cli/claude-fable-5-2";
 const MODEL_KEYS = ["screeningModel", "managementModel", "generalModel"];
@@ -63,23 +63,23 @@ test("the LLM page: four choices, friendly labels, ✓ on the current model, ful
   setModels(OPUS, SONNET, SONNET);
   const { text, keyboard } = menu.renderSettingsMenu("llm");
   assert.match(text, /^<b>Settings: LLM models<\/b>/);
-  assert.ok(text.includes(`Screening model: Opus 5.5 · <code>${OPUS}</code>`), text);
-  assert.ok(text.includes(`Management model: Sonnet 5.5 · <code>${SONNET}</code>`));
-  assert.ok(text.includes(`Chat model: Sonnet 5.5 · <code>${SONNET}</code>`));
+  assert.ok(text.includes(`Screening model: Opus 5.6 · <code>${OPUS}</code>`), text);
+  assert.ok(text.includes(`Management model: Sonnet 5.6 · <code>${SONNET}</code>`));
+  assert.ok(text.includes(`Chat model: Sonnet 5.6 · <code>${SONNET}</code>`));
   assert.match(text, /Fallback when the Claude CLI fails or is rate-limited: <code>[^<]+<\/code> \(not changed here\)/);
   assert.equal(sanitizeTelegramHTML(text), text, "valid Telegram HTML");
 
   assert.deepEqual(menu.menuKeysOnPage("llm"), MODEL_KEYS);
   const buttons = flat(keyboard);
   const label = (key) => buttons.find((b) => b.callback_data === `cfg:noop:${key}`)?.text;
-  assert.equal(label("screeningModel"), "Screening model: Opus 5.5");
-  assert.equal(label("managementModel"), "Management model: Sonnet 5.5");
-  assert.equal(label("generalModel"), "Chat model: Sonnet 5.5");
+  assert.equal(label("screeningModel"), "Screening model: Opus 5.6");
+  assert.equal(label("managementModel"), "Management model: Sonnet 5.6");
+  assert.equal(label("generalModel"), "Chat model: Sonnet 5.6");
   const row = (key) => keyboard.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith(`cfg:set:${key}:`));
-  assert.deepEqual(row("screeningModel").map((b) => b.text), ["Fable 5.2", "Opus 5.5 ✓", "Sonnet 5.5", "Haiku 5.5"]);
+  assert.deepEqual(row("screeningModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6 ✓", "Sonnet 5.6", "Haiku 5.5"]);
   assert.deepEqual(row("screeningModel").map((b) => b.callback_data), LLM_MODEL_CHOICES.map((id) => `cfg:set:screeningModel:${id}`));
-  assert.deepEqual(row("managementModel").map((b) => b.text), ["Fable 5.2", "Opus 5.5", "Sonnet 5.5 ✓", "Haiku 5.5"]);
-  assert.deepEqual(row("generalModel").map((b) => b.text), ["Fable 5.2", "Opus 5.5", "Sonnet 5.5 ✓", "Haiku 5.5"]);
+  assert.deepEqual(row("managementModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6 ✓", "Haiku 5.5"]);
+  assert.deepEqual(row("generalModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6 ✓", "Haiku 5.5"]);
   // Reachable from Main and from the navigation rows of every page.
   assert.ok(flat(menu.renderSettingsMenu("main").keyboard).some((b) => b.callback_data === "cfg:page:llm" && b.text === "LLM models"));
   for (const page of Object.keys(SETTINGS_PAGES)) {
@@ -89,7 +89,7 @@ test("the LLM page: four choices, friendly labels, ✓ on the current model, ful
 
 test("only the three verified ids are offered; help entries name the role, the restart-free change, the fallback", () => {
   assert.deepEqual([...LLM_MODEL_CHOICES], [FABLE, OPUS, SONNET, HAIKU]);
-  assert.deepEqual({ ...LLM_MODEL_LABELS }, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.5", [SONNET]: "Sonnet 5.5", [HAIKU]: "Haiku 5.5" });
+  assert.deepEqual({ ...LLM_MODEL_LABELS }, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.6", [SONNET]: "Sonnet 5.6", [HAIKU]: "Haiku 5.5" });
   for (const key of MODEL_KEYS) {
     const e = SETTINGS_HELP[key];
     assert.equal(e.page, "llm");
@@ -109,7 +109,7 @@ test("only the three verified ids are offered; help entries name the role, the r
   const parts = menu.buildPageHelp("llm");
   assert.equal(parts.length, 1);
   assert.ok(parts[0].includes(`<b>Screening model</b> (<code>screeningModel</code>) — now <b>Haiku 5.5 (${HAIKU})</b>`), parts[0]);
-  assert.ok(parts[0].includes(`<b>Chat model</b> (<code>generalModel</code>) — now <b>Opus 5.5 (${OPUS})</b>`));
+  assert.ok(parts[0].includes(`<b>Chat model</b> (<code>generalModel</code>) — now <b>Opus 5.6 (${OPUS})</b>`));
 });
 
 test("a button tap writes the full id through update_config, live and in user-config.json", async () => {
@@ -121,13 +121,13 @@ test("a button tap writes the full id through update_config, live and in user-co
   assert.equal(readUserConfig().screeningModel, OPUS, "persisted for the next restart");
   assert.equal(normalizeLlmModel(readUserConfig().screeningModel), OPUS, "config.js reads it back unchanged");
   assert.equal(config.llm.managementModel, SONNET, "other roles untouched");
-  assert.equal(g.calls.answers.at(-1), `Screening model: Opus 5.5 (${OPUS})`);
+  assert.equal(g.calls.answers.at(-1), `Screening model: Opus 5.6 (${OPUS})`);
   const edit = g.calls.edits.at(-1);
   assert.equal(edit.id, 77);
   assert.match(edit.html, /^<b>Settings: LLM models<\/b>/, "returns to the LLM page");
-  assert.ok(edit.html.includes(`ℹ️ <b>Screening model</b> is now <b>Opus 5.5 (${OPUS})</b>`), edit.html);
+  assert.ok(edit.html.includes(`ℹ️ <b>Screening model</b> is now <b>Opus 5.6 (${OPUS})</b>`), edit.html);
   const row = edit.kb.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
-  assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.5 ✓", "Sonnet 5.5", "Haiku 5.5"]);
+  assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.6 ✓", "Sonnet 5.6", "Haiku 5.5"]);
 
   await menu.handleSettingsCallback(cb(`cfg:set:managementModel:${HAIKU}`), g.deps);
   assert.equal(config.llm.managementModel, HAIKU);
@@ -144,7 +144,7 @@ test("tapping the current model writes nothing ('already')", async () => {
   const g = fakeDeps();
   await menu.handleSettingsCallback(cb(`cfg:set:screeningModel:${OPUS}`), g.deps);
   assert.equal(g.calls.updates.length, 0, "no update_config call");
-  assert.deepEqual(g.calls.answers, [`Screening model: already Opus 5.5 (${OPUS})`]);
+  assert.deepEqual(g.calls.answers, [`Screening model: already Opus 5.6 (${OPUS})`]);
   assert.equal(g.calls.edits.length, 0, "no identical edit");
   const after = fs.existsSync(dataPath("user-config.json")) ? fs.readFileSync(dataPath("user-config.json"), "utf8") : null;
   assert.equal(after, before);
@@ -157,7 +157,7 @@ test("a stored id outside the three renders as custom (no ✓) and a tap replace
     assert.ok(text.includes(`Screening model: custom · <code>${custom}</code>`), text);
     assert.equal(flat(keyboard).find((b) => b.callback_data === "cfg:noop:screeningModel").text, `Screening model: custom: ${custom}`);
     const row = keyboard.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
-    assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5"], "no ✓ on any button");
+    assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6", "Haiku 5.5"], "no ✓ on any button");
     assert.match(menu.buildPageHelp("llm")[0], new RegExp(`now <b>custom: ${custom.replace(/[.\/]/g, "\\$&")}</b>`));
   }
   // A custom value carrying HTML is escaped, never rendered.
@@ -245,7 +245,7 @@ test("buildSettingsDoc: the three model items with labels and current values; cu
     const it = items[key];
     assert.equal(it.kind, "choice");
     assert.deepEqual(it.choices, [FABLE, OPUS, SONNET, HAIKU]);
-    assert.deepEqual(it.choice_labels, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.5", [SONNET]: "Sonnet 5.5", [HAIKU]: "Haiku 5.5" });
+    assert.deepEqual(it.choice_labels, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.6", [SONNET]: "Sonnet 5.6", [HAIKU]: "Haiku 5.5" });
     assert.equal(it.allow_custom, true);
     assert.ok(!it.value_hidden && !it.stored_hidden, key);
   }

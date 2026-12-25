@@ -431,13 +431,13 @@ test("every choice the menu offers is accepted with its exact value; nothing els
 test("LLM models: a change through HTTP, from one of the choices and from a custom stored id", async () => {
   const keep = config.llm.screeningModel;
   try {
-    config.llm.screeningModel = "claude-cli/claude-opus-5-5";
-    const a = await post({ key: "screeningModel", value: "claude-cli/claude-sonnet-5-5", expect: "claude-cli/claude-opus-5-5", actor: "op" });
+    config.llm.screeningModel = "claude-cli/claude-opus-5-6";
+    const a = await post({ key: "screeningModel", value: "claude-cli/claude-sonnet-5-6", expect: "claude-cli/claude-opus-5-6", actor: "op" });
     assert.equal(a.status, 200, a.text);
-    assert.equal(a.json.from, "claude-cli/claude-opus-5-5");
-    assert.equal(a.json.to, "claude-cli/claude-sonnet-5-5");
-    assert.equal(config.llm.screeningModel, "claude-cli/claude-sonnet-5-5", "live");
-    assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).screeningModel, "claude-cli/claude-sonnet-5-5", "persisted");
+    assert.equal(a.json.from, "claude-cli/claude-opus-5-6");
+    assert.equal(a.json.to, "claude-cli/claude-sonnet-5-6");
+    assert.equal(config.llm.screeningModel, "claude-cli/claude-sonnet-5-6", "live");
+    assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).screeningModel, "claude-cli/claude-sonnet-5-6", "persisted");
     // A stored id outside the choices (OpenRouter, a legacy alias) can be replaced, never set.
     config.llm.screeningModel = "google/gemini-3.7-flash";
     fs.writeFileSync(USER_CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")), screeningModel: "google/gemini-3.7-flash" }, null, 2)); // and the file, as a real one would
@@ -446,11 +446,11 @@ test("LLM models: a change through HTTP, from one of the choices and from a cust
     const b = await post({ key: "screeningModel", value: "claude-cli/claude-haiku-5-5", expect: "google/gemini-3.7-flash", actor: "op" });
     assert.equal(b.status, 200, b.text);
     assert.equal(b.json.from, "google/gemini-3.7-flash");
-    const stale = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-5", expect: "google/gemini-3.7-flash", actor: "op" });
+    const stale = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-6", expect: "google/gemini-3.7-flash", actor: "op" });
     assert.equal(stale.status, 409, "changed meanwhile");
     // A value GET withholds (no provider prefix) cannot be changed here, and is not echoed.
     config.llm.screeningModel = "sk-Looks-Like-A-Key";
-    const hid = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-5", expect: null, actor: "op" });
+    const hid = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-6", expect: null, actor: "op" });
     assert.equal(hid.status, 409);
     assert.doesNotMatch(hid.text, /sk-Looks/);
   } finally {
