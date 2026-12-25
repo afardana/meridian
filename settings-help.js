@@ -15,7 +15,7 @@
  *   choices   for kind "choice"
  *   button    short prefix for choice buttons ("Exit" → "Exit: enforce ✓"); none = bare value
  *   choiceLabels  { value: label } — a choice button shows the label, the stored value stays
- *             the full value (LLM page: "Opus 5.5" for claude-cli/claude-opus-5-5)
+ *             the full value (LLM page: "Opus 5.6" for claude-cli/claude-opus-5-6)
  *   allowCustom  true: a stored value outside `choices` is legitimate (shown as "custom: <id>",
  *             no ✓); a tap on a button still writes only one of the choices
  *   nullable  true only where "off" (null) is really stored and means something
@@ -48,6 +48,8 @@ export const SETTINGS_PAGES = Object.freeze({
 });
 
 /**
+ * 2026-12-25: Opus and Sonnet moved to their 5.6 ids (verified on CLI 2.1.358 with the bot's token,
+ * --effort low / medium); the 5.5 ids are no longer offered (a stored one shows as custom).
  * Models the LLM page offers (2026-12-09): ids the VM's Claude Code CLI 2.1.340 was verified to
  * accept with the bot's token, --effort low / medium included (2.1.285 rejected Haiku 5.5 and
  * Fable 5.2 as unrecognized_model; the CLI auto-updated the same morning). Haiku 4.5 is not
@@ -56,14 +58,14 @@ export const SETTINGS_PAGES = Object.freeze({
  */
 export const LLM_MODEL_CHOICES = Object.freeze([
   "claude-cli/claude-fable-5-2",
-  "claude-cli/claude-opus-5-5",
-  "claude-cli/claude-sonnet-5-5",
+  "claude-cli/claude-opus-5-6",
+  "claude-cli/claude-sonnet-5-6",
   "claude-cli/claude-haiku-5-5",
 ]);
 export const LLM_MODEL_LABELS = Object.freeze({
   "claude-cli/claude-fable-5-2": "Fable 5.2",
-  "claude-cli/claude-opus-5-5": "Opus 5.5",
-  "claude-cli/claude-sonnet-5-5": "Sonnet 5.5",
+  "claude-cli/claude-opus-5-6": "Opus 5.6",
+  "claude-cli/claude-sonnet-5-6": "Sonnet 5.6",
   "claude-cli/claude-haiku-5-5": "Haiku 5.5",
 });
 
