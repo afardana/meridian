@@ -2167,6 +2167,45 @@ function capitalBasisRecord(rec, tracked, solMode) {
   return out;
 }
 
+/** A Meteora timestamp (unix seconds or milliseconds) as ISO; null when missing or unreadable. */
+export function meteoraTimeIso(value) {
+  const n = value == null || value === "" ? NaN : Number(value);
+  if (!(n > 0)) return null;
+  const date = new Date(n > 1e11 ? n : n * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+/** Realized figures of one entry of Meteora's closed-positions answer, in the bot's fields. */
+export function closedEntryFigures(entry, tracked) {
+  const initialUsd = safeNum(entry.allTimeDeposits?.total?.usd);
+  const initialSol = safeNum(entry.allTimeDeposits?.total?.sol);
+  const finalUsd = safeNum(entry.allTimeWithdrawals?.total?.usd);
+  const finalSol = safeNum(entry.allTimeWithdrawals?.total?.sol);
+  const feesUsd = safeNum(entry.allTimeFees?.total?.usd);
+  const feesSol = safeNum(entry.allTimeFees?.total?.sol);
+  const solMode = !!config.management.solMode;
+  const rec = {
+    entry,
+    pnl_usd_true: safeNum(entry.pnlUsd),
+    pnl_sol: getClosedPnlValue(entry, true),
+    pnl_pct_usd: getClosedPnlPct(entry, false),
+    pnl_pct_sol: getClosedPnlPct(entry, true),
+    initial_usd_true: initialUsd,
+    initial_sol_true: initialSol,
+    final_usd_true: finalUsd,
+    final_sol_true: finalSol,
+    fees_usd_true: feesUsd,
+    fees_sol_true: feesSol,
+    pnl_value: solMode ? getClosedPnlValue(entry, true) : safeNum(entry.pnlUsd),
+    pnl_pct: solMode ? getClosedPnlPct(entry, true) : getClosedPnlPct(entry, false),
+    initial_value: solMode ? initialSol : initialUsd,
+    final_value: solMode ? finalSol : finalUsd,
+    fees_value: solMode ? feesSol : feesUsd,
+    closed_at: meteoraTimeIso(entry.closedAt),
+  };
+  return toStraddleCapitalBasis(rec, tracked, solMode);
+}
+
 /**
  * Fetch one settled closed-position record from Meteora. This is read-only and
  * intentionally separate from closePosition so reconciliation can recover a
@@ -2196,35 +2235,7 @@ export async function fetchClosedPositionPnl(position_address, {
         const data = await res.json();
         const entry = (data.positions || []).find((p) => p.positionAddress === position_address);
         if (entry) {
-          const initialUsd = safeNum(entry.allTimeDeposits?.total?.usd);
-          const initialSol = safeNum(entry.allTimeDeposits?.total?.sol);
-          const finalUsd = safeNum(entry.allTimeWithdrawals?.total?.usd);
-          const finalSol = safeNum(entry.allTimeWithdrawals?.total?.sol);
-          const feesUsd = safeNum(entry.allTimeFees?.total?.usd);
-          const feesSol = safeNum(entry.allTimeFees?.total?.sol);
-          const solMode = !!config.management.solMode;
-          const rec = {
-            entry,
-            pnl_usd_true: safeNum(entry.pnlUsd),
-            pnl_sol: getClosedPnlValue(entry, true),
-            pnl_pct_usd: getClosedPnlPct(entry, false),
-            pnl_pct_sol: getClosedPnlPct(entry, true),
-            initial_usd_true: initialUsd,
-            initial_sol_true: initialSol,
-            final_usd_true: finalUsd,
-            final_sol_true: finalSol,
-            fees_usd_true: feesUsd,
-            fees_sol_true: feesSol,
-            pnl_value: solMode ? getClosedPnlValue(entry, true) : safeNum(entry.pnlUsd),
-            pnl_pct: solMode ? getClosedPnlPct(entry, true) : getClosedPnlPct(entry, false),
-            initial_value: solMode ? initialSol : initialUsd,
-            final_value: solMode ? finalSol : finalUsd,
-            fees_value: solMode ? feesSol : feesUsd,
-            closed_at: Number.isFinite(Number(entry.closedAt))
-              ? new Date(Number(entry.closedAt) * 1000).toISOString()
-              : null,
-          };
-          return toStraddleCapitalBasis(rec, tracked, solMode);
+          return closedEntryFigures(entry, tracked);
         }
       }
     } catch (error) {

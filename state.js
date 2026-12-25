@@ -1306,10 +1306,8 @@ function initialBaseTokenCreated({ iso, source, ageHours, adopted, deployedAtIso
   return { base_token_created_at: null, base_token_created_source: null };
 }
 
-/**
- * Record a newly deployed position.
- */
-export function trackPosition({
+/** The registry row of a new position. Pure: trackPosition stores it. */
+function newTrackedRow({
   position,
   pool,
   pool_name,
@@ -1391,7 +1389,6 @@ export function trackPosition({
   deployed_at = null,
   initial_note = null,
   adopted = false,
-  event_action = "deploy",
   strategy_source = null,
   management_profile = null,
   rebalance_count = 0,
@@ -1405,13 +1402,10 @@ export function trackPosition({
   // recorded PnL covers the bot-managed span only (see applyAdoptionBasis).
   adoption_basis = null,
 }) {
-  const state = load();
   const deployedAtIso = deployed_at || new Date().toISOString();
   const storedStrategy = normalizePositionStrategy(strategy) || strategy || null;
   const storedStrategySource = strategy_source || (adopted ? "manual_adoption" : "bot_deploy");
-  markOpenPoolsDirty(); // a new / replaced row may open a pool (socket subscriptions)
-  touchPosition(position); // new or replaced row object (also detected by reference in save)
-  state.positions[position] = {
+  return {
     position,
     pool,
     pool_name,
@@ -1543,15 +1537,61 @@ export function trackPosition({
     management_armed: !adopted,
     management_armed_at: adopted ? null : new Date().toISOString(),
   };
+}
+
+/** The only place a row enters the registry. */
+function storeNewRow(state, position, row) {
+  markOpenPoolsDirty(); // a new / replaced row may open a pool (socket subscriptions)
+  touchPosition(position); // new or replaced row object (also detected by reference in save)
+  state.positions[position] = row;
+}
+
+/**
+ * Record a newly deployed position.
+ */
+export function trackPosition({ event_action = "deploy", ...fields }) {
+  const { position, pool, pool_name, adopted = false } = fields;
+  const state = load();
+  const row = newTrackedRow(fields);
+  storeNewRow(state, position, row);
   pushEvent(state, {
     action: event_action,
     position,
     pool_name: pool_name || pool,
-    strategy: storedStrategy,
-    strategy_source: storedStrategySource,
+    strategy: row.strategy,
+    strategy_source: row.strategy_source,
   });
   save(state);
   log("state", `${adopted ? "Adopted" : "Tracked new"} position: ${position} in pool ${pool}`);
+}
+
+/**
+ * Registry row for a position that was opened AND closed while the bot was down
+ * (scripts/backfill_untracked_closes.js). Pure: the same row an adoption creates, already
+ * closed. What only live tracking knows stays null: adopted_at (it never was adopted while
+ * open), peak_pnl_pct, an unknown opening time.
+ */
+export function buildBackfilledClosedRow(fields, { closed_at, close_reason, backfilled_at }) {
+  return {
+    ...newTrackedRow({ ...fields, adopted: true, strategy: "manual", strategy_source: "manual_adoption" }),
+    deployed_at: fields.deployed_at || null,
+    adopted_at: null,
+    peak_pnl_pct: null,
+    closed: true,
+    closed_at,
+    close_reason,
+    backfilled_at,
+  };
+}
+
+/** Insert such a row. Never replaces an existing one; no event (recentEvents is in every prompt). */
+export function insertBackfilledClosedRow(row) {
+  if (!row?.position || row.closed !== true || !row.backfilled_at) return false;
+  const state = load();
+  if (rawPos(state, row.position)) return false;
+  storeNewRow(state, row.position, row);
+  save(state);
+  return true;
 }
 
 /**
