@@ -496,6 +496,26 @@ function findToolNameForResult(messages, index, toolCallId) {
   return null;
 }
 
+// "I will deploy A", "deploying A now", "calling deploy_position" — but not "deploying now would …".
+const ANNOUNCES_DEPLOY = [
+  /🚀\s*(?:\*\*)?deployed\b/i,
+  /\b(?:I|we)(?:['’]ll| will| am| are|['’]m|['’]re)\s+(?:now\s+)?(?:going to\s+)?deploy(?:ing)?\b(?!\s+(?:nothing|no|none)\b)/i,
+  /(?:^|[,;:—–-]\s*|\b(?:so|and|therefore)\s+)deploying\b.{0,60}\bnow\s*$/i,
+  /\bcalling\s+deploy_position\b/i,
+];
+const CONDITIONAL = /\b(?:if|when|once|unless|until|only|later|next)\b/i;
+
+/**
+ * Whether a SCREENER's text is its NO DEPLOY decision: it opens with "NO DEPLOY" (optional ⛔ and
+ * bold marks, no preamble), as whole words and not as "NO DEPLOY restrictions …", and no sentence
+ * goes on to announce a deploy.
+ */
+export function isNoDeployAnswer(content) {
+  const text = String(content ?? "").trim();
+  if (!/^(?:\*\*\s*)?(?:⛔\uFE0F?\s*)?(?:\*\*\s*)?no deploy\b(?!\s+(?:restriction|limit|blocker|rule|flag|cooldown)s?\b)/i.test(text)) return false;
+  return !text.split(/[.!?…\n]+/).some((s) => !CONDITIONAL.test(s) && ANNOUNCES_DEPLOY.some((re) => re.test(s.trim())));
+}
+
 // Flatten the OpenAI-style messages array into a plain-text transcript the CLI
 // can read. Adapted from the fork's buildCodexTranscript.
 export function buildTranscript(messages) {

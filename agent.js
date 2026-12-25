@@ -103,6 +103,7 @@ import {
   buildTranscript,
   parseClaudeAction,
   actionToMessage,
+  isNoDeployAnswer,
   CLAUDE_EFFORT_BY_ROLE,
   getClaudeCliCooldown,
 } from "./llm-cli.js";
@@ -117,7 +118,7 @@ import {
   recordGatewayBack,
   setFallbackChainSource,
 } from "./llm-status.js";
-import { createBreaker, createFallbackGateway, cutOffToolCall, fallbackOutputTokens, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel } from "./llm-fallback.js";
+import { createBreaker, createFallbackGateway, fallbackOutputTokens, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel, toolCallProblem, toolNameOf } from "./llm-fallback.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
 // (llm-cli.js, subscription login). Everything else — and the CLI's fallback —
@@ -143,6 +144,7 @@ const GATEWAY_ENV = gatewayEnv();
 const fallbackGateway = GATEWAY_ENV && createFallbackGateway({
   ...GATEWAY_ENV,
   timeoutMs: config.llm.fallbackTimeoutMs,
+  txTools: TX_TOOLS,
   client: new OpenAI({
     baseURL: GATEWAY_ENV.baseUrl,
     apiKey: GATEWAY_ENV.apiKey,
@@ -324,6 +326,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const firedOnce = new Set();
   const mustUseRealTool = shouldRequireRealToolUse(goal, agentType, interactive);
   let sawToolCall = false;
+  let sawTxCall = false; // a transaction tool was called (executed or refused by its checks)
   let noToolRetryCount = 0;
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
   
@@ -501,8 +504,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       }
       const msg = response.choices[0].message;
       const fromClaude = isClaudeCliModel(usedModel);
-      if (!fromClaude && cutOffToolCall(response.choices[0])) {
-        log("agent", `Tool call from ${usedModel} was cut off by the output token cap — not executed`);
+      // Checked before any argument repair below. Claude's wrapper serialises the arguments itself
+      // (actionToMessage), so they are always valid there; a gateway answer was checked already.
+      const callProblem = fromClaude ? null : toolCallProblem(response.choices[0], TX_TOOLS);
+      if (callProblem) {
+        log("agent", `Answer from ${usedModel} dropped, no tool executed: ${callProblem}`);
         msg.content = null;
         msg.tool_calls = undefined;
       }
@@ -538,7 +544,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           // Every provider of the step came back empty (e.g. all output spent on reasoning).
           if (!fromClaude && ++emptyStreak >= 3) {
             log("agent", "Giving up after 3 empty answers in a row");
-            return sawToolCall
+            return sawTxCall
               ? { content: "The model returned no final answer after its tool calls. Review logs for what was done.", userMessage: goal }
               : { content: "No action this cycle — the model returned an empty answer. Will retry on the next cycle.", userMessage: goal, noToolFallback: true };
           }
@@ -553,8 +559,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         // decision, not a hallucinated-action risk. All other
         // text-only finals (any model, any role) keep the existing 3x retry guard.
         const isNoDeployFinal = mustUseRealTool && !sawToolCall &&
-          agentType === "SCREENER" &&
-          /^(?:⛔\s*)?(?:\*\*)?no deploy/i.test(String(msg.content).trim());
+          agentType === "SCREENER" && isNoDeployAnswer(msg.content);
         if (isNoDeployFinal) {
           log("agent", `Accepted structured NO DEPLOY final (${fromClaude ? "claude-cli" : usedModel}, no retry)`);
         } else if (mustUseRealTool && !sawToolCall) {
@@ -656,6 +661,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       let lastTx = null;
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
         if (!TX_TOOLS.has(toolNameOf(toolCall))) return runToolCall(toolCall);
+        sawTxCall = true;
         lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);
         return lastTx;
       }));
@@ -678,11 +684,6 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
   log("agent", "Max steps reached without final answer");
   return { content: "Max steps reached. Review logs for partial progress.", userMessage: goal };
-}
-
-/** The called tool without model artifacts like "<|channel|>commentary". */
-function toolNameOf(toolCall) {
-  return toolCall.function.name.replace(/<.*$/, "").trim();
 }
 
 function sleep(ms) {
