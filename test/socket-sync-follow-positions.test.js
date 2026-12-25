@@ -292,7 +292,7 @@ test("structure: every write of a row's closed flag and every row creation in st
   const closedWrites = src.split("\n").filter((l) => /\.closed\s*=[^=]/.test(l) && !l.trim().startsWith("//") && !l.trim().startsWith("*"));
   assert.ok(closedWrites.length >= 8, "found the close / resurrect sites");
   for (const l of closedWrites) assert.match(l, /markOpenPoolsDirty\(\);/, `unmarked closed write: ${l.trim()}`);
-  assert.match(src, /markOpenPoolsDirty\(\);[^\n]*\n {2}touchPosition\(position\);[^\n]*\n {2}state\.positions\[position\] = \{/);
+  assert.match(src, /markOpenPoolsDirty\(\);[^\n]*\n {2}touchPosition\(position\);[^\n]*\n {2}state\.positions\[position\] = row;/);
 });
 
 test("stop clears the scheduler, the listener and the timers", async () => {

@@ -1,0 +1,36 @@
+{
+  "_note": "Synthetic answers in the shape of Meteora's closed portfolio and per-pool closed positions. Window under test: 2026-12-24T09:28Z → 2026-12-25T08:29Z.",
+  "portfolio": {
+    "1": { "hasNext": true, "pools": [
+      { "poolAddress": "PoolAlpha11111111111111111111111111111111111", "tokenX": "ALPHA", "tokenY": "SOL", "tokenXMint": "MintAlpha1111111111111111111111111111111111", "tokenYMint": "So11111111111111111111111111111111111111112", "binStep": 100, "lastClosedAt": 1798186200 },
+      { "poolAddress": "PoolBeta111111111111111111111111111111111111", "tokenX": "BETA", "tokenY": "SOL", "tokenXMint": "MintBeta11111111111111111111111111111111111", "tokenYMint": "So11111111111111111111111111111111111111112", "binStep": "125", "lastClosedAt": 1798140600000 }
+    ] },
+    "2": { "hasNext": true, "pools": [
+      { "poolAddress": "PoolOld1111111111111111111111111111111111111", "tokenX": "OLD", "tokenY": "SOL", "tokenXMint": "MintOld111111111111111111111111111111111111", "tokenYMint": "So11111111111111111111111111111111111111112", "binStep": 100, "lastClosedAt": 1797800000 }
+    ] },
+    "3": { "hasNext": true, "pools": [
+      { "poolAddress": "PoolLate111111111111111111111111111111111111", "tokenX": "LATE", "tokenY": "SOL", "tokenXMint": "MintLate11111111111111111111111111111111111", "tokenYMint": "So11111111111111111111111111111111111111112", "binStep": 80, "lastClosedAt": 1798120800 }
+    ] },
+    "4": { "hasNext": true, "pools": [
+      { "poolAddress": "PoolOld2111111111111111111111111111111111111", "tokenX": "OLD2", "tokenY": "SOL", "tokenXMint": "MintOld211111111111111111111111111111111111", "tokenYMint": "So11111111111111111111111111111111111111112", "binStep": 80, "lastClosedAt": 1797700000 }
+    ] },
+    "5": { "hasNext": true, "pools": [
+      { "poolAddress": "PoolOld3111111111111111111111111111111111111", "tokenX": "OLD3", "tokenY": "SOL", "tokenXMint": "MintOld311111111111111111111111111111111111", "tokenYMint": "So11111111111111111111111111111111111111112", "binStep": 80, "lastClosedAt": 1797600000 }
+    ] }
+  },
+  "positions": {
+    "PoolAlpha11111111111111111111111111111111111": [
+      { "positionAddress": "TrackedPos11111111111111111111111111111111111", "createdAt": 1798110000, "closedAt": 1798120000, "allTimeDeposits": { "total": { "sol": "1", "usd": "100" } }, "allTimeWithdrawals": { "total": { "sol": "1", "usd": "100" } }, "allTimeFees": { "total": { "sol": "0.1", "usd": "10" } }, "pnlSol": "0.1", "pnlUsd": "10", "pnlSolPctChange": "10", "pnlPctChange": "10", "lowerBinId": -500, "upperBinId": -432 },
+      { "positionAddress": "AfterWindow1111111111111111111111111111111111", "createdAt": 1798180000, "closedAt": 1798188000, "allTimeDeposits": { "total": { "sol": "1", "usd": "100" } }, "allTimeWithdrawals": { "total": { "sol": "1", "usd": "100" } }, "allTimeFees": { "total": { "sol": "0", "usd": "0" } }, "pnlSol": "0", "pnlUsd": "0", "lowerBinId": -500 },
+      { "positionAddress": "BeforeWindow111111111111111111111111111111111", "createdAt": 1798090000, "closedAt": 1798100000, "allTimeDeposits": { "total": { "sol": "1", "usd": "100" } }, "allTimeWithdrawals": { "total": { "sol": "1", "usd": "100" } }, "allTimeFees": { "total": { "sol": "0", "usd": "0" } }, "pnlSol": "0", "pnlUsd": "0", "lowerBinId": -500 },
+      { "positionAddress": "LossSeconds11111111111111111111111111111111111", "createdAt": 1798150000, "closedAt": 1798157230, "allTimeDeposits": { "total": { "sol": "6.85", "usd": "685" } }, "allTimeWithdrawals": { "total": { "sol": "4.021", "usd": "410.1" } }, "allTimeFees": { "total": { "sol": "0.15", "usd": "15.2" } }, "pnlSol": "-2.679", "pnlUsd": "-259.7", "pnlSolPctChange": "-39.11", "pnlPctChange": "-37.91", "lowerBinId": -480, "upperBinId": -412 }
+    ],
+    "PoolBeta111111111111111111111111111111111111": [
+      { "positionAddress": "WinMillis1111111111111111111111111111111111111", "createdAt": 1798130000000, "closedAt": 1798140600000, "allTimeDeposits": { "total": { "sol": "2", "usd": "200" } }, "allTimeWithdrawals": { "total": { "sol": "1.95", "usd": "196" } }, "allTimeFees": { "total": { "sol": "0.27", "usd": "27" } }, "pnlSol": "0.22", "pnlUsd": "23", "pnlSolPctChange": "11", "pnlPctChange": "11.5", "lowerBinId": -300 },
+      { "positionAddress": "NoFigures1111111111111111111111111111111111111", "createdAt": 1798130000, "closedAt": 1798140000, "allTimeDeposits": { "total": {} } }
+    ],
+    "PoolLate111111111111111111111111111111111111": [
+      { "positionAddress": "LatePage11111111111111111111111111111111111111", "createdAt": 1798117200, "closedAt": 1798120800, "allTimeDeposits": { "total": { "sol": "0.5", "usd": "50" } }, "allTimeWithdrawals": { "total": { "sol": "0.5", "usd": "50" } }, "allTimeFees": { "total": { "sol": "0.006", "usd": "0.6" } }, "pnlSol": "0.006", "pnlUsd": "0.6", "lowerBinId": -100, "upperBinId": -32 }
+    ]
+  }
+}

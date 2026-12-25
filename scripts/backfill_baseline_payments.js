@@ -56,7 +56,7 @@ function readPm2List() {
 function heartbeatAgeMs() {
   try { return Date.now() - fs.statSync(repoPath(".heartbeat")).mtimeMs; } catch { return null; }
 }
-function checkAgentStopped() { return agentStoppedVerdict(readPm2List(), heartbeatAgeMs()); }
+export function checkAgentStopped() { return agentStoppedVerdict(readPm2List(), heartbeatAgeMs()); }
 
 const wib = (iso) => (iso ? new Date(Date.parse(iso) + 7 * 3600e3).toISOString().replace("T", " ").slice(0, 16) + " WIB" : "?");
 

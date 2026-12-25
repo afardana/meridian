@@ -92,7 +92,8 @@ test("structure: every way state.js can change a row's closed flag marks the ope
   const keys = code.filter((l) => /(^|[{,])\s*["']?closed["']?\s*:/.test(l)).map((l) => l.trim());
   assert.deepEqual(keys, [
     "closed: !!obj.closed,",  // positionColumns: the DB column object of a row, not a cache row
-    "closed: false,",          // trackPosition's new row literal (markOpenPoolsDirty() right before)
+    "closed: false,",          // newTrackedRow's literal (stored by storeNewRow, which marks)
+    "closed: true,",           // buildBackfilledClosedRow's literal (stored by storeNewRow, which marks)
   ]);
   // 3. computed / bracket access or deletion of the flag: none
   assert.deepEqual(code.filter((l) => /\[\s*["'`]closed["'`]\s*\]|delete\s+[\w.]+\.closed\b/.test(l)), []);

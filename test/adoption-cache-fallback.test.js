@@ -222,7 +222,7 @@ test("every close is stamped with how it was scored", () => {
   assert.equal((dlmmSrc.match(/await recordPerformance\(/g) || []).length, 3, "a new record site must be stamped too");
   assert.equal((dlmmSrc.match(/await recordPerformance\((rebalanceLeg|externalReconcile|closePosition)PerfRecord\(\{/g) || []).length, 3, "every site builds its record in perf-record.js");
   const lessons = fs.readFileSync(new URL("../lessons.js", import.meta.url), "utf8");
-  assert.match(lessons, /const entry = \{\s*\.\.\.perf,/);
+  assert.match(lessons, /return \{\s*\.\.\.perf,/);
 });
 
 test("counter: only adopted records that needed a rebase and did not get one", () => {

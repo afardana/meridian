@@ -13,6 +13,7 @@ import { makeDocStore, registerDocStorePreFlush } from "./db/doc-store.js";
 import { archiveHistory, archiveHistoryStrict } from "./db/history-archive.js";
 import { usePg } from "./db/pool.js";
 import { exitFamilyFromReason } from "./exit-family.js";
+import { chronologicalIndex } from "./chronological-index.js";
 import { lowYieldCooldownHours } from "./low-yield-guard.js";
 
 const POOL_MEMORY_FILE = dataPath("pool-memory.json");
@@ -169,8 +170,11 @@ function setBaseMintCooldown(db, baseMint, hours, reason) {
  * @param {string} deployData.close_reason
  * @param {string} deployData.strategy
  * @param {number} deployData.volatility
+ * @param {Object} [opts]
+ * @param {boolean} [opts.backfill]  a close from the past (lessons.js insertBackfilledPerformance):
+ *        placed by its close time, no cooldown (those count from now), skipped when already there
  */
-export function recordPoolDeploy(poolAddress, deployData) {
+export function recordPoolDeploy(poolAddress, deployData, { backfill = false } = {}) {
   if (!poolAddress) return;
 
   const db = load();
@@ -219,10 +223,16 @@ export function recordPoolDeploy(poolAddress, deployData) {
     gas_adjusted_pnl_sol: deployData.gas_adjusted_pnl_sol ?? null,
   };
 
-  entry.deploys.push(deploy);
+  if (backfill) {
+    if (entry.deploys.some((d) => d.closed_at === deploy.closed_at && d.pnl_pct === deploy.pnl_pct)) return;
+    entry.deploys.splice(chronologicalIndex(entry.deploys, deploy.closed_at, (d) => d.closed_at), 0, deploy);
+  } else {
+    entry.deploys.push(deploy);
+  }
+  const latest = entry.deploys[entry.deploys.length - 1];
   entry.total_deploys = entry.deploys.length;
-  entry.last_deployed_at = deploy.closed_at;
-  entry.last_outcome = (deploy.pnl_pct ?? 0) >= 0 ? "profit" : "loss";
+  entry.last_deployed_at = latest.closed_at;
+  entry.last_outcome = (latest.pnl_pct ?? 0) >= 0 ? "profit" : "loss";
 
   // Recompute aggregates
   const withPnl = entry.deploys.filter((d) => d.pnl_pct != null);
@@ -242,6 +252,12 @@ export function recordPoolDeploy(poolAddress, deployData) {
 
   if (deployData.base_mint && !entry.base_mint) {
     entry.base_mint = deployData.base_mint;
+  }
+
+  if (backfill) {
+    save(db);
+    log("pool-memory", `Backfilled deploy for ${entry.name} (${poolAddress.slice(0, 8)}): PnL ${deploy.pnl_pct}%`);
+    return;
   }
 
   // Set cooldown for low yield closes — pool wasn't profitable enough, don't redeploy soon.

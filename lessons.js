@@ -19,6 +19,7 @@ import { applyExitBaseline } from "./exit-baseline.js";
 import { exitFamilyFromReason, exitFamilyOf } from "./exit-family.js";
 import { modelledNetFields } from "./modelled-net.js";
 import { needsNonSolQuotedRestamp } from "./close-audit.js";
+import { chronologicalIndex } from "./chronological-index.js";
 
 const USER_CONFIG_PATH = dataPath("user-config.json");
 
@@ -89,6 +90,106 @@ function buildSignalSnapshot(perf) {
 // ─── Record Position Performance ──────────────────────────────
 
 /**
+ * The stored record for `perf` (derived percent, net result, family, unit era), or null when the
+ * figures look unit-mixed / absurd (logged). Writes nothing.
+ */
+function performanceEntry(perf) {
+  // Guard against unit-mixed records where a SOL-sized final value is
+  // accidentally written into a USD field (e.g. final_value_usd = 2 for a 2 SOL close).
+  const suspiciousUnitMix =
+    Number.isFinite(perf.initial_value_usd) &&
+    Number.isFinite(perf.final_value_usd) &&
+    Number.isFinite(perf.amount_sol) &&
+    perf.initial_value_usd >= 20 &&
+    perf.amount_sol >= 0.25 &&
+    perf.final_value_usd > 0 &&
+    perf.final_value_usd <= perf.amount_sol * 2;
+
+  if (suspiciousUnitMix) {
+    log("lessons_warn", `Skipped suspicious performance record for ${perf.pool_name || perf.pool}: initial=${perf.initial_value_usd}, final=${perf.final_value_usd}, amount_sol=${perf.amount_sol}`);
+    return null;
+  }
+
+  const pnl_usd = (perf.final_value_usd + perf.fees_earned_usd) - perf.initial_value_usd;
+  const pnl_pct = perf.initial_value_usd > 0
+    ? (pnl_usd / perf.initial_value_usd) * 100
+    : 0;
+  const range_efficiency = perf.minutes_held > 0
+    ? (perf.minutes_in_range / perf.minutes_held) * 100
+    : 0;
+
+  const closeReasonText = String(perf.close_reason || "").toLowerCase();
+  const suspiciousAbsurdClosedPnl =
+    Number.isFinite(pnl_pct) &&
+    perf.initial_value_usd >= 20 &&
+    pnl_pct <= -90 &&
+    !closeReasonText.includes("stop loss");
+
+  if (suspiciousAbsurdClosedPnl) {
+    log("lessons_warn", `Skipped absurd closed PnL record for ${perf.pool_name || perf.pool}: pnl_pct=${pnl_pct.toFixed(2)} reason=${perf.close_reason}`);
+    return null;
+  }
+
+  const signalSnapshot = buildSignalSnapshot(perf);
+  // Plan #15: an all-in SOL figure next to the market-priced pnl_sol. Gas is known
+  // here; exit-swap slippage lands later via recordExitSwapOutcome, which amends
+  // this field. `unit_era` stamps the field semantics of this record so readers
+  // stop guessing units per era: v3 = pnl_sol/pnl_sol_net in SOL, *_true in USD,
+  // legacy *_usd carry SOL under solMode.
+  // Since 2026-11-25 (modelled-net.js) the measured entry premium of a two-sided position is
+  // taken out here too; the exit swap's gas and slippage follow in recordExitSwapOutcome.
+  const netFields = modelledNetFields(perf);
+  return {
+    ...perf,
+    exit_family: perf.exit_family || exitFamilyFromReason(perf.close_reason),
+    signal_snapshot: signalSnapshot,
+    pnl_usd: Math.round(pnl_usd * 100) / 100,
+    pnl_pct: Math.round(pnl_pct * 100) / 100,
+    pnl_sol_net: netFields?.pnl_sol_net ?? null,
+    ...(netFields ? { pnl_sol_net_components: netFields.pnl_sol_net_components } : {}),
+    unit_era: "v3",
+    range_efficiency: Math.round(range_efficiency * 10) / 10,
+    // External on-chain close reconciliation can provide the actual Meteora
+    // close timestamp; ordinary bot closes continue to use record time.
+    recorded_at: perf.recorded_at || new Date().toISOString(),
+  };
+}
+
+/** The pool-memory deploy entry of a stored record. */
+function poolDeployOf(perf, entry) {
+  return {
+    pool_name: perf.pool_name,
+    base_mint: perf.base_mint,
+    deployed_at: perf.deployed_at,
+    closed_at: entry.recorded_at,
+    pnl_pct: entry.pnl_pct,
+    pnl_usd: entry.pnl_usd,
+    range_efficiency: entry.range_efficiency,
+    minutes_held: perf.minutes_held,
+    fees_earned_usd: perf.fees_earned_usd,
+    fees_earned_sol: perf.fees_earned_sol,
+    fee_earned_pct: perf.initial_value_usd > 0 ? ((perf.fees_earned_usd || 0) / perf.initial_value_usd) * 100 : null,
+    close_reason: perf.close_reason,
+    exit_family: perf.exit_family || exitFamilyFromReason(perf.close_reason),
+    strategy: perf.strategy,
+    volatility: perf.volatility,
+    fee_efficiency: perf.fee_efficiency ?? null,
+    organic_momentum: perf.organic_momentum ?? null,
+    entry_mcap: perf.entry_mcap,
+    entry_tvl: perf.entry_tvl,
+    entry_volume: perf.entry_volume,
+    exit_mcap: perf.exit_mcap,
+    exit_tvl: perf.exit_tvl,
+    exit_volume: perf.exit_volume,
+    gas_cost_sol: perf.gas_cost_sol ?? null,
+    total_gas_sol: perf.total_gas_sol ?? null,
+    gas_adjusted_pnl_sol: perf.total_gas_sol != null && perf.pnl_sol != null
+      ? perf.pnl_sol - perf.total_gas_sol
+      : null,
+  };
+}
+
+/**
  * Call this when a position closes. Captures performance data and
  * derives a lesson if the outcome was notably good or bad.
  *
@@ -116,66 +217,8 @@ export async function recordPerformance(perf) {
   // is not adopted — the function then starts with load() exactly as before.
   const ownerResolver = _trackedResolver || (perf?.adopted === true ? await lessonOwnerResolver(perf) : null);
   const data = load();
-
-  // Guard against unit-mixed records where a SOL-sized final value is
-  // accidentally written into a USD field (e.g. final_value_usd = 2 for a 2 SOL close).
-  const suspiciousUnitMix =
-    Number.isFinite(perf.initial_value_usd) &&
-    Number.isFinite(perf.final_value_usd) &&
-    Number.isFinite(perf.amount_sol) &&
-    perf.initial_value_usd >= 20 &&
-    perf.amount_sol >= 0.25 &&
-    perf.final_value_usd > 0 &&
-    perf.final_value_usd <= perf.amount_sol * 2;
-
-  if (suspiciousUnitMix) {
-    log("lessons_warn", `Skipped suspicious performance record for ${perf.pool_name || perf.pool}: initial=${perf.initial_value_usd}, final=${perf.final_value_usd}, amount_sol=${perf.amount_sol}`);
-    return;
-  }
-
-  const pnl_usd = (perf.final_value_usd + perf.fees_earned_usd) - perf.initial_value_usd;
-  const pnl_pct = perf.initial_value_usd > 0
-    ? (pnl_usd / perf.initial_value_usd) * 100
-    : 0;
-  const range_efficiency = perf.minutes_held > 0
-    ? (perf.minutes_in_range / perf.minutes_held) * 100
-    : 0;
-
-  const closeReasonText = String(perf.close_reason || "").toLowerCase();
-  const suspiciousAbsurdClosedPnl =
-    Number.isFinite(pnl_pct) &&
-    perf.initial_value_usd >= 20 &&
-    pnl_pct <= -90 &&
-    !closeReasonText.includes("stop loss");
-
-  if (suspiciousAbsurdClosedPnl) {
-    log("lessons_warn", `Skipped absurd closed PnL record for ${perf.pool_name || perf.pool}: pnl_pct=${pnl_pct.toFixed(2)} reason=${perf.close_reason}`);
-    return;
-  }
-
-  const signalSnapshot = buildSignalSnapshot(perf);
-  // Plan #15: an all-in SOL figure next to the market-priced pnl_sol. Gas is known
-  // here; exit-swap slippage lands later via recordExitSwapOutcome, which amends
-  // this field. `unit_era` stamps the field semantics of this record so readers
-  // stop guessing units per era: v3 = pnl_sol/pnl_sol_net in SOL, *_true in USD,
-  // legacy *_usd carry SOL under solMode.
-  // Since 2026-11-25 (modelled-net.js) the measured entry premium of a two-sided position is
-  // taken out here too; the exit swap's gas and slippage follow in recordExitSwapOutcome.
-  const netFields = modelledNetFields(perf);
-  const entry = {
-    ...perf,
-    exit_family: perf.exit_family || exitFamilyFromReason(perf.close_reason),
-    signal_snapshot: signalSnapshot,
-    pnl_usd: Math.round(pnl_usd * 100) / 100,
-    pnl_pct: Math.round(pnl_pct * 100) / 100,
-    pnl_sol_net: netFields?.pnl_sol_net ?? null,
-    ...(netFields ? { pnl_sol_net_components: netFields.pnl_sol_net_components } : {}),
-    unit_era: "v3",
-    range_efficiency: Math.round(range_efficiency * 10) / 10,
-    // External on-chain close reconciliation can provide the actual Meteora
-    // close timestamp; ordinary bot closes continue to use record time.
-    recorded_at: perf.recorded_at || new Date().toISOString(),
-  };
+  const entry = performanceEntry(perf);
+  if (!entry) return;
 
   data.performance.push(entry);
 
@@ -203,36 +246,7 @@ export async function recordPerformance(perf) {
   // Update pool-level memory
   if (perf.pool) {
     const { recordPoolDeploy } = await import("./pool-memory.js");
-    recordPoolDeploy(perf.pool, {
-      pool_name: perf.pool_name,
-      base_mint: perf.base_mint,
-      deployed_at: perf.deployed_at,
-      closed_at: entry.recorded_at,
-      pnl_pct: entry.pnl_pct,
-      pnl_usd: entry.pnl_usd,
-      range_efficiency: entry.range_efficiency,
-      minutes_held: perf.minutes_held,
-      fees_earned_usd: perf.fees_earned_usd,
-      fees_earned_sol: perf.fees_earned_sol,
-      fee_earned_pct: perf.initial_value_usd > 0 ? ((perf.fees_earned_usd || 0) / perf.initial_value_usd) * 100 : null,
-      close_reason: perf.close_reason,
-      exit_family: perf.exit_family || exitFamilyFromReason(perf.close_reason),
-      strategy: perf.strategy,
-      volatility: perf.volatility,
-      fee_efficiency: perf.fee_efficiency ?? null,
-      organic_momentum: perf.organic_momentum ?? null,
-      entry_mcap: perf.entry_mcap,
-      entry_tvl: perf.entry_tvl,
-      entry_volume: perf.entry_volume,
-      exit_mcap: perf.exit_mcap,
-      exit_tvl: perf.exit_tvl,
-      exit_volume: perf.exit_volume,
-      gas_cost_sol: perf.gas_cost_sol ?? null,
-      total_gas_sol: perf.total_gas_sol ?? null,
-      gas_adjusted_pnl_sol: perf.total_gas_sol != null && perf.pnl_sol != null
-        ? perf.pnl_sol - perf.total_gas_sol
-        : null,
-    });
+    recordPoolDeploy(perf.pool, poolDeployOf(perf, entry));
   }
 
   // Evolve thresholds every 5 closed positions
@@ -275,6 +289,33 @@ export async function recordPerformance(perf) {
     fees_earned_sol: perf.fees_earned_sol || 0,
     eventId: `close:${perf.position}:${entry.recorded_at}`,
   });
+}
+
+/**
+ * Insert records of closes the bot never saw (scripts/backfill_untracked_closes.js), agent
+ * stopped. Same stored shape as recordPerformance and the same pool-memory deploy entry, but none
+ * of its live reactions: no lesson, evolution, signal weights, hive push, cooldown or message.
+ * Each record goes to its CHRONOLOGICAL place, not to the end: the close-audit queue and the
+ * post-close probes walk the array from the end and stop at the first record that is too old, and
+ * other readers take the last N. A position that already has a record is skipped.
+ * Returns { inserted: [entries], skipped: [{ position, why }] }.
+ */
+export async function insertBackfilledPerformance(perfs) {
+  const { recordPoolDeploy } = await import("./pool-memory.js");
+  const data = load();
+  const inserted = [];
+  const skipped = [];
+  for (const perf of perfs) {
+    if (findPerfByPosition(data, perf.position)) { skipped.push({ position: perf.position, why: "already recorded" }); continue; }
+    const entry = performanceEntry(perf);
+    if (!entry) { skipped.push({ position: perf.position, why: "refused by the record sanity checks" }); continue; }
+    if (perf.minutes_in_range == null) entry.range_efficiency = null; // never observed, not 0 %
+    if (perf.pool) recordPoolDeploy(perf.pool, poolDeployOf(perf, entry), { backfill: true });
+    data.performance.splice(chronologicalIndex(data.performance, entry.recorded_at, (r) => r.recorded_at), 0, entry);
+    inserted.push(entry);
+  }
+  if (inserted.length) save(data);
+  return { inserted, skipped };
 }
 
 /**

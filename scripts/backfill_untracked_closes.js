@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// Backfill positions that were opened AND closed while the bot was down (outage 2026-12-24 →
+// 12-25: the operator traded in the Meteora UI, the bot never saw those accounts). Such a position
+// has no registry row and no performance record, so its result is missing from the ledger.
+// Meteora's closed-positions API still lists it; this writes what an adopted position closed in
+// the Meteora UI normally ends with: one closed registry row (operator-owned), one performance
+// record (perf-record.js, pnl_source external_reconcile) and the pool-memory deploy entry.
+//
+// Only what Meteora reports is filled in. Peak, path, minutes in range, entry metrics and shadow
+// fields stay empty. The percent is on Meteora's deposits, which count every re-deposit: for a
+// position rebalanced in the UI they are larger than its capital (the SOL result is not affected).
+//
+// Default is a DRY RUN: reads only, prints the table, writes nothing. --apply needs the agent AND
+// meridian-watchdog stopped (same check as backfill_baseline_payments.js): the live agent holds
+// both stores in memory and would overwrite the write. No Telegram message, lesson, threshold
+// evolution or pool cooldown. Idempotent; an interrupted run is completed by the next one.
+//
+// Usage (on the VM, as the PM2 user, from the repo root):
+//   node scripts/backfill_untracked_closes.js --since <ISO> [--until <ISO>] [--apply]
+import "../envcrypt.js";
+import { pathToFileURL } from "url";
+import { config } from "../config.js";
+import { usePg, query, closePool } from "../db/pool.js";
+import { initAllDocStores, flushAllDocStores } from "../db/doc-store.js";
+import { initState, flushState, peekTrackedPosition, buildBackfilledClosedRow, insertBackfilledClosedRow, recordReconciledClose } from "../state.js";
+import { getAllPerformance, insertBackfilledPerformance } from "../lessons.js";
+import { externalReconcilePerfRecord } from "../perf-record.js";
+import { closedEntryFigures, meteoraTimeIso } from "../tools/dlmm.js";
+import { getWalletAddress } from "../tools/wallet.js";
+import { checkAgentStopped } from "./backfill_baseline_payments.js";
+
+export const CLOSE_REASON = "External close (backfilled: opened and closed while the bot was down)";
+export const CLOSE_SOURCE = "outage_backfill";
+const BACKFILL_NOTE = "Rebuilt from Meteora's closed-position data; the bot never tracked this position. Percent is on Meteora's gross deposits.";
+const API = "https://dlmm.datapi.meteora.ag";
+const MAX_PAGES = 200;
+const PAGE_SIZE = 100;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const symbolOf = (t) => (typeof t === "string" ? t : t?.symbol) || null;
+const has = (v) => v != null && v !== "" && Number.isFinite(Number(v));
+
+/** One Meteora read; throws after 3 failed tries, so an incomplete listing is never acted on. */
+async function readJson(url, listKey, { fetchImpl, delayMs }) {
+  let last;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (delayMs) await sleep(delayMs * attempt);
+    try {
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      if (!Array.isArray(body?.[listKey])) throw new Error(`answer has no ${listKey} list`);
+      return body;
+    } catch (e) { last = e; }
+  }
+  throw new Error(`Meteora read failed (${listKey}): ${last.message}`);
+}
+
+/** Pools whose last close is at or after `sinceMs`: pages until one is entirely older, plus one more. */
+export async function fetchCandidatePools(wallet, sinceMs, io) {
+  const pools = new Map();
+  let oldPages = 0;
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const body = await readJson(`${API}/portfolio?user=${wallet}&status=closed&page=${page}`, "pools", io);
+    let allOlder = true;
+    for (const pool of body.pools) {
+      if (!pool?.poolAddress) throw new Error("Meteora portfolio row without poolAddress — answer format changed?");
+      const lastClosed = Date.parse(meteoraTimeIso(pool.lastClosedAt)); // unreadable → read the pool to be sure
+      if (lastClosed < sinceMs) continue;
+      allOlder = false;
+      pools.set(pool.poolAddress, pool);
+    }
+    oldPages = allOlder ? oldPages + 1 : 0;
+    if (oldPages >= 2 || !body.pools.length || body.hasNext === false) return [...pools.values()];
+  }
+  throw new Error(`Meteora portfolio has more than ${MAX_PAGES} pages — narrow --since`);
+}
+
+async function fetchClosedEntries(wallet, poolAddress, io) {
+  const entries = new Map();
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const { positions } = await readJson(`${API}/positions/${poolAddress}/pnl?user=${wallet}&status=closed&pageSize=${PAGE_SIZE}&page=${page}`, "positions", io);
+    const before = entries.size;
+    for (const p of positions) {
+      if (!p?.positionAddress) throw new Error("Meteora closed position without positionAddress — answer format changed?");
+      entries.set(p.positionAddress, p);
+    }
+    if (positions.length < PAGE_SIZE || entries.size === before) return [...entries.values()];
+  }
+  throw new Error(`pool ${poolAddress.slice(0, 8)} has more than ${MAX_PAGES} pages of closed positions`);
+}
+
+/** Registry row and performance record of one closed Meteora entry. Pure. */
+export function buildBackfill(pool, entry, { backfilledAt, existingRow = null }) {
+  const closedAt = meteoraTimeIso(entry.closedAt);
+  const openedAt = meteoraTimeIso(entry.createdAt);
+  const recovered = closedEntryFigures(entry, null);
+  const symbols = [symbolOf(pool.tokenX), symbolOf(pool.tokenY)];
+  const bin = (v) => (has(v) ? Number(v) : undefined); // undefined, not null: Number(null) is bin 0
+  const row = existingRow ?? buildBackfilledClosedRow({
+    position: entry.positionAddress,
+    pool: pool.poolAddress,
+    pool_name: symbols.every(Boolean) ? symbols.join("-") : null,
+    base_mint: pool.tokenXMint || null,
+    asset_profile: {
+      token_x_mint: pool.tokenXMint, token_y_mint: pool.tokenYMint,
+      token_x_symbol: symbols[0], token_y_symbol: symbols[1],
+      source: "meteora_closed_api", validated_at: backfilledAt,
+    },
+    bin_range: { min: bin(entry.lowerBinId), max: bin(entry.upperBinId) },
+    bin_step: has(pool.binStep) ? Number(pool.binStep) : null,
+    amount_sol: recovered.initial_sol_true,
+    initial_value_usd: recovered.initial_usd_true,
+    deployed_at: openedAt,
+  }, { closed_at: closedAt, close_reason: CLOSE_REASON, backfilled_at: backfilledAt });
+  const heldMs = Date.parse(closedAt) - Date.parse(openedAt);
+  const perf = {
+    ...externalReconcilePerfRecord({
+      tracked: row, recovered, position_address: entry.positionAddress, reason: CLOSE_REASON,
+      adoptionLifetime: null, adoptionRebaseSkipped: null,
+      minutesHeld: heldMs >= 0 ? Math.floor(heldMs / 60_000) : null, minutesOOR: 0, closedAt,
+    }),
+    minutes_in_range: null, // never observed
+    backfilled: true,
+    backfill_note: BACKFILL_NOTE,
+  };
+  return { row, perf, recovered };
+}
+
+/**
+ * What is missing in the window, oldest first: { items, unscored }. Skipped: positions the bot
+ * tracks. A position an interrupted run left half-written (row without record) is taken again.
+ */
+export async function planBackfill({ wallet, sinceMs, untilMs, backfilledAt, io }) {
+  const recorded = new Set(getAllPerformance().map((r) => r.position));
+  const items = [];
+  const unscored = [];
+  for (const pool of await fetchCandidatePools(wallet, sinceMs, io)) {
+    for (const entry of await fetchClosedEntries(wallet, pool.poolAddress, io)) {
+      const closedMs = Date.parse(meteoraTimeIso(entry.closedAt));
+      if (!(closedMs >= sinceMs && closedMs <= untilMs)) continue;
+      const existingRow = peekTrackedPosition(entry.positionAddress) ?? null;
+      const needsRecord = !recorded.has(entry.positionAddress);
+      if (existingRow && !(existingRow.backfilled_at && needsRecord)) continue;
+      // Without these the bot's parser reads 0: a made-up result, not a missing one.
+      if (!(Number(entry.allTimeDeposits?.total?.sol) > 0) || !has(entry.pnlSol ?? entry.pnl?.valueNative)
+        || !has(entry.allTimeWithdrawals?.total?.sol) || !has(entry.allTimeFees?.total?.sol)) { unscored.push(entry.positionAddress); continue; }
+      items.push({ ...buildBackfill(pool, entry, { backfilledAt, existingRow }), needsRow: !existingRow, needsRecord });
+    }
+  }
+  items.sort((a, b) => Date.parse(a.row.closed_at) - Date.parse(b.row.closed_at));
+  return { items, unscored };
+}
+
+async function writeBackfill(items) {
+  for (const { row, recovered, needsRow } of items) {
+    if (!needsRow || !insertBackfilledClosedRow(row)) continue;
+    recordReconciledClose(row.position, {
+      closedAt: row.closed_at,
+      exitPnlPct: recovered.pnl_pct, exitPnlValue: recovered.pnl_value,
+      feesValue: recovered.fees_value, feesTrueUsd: recovered.fees_usd_true, feesSol: recovered.fees_sol_true,
+      source: CLOSE_SOURCE, note: CLOSE_REASON,
+    });
+  }
+  await flushState();
+  const { skipped } = await insertBackfilledPerformance(items.filter((i) => i.needsRecord).map((i) => i.perf));
+  await flushAllDocStores();
+  // The stores log a failed write instead of throwing: read both back from the backend.
+  await initState();
+  await initAllDocStores();
+  const recorded = new Set(getAllPerformance().map((r) => r.position));
+  const missing = items.filter(({ row }) => !peekTrackedPosition(row.position) || !recorded.has(row.position));
+  if (missing.length) {
+    const why = new Map(skipped.map((s) => [s.position, s.why]));
+    throw new Error(`not stored: ${missing.map(({ row }) => `${row.position.slice(0, 8)} (${why.get(row.position) || "write failed, see the log"})`).join(", ")} — run again`);
+  }
+}
+
+async function resolveWallet() {
+  if (usePg()) {
+    const { rows } = await query("SELECT value FROM state_meta WHERE key = 'walletAddress'");
+    if (typeof rows[0]?.value === "string") return rows[0].value;
+  }
+  return getWalletAddress();
+}
+
+const wib = (iso) => (iso ? new Date(Date.parse(iso) + 7 * 3600e3).toISOString().slice(5, 16).replace("T", " ") : "?");
+const signed = (n, digits) => `${n >= 0 ? "+" : ""}${n.toFixed(digits)}`;
+
+function printPlan({ items, unscored }, out) {
+  out("pair           | position | opened (WIB) | closed (WIB) | deposited ◎ |      PnL ◎ |       %");
+  for (const { row, recovered } of items) {
+    out([
+      String(row.pool_name || row.pool.slice(0, 8)).padEnd(14), row.position.slice(0, 8),
+      wib(row.deployed_at).padEnd(12), wib(row.closed_at).padEnd(12),
+      recovered.initial_sol_true.toFixed(4).padStart(11), signed(recovered.pnl_sol, 4).padStart(10),
+      signed(recovered.pnl_pct_sol, 2).padStart(7),
+    ].join(" | "));
+  }
+  const sum = (key) => items.reduce((s, i) => s + i.recovered[key], 0);
+  out(`${items.length} position(s): deposited ◎${sum("initial_sol_true").toFixed(4)}, PnL ◎${signed(sum("pnl_sol"), 4)}`);
+  for (const address of unscored) out(`not usable (Meteora reports no deposits, withdrawals, fees or PnL): ${address} — check it by hand`);
+}
+
+/** Runs the backfill; returns { code, items }. `fetchImpl`, `checkAgent`, `wallet`, `out` are injectable. */
+export async function runBackfill({ since, until = null, apply = false, wallet = null, fetchImpl = fetch, checkAgent = checkAgentStopped, out = console.log, delayMs = 150 }) {
+  const sinceMs = Date.parse(since);
+  const untilMs = until ? Date.parse(until) : Date.now();
+  if (!(untilMs > sinceMs)) {
+    out("usage: backfill_untracked_closes.js --since <ISO> [--until <ISO>] [--apply]");
+    return { code: 2, items: [] };
+  }
+  if (apply) {
+    const v = checkAgent();
+    if (!v.ok) { out(`refusing --apply: ${v.reason}`); return { code: 3, items: [] }; }
+    out(`agent check: ${v.reason}`);
+  }
+  await initState();
+  await initAllDocStores();
+  const owner = wallet ?? await resolveWallet();
+  if (!owner) throw new Error("wallet address unknown (state_meta walletAddress / WALLET_PRIVATE_KEY)");
+  const plan = await planBackfill({
+    wallet: owner, sinceMs, untilMs,
+    backfilledAt: new Date().toISOString(), io: { fetchImpl, delayMs },
+  });
+  out(`window ${new Date(sinceMs).toISOString()} → ${new Date(untilMs).toISOString()}; backend ${usePg() ? "pg" : "json"}; solMode ${!!config.management.solMode}`);
+  printPlan(plan, out);
+  const { items } = plan;
+  if (!apply) { out("(dry run — pass --apply, with the agent and its watchdog stopped, to write)"); return { code: 0, items }; }
+  if (!items.length) { out("nothing to add"); return { code: 0, items }; }
+  const again = checkAgent(); // the listing took a while
+  if (!again.ok) { out(`agent no longer stopped: ${again.reason} — nothing written`); return { code: 3, items }; }
+  await writeBackfill(items);
+  out(`written and read back: ${items.filter((i) => i.needsRow).length} registry row(s), ${items.filter((i) => i.needsRecord).length} performance record(s). Start the agent and its watchdog again now.`);
+  return { code: 0, items };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const argv = process.argv.slice(2);
+  const valueOf = (flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : null);
+  runBackfill({ since: valueOf("--since"), until: valueOf("--until"), apply: argv.includes("--apply") })
+    .then(({ code }) => code, (e) => { console.error(`backfill failed: ${e.message}`); return 1; })
+    .then(async (code) => { await closePool(); process.exit(code); });
+}

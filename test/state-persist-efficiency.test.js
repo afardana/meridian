@@ -520,14 +520,14 @@ test("structure: state.js looks positions up by address only through posAt / raw
   const allowed = [
     "  const pos = state.positions[address];", // posAt
     "  return state.positions[address];", // rawPos
-    "  state.positions[position] = {", // trackPosition (touchPosition right above)
+    "  state.positions[position] = row;", // storeNewRow (touchPosition right above)
     "    const obj = positions[addr];", // enqueuePgPersist: the diff itself
     "      const names = missed.slice(0, 5).map((a) => `${positions[a]?.pool_name || \"?\"} ${a.slice(0, 8)}`).join(\", \");", // the verify-pass log line
     "    if (obj && obj.position) positions[obj.position] = obj;", // hydrateFromPg local map
   ];
   const hits = src.split("\n").filter((l) => /positions\??\.?\[/.test(l));
   for (const l of hits) assert.ok(allowed.includes(l), `unexpected direct position lookup (use posAt): ${l.trim()}`);
-  assert.match(src, /touchPosition\(position\);[^\n]*\n {2}state\.positions\[position\] = \{/);
+  assert.match(src, /touchPosition\(position\);[^\n]*\n {2}state\.positions\[position\] = row;/);
   // EVERY access to a `.positions` / `["positions"]` member is reviewed: an alias of the map
   // (`const m = state.positions; m[a]`), a destructuring (`const { [a]: p } = state.positions`),
   // an iteration of `load().positions` or `state["positions"]` adds a line here and fails.
@@ -538,7 +538,7 @@ test("structure: state.js looks positions up by address only through posAt / raw
     "if (doc && doc.positions && Object.keys(doc.positions).length) {", // hydrateFromPg: legacy state_doc
     "for (const [addr, obj] of Object.entries(_cache.positions)) {", // initState: what the DB holds
     "const positions = state.positions;", // enqueuePgPersist: the diff itself
-    "state.positions[position] = {", // trackPosition
+    "state.positions[position] = row;", // storeNewRow (trackPosition, outage backfill)
     "for (const pos of Object.values(state.positions || {})) {", // normalizeAdoptedStrategies — touchPosition on mutation
     "for (const pos of Object.values(state.positions || {})) {", // syncConfiguredManagementProfiles — open rows, touchPosition
     "const all = Object.values(state.positions);", // getTrackedPositions (read; no mark, see the verify pass)
