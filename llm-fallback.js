@@ -27,6 +27,16 @@ export const FALLBACK_CONNECT_TIMEOUT_MS = 4_000;
 export const FALLBACK_PROBE_GRACE_MS = 30_000;
 export const FALLBACK_BREAKER_FAILURES = 2;
 export const FALLBACK_BREAKER_COOLDOWN_MS = 10 * 60_000;
+// Reasoning models spend max_tokens on reasoning first: 2,048 for the visible answer (what the
+// cycles ask for) + 8,192 for reasoning. At the reported ~400 tokens/s that is ~26 s, inside the
+// 45 s default deadline; a much larger budget would turn long thoughts into timeouts, which count
+// as an outage.
+export const FALLBACK_MIN_OUTPUT_TOKENS = 10_240;
+
+/** max_tokens for a fallback step: what the caller asked for, but never below the minimum. */
+export function fallbackOutputTokens(requested) {
+  return Math.max(Number(requested) || 0, FALLBACK_MIN_OUTPUT_TOKENS);
+}
 
 /** llm.fallbackTimeoutMs: a finite number > 0 clamped to 10 s … 5 min, anything else → 45 s. */
 export function fallbackTimeoutFrom(value) {
@@ -230,7 +240,21 @@ export function portableMessages(messages) {
 
 let _callSeq = 0;
 
-/** The assistant message of a usable answer in standard fields; throws a reason error otherwise. */
+/**
+ * A tool call the output cap cut off: its arguments are not valid JSON. "Repairing" it would run
+ * the tool with whatever arguments happened to fit.
+ */
+export function cutOffToolCall(choice) {
+  if (choice?.finish_reason !== "length" || !Array.isArray(choice.message?.tool_calls)) return false;
+  return choice.message.tool_calls.some((tc) => {
+    try { JSON.parse(tc?.function?.arguments); return false; } catch { return true; }
+  });
+}
+
+/**
+ * The assistant message of a usable answer in standard fields; throws a reason error otherwise.
+ * Reasoning fields are never the answer: a reply that has only those is an empty one.
+ */
 export function usableMessage(response) {
   const msg = response?.choices?.[0]?.message;
   if (!msg) {
@@ -240,8 +264,12 @@ export function usableMessage(response) {
   }
   const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
   if (calls.some((tc) => typeof tc?.function?.name !== "string" || !tc.function.name)) throw reasonError("malformed tool call in the answer", { gatewayAnswered: true });
-  const content = msg.content || msg.reasoning_content || null;
-  if (!content && !calls.length) throw reasonError("empty answer", { gatewayAnswered: true });
+  const choice = response.choices[0];
+  if (cutOffToolCall(choice)) throw reasonError("tool call cut off by the output token cap", { gatewayAnswered: true });
+  const content = (typeof msg.content === "string" ? msg.content.trim() && msg.content : msg.content) || null;
+  if (!content && !calls.length) {
+    throw reasonError(choice.finish_reason === "length" ? "empty answer (output token cap reached)" : "empty answer", { gatewayAnswered: true });
+  }
   const [out] = portableMessages([{ role: "assistant", content, tool_calls: calls }]);
   for (const tc of out.tool_calls ?? []) tc.id ||= `call_fallback_${++_callSeq}`;
   return out;
