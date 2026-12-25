@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
-import { executeTool } from "./tools/executor.js";
+import { executeTool, TX_TOOLS } from "./tools/executor.js";
 import { tools } from "./tools/definitions.js";
 
 // Cache unsupported model capabilities to avoid repeating API failures across cycles
@@ -117,7 +117,7 @@ import {
   recordGatewayBack,
   setFallbackChainSource,
 } from "./llm-status.js";
-import { createBreaker, createFallbackGateway, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel } from "./llm-fallback.js";
+import { createBreaker, createFallbackGateway, cutOffToolCall, fallbackOutputTokens, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel } from "./llm-fallback.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
 // (llm-cli.js, subscription login). Everything else — and the CLI's fallback —
@@ -350,9 +350,12 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       const FALLBACK_MODEL = FALLBACK_LLM_MODEL;
       let response;
       let usedModel = activeModel;
-      // Force a tool call on step 0 for action intents — prevents the model from inventing deploy/close outcomes
+      // Force a tool call on step 0 for action intents — prevents the model from inventing deploy/close outcomes.
+      // GENERAL (operator requests) only: a SCREENER or MANAGER cycle must be able to answer NO DEPLOY / HOLD,
+      // as it can on Claude, which never receives tool_choice. An invented screening outcome is still
+      // refused by the no-tool guard below.
       const ACTION_INTENTS = /\b(deploy|open|add liquidity|close|exit|withdraw|claim|swap|block|unblock)\b/i;
-      let toolChoice = (step === 0 && (ACTION_INTENTS.test(goal) || mustUseRealTool)) ? "required" : "auto";
+      let toolChoice = (agentType === "GENERAL" && step === 0 && (ACTION_INTENTS.test(goal) || mustUseRealTool)) ? "required" : "auto";
       if (toolChoice === "required" && _unsupportedRequiredModels.has(usedModel)) {
         toolChoice = "auto";
       }
@@ -390,7 +393,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
                 const t0 = Date.now();
                 const gw = await fallbackGateway.attempt({
                   model: gwModel, messages, tools: getToolsForRole(agentType, goal), toolChoice,
-                  temperature: config.llm.temperature, maxTokens: maxOutputTokens ?? config.llm.maxTokens,
+                  temperature: config.llm.temperature, maxTokens: fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens),
                 });
                 if (gw.ok) {
                   usedModel = gwModel;
@@ -410,7 +413,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             messages,
             tools: getToolsForRole(agentType, goal),
             temperature: config.llm.temperature,
-            max_tokens: maxOutputTokens ?? config.llm.maxTokens,
+            max_tokens: usedModel === activeModel ? maxOutputTokens ?? config.llm.maxTokens : fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens),
           };
           if (!omitToolChoice) reqParams.tool_choice = toolChoice;
           const t0 = Date.now();
@@ -497,9 +500,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         throw new Error(`API returned no choices: ${response.error?.message || JSON.stringify(response)}`);
       }
       const msg = response.choices[0].message;
-      if (!msg.content && msg.reasoning_content) {
-        msg.content = msg.reasoning_content;
-        log("agent", "Mapped reasoning_content to message content");
+      const fromClaude = isClaudeCliModel(usedModel);
+      if (!fromClaude && cutOffToolCall(response.choices[0])) {
+        log("agent", `Tool call from ${usedModel} was cut off by the output token cap — not executed`);
+        msg.content = null;
+        msg.tool_calls = undefined;
       }
       // Repair malformed tool call JSON before pushing to history —
       // the API rejects the next request if history contains invalid JSON args
@@ -530,19 +535,28 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         // Hermes sometimes returns null content — pop the empty message and retry once
         if (!msg.content) {
           messages.pop(); // remove the empty assistant message
+          // Every provider of the step came back empty (e.g. all output spent on reasoning).
+          if (!fromClaude && ++emptyStreak >= 3) {
+            log("agent", "Giving up after 3 empty answers in a row");
+            return sawToolCall
+              ? { content: "The model returned no final answer after its tool calls. Review logs for what was done.", userMessage: goal }
+              : { content: "No action this cycle — the model returned an empty answer. Will retry on the next cycle.", userMessage: goal, noToolFallback: true };
+          }
           log("agent", "Empty response, retrying...");
           continue;
         }
-        // Narrow bypass: a claude-cli SCREENER turn that explicitly declares a
-        // structured no-deploy decision (see llm-cli.js buildClaudeSystemPrompt)
-        // is accepted as final without the retry loop below — it's a legitimate,
-        // clearly-marked decision, not a hallucinated-action risk. All other
+        emptyStreak = 0;
+        // Narrow bypass: a SCREENER turn that explicitly declares a structured
+        // no-deploy decision (see llm-cli.js buildClaudeSystemPrompt and the
+        // screening goal's report format) is accepted, from any provider, as final
+        // without the retry loop below — it's a legitimate, clearly-marked
+        // decision, not a hallucinated-action risk. All other
         // text-only finals (any model, any role) keep the existing 3x retry guard.
         const isNoDeployFinal = mustUseRealTool && !sawToolCall &&
-          isClaudeCliModel(usedModel) && agentType === "SCREENER" &&
+          agentType === "SCREENER" &&
           /^(?:⛔\s*)?(?:\*\*)?no deploy/i.test(String(msg.content).trim());
         if (isNoDeployFinal) {
-          log("agent", "Accepted structured NO DEPLOY final (claude-cli, no retry)");
+          log("agent", `Accepted structured NO DEPLOY final (${fromClaude ? "claude-cli" : usedModel}, no retry)`);
         } else if (mustUseRealTool && !sawToolCall) {
           noToolRetryCount += 1;
           messages.pop();
@@ -571,10 +585,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         return { content: msg.content, userMessage: goal };
       }
       sawToolCall = true;
+      emptyStreak = 0;
 
-      // Execute each tool call in parallel
-      const toolResults = await Promise.all(msg.tool_calls.map(async (toolCall) => {
-        const functionName = toolCall.function.name.replace(/<.*$/, "").trim();
+      const firedBefore = new Set(firedOnce); // once-per-session tools used up before this answer
+      const runToolCall = async (toolCall) => {
+        const functionName = toolNameOf(toolCall);
         let functionArgs;
 
         try {
@@ -591,8 +606,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
         // Block once-per-session tools from firing a second time
         if (ONCE_PER_SESSION.has(functionName) && firedOnce.has(functionName)) {
-          log("agent", `Blocked duplicate ${functionName} call — already executed this session`);
-          await onToolFinish?.({
+          // A second call in the SAME answer gets no callback: callers read the outcome of the
+          // cycle's deploy from the last one, and this refusal says nothing about that deploy.
+          const sameAnswer = !firedBefore.has(functionName);
+          log("agent", `Blocked duplicate ${functionName} call — already executed ${sameAnswer ? "by an earlier call in the same answer" : "this session"}`);
+          if (!sameAnswer) await onToolFinish?.({
             name: functionName,
             args: functionArgs,
             result: { blocked: true, reason: `${functionName} already attempted this session — do not retry. If it failed, report the error and stop.` },
@@ -605,6 +623,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             content: JSON.stringify({ blocked: true, reason: `${functionName} already attempted this session — do not retry. If it failed, report the error and stop.` }),
           };
         }
+
+        // Lock deploy_position at its first attempt, before it runs, regardless of outcome —
+        // retrying is never right, and an answer can carry several calls.
+        if (NO_RETRY_TOOLS.has(functionName)) firedOnce.add(functionName);
 
         await onToolStart?.({ name: functionName, args: functionArgs, step });
 
@@ -619,10 +641,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           step,
         });
 
-        // Lock deploy_position after first attempt regardless of outcome — retrying is never right
         // For close/swap: only lock on success so genuine failures can be retried
-        if (NO_RETRY_TOOLS.has(functionName)) firedOnce.add(functionName);
-        else if (ONCE_PER_SESSION.has(functionName) && result.success === true) firedOnce.add(functionName);
+        if (ONCE_PER_SESSION.has(functionName) && result.success === true) firedOnce.add(functionName);
 
         return {
           role: "tool",
@@ -630,6 +650,14 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           // jsonForModel: the display-only market-price fields (market-pnl.js) never reach a model.
           content: jsonForModel(result),
         };
+      };
+      // Tools that send transactions run one at a time in the order of the calls, so each one's
+      // checks (free slots, duplicates, balance) see what the previous one did. The rest run in parallel.
+      let lastTx = null;
+      const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
+        if (!TX_TOOLS.has(toolNameOf(toolCall))) return runToolCall(toolCall);
+        lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);
+        return lastTx;
       }));
 
       messages.push(...toolResults);
@@ -650,6 +678,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
   log("agent", "Max steps reached without final answer");
   return { content: "Max steps reached. Review logs for partial progress.", userMessage: goal };
+}
+
+/** The called tool without model artifacts like "<|channel|>commentary". */
+function toolNameOf(toolCall) {
+  return toolCall.function.name.replace(/<.*$/, "").trim();
 }
 
 function sleep(ms) {

@@ -1,7 +1,10 @@
 // Runs agentLoop of the checkout named in argv[2] against two local fake endpoints and a fake
 // `claude` binary, and prints what was sent. argv[3] = scenario JSON:
 //   { config, gateway: "on" | "off" | "dead" | "half", last: [answers], primary: [answers],
-//     runs: [{ goal, role, model, gatewayAt?: ms }], cli: "fail" | "ok" }
+//     runs: [{ goal, role, model, maxOutputTokens?, tools? }], cli: "fail" | "ok" | [raw reply, …] }
+// cli as a list: the fake `claude` prints these result texts in order (the last one repeats) and its
+// stdin is recorded. run.tools = { name: { ms, result } }: the tools are not executed; a toolGate
+// answers for them (other names get {}) and out.tools records every start and end.
 // An answer is { status?, body?, hang?, hangBody? }; the last one repeats. No live endpoint is used.
 import fs from "node:fs";
 import http from "node:http";
@@ -13,7 +16,7 @@ const root = path.resolve(process.argv[2]);
 const sc = JSON.parse(process.argv[3]);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmfb-"));
 
-const out = { requests: [], waits: [], results: [], alerts: [], logs: [], walls: [] };
+const out = { requests: [], waits: [], results: [], finals: [], tools: [], callbacks: [], cliInputs: [], alerts: [], logs: [], walls: [] };
 console.error = (...a) => { out.logs.push(a.join(" ")); };
 
 // The loop's own retry waits: recorded, not waited for.
@@ -55,6 +58,17 @@ fs.writeFileSync(reply, JSON.stringify({ type: "result", is_error: false, result
 fs.writeFileSync(claude, sc.cli === "ok"
   ? `#!/bin/sh\ncat >/dev/null\ncat '${reply}'\n`
   : "#!/bin/sh\ncat >/dev/null\necho 'scripted cli failure' >&2\nexit 1\n", { mode: 0o755 });
+const cliLog = path.join(dir, "cli-inputs.jsonl");
+if (Array.isArray(sc.cli)) {
+  fs.writeFileSync(cliLog, "");
+  fs.writeFileSync(claude, `#!${process.execPath}
+const fs = require("fs");
+const n = fs.readFileSync(${JSON.stringify(cliLog)}, "utf8").split("\\n").length - 1;
+fs.appendFileSync(${JSON.stringify(cliLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: fs.readFileSync(0, "utf8") }) + "\\n");
+const replies = ${JSON.stringify(sc.cli)};
+process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: replies[Math.min(n, replies.length - 1)] }));
+`);
+}
 
 const primaryPort = primary.address().port;
 if (sc.gateway === "dead") await new Promise((r) => primary.close(r));
@@ -86,13 +100,26 @@ for (const run of sc.runs) {
   if (run.shiftMs) clockShift += run.shiftMs;
   const t0 = realNow();
   try {
-    const r = await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5");
+    const r = await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5", run.maxOutputTokens ?? null, {
+      onToolStart: async ({ name, args }) => { out.callbacks.push({ at: "start", name, args }); },
+      onToolFinish: async ({ name, args, result, success }) => { out.callbacks.push({ at: "finish", name, args, result, success }); },
+      ...(run.tools ? { toolGate: async (name) => {
+        const fake = run.tools[name] ?? {};
+        const id = out.tools.filter((e) => e.at === "start").length;
+        out.tools.push({ at: "start", name, id });
+        await new Promise((done) => realSetTimeout(done, fake.ms ?? 5));
+        out.tools.push({ at: "end", name, id });
+        return fake.result ?? {};
+      } } : {}),
+    });
     out.results.push(r.content);
+    out.finals.push(r);
   } catch (e) {
     out.results.push(`THROWN ${e.message}`);
   }
   out.walls.push(realNow() - t0);
 }
+if (fs.existsSync(cliLog)) out.cliInputs = fs.readFileSync(cliLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 out.statusLine = status.formatLlmStatusLine({ roleModel: "claude-cli/claude-opus-5-5" });
 out.report = status.formatLlmStatusReport({ claudeCliFallbackModel: sc.config?.claudeCliFallbackModel });
 await new Promise((r) => { process.stdout.write(JSON.stringify(out) + "\n", r); });

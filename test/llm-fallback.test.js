@@ -155,7 +155,7 @@ test("without the env pair everything equals the base commit (except a refused f
     custom_errors: { config: { claudeCliFallbackModel: "vendor/other" }, last: [h(503), h(401)], runs: [{}, {}] },
     dead: { last: [h(500)], runs: [{}, {}] },
     bad_request: { last: [h(400)], runs: [{}, {}, {}] },
-    negotiation: { last: [h(400, "tool_choice required is not supported"), h(400, "Invalid message role: system"), say("a"), callTool(), say("b")], runs: [{ goal: "deploy into the best pool" }] },
+    negotiation: { last: [h(400, "tool_choice required is not supported"), h(400, "Invalid message role: system"), say("a"), callTool(), say("b")], runs: [{ goal: "deploy into the best pool", role: "GENERAL" }] },
     empty: { last: [say(""), say("second")], runs: [{}] },
     plain_role: { last: [e(529), e(529), say("x")], runs: [{ model: "some/plain" }] },
     claude_ok: { cli: "ok", last: [say("x")], runs: [{}] },
@@ -382,7 +382,7 @@ test("env pair, model rule, timeout clamp, message helpers", () => {
     assert.equal(fallbackTimeoutFrom(v), want, String(v));
   }
   assert.throws(() => usableMessage({ choices: [] }), /no choices/);
-  assert.equal(usableMessage({ choices: [{ message: { reasoning_content: "r" } }] }).content, "r");
+  assert.throws(() => usableMessage({ choices: [{ message: { reasoning_content: "r" } }] }), /empty answer/);
   assert.match(usableMessage({ choices: [{ message: { tool_calls: [{ function: { name: "f" } }] } }] }).tool_calls[0].id, /^call_fallback_/);
   assert.deepEqual(portableMessages([{ role: "assistant", content: "a", reasoning_details: [1], refusal: null }]), [{ role: "assistant", content: "a" }]);
 });
