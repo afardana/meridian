@@ -161,6 +161,46 @@
       "on_met_kind": "proposal", "operator_question": null,
       "config_keys": ["jupiterBuildShadowMode"]
     },
+    "regime-throttle": {
+      "by": "replay", "recheck_days": 30,
+      "how": "FIRST RUN ONLY FROM THE MAIN SESSION, not the weekly task: reconstruct distinct admitted tokens per trailing 24 h from the rejected-candidates store and its history_archive rows, check them against the funnel[rank] log lines, then join bot closes from the export; pass rule in docs/experiments/regime-throttle.md",
+      "need": { "metric": "bot deploys in a low-supply regime (and >= 10 days, >= 10 tokens)", "target": 30 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "proposal to the operator: log-only regime stamp on deploys, graded forward (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "size-tiers-by-token-age": {
+      "by": "replay", "recheck_days": 30,
+      "how": "FIRST RUN ONLY FROM THE MAIN SESSION, not the weekly task: capital-neutral re-weighting of the exported bot closes since 2026-09-26 (tiers in scripts/replay/entry_context.js); pass rule in docs/experiments/size-tiers-by-token-age.md",
+      "need": { "metric": "bot closes in the smaller of the two token-age tiers (and >= 15 tokens each)", "target": 60 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "proposal to the operator: log-only tiered-size stamp (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "wide-range-loose-stop": {
+      "by": "replay", "recheck_days": 30,
+      "how": "FIRST RUN ONLY FROM THE MAIN SESSION, not the weekly task: replay with scripts/replay/wide_range_replay.js (skeleton: the data loader is still to be written) on own ticks, pool ticks, post_close_ticks and 5-minute candles to deploy + 48 h; pass rule in docs/experiments/wide-range-loose-stop.md",
+      "need": { "metric": "bot spot positions with a usable 48 h path (and >= 30 where the wide arm closes after the live close)", "target": 150 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "proposal to the operator: paper stage on live entries first (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "shape-by-volume-trend": {
+      "by": "replay", "recheck_days": 30,
+      "how": "FIRST RUN ONLY FROM THE MAIN SESSION, not the weekly task: two-arm bin replay (spot and bid-ask) on the same entries and path as wide-range-loose-stop; bucket from hourly candles closed before the entry (scripts/replay/entry_context.js); pass rule in docs/experiments/shape-by-volume-trend.md",
+      "need": { "metric": "entries in the smaller of the declining and healthy volume buckets (and >= 15 tokens in declining)", "target": 40 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "proposal to the operator: log-only shape stamp (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
+    "entry-distance-from-high": {
+      "by": "replay", "recheck_days": 30,
+      "how": "FIRST RUN ONLY FROM THE MAIN SESSION, not the weekly task: exported records joined with hourly candles before the entry (scripts/replay/entry_context.js); stage A closes to 2026-12-25, stage B closes from 2026-12-26; pass rule in docs/experiments/entry-distance-from-high.md",
+      "need": { "metric": "stage A bot closes in the smaller of the near-high and pullback bands (then stage B >= 25 each)", "target": 40 },
+      "time_arm": null, "report_by": "2027-03-31",
+      "on_met": "proposal to the operator: log-only band stamp (never automatic)",
+      "on_met_kind": "proposal", "operator_question": null
+    },
     "grace-shadow": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none (context for the grace experiments)", "on_met_kind": "none", "operator_question": null },
     "grace-early-release": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },
     "straddle-trend-ceiling": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },
