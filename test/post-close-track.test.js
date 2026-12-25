@@ -524,7 +524,7 @@ test("source guard: only index.js imports the tracker / store; the tracker impor
   const files = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (["node_modules", ".git", "test", "scripts", "docs", ".experiments"].includes(e.name)) continue;
+      if (["node_modules", ".git", "test", "scripts", "docs", ".experiments", ".claude"].includes(e.name)) continue;
       const p = path.join(d, e.name);
       if (e.isDirectory()) walk(p); else if (/\.(m?js|cjs)$/.test(e.name)) files.push(p);
     }

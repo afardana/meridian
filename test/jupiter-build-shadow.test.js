@@ -725,7 +725,7 @@ test("no rule module reads build_shadow (record-only field)", () => {
   const hits = [];
   const walk = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (["node_modules", ".git", "test", "docs", ".experiments"].includes(ent.name)) continue;
+      if (["node_modules", ".git", "test", "docs", ".experiments", ".claude"].includes(ent.name)) continue;
       const p = path.join(dir, ent.name);
       if (ent.isDirectory()) walk(p);
       else if (ent.name.endsWith(".js") && fs.readFileSync(p, "utf8").includes("build_shadow")) hits.push(path.relative(root, p));
