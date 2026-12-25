@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { screeningOutcomeBookkeeping } from "../screening-poller.js";
+import * as CLI from "../llm-cli.js";
 
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
@@ -130,6 +131,52 @@ test("a cut-off tool call from the last resort is not executed", async () => {
   assert.deepEqual(o.results, ["NO DEPLOY: a"]);
 });
 
+// The reviewer's case: cut at `"conviction":`, a repair makes it null, i.e. a full-size deploy.
+const CUT_CONVICTION = '{"pool_address":"A","amount_y":0.4,"conviction":';
+for (const [name, args] of Object.entries({ "cut arguments": CUT_CONVICTION, "single quotes": "{'pool_address':'A'}", "empty arguments": "", "not an object": "null" })) {
+  test(`a transaction tool never runs on repaired arguments, whatever finish_reason says (${name})`, async () => {
+    const bad = calls(call("get_pool_memory", { pool_address: "A" }), call("deploy_position", args, "d1"));
+    const gw = await drive({ ...ON, primary: [bad], last: [say("NO DEPLOY: a")], runs: [{ ...SCREEN, tools: DEPLOY_OK }] });
+    assert.deepEqual(gw.tools, [], "the whole answer is dropped");
+    assert.deepEqual(gw.results, ["NO DEPLOY: a"]);
+    assert.ok(gw.logs.some((l) => /\[LLM_FALLBACK\] gw-general failed after .*invalid arguments for deploy_position.*not an outage/.test(l)));
+    const last = await drive({ last: [bad, say("NO DEPLOY: b")], runs: [{ ...SCREEN, tools: DEPLOY_OK }] });
+    assert.deepEqual(last.tools, []);
+    assert.deepEqual(last.results, ["NO DEPLOY: b"]);
+    const plain = await drive({ last: [bad, say("NO DEPLOY: c")], runs: [{ ...SCREEN, model: "some/plain", tools: DEPLOY_OK }] });
+    assert.deepEqual(plain.tools, []);
+  });
+}
+
+test("read-only tools keep the argument repair", async () => {
+  const o = await drive({ ...ON, primary: [calls(call("get_pool_memory", "{'pool_address':'A'}", "r1")), say("NO DEPLOY: a")], last: [say("never")], runs: [{ ...SCREEN, tools: {} }] });
+  assert.deepEqual(starts(o), ["get_pool_memory"]);
+  assert.deepEqual(o.callbacks[0].args, { pool_address: "A" });
+});
+
+test("Claude's tool arguments are always valid JSON: its wrapper builds them, a cut reply is no tool call", () => {
+  const msg = (raw) => CLI.actionToMessage(CLI.parseClaudeAction(raw), 1);
+  for (const args of ['{"pool_address":"A"}', "null", '"x"', "[1]"]) {
+    const m = msg(`{"action":"tool","name":"deploy_position","arguments":${args}}`);
+    assert.equal(typeof JSON.parse(m.tool_calls[0].function.arguments), "object");
+  }
+  assert.equal(msg(`{"action":"tool","name":"deploy_position","arguments":${CUT_CONVICTION}`).tool_calls, undefined);
+});
+
+test("empty answers after read-only lookups are a model failure, not a verdict", async () => {
+  const o = await drive({ last: [calls(call("get_token_info", { query: "x" })), say("")], runs: [{ ...SCREEN, maxSteps: 20, tools: {} }] });
+  assert.deepEqual(starts(o), ["get_token_info"]);
+  assert.equal(o.requests.length, 4);
+  assert.equal(o.finals[0].noToolFallback, true);
+});
+
+test("the count of empty answers starts again after a tool call", async () => {
+  const read = calls(call("get_token_info", { query: "x" }));
+  const o = await drive({ last: [say(""), say(""), read, say(""), say(""), say("NO DEPLOY: done")], runs: [{ ...SCREEN, maxSteps: 20, tools: {} }] });
+  assert.equal(o.requests.length, 6);
+  assert.deepEqual(o.results, ["NO DEPLOY: done"]);
+});
+
 // ── D3 / D5: declining ──────────────────────────────────────────────────────
 
 test("the autonomous roles are never forced into a tool call; an operator's GENERAL request still is", async () => {
@@ -156,6 +203,31 @@ for (const [name, sc] of Object.entries({
     assert.equal(book.decision.summary, "LLM chose no deploy");
   });
 }
+
+test("which texts are a NO DEPLOY decision", () => {
+  const yes = [
+    "NO DEPLOY", "⛔ NO DEPLOY", "⛔NO DEPLOY", "**NO DEPLOY**", "⛔ **NO DEPLOY**", "**NO DEPLOY**: The only candidate, ETCHY-SOL, is skipped.",
+    "NO DEPLOY — weak.", "NO DEPLOY: thin flow", "no deploy", "NO DEPLOY this cycle: both pools are fading.", NO_DEPLOY,
+    "**⛔ NO DEPLOY**", "\n  ⛔ NO DEPLOY\nx", "⛔\uFE0F NO DEPLOY",
+    // legitimate reasons that mention deploying
+    "NO DEPLOY: A-SOL is fading, deploying now would catch a falling knife.",
+    "NO DEPLOY: nothing is worth deploying now.", "NO DEPLOY: I will not deploy into a dump.",
+    "NO DEPLOY: thin. I will deploy when flow accelerates.", "NO DEPLOY: if volume returns, I'll deploy next cycle.",
+    "NO DEPLOY: A-SOL was deployed and closed an hour ago.",
+  ];
+  const no = [
+    "No deployment restrictions apply. I will deploy A.", "No deployment restrictions apply… I will deploy", "NO DEPLOY restriction found, deploying A now", "NO DEPLOY restrictions found.",
+    "NO DEPLOY blockers: none. I'll deploy A-SOL.", "NO DEPLOY for B. I am deploying A-SOL.", "NO DEPLOY: B is weak.\nCalling deploy_position for A.",
+    "⛔ NO DEPLOY\n🚀 DEPLOYED\nA-SOL", "After review: NO DEPLOY", "I would say no deploy", "", null,
+  ];
+  for (const t of yes) assert.equal(CLI.isNoDeployAnswer(t), true, t);
+  for (const t of no) assert.equal(CLI.isNoDeployAnswer(t), false, String(t));
+});
+
+test("an answer that opens with NO DEPLOY but announces a deploy is not taken as a decline", async () => {
+  const o = await drive({ ...ON, primary: [say("NO DEPLOY restriction found, deploying A now"), calls(call("deploy_position", { pool_address: "A" })), say("done")], last: [say("never")], runs: [{ ...SCREEN, maxSteps: 6, tools: DEPLOY_OK }] });
+  assert.deepEqual(starts(o), ["deploy_position"]);
+});
 
 test("other text without a tool call is still refused, and NO DEPLOY only counts for the SCREENER", async () => {
   const o = await drive({ ...ON, primary: [say("🚀 DEPLOYED\nA-SOL")], last: [say("never")], runs: [{ ...SCREEN, maxSteps: 6 }] });

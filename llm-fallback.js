@@ -240,22 +240,34 @@ export function portableMessages(messages) {
 
 let _callSeq = 0;
 
+/** The called tool without model artifacts like "<|channel|>commentary". */
+export function toolNameOf(toolCall) {
+  return toolCall.function.name.replace(/<.*$/, "").trim();
+}
+
 /**
- * A tool call the output cap cut off: its arguments are not valid JSON. "Repairing" it would run
- * the tool with whatever arguments happened to fit.
+ * Why the tool calls of an answer must not be run, or null. "Repairing" arguments runs a tool with
+ * whatever happened to survive (`"conviction":` cut off became null, a full-size deploy), so a
+ * transaction tool needs a valid JSON object, whatever finish_reason says. Other tools may be
+ * repaired by the caller, unless the output cap cut the answer off.
  */
-export function cutOffToolCall(choice) {
-  if (choice?.finish_reason !== "length" || !Array.isArray(choice.message?.tool_calls)) return false;
-  return choice.message.tool_calls.some((tc) => {
-    try { JSON.parse(tc?.function?.arguments); return false; } catch { return true; }
-  });
+export function toolCallProblem(choice, txTools = new Set()) {
+  const calls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+  for (const tc of calls) {
+    let args;
+    try { args = JSON.parse(tc?.function?.arguments); } catch { args = undefined; }
+    if (args === undefined && choice.finish_reason === "length") return "tool call cut off by the output token cap";
+    const name = typeof tc?.function?.name === "string" ? toolNameOf(tc) : "";
+    if (txTools.has(name) && (!args || typeof args !== "object" || Array.isArray(args))) return `invalid arguments for ${name}`;
+  }
+  return null;
 }
 
 /**
  * The assistant message of a usable answer in standard fields; throws a reason error otherwise.
  * Reasoning fields are never the answer: a reply that has only those is an empty one.
  */
-export function usableMessage(response) {
+export function usableMessage(response, txTools) {
   const msg = response?.choices?.[0]?.message;
   if (!msg) {
     const code = Number(response?.error?.code);
@@ -265,7 +277,8 @@ export function usableMessage(response) {
   const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
   if (calls.some((tc) => typeof tc?.function?.name !== "string" || !tc.function.name)) throw reasonError("malformed tool call in the answer", { gatewayAnswered: true });
   const choice = response.choices[0];
-  if (cutOffToolCall(choice)) throw reasonError("tool call cut off by the output token cap", { gatewayAnswered: true });
+  const problem = toolCallProblem(choice, txTools);
+  if (problem) throw reasonError(problem, { gatewayAnswered: true });
   const content = (typeof msg.content === "string" ? msg.content.trim() && msg.content : msg.content) || null;
   if (!content && !calls.length) {
     throw reasonError(choice.finish_reason === "length" ? "empty answer (output token cap reached)" : "empty answer", { gatewayAnswered: true });
@@ -280,12 +293,13 @@ const errText = (e) => String(e?.message || e?.error?.message || e || "");
 /**
  * @param client       { chat: { completions: { create(params, { signal, timeout }) } } }
  * @param connectCheck (baseUrl) => Promise
+ * @param txTools      names of the tools that send transactions (see toolCallProblem)
  * attempt(request) takes and settles its own breaker ticket and never throws:
  * { ok: true, message, usage } | { ok: false, reason, detail, outage } (`skipped` = breaker open).
  */
 export function createFallbackGateway({
   baseUrl, apiKey, client, timeoutMs = FALLBACK_TIMEOUT_DEFAULT_MS,
-  connectCheck = tcpConnectCheck, breaker = createBreaker(),
+  connectCheck = tcpConnectCheck, breaker = createBreaker(), txTools = new Set(),
 }) {
   const noRequired = new Set(); // models that refused tool_choice=required
   const noToolChoice = new Set(); // models that refused tool_choice at all
@@ -301,7 +315,7 @@ export function createFallbackGateway({
       if (choice) params.tool_choice = choice;
       try {
         const response = await client.chat.completions.create(params, { signal, timeout: timeoutMs });
-        const message = usableMessage(response);
+        const message = usableMessage(response, txTools);
         if (toolChoice === "required" && choice === "auto") noRequired.add(model);
         if (toolChoice && !choice) noToolChoice.add(model);
         return { message, usage: response.usage };

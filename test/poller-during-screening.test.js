@@ -596,7 +596,9 @@ test("poll gap: mode off lines and counts are exactly as before; the deploy sect
 
 // ─── review fix 1: a deploy the section deferred is not the model's decline ───
 // The parent's inline bookkeeping (index.js before this fix, verbatim apart from the variables
-// becoming fields), to prove the extracted function is identical without a gate refusal.
+// becoming fields), to prove the extracted function is identical without a gate refusal — with one
+// deliberate difference since 2026-12-25: a model failure (noToolFallback) leaves the declined
+// fingerprint alone, so the same candidate set is shown to a model again on the next cycle.
 function parentBookkeeping({ deploySucceeded, deployAttempted, noToolFallback, candidateFp, verdictCacheEnabled, passing, content, now }) {
   const out = { declined: null, cleared: false, verdict: [], decisions: [] };
   if (deploySucceeded) {
@@ -620,7 +622,7 @@ const PASSING = [
 ];
 const counterClock = () => { let n = 1_000; return () => n++; };
 
-test("fix 1: without a gate refusal the bookkeeping is the parent's on every combination (behavioural, brute force)", () => {
+test("fix 1: without a gate refusal the bookkeeping is the parent's on every combination, except that a model failure writes no fingerprint (behavioural, brute force)", () => {
   let n = 0;
   for (const deploySucceeded of [false, true]) for (const deployAttempted of [false, true]) for (const noToolFallback of [false, true])
   for (const candidateFp of [null, "PoolA111,PoolB222"]) for (const verdictCacheEnabled of [undefined, true, false])
@@ -629,7 +631,7 @@ test("fix 1: without a gate refusal the bookkeeping is the parent's on every com
     const old = parentBookkeeping({ ...args, now: counterClock() });
     for (const gateRefused of [false, undefined, null, 0]) {
       const neu = SP.screeningOutcomeBookkeeping({ ...args, gateRefused, now: counterClock() });
-      assert.deepEqual(neu.declined, old.declined);
+      assert.deepEqual(neu.declined, noToolFallback && !deploySucceeded ? "keep" : old.declined);
       assert.equal(neu.clearVerdictCache, old.cleared);
       assert.deepEqual(neu.verdictEntries, old.verdict);
       assert.deepEqual(neu.decision ? [{ type: neu.decision.type, summary: neu.decision.summary }] : [], old.decisions);

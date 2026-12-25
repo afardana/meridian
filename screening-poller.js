@@ -119,11 +119,13 @@ export const DEPLOY_DEFERRED_REASON = "poller close in flight for > 60 s";
 
 /**
  * What runScreeningCycle records after its agentLoop (pure; index.js applies the result).
- * Without a gate refusal this is exactly the parent's inline code:
+ * Without a gate refusal this is the parent's inline code, except for noToolFallback (2026-12-25):
  *   deploy succeeded → declined fingerprint cleared, verdict cache cleared;
  *   otherwise        → declined fingerprint = { fp, at: now() } (null fp → cleared), and per-pool
  *                      NO-DEPLOY verdicts only on a genuine judgment decline (no no-tool fallback,
  *                      no deploy attempt, cache enabled), one now() per entry as before;
+ *   noToolFallback   → a model failure, not a judgment: neither the fingerprint nor a verdict is
+ *                      written, so the next cycle shows the same candidates to a model again;
  *   decision log     → "⛔ NO DEPLOY" in the text → no_deploy "LLM chose no deploy"; else when no
  *                      deploy succeeded → no_deploy "Deploy attempt did not succeed" / "No
  *                      successful deploy in screening cycle".
@@ -142,11 +144,11 @@ export function screeningOutcomeBookkeeping({ deploySucceeded, deployAttempted, 
   if (deploySucceeded) {
     declined = { fp: null, at: 0 };
     clearVerdictCache = true;
-  } else if (deferred) {
+  } else if (deferred || noToolFallback) {
     declined = "keep";
   } else {
     declined = candidateFp ? { fp: candidateFp, at: now() } : { fp: null, at: 0 };
-    if (!noToolFallback && !deployAttempted && verdictCacheEnabled !== false) {
+    if (!deployAttempted && verdictCacheEnabled !== false) {
       for (const { pool } of passing) {
         verdictEntries.push([pool.pool, {
           at: now(),
