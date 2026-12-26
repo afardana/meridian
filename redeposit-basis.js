@@ -70,6 +70,8 @@ export const PRE_ADOPTION_TOL_FRAC = 0.02;
 export const PRE_ADOPTION_MIN_NET_FRAC = 0.2;
 /** Capital taken over as a share of the net deposit. */
 export const PRE_ADOPTION_MIN_CAPITAL_FRAC = 0.5;
+/** Capital taken over + claimed fees as a share of the net deposit: 1 − the loss made before adoption. */
+export const PRE_ADOPTION_MIN_KEPT_FRAC = 0.85;
 /** Withdrawals as a share of the net deposit: about one whole position went out. */
 export const PRE_ADOPTION_MIN_WITHDRAWN_FRAC = 0.8;
 
@@ -85,7 +87,9 @@ export const PRE_ADOPTION_MIN_WITHDRAWN_FRAC = 0.8;
  * position. With N = deposits − withdrawals and C0 = capital taken over, all must hold:
  *   N ≥ 20 % of the deposits      principal mostly withdrawn → a few SOL over a crumb
  *   C0 + fees ≤ N + max(◎0.02, 2 % of N)   a profit made before adoption would fire a take-profit
- *   C0 ≥ 50 % of N                a loss made before adoption would fire a stop
+ *   C0 ≥ 50 % of N                the capital is no crumb of the net deposit
+ *   C0 + fees ≥ 85 % of N         a loss made before adoption (N − C0 − fees) would fire a stop at a
+ *                                 flat price: at most −15 % once the capital is reconciled to N
  *   withdrawals ≥ 80 % of N       less than about one whole position went out: a partial withdrawal
  * Totals cannot tell a withdrawal of half the position or more from a round trip.
  * Every figure is the one frozen at adoption (never the live amount_sol), so the answer cannot
@@ -101,12 +105,13 @@ export function preAdoptionVerdict(tracked) {
   if (!(D - C0 > tolOf(C0)) || !(W > tolOf(C0))) return null;
   const N = D - W;
   const f4 = (v) => `◎${v.toFixed(4)}`;
-  const pc = (v) => `${(v * 100).toFixed(0)} %`;
+  const pc = (v) => `${Math.round(v * 1000) / 10} %`;
   let why = null;
   if (!(N > 0)) why = `more was withdrawn than deposited before adoption (net ${f4(N)})`;
-  else if (N < PRE_ADOPTION_MIN_NET_FRAC * D - BOUND_EPS) why = `the net deposit ${f4(N)} is only ${pc(N / D)} of the deposits (minimum ${pc(PRE_ADOPTION_MIN_NET_FRAC)})`;
+  else if (N < PRE_ADOPTION_MIN_NET_FRAC * D - BOUND_EPS) why = `the net deposit ${f4(N)} is ${pc(N / D)} of the deposits (minimum ${pc(PRE_ADOPTION_MIN_NET_FRAC)})`;
   else if (C0 + F > N + tolOf(N)) why = `a profit from before adoption (capital ${f4(C0)} + fees ${f4(F)} against a net deposit of ${f4(N)})`;
-  else if (C0 < PRE_ADOPTION_MIN_CAPITAL_FRAC * N - BOUND_EPS) why = `a loss from before adoption (capital ${f4(C0)} is ${pc(C0 / N)} of the net deposit ${f4(N)}, minimum ${pc(PRE_ADOPTION_MIN_CAPITAL_FRAC)})`;
+  else if (C0 < PRE_ADOPTION_MIN_CAPITAL_FRAC * N - BOUND_EPS) why = `the capital taken over ${f4(C0)} is ${pc(C0 / N)} of the net deposit ${f4(N)} (minimum ${pc(PRE_ADOPTION_MIN_CAPITAL_FRAC)})`;
+  else if (C0 + F < PRE_ADOPTION_MIN_KEPT_FRAC * N - BOUND_EPS) why = `a loss from before adoption (capital ${f4(C0)} + fees ${f4(F)} is ${pc((C0 + F) / N)} of the net deposit ${f4(N)}, minimum ${pc(PRE_ADOPTION_MIN_KEPT_FRAC)})`;
   else if (W < PRE_ADOPTION_MIN_WITHDRAWN_FRAC * N - BOUND_EPS) why = `a partial withdrawal (withdrawn ${f4(W)} is ${pc(W / N)} of the net deposit ${f4(N)}, minimum ${pc(PRE_ADOPTION_MIN_WITHDRAWN_FRAC)})`;
   return { deposits_sol: r6(D), withdrawals_sol: r6(W), capital_sol: r6(C0), ratio: Math.round((D / C0) * 1000) / 1000, not_applied: why };
 }

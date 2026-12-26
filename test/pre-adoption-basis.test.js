@@ -3,8 +3,7 @@
 // Two operator positions were opened and rebalanced in the Meteora UI while the bot was down, then
 // adopted. Meteora's gross deposits already held every earlier round trip, no counter moved, and
 // the live percent (pnl_sol / gross deposits) read a half (X) and a quarter (Y) of the one on the
-// capital. Figures below are the real ones with synthetic addresses; Y's fees at adoption are
-// assumed (0.03), X's values are complete.
+// capital. Figures below are the real ones with synthetic addresses.
 process.env.OPENAI_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
@@ -38,7 +37,7 @@ const json = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))
 
 // value on chain now = pnl + deposits − withdrawals − fees
 const X = { dep: 11.943053, wd: 5.998727, fees: 0.04012, c0: 5.8861, pnl: -3.99, meteoraPct: -33.5 };
-const Y = { dep: 9.591608, wd: 7.06603, fees: 0.03, c0: 1.7687, amount: 2.5256, pnl: -1.349, meteoraPct: -14.0 };
+const Y = { dep: 9.591608, wd: 7.06603, fees: 0.478921, c0: 1.7687, amount: 2.5256, pnl: -1.349, meteoraPct: -14.0 };
 const valueNow = (p) => p.pnl + p.dep - p.wd - p.fees;
 
 const POS = new Map(); // address → { pool, y, dep, wd, fees, pct, noRecord }
@@ -156,14 +155,19 @@ describe("detection (pure)", () => {
   test("the bounds: net deposit, profit, loss, withdrawn share — each with its reason, inclusive at the bound", () => {
     const why = (...a) => verdict(...a)?.not_applied;
     assert.match(why(10, 12, 1.2), /more was withdrawn than deposited before adoption \(net ◎-2\.0000\)/);
-    assert.match(why(10, 8.01, 1.95), /only 20 % of the deposits \(minimum 20 %\)/);
+    assert.match(why(10, 8.01, 1.95), /the net deposit ◎1\.9900 is 19\.9 % of the deposits \(minimum 20 %\)/);
     assert.equal(why(10, 8, 1.95), null, "exactly 20 %");
     assert.match(why(6, 3, 3.0601), /a profit from before adoption/);
     assert.equal(why(6, 3, 3.06), null);
     assert.match(why(6, 3, 2.9, 0.5), /a profit from before adoption .*fees ◎0\.5000/, "claimed fees are profit too");
-    assert.match(why(6, 3, 1.49), /a loss from before adoption .*50 % of the net deposit/);
-    assert.equal(why(6, 3, 1.5), null);
-    assert.match(why(10, 4, 5.1), /a partial withdrawal \(withdrawn ◎4\.0000 is 67 %/);
+    assert.match(why(6, 3, 1.49, 1.4), /the capital taken over ◎1\.4900 is 49\.7 % of the net deposit ◎3\.0000 \(minimum 50 %\)/);
+    assert.equal(why(6, 3, 1.5, 1.4), null);
+    assert.match(why(6, 3, 2.54), /a loss from before adoption \(capital ◎2\.5400 \+ fees ◎0\.0000 is 84\.7 % of the net deposit ◎3\.0000, minimum 85 %\)/);
+    assert.equal(why(6, 3, 2.55), null, "exactly 85 %");
+    assert.equal(why(6, 3, 2.3, 0.25), null, "claimed fees are not a loss");
+    assert.equal(why(X.dep, X.wd, X.c0, X.fees), null);
+    assert.equal(why(Y.dep, Y.wd, Y.c0, Y.fees), null, "Y: 89.0 %");
+    assert.match(why(10, 4, 5.1), /a partial withdrawal \(withdrawn ◎4\.0000 is 66\.7 %/);
     assert.equal(why(1.8, 0.8, 0.95), null, "exactly 80 %");
   });
   test("frozen figures only: a later capital change cannot flip the answer; a basis without capital_sol never applies", () => {
@@ -390,11 +394,11 @@ describe("live percent against the booked close", () => {
     assert.equal(rb.pnlPct, -67.48);
     assert.ok(Math.abs((live - rb.pnlPct) - (pre / X.c0) * 100) < 0.01);
   }));
-  test("Y: same basis, but ◎0.727 of the lifetime loss predates adoption, so the close books a smaller loss", () => inMode("enforce", () => {
+  test("Y: same basis, but ◎0.278 of the lifetime loss predates adoption, so the close books a smaller loss", () => inMode("enforce", () => {
     const { rb, pre, live } = booked(Y);
     assert.equal(rb.depSolTrue, Y.amount);
-    assert.equal(pre, -0.726878);
-    assert.equal(rb.pnlPct, -24.63);
+    assert.equal(pre, -0.277957);
+    assert.equal(rb.pnlPct, -42.41);
     assert.ok(Math.abs((live - rb.pnlPct) - (pre / Y.amount) * 100) < 0.01, "the whole gap is the PnL before adoption");
   }));
   test("a top-up after adoption: the booked basis is the tracked capital, as the live one", () => {
@@ -507,19 +511,19 @@ describe("accounts outside the bounds keep the exits of the base tree", () => {
     { name: "D10 W12 v1.2 held", dep: 10, wd: 12, v: 1.2, held: true, pct: 32, why: /more was withdrawn/ },
     { name: "D10 W12 v1.2", dep: 10, wd: 12, v: 1.2, pct: 32, why: /more was withdrawn/ },
     { name: "D6 W4.5 v2.4", dep: 6, wd: 4.5, v: 2.4, pct: 15, why: /a profit from before adoption/ },
-    { name: "D10 W9 v0.8", dep: 10, wd: 9, v: 0.8, pct: -2, why: /only 10 % of the deposits/ },
+    { name: "D10 W9 v0.8", dep: 10, wd: 9, v: 0.8, pct: -2, why: /is 10 % of the deposits/ },
     { name: "D10 W4 v5.1", dep: 10, wd: 4, v: 5.1, pct: -9, why: /a partial withdrawal/ },
-    { name: "D10 W9.9 v1.0", dep: 10, wd: 9.9, v: 1.0, pct: 9.6, why: /only 1 % of the deposits/ },
+    { name: "D10 W9.9 v1.0", dep: 10, wd: 9.9, v: 1.0, pct: 9.6, why: /is 1 % of the deposits/ },
     { name: "fees banked D10 W8 F1.5 v1.9", dep: 10, wd: 8, fees: 1.5, v: 1.9, pct: 14, why: /a profit from before adoption/ },
   ].flatMap((c) => (c.held ? [c] : [c, { ...c, name: `${c.name} (held)`, held: true }]));
   const APPLY = [
     { name: "X", dep: X.dep, wd: X.wd, fees: X.fees, v: X.c0, held: true, pct: -0.15 },
-    { name: "Y", dep: Y.dep, wd: Y.wd, fees: Y.fees, v: Y.c0, held: true, pct: -7.6 },
+    { name: "Y", dep: Y.dep, wd: Y.wd, fees: Y.fees, v: Y.c0, held: true, pct: -2.9 },
   ];
-  const run = (root, cases, mode = "enforce") => {
+  const run = (root, cases, mode = "enforce", stop = -15) => {
     const dir = tmp("preexit-");
     const cfgPath = path.join(dir, "cfg.json"), out = path.join(dir, "out.json");
-    fs.writeFileSync(cfgPath, JSON.stringify({ root, out, mode, minutes: 75, cases }));
+    fs.writeFileSync(cfgPath, JSON.stringify({ root, out, mode, minutes: 75, cases, stop }));
     execFileSync(process.execPath, [fileURLToPath(new URL("./pre-adoption-exit-driver.js", import.meta.url)), cfgPath], { env: { ...process.env, MERIDIAN_DATA_DIR: path.join(dir, "data") }, stdio: ["ignore", "ignore", "pipe"], maxBuffer: 1 << 28 });
     return JSON.parse(fs.readFileSync(out, "utf8"));
   };
@@ -539,6 +543,30 @@ describe("accounts outside the bounds keep the exits of the base tree", () => {
       assert.equal(now[c.name].not_applied, null, c.name);
       assert.equal(now[c.name].pre_adoption, true, c.name);
       assert.notDeepEqual(now[c.name].rows.at(-1), base[c.name].rows.at(-1), c.name);
+    }
+  });
+  test("a loss from before adoption: under 85 % of the net deposit nothing changes; from 85 % a flat price stays over the stop", () => {
+    // D 6, W 3 (net 3), value flat at the share of the net deposit, not held, stop −22.5, grace 60 min
+    const at = (k) => ({ name: `C0/N ${k}`, dep: 6, wd: 3, v: Math.round(3 * k * 1e6) / 1e6, pct: Math.round(((3 * k - 3) / 6) * 1e4) / 100 });
+    const refused = [0.5, 0.6, 0.7, 0.75, 0.8, 0.84].map(at);
+    // the worst case found: a +43 % move since adoption was stopped at −25.9 %
+    const worst = { name: "worst", dep: 10.82, wd: 5.13, v: 2.94, v2: 4.2163, pct: -13.6 };
+    const applied = [0.85, 0.9, 1].map(at);
+    const cases = [...refused, worst, ...applied];
+    const base = run(baseTree(), cases, "enforce", -22.5), now = run(WT, cases, "enforce", -22.5);
+    for (const c of [...refused, worst]) {
+      const { not_applied, pre_adoption, ...n } = now[c.name];
+      const { not_applied: _a, pre_adoption: _b, ...b } = base[c.name];
+      assert.deepStrictEqual(n, b, c.name);
+      assert.equal(pre_adoption, false, c.name);
+      assert.match(not_applied, /a loss from before adoption/, c.name);
+      assert.equal(n.fired?.action ?? null, c.name === "C0/N 0.5" ? "STOP_LOSS" : null, `${c.name}: base stops only the −25 % row`);
+    }
+    for (const c of applied) {
+      const n = now[c.name];
+      assert.equal(n.pre_adoption, true, c.name);
+      assert.equal(n.fired, null, c.name);
+      assert.ok(n.rows.at(-1)[0] >= -15, `${c.name}: ${n.rows.at(-1)[0]}`);
     }
   });
 });

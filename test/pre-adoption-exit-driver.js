@@ -4,7 +4,7 @@
 // confirmPeak → updatePnlAndCheckExits → registerExitSignal, or the hold branch
 // (observeHeldPosition, take profit on HOLD in enforce) — until the exit is confirmed.
 //   node test/pre-adoption-exit-driver.js <cfg.json>
-//   cfg = { root, out, mode, minutes, cases: [{ name, dep, wd, v, fees?, pct?, held }] }
+//   cfg = { root, out, mode, minutes, cases: [{ name, dep, wd, v, fees?, pct?, held, v2? (value after adoption) }], stop? }
 //   out = { [name]: { first (management cycle would act), fired, readings, notReady, rows, amount_sol } }
 import fs from "node:fs";
 import path from "node:path";
@@ -24,7 +24,7 @@ const I = await imp("index.js");
 const HO = await imp("hold-observer.js");
 await state.ensureStateInitialized?.();
 Object.assign(config.management, {
-  solMode: true, txUnindexedGuardMode: "off", redepositBasisMode: cfg.mode, stopLossPct: -15, takeProfitPct: 45,
+  solMode: true, txUnindexedGuardMode: "off", redepositBasisMode: cfg.mode, stopLossPct: cfg.stop ?? -15, takeProfitPct: 45,
   trailingTakeProfit: true, trailingTriggerPct: 2.1, trailingDropPct: 1, adoptedProfitGraceMinutes: 60, profitGraceStopLossMode: "paused",
   holdTakeProfitMode: "enforce", holdTakeProfitPct: 45, holdThinPoolLimitMode: "off", maxHoldMode: "off",
 });
@@ -71,7 +71,7 @@ for (const c of cfg.cases) {
   const r = { first: null, fired: null, readings: 0, notReady: 0, rows: [], amount_sol: null };
   for (let i = 0; i < cfg.minutes * 2 && !r.fired; i++) {
     T += 30_000; mock.timers.setTime(T);
-    cur.y = c.v + (i % 2) * 0.0002; // distinct valuations at a flat value
+    cur.y = (c.v2 ?? c.v) + (i % 2) * 0.0002; // distinct valuations at a flat value
     const row = await read();
     r.readings++;
     if (row.pnl_management_ready !== true) r.notReady++;
