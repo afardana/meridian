@@ -48,7 +48,42 @@ const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v))
 // v12 (2026-12-17): a DLMM limit-order operation (place / cancel / close-if-empty) is never a
 // sale or purchase of the token: in the tail it ends the count like another position's start,
 // during the window it makes the audit incomplete (isLimitOrderOperation).
-export const CLOSE_AUDIT_VERSION = 12;
+// v13 (2026-12-26): a record rebased to the managed span (adopted position) is compared with the
+// wallet's result SINCE ADOPTION, not over the account's whole life (preAdoptionSolOf).
+export const CLOSE_AUDIT_VERSION = 13;
+
+/**
+ * SOL result an adopted account already carried when the bot took it over, for a record whose
+ * booked figures were REBASED to the managed span (pnl = lifetime − this). The wallet's flows
+ * cover the whole on-chain life, so this is taken off them before the two are compared or the
+ * wallet figure is written to the record. null = the record is not rebased, nothing to take off:
+ *   - no `adoption_lifetime` (stamped only by a rebase that happened): bot deploy, adoption
+ *     without a basis, or a rebase that was skipped
+ *   - `adoption_rebase_skipped` ("fresh_deposit_only" / "cache_not_lifetime"): not rebased
+ *   - no finite `adoption_pre_pnl_sol` (rebased before that stamp existed, 2026-10-07): the
+ *     amount taken off is not on the record
+ */
+export function preAdoptionSolOf(record) {
+  if (!record?.adoption_lifetime || record.adoption_rebase_skipped) return null;
+  return num(record.adoption_pre_pnl_sol);
+}
+
+/**
+ * Does the record's net result hold a wallet figure of the WRONG scope: a rebased record whose
+ * own audit wrote the whole-life sum (v12 and older)? A figure written since v13 carries
+ * `chain_audit.pre_adoption_sol`. Such a figure is not a settled one.
+ */
+export function holdsWholeLifeFigure(record) {
+  if (record?.pnl_sol_net_source !== "wallet" || !preAdoptionSolOf(record)) return false;
+  const a = record.chain_audit;
+  return !(a?.applied === true && num(a.pre_adoption_sol) != null);
+}
+
+/** Log / alert suffix after a wallet figure; empty for a record that was not rebased. */
+export function walletScopeNote(wholeLifeSol, preAdoptionSol) {
+  if (num(wholeLifeSol) == null || num(preAdoptionSol) == null) return "";
+  return ` since adoption (whole life ◎${wholeLifeSol}, before adoption ◎${preAdoptionSol})`;
+}
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -444,7 +479,10 @@ export function evaluateCloseAudit(record, flows) {
   // …and rent parked in route-token accounts the counted swaps opened is not a cost (v10).
   const routeRent = Math.max(0, num(flows.route_account_rent_sol) ?? 0);
   const routeReleased = Math.max(0, num(flows.route_account_released_sol) ?? 0);
-  const netSol = flows.net_sol + openRent - releasedRent + routeRent;
+  const wholeLife = flows.net_sol + openRent - releasedRent + routeRent;
+  // Same scope as the record (v13): a rebased record is booked from the adoption on.
+  const preAdoption = preAdoptionSolOf(record);
+  const netSol = wholeLife - (preAdoption ?? 0);
   const base = {
     net_sol: Math.round(netSol * 1e6) / 1e6, booked_sol: Math.round(booked * 1e6) / 1e6,
     diff_sol: Math.round((booked - netSol) * 1e6) / 1e6, tolerance_sol: Math.round(tol * 1e6) / 1e6,
@@ -454,6 +492,7 @@ export function evaluateCloseAudit(record, flows) {
     ...(routeRent > 0 ? { route_account_rent_sol: Math.round(routeRent * 1e6) / 1e6 } : {}),
     // diagnostic only — not in net_sol (see summarizeFlows)
     ...(routeReleased > 0 ? { route_account_released_sol: Math.round(routeReleased * 1e6) / 1e6 } : {}),
+    ...(preAdoption != null ? { pre_adoption_sol: Math.round(preAdoption * 1e6) / 1e6, net_sol_whole_life: Math.round(wholeLife * 1e6) / 1e6 } : {}),
   };
   if (flows.wallet_history_complete === false) return { status: "incomplete", why: "wallet history not read back to the position's first transaction (long-lived position)", ...base };
   if (flows.unreadable > 0) return { status: "incomplete", retry: true, why: `${flows.unreadable} position transaction(s) unreadable`, ...base };

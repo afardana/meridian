@@ -31,7 +31,7 @@ const groupFlows = (opts) => G.summarizeGroupFlows({
 });
 
 test("version bump and detection from the instruction log", () => {
-  assert.equal(CLOSE_AUDIT_VERSION, 12);
+  assert.equal(CLOSE_AUDIT_VERSION, 13);
   const logs = (...names) => ({ meta: { logMessages: names.map((n) => `Program log: Instruction: ${n}`) } });
   for (const n of ["PlaceLimitOrder", "CancelLimitOrder", "CloseLimitOrderIfEmpty"]) assert.equal(isLimitOrderOperation(logs(n)), true, n);
   for (const n of ["Swap2", "RemoveLiquidityByRange2", "ClaimFee2", "TransferChecked", "RouteV2"]) assert.equal(isLimitOrderOperation(logs(n)), false, n);

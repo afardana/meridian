@@ -23,7 +23,7 @@
 // The group's wallet total is a MEASUREMENT. A member's share of the residual is an ALLOCATION
 // (pro rata by capital): the chain cannot say which sibling paid which swap.
 
-import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy } from "./close-audit.js";
+import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy, preAdoptionSolOf, holdsWholeLifeFigure, walletScopeNote } from "./close-audit.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 import { modeFor } from "./rule-mode.js";
 
@@ -50,9 +50,14 @@ export function modelledNetOf(r) {
   return p != null ? p - (num(r?.total_gas_sol) ?? 0) : null;
 }
 
-/** A member whose own audit put the wallet figure on the record: left untouched by the group. */
+/**
+ * A member whose own audit put the wallet figure on the record: left untouched by the group.
+ * A rebased record still holding a WHOLE-LIFE figure (applied before close-audit v13) is not
+ * settled: it counts at its modelled managed-span figure and takes a share like the others, so a
+ * group never adds up two scopes.
+ */
 export function isIndividuallySettled(r) {
-  return r?.chain_audit?.applied === true && r?.pnl_sol_net_source !== "wallet_group";
+  return r?.chain_audit?.applied === true && r?.pnl_sol_net_source !== "wallet_group" && !holdsWholeLifeFigure(r);
 }
 
 const capitalOf = (r) => num(r?.amount_sol) ?? num(r?.deposit_sol_true) ?? 0;
@@ -240,13 +245,20 @@ export function evaluateGroupAudit(group, flows) {
   };
   if (!flows) return { status: "group_incomplete", why: "no transactions read", ...base };
   if (flows.too_large) return { status: "group_incomplete", why: `the group needs ${flows.tx_needed} transaction reads (limit ${flows.tx_limit})`, ...base };
+  // Members rebased to the managed span are booked from their adoption on, settled ones included
+  // (v13): what those accounts had made before it is taken off the group's whole-life total.
+  const pres = members.map(preAdoptionSolOf).filter((v) => v != null);
+  const preAdoption = pres.reduce((s, v) => s + v, 0);
+  const scope = (whole) => (pres.length ? { pre_adoption_sol: r6(preAdoption), wallet_sol_whole_life: r6(whole) } : {});
   let wallet, extra = {};
   if (flows.stored) {
     // A wallet total already measured for exactly these members (classifyGroup "cached"): the
     // chain data of a closed group does not change, so only the allocation is redone.
     const s = flows.stored;
-    wallet = Number(s.wallet_sol);
+    const whole = num(s.wallet_sol_whole_life) ?? Number(s.wallet_sol);
+    wallet = whole - preAdoption;
     extra = {
+      ...scope(whole),
       tx_count: s.tx_count ?? null, rpc_reads: s.rpc_reads ?? null, residual_tokens: s.residual_tokens ?? 0,
       ...(s.open_account_rent_sol ? { open_account_rent_sol: s.open_account_rent_sol } : {}),
       ...(s.released_account_rent_sol ? { released_account_rent_sol: s.released_account_rent_sol } : {}),
@@ -260,9 +272,11 @@ export function evaluateGroupAudit(group, flows) {
     const routeRent = Math.max(0, num(flows.route_account_rent_sol) ?? 0);
     const routeReleased = Math.max(0, num(flows.route_account_released_sol) ?? 0);
     // the v8 / v9 / v10 rent set-asides, once for the group (route_account_released_sol: diagnostic only)
-    wallet = flows.net_sol + openRent - releasedRent + routeRent;
+    const whole = flows.net_sol + openRent - releasedRent + routeRent;
+    wallet = whole - preAdoption;
     const residualTok = num(flows.net_tokens) ?? 0;
     extra = {
+      ...scope(whole),
       tx_count: flows.tx_count, rpc_reads: flows.rpc_reads ?? null, residual_tokens: r6(residualTok),
       ...(openRent > 0 ? { open_account_rent_sol: r6(openRent) } : {}),
       ...(releasedRent > 0 ? { released_account_rent_sol: r6(releasedRent) } : {}),
@@ -465,12 +479,12 @@ export async function fetchGroupFlows({ rpc, PublicKey, wallet, group, tailSec =
 /** Telegram line for a group settled in enforce mode. */
 export function groupSummaryText(pair, verdict, appliedCount) {
   const s = (v) => `◎${v >= 0 ? "+" : "−"}${Math.abs(Number(v) || 0).toFixed(6)}`;
-  return `🧾 <b>Group audit</b> ${pair}: ${verdict.members.length} positions (${appliedCount} settled by the group), wallet ${s(verdict.wallet_sol)} vs ledger ${s(verdict.ledger_sol)}. Residual ${s(verdict.residual_sol)} spread pro rata by capital.`;
+  return `🧾 <b>Group audit</b> ${pair}: ${verdict.members.length} positions (${appliedCount} settled by the group), wallet ${s(verdict.wallet_sol)}${walletScopeNote(verdict.wallet_sol_whole_life, verdict.pre_adoption_sol)} vs ledger ${s(verdict.ledger_sol)}. Residual ${s(verdict.residual_sol)} spread pro rata by capital.`;
 }
 
 export function groupMismatchText(pair, verdict) {
   const s = (v) => `◎${v >= 0 ? "+" : "−"}${Math.abs(Number(v) || 0).toFixed(6)}`;
-  return `🧾 <b>Group audit mismatch</b>\n${pair}: ${verdict.members.length} overlapping positions net ${s(verdict.wallet_sol)} on chain but the ledger says ${s(verdict.ledger_sol)} (residual ${s(verdict.residual_sol)}, bound ◎${Number(verdict.bound_sol).toFixed(6)}).\nToo large to apply automatically — the records are unchanged and worth a look.`;
+  return `🧾 <b>Group audit mismatch</b>\n${pair}: ${verdict.members.length} overlapping positions net ${s(verdict.wallet_sol)} on chain${walletScopeNote(verdict.wallet_sol_whole_life, verdict.pre_adoption_sol)} but the ledger says ${s(verdict.ledger_sol)} (residual ${s(verdict.residual_sol)}, bound ◎${Number(verdict.bound_sol).toFixed(6)}).\nToo large to apply automatically — the records are unchanged and worth a look.`;
 }
 
 /**
@@ -513,6 +527,7 @@ export async function runGroupAuditCycle({
   const open = positions.filter((p) => p && !p.closed);
   const pairOf = (g) => g.members[0]?.pool_name || g.mint.slice(0, 8);
   const sol = (v) => `◎${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(6)}`;
+  const scopeNote = (v) => walletScopeNote(v.wallet_sol_whole_life, v.pre_adoption_sol);
   const ledgerNow = (r) => (num(r.pnl_sol_net) != null ? Number(r.pnl_sol_net) : (num(r.pnl_sol) ?? 0) - (num(r.total_gas_sol) ?? 0));
   const put = (g, verdict) => {
     // What the ledger holds for these records now. It differs from the verdict's ledger_sol
@@ -530,19 +545,19 @@ export async function runGroupAuditCycle({
     if ((res.restamped ?? 0) === res.changed) {
       // re-read after a method version bump with the same result: stamp refreshed, nothing moved,
       // no Telegram (the verdict was announced when it was first made)
-      log(`[CLOSE_AUDIT_GROUP] unchanged ${tag}: re-read at close-audit version ${verdict.audit_version}, same ${verdict.status}${verdict.wallet_sol != null ? ` (wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)})` : ""} — stamp refreshed, nothing applied`);
+      log(`[CLOSE_AUDIT_GROUP] unchanged ${tag}: re-read at close-audit version ${verdict.audit_version}, same ${verdict.status}${verdict.wallet_sol != null ? ` (wallet ${sol(verdict.wallet_sol)}${scopeNote(verdict)} vs ledger ${sol(verdict.ledger_sol)})` : ""} — stamp refreshed, nothing applied`);
       return res;
     }
     if (verdict.status === "group_ok") {
       const shares = Object.entries(verdict.shares || {}).map(([p, v]) => `${p.slice(0, 8)} ${sol(v)}`).join(", ");
-      log(`[CLOSE_AUDIT_GROUP] ${mode === "enforce" ? "applied" : "would-apply"} ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} (bound ◎${verdict.bound_sol}) → ${shares || "nothing to spread"}; ledger effect ${sol(mode === "enforce" ? res.ledger_delta_sol : verdict.wallet_sol - booked)}${res.kept_applied ? ` — ${res.kept_applied} earlier allocation(s) left as they are (shadow)` : ""}${verdict.rpc_reads != null ? `; ${verdict.rpc_reads} RPC reads` : ""}`);
+      log(`[CLOSE_AUDIT_GROUP] ${mode === "enforce" ? "applied" : "would-apply"} ${tag}: wallet ${sol(verdict.wallet_sol)}${scopeNote(verdict)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} (bound ◎${verdict.bound_sol}) → ${shares || "nothing to spread"}; ledger effect ${sol(mode === "enforce" ? res.ledger_delta_sol : verdict.wallet_sol - booked)}${res.kept_applied ? ` — ${res.kept_applied} earlier allocation(s) left as they are (shadow)` : ""}${verdict.rpc_reads != null ? `; ${verdict.rpc_reads} RPC reads` : ""}`);
       // one Telegram line per group settled in enforce; shadow stays silent
       // Backlog groups (last close more than 24 h ago, e.g. after a method bump or a stall) are
       // logged only, so a catch-up of dozens of groups does not become dozens of chat lines.
       if (mode === "enforce" && res.applied > 0 && g.last_close_ms >= now - 24 * 3600_000) send(groupSummaryText(escape(pairOf(g)), verdict, res.applied));
       out.applied += res.applied;
     } else if (verdict.status === "group_mismatch") {
-      log(`[CLOSE_AUDIT_GROUP] MISMATCH ${tag}: wallet ${sol(verdict.wallet_sol)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} beyond the bound ◎${verdict.bound_sol} — nothing applied`);
+      log(`[CLOSE_AUDIT_GROUP] MISMATCH ${tag}: wallet ${sol(verdict.wallet_sol)}${scopeNote(verdict)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} beyond the bound ◎${verdict.bound_sol} — nothing applied`);
       if (mode === "enforce") send(groupMismatchText(escape(pairOf(g)), verdict));
     } else {
       log(`[CLOSE_AUDIT_GROUP] incomplete ${tag}: ${verdict.why}${verdict.retry ? ` (attempt ${verdict.attempts ?? 1}/3)` : ""}`);
