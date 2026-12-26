@@ -33,7 +33,8 @@
  * with deposits of 2.0× and 5.4× the capital taken over, so their live percent read a half and a
  * quarter of the real one. The adoption basis freezes both figures, so it answers the question:
  * an adopted position whose `adoption_basis` shows withdrawals AND deposits materially above the
- * capital taken over is measured on the tracked capital. Same key, same enforce-only rule and the
+ * capital taken over, inside the bounds of preAdoptionVerdict, is measured on the tracked capital.
+ * Outside them it stays on the gross deposits (`not applied: <reason>`, logged once). Same key, same enforce-only rule and the
  * same re-base on an open position as a counted re-deposit.
  *
  * Leaf module (imports only rule-mode.js). Pure: no state, no I/O.
@@ -63,39 +64,59 @@ export function reRangedByOtherCounters(tracked) {
   return Number(tracked?.straddle_count) > 0 || Number(tracked?.rebalance_count) > 0 || Number(tracked?.in_place_rerange_count) > 0;
 }
 
-/**
- * Inventory value (SOL) an adopted row was baselined at: `adoption_basis.capital_sol`, frozen at
- * adoption (2026-10-11). A basis written before that falls back to the live amount_sol, else to
- * its net deposit. Shared by the adoption rebase (state.js) and the test below.
- */
-export function capitalAtAdoptionSol(tracked) {
-  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-  const b = tracked?.adoption_basis || {};
-  if (n(b.capital_sol) > 0) return n(b.capital_sol);
-  return n(tracked?.amount_sol) > 0 ? n(tracked.amount_sol) : Math.max(0, n(b.deposits_sol) - n(b.withdrawals_sol));
-}
-
 export const PRE_ADOPTION_TOL_MIN_SOL = 0.02;
 export const PRE_ADOPTION_TOL_FRAC = 0.02;
+/** Net deposit at adoption as a share of the gross deposits (k whole round trips ≈ 1 / (k + 1)). */
+export const PRE_ADOPTION_MIN_NET_FRAC = 0.2;
+/** Capital taken over as a share of the net deposit. */
+export const PRE_ADOPTION_MIN_CAPITAL_FRAC = 0.5;
+/** Withdrawals as a share of the net deposit: about one whole position went out. */
+export const PRE_ADOPTION_MIN_WITHDRAWN_FRAC = 0.8;
 
 /**
- * Did the account go through a withdraw / re-deposit before the bot adopted it? { deposits_sol,
- * withdrawals_sol, capital_sol, ratio } or null. Both must exceed max(◎0.02, 2 % of the capital
- * taken over): deposits − capital, and withdrawals. The withdrawals are what makes it history:
- * without any, deposits above the capital are a plain loss (or valuation gap) between the
- * operator's deposit and the adoption — the lifetime PnL already carries it, and dividing it by
- * the smaller figure would overstate the percent.
+ * May an adopted position be measured on its capital because the account's totals at adoption
+ * already hold earlier withdrawals and re-deposits? null: nothing to judge (no frozen basis, or
+ * deposits / withdrawals not above the capital taken over by more than max(◎0.02, 2 %)). Else
+ * { deposits_sol, withdrawals_sol, capital_sol, ratio, not_applied } — `not_applied` null when it
+ * applies, otherwise the reason it stays on Meteora's gross deposits.
+ *
+ * The live percent is the LIFETIME pnl, so dividing it by the capital is only sensible while that
+ * pnl is small next to the capital at adoption and the capital is not a remainder of a much larger
+ * position. With N = deposits − withdrawals and C0 = capital taken over, all must hold:
+ *   N ≥ 20 % of the deposits      principal mostly withdrawn → a few SOL over a crumb
+ *   C0 + fees ≤ N + max(◎0.02, 2 % of N)   a profit made before adoption would fire a take-profit
+ *   C0 ≥ 50 % of N                a loss made before adoption would fire a stop
+ *   withdrawals ≥ 80 % of N       less than about one whole position went out: a partial withdrawal
+ * Totals cannot tell a withdrawal of half the position or more from a round trip.
+ * Every figure is the one frozen at adoption (never the live amount_sol), so the answer cannot
+ * change with a later capital change.
  */
-export function preAdoptionHistory(tracked) {
+export function preAdoptionVerdict(tracked) {
   if (tracked?.adopted !== true) return null;
   const b = tracked.adoption_basis;
   if (!b || typeof b !== "object") return null;
-  const deposits = num(b.deposits_sol), withdrawals = num(b.withdrawals_sol);
-  const capital = capitalAtAdoptionSol(tracked);
-  if (!(deposits > 0) || !(withdrawals > 0) || !(capital > 0)) return null;
-  const tol = Math.max(PRE_ADOPTION_TOL_MIN_SOL, PRE_ADOPTION_TOL_FRAC * capital);
-  if (!(deposits - capital > tol + BOUND_EPS) || !(withdrawals > tol + BOUND_EPS)) return null;
-  return { deposits_sol: r6(deposits), withdrawals_sol: r6(withdrawals), capital_sol: r6(capital), ratio: Math.round((deposits / capital) * 1000) / 1000 };
+  const D = num(b.deposits_sol), W = num(b.withdrawals_sol), C0 = num(b.capital_sol), F = Math.max(0, num(b.fees_sol) ?? 0);
+  if (!(D > 0) || !(W > 0) || !(C0 > 0)) return null;
+  const tolOf = (v) => Math.max(PRE_ADOPTION_TOL_MIN_SOL, PRE_ADOPTION_TOL_FRAC * v) + BOUND_EPS;
+  if (!(D - C0 > tolOf(C0)) || !(W > tolOf(C0))) return null;
+  const N = D - W;
+  const f4 = (v) => `◎${v.toFixed(4)}`;
+  const pc = (v) => `${(v * 100).toFixed(0)} %`;
+  let why = null;
+  if (!(N > 0)) why = `more was withdrawn than deposited before adoption (net ${f4(N)})`;
+  else if (N < PRE_ADOPTION_MIN_NET_FRAC * D - BOUND_EPS) why = `the net deposit ${f4(N)} is only ${pc(N / D)} of the deposits (minimum ${pc(PRE_ADOPTION_MIN_NET_FRAC)})`;
+  else if (C0 + F > N + tolOf(N)) why = `a profit from before adoption (capital ${f4(C0)} + fees ${f4(F)} against a net deposit of ${f4(N)})`;
+  else if (C0 < PRE_ADOPTION_MIN_CAPITAL_FRAC * N - BOUND_EPS) why = `a loss from before adoption (capital ${f4(C0)} is ${pc(C0 / N)} of the net deposit ${f4(N)}, minimum ${pc(PRE_ADOPTION_MIN_CAPITAL_FRAC)})`;
+  else if (W < PRE_ADOPTION_MIN_WITHDRAWN_FRAC * N - BOUND_EPS) why = `a partial withdrawal (withdrawn ${f4(W)} is ${pc(W / N)} of the net deposit ${f4(N)}, minimum ${pc(PRE_ADOPTION_MIN_WITHDRAWN_FRAC)})`;
+  return { deposits_sol: r6(D), withdrawals_sol: r6(W), capital_sol: r6(C0), ratio: Math.round((D / C0) * 1000) / 1000, not_applied: why };
+}
+
+/** The history that puts the percent on the capital (preAdoptionVerdict applies), else null. */
+export function preAdoptionHistory(tracked) {
+  const v = preAdoptionVerdict(tracked);
+  if (!v || v.not_applied) return null;
+  const { not_applied: _none, ...history } = v;
+  return history;
 }
 
 /**
@@ -317,12 +338,15 @@ export function redepositLine({ pair, position, event, mode, capitalSol, pctOnCa
   return `[REDEPOSIT_BASIS_SHADOW] ${head}; PnL % would be measured on the capital ◎${Number(capitalSol).toFixed(4)} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) (redepositBasisMode=${mode})`;
 }
 
-/** The one log line per position (and mode) for a history before adoption. */
+/** The one log line per position (and mode) for a history before adoption; once per position when not applied. */
 export function preAdoptionLine({ pair, position, history, mode, capitalSol, pctOnCapital, pctOnDeposits }) {
   const a8 = String(position || "").slice(0, 8);
+  const tail = `(redepositBasisMode=${mode})`;
+  const tag = mode === "enforce" ? "[REDEPOSIT_BASIS]" : "[REDEPOSIT_BASIS_SHADOW]";
   const head = `${pair} ${a8}: adopted with Meteora deposits ◎${history.deposits_sol.toFixed(4)} against capital ◎${history.capital_sol.toFixed(4)} (history before adoption)`;
+  if (history.not_applied) return `${tag} ${head} — PnL % stays on Meteora's deposits, not applied: ${history.not_applied} ${tail}`;
   const moved = Math.abs(Number(capitalSol) - history.capital_sol) > 1e-4 ? `, now ◎${Number(capitalSol).toFixed(4)}` : "";
   return mode === "enforce"
-    ? `[REDEPOSIT_BASIS] ${head} — PnL % is measured on the capital${moved} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) (redepositBasisMode=enforce)`
-    : `[REDEPOSIT_BASIS_SHADOW] ${head} — PnL % would be measured on the capital${moved} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) (redepositBasisMode=${mode})`;
+    ? `${tag} ${head} — PnL % is measured on the capital${moved} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) ${tail}`
+    : `${tag} ${head} — PnL % would be measured on the capital${moved} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) ${tail}`;
 }
