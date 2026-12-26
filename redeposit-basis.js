@@ -27,6 +27,15 @@
  * `amount_sol` up (it sees Meteora's net ◎5.77 vs ◎3.0) and moves it back when the second half
  * arrives — exactly as before this module; nothing here changes the reconciler.
  *
+ * History before adoption (2026-12-26, `preAdoptionHistory`). A round trip made before the bot
+ * first saw the position cannot be classified from two readings: the totals already contain it.
+ * Two operator positions were rebalanced in the Meteora UI while the bot was down and then adopted
+ * with deposits of 2.0× and 5.4× the capital taken over, so their live percent read a half and a
+ * quarter of the real one. The adoption basis freezes both figures, so it answers the question:
+ * an adopted position whose `adoption_basis` shows withdrawals AND deposits materially above the
+ * capital taken over is measured on the tracked capital. Same key, same enforce-only rule and the
+ * same re-base on an open position as a counted re-deposit.
+ *
  * Leaf module (imports only rule-mode.js). Pure: no state, no I/O.
  */
 import { modeFor } from "./rule-mode.js";
@@ -55,12 +64,48 @@ export function reRangedByOtherCounters(tracked) {
 }
 
 /**
+ * Inventory value (SOL) an adopted row was baselined at: `adoption_basis.capital_sol`, frozen at
+ * adoption (2026-10-11). A basis written before that falls back to the live amount_sol, else to
+ * its net deposit. Shared by the adoption rebase (state.js) and the test below.
+ */
+export function capitalAtAdoptionSol(tracked) {
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const b = tracked?.adoption_basis || {};
+  if (n(b.capital_sol) > 0) return n(b.capital_sol);
+  return n(tracked?.amount_sol) > 0 ? n(tracked.amount_sol) : Math.max(0, n(b.deposits_sol) - n(b.withdrawals_sol));
+}
+
+export const PRE_ADOPTION_TOL_MIN_SOL = 0.02;
+export const PRE_ADOPTION_TOL_FRAC = 0.02;
+
+/**
+ * Did the account go through a withdraw / re-deposit before the bot adopted it? { deposits_sol,
+ * withdrawals_sol, capital_sol, ratio } or null. Both must exceed max(◎0.02, 2 % of the capital
+ * taken over): deposits − capital, and withdrawals. The withdrawals are what makes it history:
+ * without any, deposits above the capital are a plain loss (or valuation gap) between the
+ * operator's deposit and the adoption — the lifetime PnL already carries it, and dividing it by
+ * the smaller figure would overstate the percent.
+ */
+export function preAdoptionHistory(tracked) {
+  if (tracked?.adopted !== true) return null;
+  const b = tracked.adoption_basis;
+  if (!b || typeof b !== "object") return null;
+  const deposits = num(b.deposits_sol), withdrawals = num(b.withdrawals_sol);
+  const capital = capitalAtAdoptionSol(tracked);
+  if (!(deposits > 0) || !(withdrawals > 0) || !(capital > 0)) return null;
+  const tol = Math.max(PRE_ADOPTION_TOL_MIN_SOL, PRE_ADOPTION_TOL_FRAC * capital);
+  if (!(deposits - capital > tol + BOUND_EPS) || !(withdrawals > tol + BOUND_EPS)) return null;
+  return { deposits_sol: r6(deposits), withdrawals_sol: r6(withdrawals), capital_sol: r6(capital), ratio: Math.round((deposits / capital) * 1000) / 1000 };
+}
+
+/**
  * THE "re-ranged" test of every percent-basis site (tools/pnl.js pnlPctBasisSol, capital-rebase.js
- * rowPctBaseSol, state.js applyAdoptionBasis). A counted re-deposit joins it only in enforce.
+ * rowPctBaseSol, state.js applyAdoptionBasis and syncExternalRange). A counted re-deposit and a
+ * history before adoption join it only in enforce.
  */
 export function reRangedForPctBasis(tracked, mode = "shadow") {
   if (reRangedByOtherCounters(tracked)) return true;
-  return mode === "enforce" && Number(tracked?.redeposit_count) > 0;
+  return mode === "enforce" && (Number(tracked?.redeposit_count) > 0 || preAdoptionHistory(tracked) != null);
 }
 
 /** The percent basis (SOL): the capital for a re-ranged position with deposits above it, else the deposits. */
@@ -81,23 +126,25 @@ const r6s = (v) => Math.round(Number(v) * 1e6) / 1e6;
 
 /**
  * The percent basis this reading is on: { sol, kind: "capital" | "deposits", capital_sol,
- * redeposit } — `redeposit` true when the re-deposit term alone decides it (the older counters
- * would leave it on the deposits).
+ * redeposit, pre_adoption? } — `redeposit` true when a counted re-deposit decides it (the older
+ * counters would leave it on the deposits); `pre_adoption: true` when only the history before
+ * adoption does (the key is absent otherwise).
  */
 export function currentPctBasis(tracked, depositsSol, mode) {
   const sol = pctBasisSol(tracked, depositsSol, mode);
   const cap = Number(tracked?.amount_sol);
   const dep = Number(depositsSol);
   const kind = cap > 0 && sol === cap && dep !== cap ? "capital" : "deposits";
-  const redeposit = sol !== pctBasisSol(tracked, depositsSol, "shadow");
-  return { sol: r6s(sol), kind, capital_sol: Number.isFinite(cap) ? r6s(cap) : null, redeposit };
+  const enforceTerm = sol !== pctBasisSol(tracked, depositsSol, "shadow"); // the older counters would leave it on the deposits
+  const redeposit = enforceTerm && Number(tracked?.redeposit_count) > 0;
+  return { sol: r6s(sol), kind, capital_sol: Number.isFinite(cap) ? r6s(cap) : null, redeposit, ...(enforceTerm && !redeposit ? { pre_adoption: true } : {}) };
 }
 
 /**
  * Compare the basis this reading is on with the stored one (`pct_basis_last`). Pure.
  *   store  — something changed (or nothing stored yet): write `cur`
- *   rebase — re-base the %-references: the basis moved by > 2 % and > ◎0.01, the re-deposit term
- *            decides it now or decided it before, and the move is NOT explained by a capital
+ *   rebase — re-base the %-references: the basis moved by > 2 % and > ◎0.01, the re-deposit or
+ *            pre-adoption term decides it now or decided it before, and the move is NOT explained by a capital
  *            change (the reconciler moved amount_sol and the basis moved by the same ratio — the
  *            capital re-base owns that one)
  */
@@ -107,10 +154,12 @@ export function decidePctBasisSwitch(prev, cur) {
   const ps = Number(prev.sol), cs = Number(cur.sol);
   const pc = Number(prev.capital_sol), cc = Number(cur.capital_sol);
   const changed = Math.abs(ps - cs) > 1e-9 || prev.kind !== cur.kind || prev.redeposit !== cur.redeposit
+    || (prev.pre_adoption === true) !== (cur.pre_adoption === true)
     || (Number.isFinite(pc) !== Number.isFinite(cc)) || (Number.isFinite(pc) && Math.abs(pc - cc) > 1e-9);
   if (!changed) return { store: false, rebase: false };
   const moved = Math.abs(ps - cs) > Math.max(BASIS_SWITCH_MIN_SOL, BASIS_SWITCH_MIN_FRAC * Math.max(ps, cs));
-  if (!moved || !(cur.redeposit || prev.redeposit === true)) return { store: true, rebase: false, reason: moved ? "not the re-deposit term" : "basis did not move" };
+  const ours = cur.redeposit || cur.pre_adoption === true || prev.redeposit === true || prev.pre_adoption === true;
+  if (!moved || !ours) return { store: true, rebase: false, reason: moved ? "not the re-deposit term" : "basis did not move" };
   const capChanged = pc > 0 && cc > 0 && Math.abs(pc - cc) > 1e-9;
   if (capChanged && cs > 0 && Math.abs((cs / ps) / (cc / pc) - 1) <= BASIS_CAPITAL_RATIO_TOL) {
     return { store: true, rebase: false, reason: "capital change (re-based by the capital path)" };
@@ -228,10 +277,17 @@ export function meteoraFlowTotals(meteora) {
   return { deposits_sol: dn, withdrawals_sol: wn };
 }
 
-/** Perf-record field: null when no re-deposit was ever counted. */
-export function redepositRecordField(tracked) {
-  const count = Number(tracked?.redeposit_count);
-  if (!(count > 0)) return null;
+/**
+ * Perf-record field: null when no re-deposit was ever counted and there is no history before
+ * adoption. `pre_adoption` = { deposits_sol, capital_sol, ratio, mode } only with such a history
+ * (`mode`: the one it was last logged under, null when no reading ever noted it); with
+ * `includePreAdoption` false (mode off) only if a reading noted it earlier.
+ */
+export function redepositRecordField(tracked, { includePreAdoption = true } = {}) {
+  const count = Number(tracked?.redeposit_count) > 0 ? Number(tracked.redeposit_count) : 0;
+  const noted = tracked?.pre_adoption_basis && typeof tracked.pre_adoption_basis === "object" ? tracked.pre_adoption_basis : null;
+  const h = includePreAdoption || noted ? preAdoptionHistory(tracked) : null;
+  if (!(count > 0) && !h) return null;
   const evs = Array.isArray(tracked.redeposit_events) ? tracked.redeposit_events : [];
   const last = evs[evs.length - 1] || null;
   const ratio = last && Number(last.capital_sol) > 0 && Number(last.deposits_after) > 0
@@ -243,6 +299,7 @@ export function redepositRecordField(tracked) {
     last_at: last?.at ?? null,
     deposits_ratio: ratio,
     mode: last?.mode ?? null,
+    ...(h ? { pre_adoption: { deposits_sol: h.deposits_sol, capital_sol: h.capital_sol, ratio: h.ratio, mode: noted?.mode ?? null } } : {}),
   };
 }
 
@@ -258,4 +315,14 @@ export function redepositLine({ pair, position, event, mode, capitalSol, pctOnCa
     return `[REDEPOSIT_BASIS] ${head}; PnL % is measured on the capital ◎${Number(capitalSol).toFixed(4)} from this reading on (${pct2(pctOnCapital)}; on Meteora's deposits it would read ${pct2(pctOnDeposits)}) (redepositBasisMode=enforce)`;
   }
   return `[REDEPOSIT_BASIS_SHADOW] ${head}; PnL % would be measured on the capital ◎${Number(capitalSol).toFixed(4)} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) (redepositBasisMode=${mode})`;
+}
+
+/** The one log line per position (and mode) for a history before adoption. */
+export function preAdoptionLine({ pair, position, history, mode, capitalSol, pctOnCapital, pctOnDeposits }) {
+  const a8 = String(position || "").slice(0, 8);
+  const head = `${pair} ${a8}: adopted with Meteora deposits ◎${history.deposits_sol.toFixed(4)} against capital ◎${history.capital_sol.toFixed(4)} (history before adoption)`;
+  const moved = Math.abs(Number(capitalSol) - history.capital_sol) > 1e-4 ? `, now ◎${Number(capitalSol).toFixed(4)}` : "";
+  return mode === "enforce"
+    ? `[REDEPOSIT_BASIS] ${head} — PnL % is measured on the capital${moved} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) (redepositBasisMode=enforce)`
+    : `[REDEPOSIT_BASIS_SHADOW] ${head} — PnL % would be measured on the capital${moved} (${pct2(pctOnCapital)} instead of ${pct2(pctOnDeposits)}) (redepositBasisMode=${mode})`;
 }

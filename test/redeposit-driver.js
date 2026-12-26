@@ -9,6 +9,9 @@
 //   cfg = { root, out, mode, seeds: [..], steps, sentinels, script? }
 //   script = { capital, held, active, x, y, steps: [{ at, dep, wd, fees }] } — a fixed sequence
 //   (the EET-SOL fixture) run before the random seeds, reported as seed 0.
+//   cfg.adopted = [{ name, held, solMode?, steps: [{ min, y, dep, wd, fees, topUp? }] }] — positions
+//   valued while untracked on step 0 and adopted from that row (state.adoptOrphanPosition), then
+//   read on every later step (test/pre-adoption-basis.test.js); reported as seed = name.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -170,6 +173,30 @@ for (const seed of cfg.seeds) {
     steps.push(await stepOnce({ seed, i, now, held, capital, tr }));
   }
   out.push({ seed, steps });
+}
+let adoptedSeq = 0;
+for (const sc of cfg.adopted || []) {
+  config.management.solMode = true;
+  const n = String(++adoptedSeq).padStart(4, "0");
+  const t0 = NOW0 + (1000 + adoptedSeq) * 86_400_000;
+  const load = (s, i) => Object.assign(cur, { y: s.y, dep: s.dep, wd: s.wd, fees: s.fees, sig: `a${i}` });
+  cur = { pos: `DrAdP${n}${"1".repeat(39 - n.length)}`, pool: `DrAdQ${n}${"1".repeat(39 - n.length)}`, active: -618, x: 0, fail: false, sigFail: false };
+  load(sc.steps[0], 0);
+  mock.timers.setTime(t0);
+  pnl.resetMeteoraCacheForTests();
+  pnl.resetPoolDiscoveryCacheForTests?.();
+  pnl.resetPriceFeedForTests?.();
+  const row0 = (await pnl.buildPositionsFromMapForTests(WALLET, decodedMap())).positions[0];
+  state.adoptOrphanPosition(row0);
+  if (sc.held) state.setPositionHold(cur.pos, true, "driver");
+  const steps = [];
+  for (let i = 1; i < sc.steps.length; i++) {
+    const now = t0 + sc.steps[i].min * 60_000;
+    mock.timers.setTime(now);
+    load(sc.steps[i], i);
+    steps.push(await stepOnce({ seed: sc.name, i, now, held: !!sc.held, capital: null, tr: state.getTrackedPosition(cur.pos) }));
+  }
+  out.push({ seed: sc.name, steps });
 }
 fs.writeFileSync(cfg.out, JSON.stringify(out));
 process.exit(0);
