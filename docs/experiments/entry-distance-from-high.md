@@ -1,7 +1,7 @@
 ---
 id: entry-distance-from-high
 config_key: null
-status: registered
+status: drop
 mode: none (replay only)
 registered_at: 2026-12-25
 enforce_built: false
@@ -100,3 +100,39 @@ None — nothing is built.
 
 ### 2026-12-25 — **registered**
 Only field presence and dates were counted. No band count and no outcome by band was computed.
+
+### 2026-12-26 — stage A: **drop** (D ≤ 0); no stage B
+Run once as registered (commit 4ff1ac0), `scripts/replay/high_distance_replay.js`. All 498 bot closes from 09-26 to
+12-25 had a candle within 2 h of the entry; none excluded.
+
+| band | n / tokens | mean net % (winsorised) | ≤ −10 % |
+|---|---|---|---|
+| near (0 … −20 %) | 72 / 29 | −0.11 | 16.7 % |
+| between | 133 / 52 | +0.42 | 7.5 % |
+| pullback (−40 … −55 %) | 119 / 53 | −0.54 | 11.8 % |
+| deep | 174 / 59 | −0.10 | 8.0 % |
+
+**D (pullback − near) = −0.43 pp, 90 % CI −2.49 … +1.73.**
+
+1. Sample: PASS (72 / 29 and 119 / 53)
+2. D ≥ +2.0 pp: **FAIL** (−0.43) → drop
+3. CI above 0: **FAIL**
+4. Without the top token (ETCHY-SOL): **FAIL** (−0.90)
+5. Both halves: **FAIL** (+1.37 / −1.27)
+6. Disaster share not higher: PASS (11.8 % against 16.7 %)
+7. Stage B: not started
+
+**Sensitivities** (D, CI): stored 24 h field −0.98 (−2.63 … +0.61); near = 0 … −10 % +0.04 (−2.02 … +2.21); raw means −0.14
+(−3.03 … +3.29); pools ≥ 24 h old −0.21 (−2.88 … +2.23), younger −0.97 (−4.68 … +3.92); low-volatility half −1.60
+(−5.55 … +1.70), high-volatility half +0.65 (−2.44 … +3.75). "Closes with 24 h-old pools only" was ambiguous, so both sides are given.
+
+**Operator arm** (reported, cannot rescue the bot arm): 582 positions, less 235 with a capital change, re-range or
+straddle, 10 backfilled and 1 not SOL-quoted.
+- Never held, n 297: near 77 at +0.25 %, pullback 63 at −1.34 %; D −1.60 (−3.67 … +0.45) → drop.
+- Held, n 49: near 10 at −16.7 % (7 of 10 at ≤ −10 %, Σ −◎6.26), pullback 13 at −0.6 %; D +16.2 (+6.5 … +25.9), positive in
+  both halves, but far under 40 per band → **insufficient**. `was_held` exists only since 2026-10-11.
+
+**What it does not show:** that distance is irrelevant for a wider range or another exit. It says that on our ladder
+with our exits the trader's zone is not a better entry. The held-position line fits his warning about entering too high, but it is
+one of many subgroups, on 10 positions, already seen; it can only be tested forward under a new registration.
+**Decision:** dropped, rejected list.

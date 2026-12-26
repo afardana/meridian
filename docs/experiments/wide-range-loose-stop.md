@@ -1,7 +1,7 @@
 ---
 id: wide-range-loose-stop
 config_key: null
-status: registered
+status: not_met
 mode: none (replay only)
 registered_at: 2026-12-25
 enforce_built: false
@@ -148,3 +148,58 @@ None — nothing is built.
 ### 2026-12-25 — **registered**
 `scripts/replay/wide_range_replay.js` is a skeleton: model and size arithmetic, tested on synthetic paths, no
 data loader; its command line refuses to run.
+
+### 2026-12-26 — **not_met** (checks 3, 4 and 6 fail)
+Run once as registered (commit 4ff1ac0), `scripts/replay/wide_range_replay.js`. Records, ticks and pool bins read from
+production 2026-12-25 22:45Z; candles from GeckoTerminal. A second implementation in Python, written from the text
+above, gives the same sums to four decimals.
+
+- **Sample:** 498 bot closes → **336 positions, 82 tokens, ◎211.8**, closed 09-26 to 12-24. Excluded: straddled 57,
+  re-ranged 42, not spot 19, candles not calibrated 14, first tick under the top 11, model error 8, no candles 5 (all
+  QI-SOL), missing geometry 3, held 2, horizon not reached 1. No position was open during the outage of 12-24/25;
+  three have it in the 48 h after the close, covered by candles (without them the verdict and every check are the same).
+- **Path after the close:** pool bins 28 % of the minutes, candles 72 %; no silent tail. Model error median 0.015 pp.
+- **How wide it really was:** only 49 entries were within 20 % of the 41-day high and got 112–174 bins; the other 287
+  got the −55 % edge, i.e. mostly 81 bins against a median of 61 deployed.
+
+| arm (equal risk, 0.30 × size) | Σ net ◎ | 90 % CI |
+|---|---|---|
+| W wide, −50 % stop | +0.345 | −0.11 … +0.79 |
+| B bot's ladder, full size | +0.152 | — |
+| K bot's ladder shrunk to W's SOL per bin | +0.023 | — |
+| W − B | +0.192 | −1.03 … +1.44 |
+| **W − K** | **+0.321** | **−0.04 … +0.68** |
+
+1. Sample: PASS (336 / 82 tokens / 149 close later than live)
+2. Σ net(W) > 0: PASS (+0.345)
+3. W − B and W − K > 0, CI of W − K above 0: **FAIL** (lower end −0.043)
+4. Without the top token (SOLC-SOL): **FAIL** (W +0.335, W − K +0.234, but W − B −0.163)
+5. Both halves: PASS (W +0.224 / +0.120; W − K +0.094 / +0.228)
+6. Post-close fees halved: **FAIL** (W −0.041, W − B −0.193, W − K −0.064)
+7. Deep losses: PASS (1.2 % at ≤ −30 % of own capital; 1.2 % vs 7.1 % lose more than 10 % of C)
+
+**Reported, deciding nothing** (W − K, its CI, and Σ net(W) with post-close fees halved):
+
+| variant | Σ net(W) | W − K | CI | W, fees halved |
+|---|---|---|---|---|
+| equal capital | +1.305 | +1.227 | +0.01 … +2.44 | +0.020 |
+| equal SOL per bin | +2.560 | +2.407 | +0.40 … +4.47 | +0.370 |
+| W90 | +0.236 | +0.218 | −0.15 … +0.56 | −0.130 |
+| W_S25 | +0.252 | +0.229 | −0.07 … +0.54 | −0.114 |
+| W_S15 (width alone) | +0.184 | +0.161 | −0.08 … +0.40 | −0.139 |
+| N_S50 (stop alone) | +0.276 | +0.230 | −0.12 … +0.60 | +0.064 |
+| W_TP10 | +0.515 | +0.491 | −0.48 … +1.40 | −0.607 |
+
+One unrefunded bin array per position (◎0.0714) would cost ◎24 over the set: at this size any range that needs a
+new array is out of the question. SOL-hours: 306 against 717.
+
+**Where it comes from.** Stop-class closes (stop loss, young stop, rug; 33) give +◎0.236 of the +0.321: most of these
+prices came back within 48 h, far enough for trailing to close W. Only one W position reached −50 % and five ran out of range
+below. The 49 near-high entries carry +0.248. The gain needs fees earned after our close: ◎0.77 of W's ◎1.90 of fees.
+
+**What it does not show.** Not that the package loses: Σ is positive in both halves with few deep losses. It shows that the gain is not separable from chance and disappears when the
+extrapolated fees are halved. It does not test the truly wide setup at scale (49 entries), the trader's token choice or
+his hand cutting. The liquidity and capital rows look stronger, but they put more SOL at risk, share the halved-fee
+problem, and were declared non-deciding. In the simulated live stack 77 % of positions land within 1 pp of the booked
+result (sum +0.109 against +0.095), so exit modelling adds noise of the same order as the effect.
+**Decision:** not built; the wide deploy path stays removed. Not to be re-run on these paths.

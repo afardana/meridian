@@ -1,7 +1,7 @@
 ---
 id: regime-throttle
 config_key: null
-status: registered
+status: not_met
 mode: none (replay only)
 registered_at: 2026-12-25
 enforce_built: false
@@ -93,3 +93,44 @@ None — nothing is built.
 
 ### 2026-12-25 — **registered**
 No funnel line, archive row or outcome was read for this file.
+
+### 2026-12-26 — **not_met** (checks 3, 4 and 6 fail)
+Run once as registered (commit 4ff1ac0), `scripts/replay/regime_throttle_replay.js`. Data read from production
+2026-12-25 22:45Z: the candidate archive, 15,267 funnel log lines, 1,955 perf records (498 bot closes).
+
+- **Validity check, done before any outcome was joined:** the reconstructed admitted count is within ±1 of
+  the log line in 99.8 % of 15,267 cycles (exact in 99.5 %) → the distinct-token count is used. 225 qualifying pools,
+  all mapped to a base token.
+- **Sample:** 141 of 498 graded. Not graded: 251 without 10 known days of history, 106 with under 12 covered hours.
+  Low 62 deploys (17 days, 19 tokens), rest 79.
+
+| group | n | Σ net ◎ | mean net % | ≤ −10 % |
+|---|---|---|---|---|
+| low supply | 62 | −0.119 | −0.10 | 11.3 % |
+| rest | 79 | +0.039 | −0.72 | 12.7 % |
+
+Skipping the low group would have saved ◎0.119. Difference of means (low − rest) **+0.62 pp**, 90 % CI
+−1.41 … +2.74 (30 days resampled): the low days were, if anything, better per deploy.
+
+1. Sample: PASS (62 / 17 days / 19 tokens / 79)
+2. Σ low < 0: PASS (−0.119)
+3. Without the worst day / token: **FAIL** (2026-12-21 removed +0.037; ETCHY-SOL removed +0.037)
+4. ≥ 1.5 pp worse, CI below 0: **FAIL** (+0.62 pp)
+5. Both halves < 0: PASS (−0.007 / −0.112)
+6. Disaster share not lower: **FAIL** (11.3 % vs 12.7 %)
+
+**Sensitivities** (decide nothing; all `not_met`):
+
+| variant | n low / rest | Σ low ◎ | difference pp (CI) |
+|---|---|---|---|
+| 20th percentile | 50 / 91 | −0.030 | +1.14 (−1.01 … +3.54) |
+| 50th percentile | 64 / 77 | −0.107 | +0.71 (−1.30 … +2.82) |
+| median `gates=` | 43 / 98 | −0.075 | +0.14 (−1.59 … +2.00) |
+| median `universe=` | 81 / 60 | −0.169 | −0.50 (−2.61 … +1.79) |
+
+Half size instead of skipping: half of each figure.
+
+**What it does not show:** that supply is irrelevant. One day (one position in ETCHY-SOL) decides the
+sign, the count is small (1 to 10 tokens a day, median 5) and its lower third drifts with the era, and only 28 % of the bot's closes could be graded. It does not
+cover October's first weeks, a market-wide volume measure, or what freed SOL would have earned.
+**Decision:** no throttle, no stamp. Rejected list.

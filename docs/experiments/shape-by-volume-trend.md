@@ -1,7 +1,7 @@
 ---
 id: shape-by-volume-trend
 config_key: null
-status: registered
+status: not_met
 mode: none (replay only)
 registered_at: 2026-12-25
 enforce_built: false
@@ -97,3 +97,44 @@ None — nothing is built.
 
 ### 2026-12-25 — **registered**
 No candle was fetched and no bucket computed. Definitions tested on synthetic input only.
+
+### 2026-12-26 — **not_met** (check 3, the interaction, fails)
+Run once as registered (commit 4ff1ac0), `scripts/replay/shape_trend_replay.js`, on the data and paths of
+`wide-range-loose-stop`. The second implementation in Python reproduces both sums.
+
+- **Sample:** 355 positions with a path (exclusions as there, spot and bid-ask kept), 21 without six hours of volume → 334:
+  declining 95 (42 tokens, ◎69.4), healthy 228, collapsed 11. Model error median 0.014 pp.
+
+| bucket | n | Σ Δ ◎ (bid-ask − spot) | mean Δ % |
+|---|---|---|---|
+| declining | 95 | +0.948 (CI +0.37 … +1.60) | +1.06 |
+| healthy | 228 | −0.141 | −0.17 |
+| collapsed | 11 | −0.045 | — |
+
+**Interaction +1.23 pp, 90 % CI −0.24 … +2.93.**
+
+1. Sample: PASS
+2. Σ Δ declining > 0, also without the top token (BEAT-SOL): PASS (+0.948 / +0.679)
+3. Interaction with CI above 0: **FAIL** (lower end −0.24)
+4. Both halves: PASS (+0.217 / +0.731)
+5. Fees halved: PASS (+0.175)
+6. Closed at the live time: PASS, barely (+0.026)
+7. Share at ≤ −10 %: PASS (3.2 % against 9.5 %)
+
+**Sensitivities** (decide nothing):
+
+| variant | n declining | Σ Δ declining | interaction pp (CI) | verdict |
+|---|---|---|---|---|
+| limits 0.20 / 0.90 | 123 | +0.982 | +1.16 (−0.21 … +2.79) | not_met |
+| limits 0.40 / 0.70 | 59 | +0.583 | +1.09 (−0.46 … +2.96) | not_met |
+| 6 h against 6 h | 73 | +0.037 (healthy +0.917) | +0.40 (−1.41 … +2.04) | not_met |
+| Meteora 1 h volume change | 63 | −0.025 (healthy +0.697) | −0.06 (−1.52 … +1.55) | drop |
+| 50 / 50 mix, registered bucket | 95 | −0.014 | −0.17 (−1.00 … +0.69) | drop |
+
+**Reading.** The primary number looks good and is fragile. With both arms closed at the live time the shapes differ by
+◎0.026, so nearly all of the +0.95 comes from bid-ask reaching a different exit later: a few positions where spot is
+stopped and bid-ask is not. More entries got worse (48) than better (36). Half a bid-ask gives nothing where a whole one
+gives +0.95, and another definition of "declining" moves the gain to the healthy bucket. An effect of shape would not
+behave like that; an effect of which side of the stop a position falls on would.
+**What it does not show:** that shape never matters when volume fades — the interval includes effects up to +2.9 pp.
+**Decision:** no stamp. Rejected list.

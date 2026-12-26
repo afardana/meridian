@@ -6,7 +6,7 @@ import {
 } from "../scripts/replay/wide_range_replay.js";
 import { distanceFromHigh, highBand, volumeTrend, shapeForTrend, tokenTier, tierMultiplier } from "../scripts/replay/entry_context.js";
 
-// Synthetic paths only: this experiment is registered, not run.
+// Synthetic paths only.
 const T0 = Date.parse("2026-10-10T00:00:00Z");
 const range = (from, to) => { const o = [], d = to >= from ? 1 : -1; for (let a = from; a !== to + d; a += d) o.push(a); return o; };
 const pts = (bins, stepMs = 60_000) => bins.map((a, i) => ({ t: T0 + i * stepMs, a }));
@@ -120,9 +120,9 @@ test("only fees after the live close are halved", () => {
   near(x.net - x.net_fee_halved, 0.5 * x.fees_post);
 });
 
-test("the command line refuses to run", async () => {
+test("the command line refuses to run without a data directory", async () => {
   const { spawnSync } = await import("node:child_process");
-  const r = spawnSync(process.execPath, [new URL("../scripts/replay/wide_range_replay.js", import.meta.url).pathname, "--dir", "x"]);
+  const r = spawnSync(process.execPath, [new URL("../scripts/replay/wide_range_replay.js", import.meta.url).pathname]);
   assert.equal(r.status, 2);
 });
 

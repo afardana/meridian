@@ -1,7 +1,7 @@
 ---
 id: size-tiers-by-token-age
 config_key: null
-status: registered
+status: not_met
 mode: none (records only)
 registered_at: 2026-12-25
 enforce_built: false
@@ -96,3 +96,40 @@ None — nothing is built.
 ### 2026-12-25 — **registered**
 No split, tier count or outcome was computed. Definitions in `scripts/replay/entry_context.js`
 (`tokenTier`, `tierMultiplier`), tested on synthetic input.
+
+### 2026-12-26 — **not_met** (check 3 fails; the other six pass)
+Run once as registered (commit 4ff1ac0), `scripts/replay/size_tiers_replay.js`, on 1,955 records exported 2026-12-25
+22:45Z. 496 bot closes from 101 tokens (2 without an age excluded; 57 straddled and 5 marked held kept).
+No size hit the 2 % cap. Missing: 103 exit slippages, 5 fees, 3 TVLs (treated as linear).
+
+| tier | n / tokens | SOL deployed | Σ net ◎ | mean net % | ≤ −10 % |
+|---|---|---|---|---|---|
+| new (≤ 24 h) | 132 / 46 | 81.0 | −0.198 | −0.28 | 11.4 % |
+| proven | 364 / 72 | 253.7 | +3.429 | +0.10 | 9.3 % |
+
+Capital-neutral factor λ = 1.253. **Σ Δ ◎+0.902 = 0.27 % of the ◎334.7 deployed, 90 % CI −0.26 … +2.31.**
+
+1. Sample: PASS (132 / 46 and 364 / 72)
+2. Σ Δ > 0 and ≥ 0.25 % of capital: PASS (0.27 %)
+3. CI above 0: **FAIL** (−0.26 … +2.31)
+4. Without the top token (CRAWL-SOL): PASS (+0.523)
+5. Both halves: PASS (+0.307 / +0.539)
+6. Losses on ≤ −10 % positions not larger: PASS (−4.82 vs −5.05)
+7. Impact doubled: PASS (+0.782)
+
+**Sensitivities** (decide nothing):
+
+| variant | Σ Δ ◎ | CI | halves |
+|---|---|---|---|
+| boundary 72 h | −1.232 | −4.42 … +1.33 | +1.34 / −2.33 |
+| 5 / 60 % | +0.994 | −0.32 … +2.58 | +0.34 / +0.59 |
+| 10 / 30 % | +0.718 (0.21 %) | −0.17 … +1.78 | +0.24 / +0.43 |
+| no impact terms | +1.023 | −0.14 … +2.44 | +0.34 / +0.60 |
+| literal 7.5 / 45 % of free SOL, clamped to today's 1–6 SOL | −3.228 | — | uses ◎565 instead of ◎335 |
+
+**Reading.** The sign is the trader's, and it is steadier than expected. It is not separable from chance, and it is
+not a smooth effect of age: at 72 h it reverses. Of the ◎0.90, ◎0.47 is one position, CRAWL-SOL 69F2FsPS, which
+the operator held to +66 %; without that position Σ Δ is ◎+0.435 (0.13 % of capital, under the bar of check 2).
+**What it does not show:** that new pairs lose money (−0.28 % ± a 9 pp spread), or what bigger positions do to
+the outcome beyond the simple impact terms. The records had been studied by age before (11-28).
+**Decision:** not built, no second look on these records.
