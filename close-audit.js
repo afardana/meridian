@@ -52,6 +52,26 @@ const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v))
 // wallet's result SINCE ADOPTION, not over the account's whole life (preAdoptionSolOf).
 export const CLOSE_AUDIT_VERSION = 13;
 
+// Until the fresh-deposit guard (2026-10-11) a basis that was only the operator's initial deposit
+// was rebased too, although the lifetime figure is the wallet-true one there.
+const FRESH_DEPOSIT_GUARD_MS = Date.parse("2026-10-11T00:00:00Z");
+
+/**
+ * May this rebased record be one of those? The basis pnl is W0 + F0 − D0, so lifetime deposits ==
+ * −basis pnl proves "nothing but the deposit" (deposits only grow). The reverse does not hold (a
+ * later top-up or re-range hides it) and the record keeps neither W0 nor F0, so every rebased
+ * record closed before the guard is taken as one: left exactly as v12 had it.
+ */
+function isFreshDepositRebase(record) {
+  const closed = new Date(record.recorded_at || NaN).getTime();
+  if (Number.isFinite(closed) && closed < FRESH_DEPOSIT_GUARD_MS) return true;
+  const dep = num(record.adoption_lifetime.deposit_sol_true), basis = num(record.adoption_lifetime.basis_pnl_sol);
+  return dep > 0 && basis != null && Math.abs(dep + basis) <= 2e-6;
+}
+
+/** The first method version whose applied figure is on the record's own scope. */
+const ADOPTION_SCOPE_VERSION = 13;
+
 /**
  * SOL result an adopted account already carried when the bot took it over, for a record whose
  * booked figures were REBASED to the managed span (pnl = lifetime − this). The wallet's flows
@@ -62,21 +82,31 @@ export const CLOSE_AUDIT_VERSION = 13;
  *   - `adoption_rebase_skipped` ("fresh_deposit_only" / "cache_not_lifetime"): not rebased
  *   - no finite `adoption_pre_pnl_sol` (rebased before that stamp existed, 2026-10-07): the
  *     amount taken off is not on the record
+ *   - rebased from an account that held only the operator's initial deposit (isFreshDepositRebase)
  */
 export function preAdoptionSolOf(record) {
-  if (!record?.adoption_lifetime || record.adoption_rebase_skipped) return null;
+  if (!record?.adoption_lifetime || record.adoption_rebase_skipped || isFreshDepositRebase(record)) return null;
   return num(record.adoption_pre_pnl_sol);
 }
 
 /**
  * Does the record's net result hold a wallet figure of the WRONG scope: a rebased record whose
- * own audit wrote the whole-life sum (v12 and older)? A figure written since v13 carries
- * `chain_audit.pre_adoption_sol`. Such a figure is not a settled one.
+ * own audit wrote the whole-life sum (v12 and older)? Such a figure is not a settled one. Once an
+ * audit of v13 or later was stored, the figure is its own or was put back to the modelled one.
  */
 export function holdsWholeLifeFigure(record) {
   if (record?.pnl_sol_net_source !== "wallet" || !preAdoptionSolOf(record)) return false;
-  const a = record.chain_audit;
-  return !(a?.applied === true && num(a.pre_adoption_sol) != null);
+  return !(Number(record.chain_audit?.version) >= ADOPTION_SCOPE_VERSION);
+}
+
+/**
+ * Alert line for a mismatch already reported under an older method version whose figures moved
+ * with the method; "" when it is a first report. `prev` / `version`: stored verdict's status and
+ * version, and the version of the new one.
+ */
+export function reReadNote(prevStatus, prevVersion, status, version) {
+  if (!/mismatch$/.test(String(status)) || prevStatus !== status || !(Number(prevVersion) < Number(version))) return "";
+  return `\nRe-read with audit method v${version} — this mismatch was already reported (v${prevVersion}); its figures changed with the method.`;
 }
 
 /** Log / alert suffix after a wallet figure; empty for a record that was not rebased. */

@@ -528,9 +528,19 @@ export function applyWalletNet(rec, audit) {
  */
 function dropWholeLifeFigure(rec) {
   if (!holdsWholeLifeFigure(rec) || rec.pnl_sol_net_modelled == null || !Number.isFinite(Number(rec.pnl_sol_net_modelled))) return false;
+  putBackModelledNet(rec);
+  return true;
+}
+
+/**
+ * The record's net result goes back to the modelled figure. `chain_audit.applied` says "the net
+ * result is this audit's wallet figure", so it goes too — left true, the group audit counted the
+ * member as settled at its modelled figure and gave it no share.
+ */
+function putBackModelledNet(rec) {
   rec.pnl_sol_net = Number(rec.pnl_sol_net_modelled);
   delete rec.pnl_sol_net_source;
-  return true;
+  if (rec.chain_audit?.applied === true) rec.chain_audit.applied = false;
 }
 
 /**
@@ -621,6 +631,12 @@ export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new 
         rec.chain_audit = { ...(rec.chain_audit || {}), group: { ...prev, version: stamp.version, audit_version: stamp.audit_version } };
         out.restamped++;
         out.changed++;
+      } else if (!sameGroupSubstance(prev, stamp)) {
+        // Another verdict: the stamp is replaced (or the group is re-read every cycle), the figure
+        // stays. `applied` is false — the allocation on the record is not this verdict's — so a
+        // switch back to enforce allocates it again.
+        rec.chain_audit = { ...(rec.chain_audit || {}), group: stamp };
+        out.changed++;
       }
       out.kept_applied++;
       continue;
@@ -647,8 +663,7 @@ export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new 
       out.applied++;
     } else if (hasAllocation) {
       // enforce, and this member's allocation no longer stands: back to the modelled figure
-      rec.pnl_sol_net = Number(rec.pnl_sol_net_modelled);
-      delete rec.pnl_sol_net_source;
+      putBackModelledNet(rec);
       out.reverted++;
     } else if (mode === "enforce" && dropWholeLifeFigure(rec)) {
       out.reverted++; // not settled any more and no share for it: the managed-span figure
@@ -703,10 +718,7 @@ export function clearCloseAuditGroup(position, { recordedAt = null } = {}) {
   const data = load();
   const { rec } = perfForWrite(data, position, recordedAt); // another record of the address: nothing cleared
   if (!rec?.chain_audit?.group) return false;
-  if (rec.pnl_sol_net_source === "wallet_group") {
-    rec.pnl_sol_net = Number(rec.pnl_sol_net_modelled);
-    delete rec.pnl_sol_net_source;
-  }
+  if (rec.pnl_sol_net_source === "wallet_group") putBackModelledNet(rec);
   delete rec.chain_audit.group;
   save(data);
   return true;
