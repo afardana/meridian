@@ -208,8 +208,8 @@ test("enforce applies: modelled kept, source wallet_group, own status untouched;
   assert.equal(c.state, "cached");
   assert.equal(applyGroupVerdict(members, G.evaluateGroupAudit(G.buildCloseGroups(members)[0], { stored: c.stamp }), { mode: "enforce" }).changed, 0);
   assert.deepEqual([A.pnl_sol_net, B.pnl_sol_net], [0, 0.01]);
-  // back in shadow, an allocation already made is left alone
-  assert.deepEqual(applyGroupVerdict(members, { ...v, shares: { A: 0.5, B: 0.5 } }, { mode: "shadow" }), { changed: 0, applied: 0, reverted: 0, kept_applied: 2, restamped: 0, ledger_delta_sol: 0 });
+  // back in shadow, an allocation already made is left alone; a changed verdict is stamped (2026-12-26)
+  assert.deepEqual(applyGroupVerdict(members, { ...v, shares: { A: 0.5, B: 0.5 } }, { mode: "shadow" }), { changed: 2, applied: 0, reverted: 0, kept_applied: 2, restamped: 0, ledger_delta_sol: 0 });
   // ledger-truth counts the records and the SOL moved
   const led = summarizeLedger(members);
   assert.deepEqual([led.group_settled, Math.round(led.group_settled_sol * 1e6) / 1e6, led.group_shadow], [2, -0.04, 0]);

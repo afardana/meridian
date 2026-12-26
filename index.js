@@ -1134,7 +1134,7 @@ const _closeAuditBackfillAttempts = new Map();
 
 async function runCloseAudits() {
   if (process.env.DRY_RUN === "true") return;
-  const { fetchCloseFlows, evaluateCloseAudit, isRepeatVerdict, backfillOutcome, planCloseAuditCycle, backfillSummaryText, nonSolQuotedReason, nonSolQuotedVerdict, walletScopeNote, CLOSE_AUDIT_VERSION } = await import("./close-audit.js");
+  const { fetchCloseFlows, evaluateCloseAudit, isRepeatVerdict, backfillOutcome, planCloseAuditCycle, backfillSummaryText, nonSolQuotedReason, nonSolQuotedVerdict, walletScopeNote, reReadNote, CLOSE_AUDIT_VERSION } = await import("./close-audit.js");
   // Fresh closes (and the last 24 h after a version bump) first; the backfill only gets what
   // is left of the cycle's budget (2 records), so it can never starve them.
   const since = config.management.closeAuditReauditSince || null;
@@ -1206,13 +1206,14 @@ async function runCloseAudits() {
         continue;
       }
       const repeat = isRepeatVerdict(rec.chain_audit ? { ...rec.chain_audit } : null, verdict);
+      const reRead = reReadNote(rec.chain_audit?.status, rec.chain_audit?.version, verdict.status, CLOSE_AUDIT_VERSION);
       const stored = recordCloseAudit(rec.position, { ...verdict, attempts, version: CLOSE_AUDIT_VERSION }, { force: true, txWindow, recordedAt });
       if (recordChanged(stored)) continue;
       if (verdict.status === "mismatch") {
         log("close_audit", `[CLOSE_AUDIT] MISMATCH ${tag}: booked ◎${verdict.booked_sol} vs wallet ◎${verdict.net_sol}${scope} (diff ◎${verdict.diff_sol}, tolerance ◎${verdict.tolerance_sol}, ${verdict.tx_count} txs)${repeat ? " — unchanged from the stored verdict, no alert" : ""}`);
         const applied = stored?.applied === true;
         // a re-audit that finds the same mismatch to the figure was already reported
-        if (!repeat) sendHTML(`🧾 <b>Close audit mismatch</b>\n${escapeHTML(rec.pool_name || "?")}: booked ◎${verdict.booked_sol} but the wallet's on-chain flows net ◎${verdict.net_sol}${scope} (difference ◎${verdict.diff_sol}, tolerance ◎${verdict.tolerance_sol}).\n${applied ? "The record's net result now uses the wallet figure." : "Too large to apply automatically — the record is unchanged and worth a look."}`).catch(() => {});
+        if (!repeat) sendHTML(`🧾 <b>Close audit mismatch</b>\n${escapeHTML(rec.pool_name || "?")}: booked ◎${verdict.booked_sol} but the wallet's on-chain flows net ◎${verdict.net_sol}${scope} (difference ◎${verdict.diff_sol}, tolerance ◎${verdict.tolerance_sol}).\n${applied ? "The record's net result now uses the wallet figure." : "Too large to apply automatically — the record is unchanged and worth a look."}${reRead}`).catch(() => {});
       } else {
         log("close_audit", `[CLOSE_AUDIT] ${verdict.status} ${tag}${verdict.booked_sol != null ? `: booked ◎${verdict.booked_sol} vs wallet ◎${verdict.net_sol}${scope} (diff ◎${verdict.diff_sol})` : ""}${verdict.why ? ` — ${verdict.why}` : ""}`);
       }

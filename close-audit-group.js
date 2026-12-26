@@ -23,7 +23,7 @@
 // The group's wallet total is a MEASUREMENT. A member's share of the residual is an ALLOCATION
 // (pro rata by capital): the chain cannot say which sibling paid which swap.
 
-import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy, preAdoptionSolOf, holdsWholeLifeFigure, walletScopeNote } from "./close-audit.js";
+import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy, preAdoptionSolOf, holdsWholeLifeFigure, walletScopeNote, reReadNote } from "./close-audit.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 import { modeFor } from "./rule-mode.js";
 
@@ -482,9 +482,9 @@ export function groupSummaryText(pair, verdict, appliedCount) {
   return `🧾 <b>Group audit</b> ${pair}: ${verdict.members.length} positions (${appliedCount} settled by the group), wallet ${s(verdict.wallet_sol)}${walletScopeNote(verdict.wallet_sol_whole_life, verdict.pre_adoption_sol)} vs ledger ${s(verdict.ledger_sol)}. Residual ${s(verdict.residual_sol)} spread pro rata by capital.`;
 }
 
-export function groupMismatchText(pair, verdict) {
+export function groupMismatchText(pair, verdict, prev = null) {
   const s = (v) => `◎${v >= 0 ? "+" : "−"}${Math.abs(Number(v) || 0).toFixed(6)}`;
-  return `🧾 <b>Group audit mismatch</b>\n${pair}: ${verdict.members.length} overlapping positions net ${s(verdict.wallet_sol)} on chain${walletScopeNote(verdict.wallet_sol_whole_life, verdict.pre_adoption_sol)} but the ledger says ${s(verdict.ledger_sol)} (residual ${s(verdict.residual_sol)}, bound ◎${Number(verdict.bound_sol).toFixed(6)}).\nToo large to apply automatically — the records are unchanged and worth a look.`;
+  return `🧾 <b>Group audit mismatch</b>\n${pair}: ${verdict.members.length} overlapping positions net ${s(verdict.wallet_sol)} on chain${walletScopeNote(verdict.wallet_sol_whole_life, verdict.pre_adoption_sol)} but the ledger says ${s(verdict.ledger_sol)} (residual ${s(verdict.residual_sol)}, bound ◎${Number(verdict.bound_sol).toFixed(6)}).\nToo large to apply automatically — the records are unchanged and worth a look.${reReadNote(prev?.status, prev?.audit_version, verdict.status, verdict.audit_version)}`;
 }
 
 /**
@@ -534,6 +534,9 @@ export async function runGroupAuditCycle({
     // (applied wallet figures + MODELLED figures) when a member still carries an older wallet
     // figure its re-audit no longer stands behind; the wallet total minus this is the effect.
     const booked = g.members.reduce((s, r) => s + ledgerNow(r), 0);
+    // the stamp before this verdict replaces it: was this very group already reported?
+    const prevStamp = g.members[0]?.chain_audit?.group;
+    const prev = sameList(prevStamp?.members, verdict.members) ? { ...prevStamp } : null;
     const res = store.recordGroup(verdict, { mode, recordedAt: recordedAtOf(g.members) });
     if (res?.record_changed) {
       // Q2: a member's record was replaced by a newer record of its address during the read
@@ -558,7 +561,7 @@ export async function runGroupAuditCycle({
       out.applied += res.applied;
     } else if (verdict.status === "group_mismatch") {
       log(`[CLOSE_AUDIT_GROUP] MISMATCH ${tag}: wallet ${sol(verdict.wallet_sol)}${scopeNote(verdict)} vs ledger ${sol(verdict.ledger_sol)}, residual ${sol(verdict.residual_sol)} beyond the bound ◎${verdict.bound_sol} — nothing applied`);
-      if (mode === "enforce") send(groupMismatchText(escape(pairOf(g)), verdict));
+      if (mode === "enforce") send(groupMismatchText(escape(pairOf(g)), verdict, prev));
     } else {
       log(`[CLOSE_AUDIT_GROUP] incomplete ${tag}: ${verdict.why}${verdict.retry ? ` (attempt ${verdict.attempts ?? 1}/3)` : ""}`);
     }
