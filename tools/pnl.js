@@ -1430,7 +1430,9 @@ function mapEntries(map) {
 //
 // 2026-12-06 (redeposit-basis.js): a Meteora-UI Rebalance that keeps the SAME bin range doubles the
 // deposits too but moves no re-range counter; it is counted as `redeposit_count`, which joins the
-// re-ranged test only while redepositBasisMode=enforce (`mode`, default the live config).
+// re-ranged test only while redepositBasisMode=enforce (`mode`, default the live config). So does
+// (2026-12-26) an adopted position whose account was re-deposited BEFORE the bot adopted it
+// (preAdoptionHistory: the adoption basis carries deposits and withdrawals above the capital).
 export function pnlPctBasisSol(tracked, depositsSol, mode = redepositBasisMode(config.management)) {
   return pctBasisSol(tracked, depositsSol, mode);
 }

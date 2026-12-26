@@ -425,7 +425,8 @@ export const config = {
     // Same-range withdraw + re-deposit (redeposit-basis.js, 2026-12-06): a Meteora-UI "Rebalance"
     // that keeps the bin range doubles Meteora's gross deposits without moving any re-range
     // counter, so the PnL % halves. off | shadow (detect + record + log) | enforce (counted
-    // re-deposits join the re-ranged test of the PnL % basis: measured on the capital).
+    // re-deposits join the re-ranged test of the PnL % basis: measured on the capital). Since
+    // 2026-12-26 the key also covers adopted positions re-deposited before the bot saw them.
     // OPERATOR ONLY: user-config.json by hand, read at startup (restart to change) — not an
     // update_config key, not hot-reloaded (the jupiterBuildShadowMode precedent).
     redepositBasisMode: modeFor("redepositBasisMode", u.redepositBasisMode),
