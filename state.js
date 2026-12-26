@@ -34,7 +34,7 @@ import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadow
 import { graceWindow } from "./grace-release-shadow.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
-import { capitalAtAdoptionSol, classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionHistory, preAdoptionLine, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
+import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { resolveBinStep } from "./bin-step-scale.js";
@@ -389,10 +389,11 @@ export function noteMeteoraFlowTotals(position_address, totals, { mode, rangeCha
  * reading), the held high reset to this reading (or reseeded from the next one) with its give-back
  * latch zeroed, `hold_thin_limit` dropped, `pct_basis_switch` = { at, from_sol, to_sol } stamped
  * (index.js rescales its valuation reference by from / to; hold-observer.js skips that held tick).
- * History before adoption (preAdoptionHistory, 2026-12-26): the same decision and re-base; the
+ * History before adoption (preAdoptionVerdict, 2026-12-26): the same decision and re-base; the
  * first usable reading that it would put on (shadow) or puts on (enforce) the capital logs once
  * per position and mode and stores `pre_adoption_basis` = { at, deposits_sol, capital_sol, ratio,
- * mode }. A position that reaches enforce with nothing stored but live %-references (mode off
+ * mode, not_applied? } (an account outside the bounds keeps its deposits basis and logs the reason
+ * once per position). A position that reaches enforce with nothing stored but live %-references (mode off
  * before: they are on Meteora's deposits) is re-based too, with an unknown factor.
  * Mode off: runs only for a position counted earlier that carries a stored basis, or whose stored
  * basis was decided by the history before adoption (enforce → off).
@@ -425,11 +426,12 @@ export function noteRedepositReading(position_address, { mode, counted = null, t
   // stored basis is left as it is.
   if (totalsKnown && !peek.capital_rebase_pending && Number.isFinite(dep)) {
     const cur = currentPctBasis(peek, dep, mode);
-    const history = on && usable && !reRangedByOtherCounters(peek) && Number(peek.amount_sol) > 0 && dep > Number(peek.amount_sol) ? preAdoptionHistory(peek) : null;
-    if (history && peek.pre_adoption_basis?.mode !== mode && pnlSol != null && Number.isFinite(Number(pnlSol))) {
+    const history = on && usable && !reRangedByOtherCounters(peek) && Number(peek.amount_sol) > 0 && dep > Number(peek.amount_sol) ? preAdoptionVerdict(peek) : null;
+    const noted = peek.pre_adoption_basis;
+    if (history && (history.not_applied ? !noted : noted?.mode !== mode) && pnlSol != null && Number.isFinite(Number(pnlSol))) {
       touch();
       const cap = Number(pos.amount_sol);
-      pos.pre_adoption_basis = { at: nowIso, deposits_sol: history.deposits_sol, capital_sol: history.capital_sol, ratio: history.ratio, mode };
+      pos.pre_adoption_basis = { at: nowIso, deposits_sol: history.deposits_sol, capital_sol: history.capital_sol, ratio: history.ratio, mode, ...(history.not_applied ? { not_applied: history.not_applied } : {}) };
       log("state", preAdoptionLine({ pair: pos.pool_name || position_address.slice(0, 8), position: position_address, history, mode, capitalSol: cap, pctOnCapital: (Number(pnlSol) / cap) * 100, pctOnDeposits: (Number(pnlSol) / dep) * 100 }));
     }
     const prev = peek.pct_basis_last;
@@ -1868,6 +1870,19 @@ export function buildAdoptionBasis(p, at = new Date().toISOString(), capitalSol 
  * (tracked.amount_sol); post-adoption top-ups (lifetime deposits − basis deposits)
  * are added to it so pnl_pct is against the capital actually at risk under us.
  */
+/**
+ * Inventory value the adopted row was baselined at (shared by the rebase and its audit stamp).
+ * `basis.capital_sol` (2026-10-11 →) is that value frozen at adoption; a basis written before
+ * it falls back to the live amount_sol, which is only right while no external top-up or
+ * withdrawal has been reconciled into it.
+ */
+function capitalAtAdoptionSol(tracked) {
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const b = tracked?.adoption_basis || {};
+  if (n(b.capital_sol) > 0) return n(b.capital_sol);
+  return n(tracked?.amount_sol) > 0 ? n(tracked.amount_sol) : Math.max(0, n(b.deposits_sol) - n(b.withdrawals_sol));
+}
+
 /**
  * Lifetime PnL an adopted account already carried when we took it over, as a live
  * (mark-to-market) valuation reads it: the inventory adopted + the cash flow booked
@@ -5622,6 +5637,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
 
   // HOLD just released (setPositionHold): re-base the trailing reference on the first
   // trusted valuation; until then trailing stays disarmed (see the activation below).
+  let basisSwitchTick = false;
   if (pos.hold_resume_rebase && Number.isFinite(Number(currentPnlPct)) && !pnl_pct_suspicious) {
     const before = pos.peak_pnl_pct;
     pos.peak_pnl_pct = Number(currentPnlPct);
@@ -5632,6 +5648,10 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     changed = true;
     if (pos.hold_resume_rebase_reason === "redeposit_basis") {
       delete pos.hold_resume_rebase_reason;
+      // The first reading evaluated on a new percent basis sets the reference and decides nothing,
+      // like the tick a capital change lands (2026-12-26): the poller needs a second valuation
+      // anyway, but the management cycle acts on one.
+      basisSwitchTick = true;
       log("state", `[REDEPOSIT_BASIS] ${pos.pool_name || position_address}: trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% on the new PnL % basis`);
     } else if (pos.hold_resume_rebase_reason === "tx_unindexed") {
       delete pos.hold_resume_rebase_reason;
@@ -5640,6 +5660,8 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
       log("state", `[HOLD_RESUME] ${pos.pool_name || position_address}: operator hold released — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak from before or during the hold is not actionable)`);
     }
   }
+
+  if (basisSwitchTick) pnl_pct_suspicious = true;
 
   // Update bin range if changed on-chain (aligns with actual deployed positions)
   // One copy with the hold branch (syncExternalRange, noteHoldRangeReading).

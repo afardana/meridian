@@ -144,17 +144,32 @@ describe("detection (pure)", () => {
       assert.equal(RB.pctBasisSol(r, 5, "enforce"), 5, label);
     }
   });
-  test("both bounds are max(◎0.02, 2 % of the capital), exclusive", () => {
-    const h = (d, w, c) => RB.preAdoptionHistory(row({ deposits_sol: d, withdrawals_sol: w, capital_sol: c })) != null;
-    assert.equal(h(2.04, 1, 2), false);
-    assert.equal(h(2.05, 1, 2), true);
-    assert.equal(h(2.05, 0.04, 2), false);
-    assert.equal(h(0.519, 0.5, 0.5), false);
-    assert.equal(h(0.521, 0.5, 0.5), true);
+  const verdict = (d, w, c, f = 0) => RB.preAdoptionVerdict(row({ deposits_sol: d, withdrawals_sol: w, fees_sol: f, capital_sol: c }));
+  test("deposits and withdrawals must exceed the capital / the noise by max(◎0.02, 2 %), exclusive", () => {
+    const gap = (d) => verdict(d, d - 2, 1.99); // net 2, capital 1.99
+    assert.equal(verdict(2.0298, 0.5, 1.99), null, "deposits not above the capital");
+    assert.ok(gap(4));
+    assert.equal(verdict(4, 0.0398, 1.99), null, "withdrawals within the noise");
+    assert.equal(verdict(0.519, 0.5, 0.5), null);
+    assert.notEqual(verdict(0.521, 0.5, 0.5), null);
   });
-  test("a basis without capital_sol falls back to the tracked amount, then to the net deposit", () => {
-    assert.equal(RB.preAdoptionHistory(row({ deposits_sol: 3, withdrawals_sol: 2 })).capital_sol, 1);
-    assert.equal(RB.preAdoptionHistory(row({ deposits_sol: 3, withdrawals_sol: 2 }, { amount_sol: null })).capital_sol, 1);
+  test("the bounds: net deposit, profit, loss, withdrawn share — each with its reason, inclusive at the bound", () => {
+    const why = (...a) => verdict(...a)?.not_applied;
+    assert.match(why(10, 12, 1.2), /more was withdrawn than deposited before adoption \(net ◎-2\.0000\)/);
+    assert.match(why(10, 8.01, 1.95), /only 20 % of the deposits \(minimum 20 %\)/);
+    assert.equal(why(10, 8, 1.95), null, "exactly 20 %");
+    assert.match(why(6, 3, 3.0601), /a profit from before adoption/);
+    assert.equal(why(6, 3, 3.06), null);
+    assert.match(why(6, 3, 2.9, 0.5), /a profit from before adoption .*fees ◎0\.5000/, "claimed fees are profit too");
+    assert.match(why(6, 3, 1.49), /a loss from before adoption .*50 % of the net deposit/);
+    assert.equal(why(6, 3, 1.5), null);
+    assert.match(why(10, 4, 5.1), /a partial withdrawal \(withdrawn ◎4\.0000 is 67 %/);
+    assert.equal(why(1.8, 0.8, 0.95), null, "exactly 80 %");
+  });
+  test("frozen figures only: a later capital change cannot flip the answer; a basis without capital_sol never applies", () => {
+    const b = { deposits_sol: X.dep, withdrawals_sol: X.wd, fees_sol: X.fees, capital_sol: X.c0 };
+    for (const amount of [0.1, 1, 5.9, 50, null]) assert.equal(RB.preAdoptionVerdict(row(b, { amount_sol: amount })).not_applied, null);
+    assert.equal(RB.preAdoptionVerdict(row({ ...b, capital_sol: undefined }, { amount_sol: X.c0 })), null);
   });
   test("decidePctBasisSwitch: the term counts now or before; a counter or count taking over is no switch", () => {
     const b = (sol, kind, cap, extra = {}) => ({ sol, kind, capital_sol: cap, redeposit: false, ...extra });
@@ -235,9 +250,12 @@ describe("enforce on an open position (the first reading after the switch)", () 
     config.management.redepositBasisMode = "enforce"; tick();
     const now = await read(pos);
     assert.equal(now.pnl_pct, r2((P.pnl / X.c0) * 100));
-    const exit = state.updatePnlAndCheckExits(pos, now, config.management);
-    assert.equal(exit?.action, "STOP_LOSS");
+    // The switch reading sets the references and decides nothing: the management cycle acts on one.
+    assert.equal(state.updatePnlAndCheckExits(pos, now, config.management), null);
     assert.equal(t.peak_pnl_pct, now.pnl_pct, "the trailing reference is on the new basis");
+    assert.deepEqual(t.pnl_tick_history, []);
+    tick();
+    assert.equal(state.updatePnlAndCheckExits(pos, await read(pos), config.management)?.action, "STOP_LOSS", "the next reading decides");
   }));
 
   test("enforce → off re-bases back once", () => scenario(async () => {
@@ -329,6 +347,23 @@ describe("no double effect with the other counters", () => {
     tick(); const d = await read(pos);
     assert.equal(d.pnl_pct, a.pnl_pct);
     assert.equal(t.pct_basis_switch, undefined);
+  }));
+  test("outside the bounds: on the deposits in enforce, the reason logged once per position across modes", () => scenario(async () => {
+    const P = { dep: 10, wd: 12, fees: 0, c0: 1.2 };
+    let got;
+    const lines = await captureLog(async () => {
+      got = await adopt(P, { mode: "shadow", held: true });
+      tick(); await read(got.pos);
+      config.management.redepositBasisMode = "enforce";
+      for (let i = 0; i < 3; i++) { tick(); got.row = await read(got.pos); }
+    });
+    assert.equal(got.row.pnl_pct, 32);
+    assert.equal(got.t.pct_basis_switch, undefined);
+    const own = lines.filter((l) => l.includes("[REDEPOSIT_BASIS"));
+    assert.equal(own.length, 1, own.join("\n"));
+    assert.match(own[0], /\(history before adoption\) — PnL % stays on Meteora's deposits, not applied: more was withdrawn than deposited .* \(redepositBasisMode=shadow\)$/);
+    assert.match(got.t.pre_adoption_basis.not_applied, /more was withdrawn/);
+    assert.equal(buildPerfRecord({ source: "closed_api", tracked: got.t, close: {} }).redeposit_basis, null);
   }));
   test("a position re-ranged by another counter never logs the term", () => scenario(async () => {
     const { pos, t } = await adopt(X, { mode: "shadow" });
@@ -427,7 +462,7 @@ describe("whole base tree vs this tree", () => {
   test("off identical; shadow identical but for pre_adoption_basis; enforce identical unless there is a history", () => {
     const base = baseTree();
     const strip = (t) => { const o = json(t); if (o) delete o.pre_adoption_basis; return o; };
-    let adoptedSteps = 0, moved = 0;
+    let adoptedSteps = 0, moved = 0, switchTicks = 0;
     for (const mode of ["off", "shadow", "enforce"]) {
       const B = runDriver(base, mode), N = runDriver(WT, mode);
       assert.equal(B.length, N.length);
@@ -447,6 +482,12 @@ describe("whole base tree vs this tree", () => {
         for (let i = 0; i < B[s].steps.length; i++) {
           const n = N[s].steps[i], b = B[s].steps[i], label = `${mode} ${name} step ${i}`;
           assert.deepStrictEqual(n.row, b.row, `row ${label}`);
+          // 2026-12-26: the reading that settles a basis switch (counted re-deposits included) decides no PnL exit.
+          if (mode === "enforce" && n.postVal.hold_resume_rebase === true && n.postVal.hold_resume_rebase_reason === "redeposit_basis" && !n.held) {
+            assert.equal(n.exit, null, `switch tick ${label}`);
+            switchTicks++;
+            break; // the evaluator's own trackers differ from here on (one reading not fed)
+          }
           assert.deepStrictEqual(n.exit, b.exit, `exit ${label}`);
           for (const k of ["pre", "postVal", "post"]) {
             assert.deepStrictEqual(mode === "shadow" && history ? strip(n[k]) : n[k], b[k], `${k} ${label}`);
@@ -456,6 +497,48 @@ describe("whole base tree vs this tree", () => {
         }
       }
     }
-    assert.ok(adoptedSteps >= 200 && moved >= 20, `coverage: ${adoptedSteps} adopted steps, ${moved} moved in enforce`);
+    assert.ok(adoptedSteps >= 200 && moved >= 20 && switchTicks >= 1, `coverage: ${adoptedSteps} adopted steps, ${moved} moved in enforce`);
+  });
+});
+
+// ── the review's cases, through the real exit path, base tree vs this tree ────────────────────
+describe("accounts outside the bounds keep the exits of the base tree", () => {
+  const CASES = [
+    { name: "D10 W12 v1.2 held", dep: 10, wd: 12, v: 1.2, held: true, pct: 32, why: /more was withdrawn/ },
+    { name: "D10 W12 v1.2", dep: 10, wd: 12, v: 1.2, pct: 32, why: /more was withdrawn/ },
+    { name: "D6 W4.5 v2.4", dep: 6, wd: 4.5, v: 2.4, pct: 15, why: /a profit from before adoption/ },
+    { name: "D10 W9 v0.8", dep: 10, wd: 9, v: 0.8, pct: -2, why: /only 10 % of the deposits/ },
+    { name: "D10 W4 v5.1", dep: 10, wd: 4, v: 5.1, pct: -9, why: /a partial withdrawal/ },
+    { name: "D10 W9.9 v1.0", dep: 10, wd: 9.9, v: 1.0, pct: 9.6, why: /only 1 % of the deposits/ },
+    { name: "fees banked D10 W8 F1.5 v1.9", dep: 10, wd: 8, fees: 1.5, v: 1.9, pct: 14, why: /a profit from before adoption/ },
+  ].flatMap((c) => (c.held ? [c] : [c, { ...c, name: `${c.name} (held)`, held: true }]));
+  const APPLY = [
+    { name: "X", dep: X.dep, wd: X.wd, fees: X.fees, v: X.c0, held: true, pct: -0.15 },
+    { name: "Y", dep: Y.dep, wd: Y.wd, fees: Y.fees, v: Y.c0, held: true, pct: -7.6 },
+  ];
+  const run = (root, cases, mode = "enforce") => {
+    const dir = tmp("preexit-");
+    const cfgPath = path.join(dir, "cfg.json"), out = path.join(dir, "out.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ root, out, mode, minutes: 75, cases }));
+    execFileSync(process.execPath, [fileURLToPath(new URL("./pre-adoption-exit-driver.js", import.meta.url)), cfgPath], { env: { ...process.env, MERIDIAN_DATA_DIR: path.join(dir, "data") }, stdio: ["ignore", "ignore", "pipe"], maxBuffer: 1 << 28 });
+    return JSON.parse(fs.readFileSync(out, "utf8"));
+  };
+  test("percent, readiness, capital and exits identical over 75 min; the reason is recorded", () => {
+    const base = run(baseTree(), [...CASES, ...APPLY]), now = run(WT, [...CASES, ...APPLY]);
+    for (const c of CASES) {
+      const { not_applied, pre_adoption, ...n } = now[c.name];
+      const { not_applied: _a, pre_adoption: _b, ...b } = base[c.name];
+      assert.deepStrictEqual(n, b, c.name);
+      assert.equal(n.fired, null, `${c.name}: no exit at a flat value`);
+      assert.equal(n.first, null, c.name);
+      assert.ok(n.notReady <= 2, `${c.name}: ${n.notReady} readings not ready`);
+      assert.match(not_applied, c.why, c.name);
+      assert.equal(pre_adoption, false, c.name);
+    }
+    for (const c of APPLY) {
+      assert.equal(now[c.name].not_applied, null, c.name);
+      assert.equal(now[c.name].pre_adoption, true, c.name);
+      assert.notDeepEqual(now[c.name].rows.at(-1), base[c.name].rows.at(-1), c.name);
+    }
   });
 });
