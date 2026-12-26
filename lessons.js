@@ -18,7 +18,7 @@ import { recordOwner, lessonSourceFields, lessonDedupKey, operatorDerivedLessonI
 import { applyExitBaseline } from "./exit-baseline.js";
 import { exitFamilyFromReason, exitFamilyOf } from "./exit-family.js";
 import { modelledNetFields } from "./modelled-net.js";
-import { needsNonSolQuotedRestamp } from "./close-audit.js";
+import { needsNonSolQuotedRestamp, holdsWholeLifeFigure } from "./close-audit.js";
 import { chronologicalIndex } from "./chronological-index.js";
 
 const USER_CONFIG_PATH = dataPath("user-config.json");
@@ -522,6 +522,18 @@ export function applyWalletNet(rec, audit) {
 }
 
 /**
+ * A rebased record whose net result is still the whole-life wallet figure of an audit before v13
+ * goes back to its modelled (managed-span) figure; the caller then applies the new verdict, if it
+ * may. Without this a new verdict that is not applied would leave the wrong-scope figure in place.
+ */
+function dropWholeLifeFigure(rec) {
+  if (!holdsWholeLifeFigure(rec) || rec.pnl_sol_net_modelled == null || !Number.isFinite(Number(rec.pnl_sol_net_modelled))) return false;
+  rec.pnl_sol_net = Number(rec.pnl_sol_net_modelled);
+  delete rec.pnl_sol_net_source;
+  return true;
+}
+
+/**
  * Close audit (close-audit.js): records the on-chain verdict on the perf record. Idempotent
  * per position unless `force`. Returns the stored audit, or null when the record is missing.
  */
@@ -533,6 +545,7 @@ export function recordCloseAudit(position, audit, { force = false, txWindow = nu
   if (!rec) return null;
   if (rec.chain_audit && !force && rec.chain_audit.status != null && rec.chain_audit.status !== "pending") return rec.chain_audit;
   const group = rec.chain_audit?.group;
+  dropWholeLifeFigure(rec); // read before chain_audit is replaced
   rec.chain_audit = { at: new Date().toISOString(), ...audit };
   // The group verdict (close-audit-group.js) is not the individual audit's to drop.
   if (group) rec.chain_audit.group = group;
@@ -637,6 +650,8 @@ export function applyGroupVerdict(members, verdict, { mode = "shadow", at = new 
       rec.pnl_sol_net = Number(rec.pnl_sol_net_modelled);
       delete rec.pnl_sol_net_source;
       out.reverted++;
+    } else if (mode === "enforce" && dropWholeLifeFigure(rec)) {
+      out.reverted++; // not settled any more and no share for it: the managed-span figure
     }
     rec.chain_audit = { ...(rec.chain_audit || {}), group: stamp };
     const after = ledgerValueOf(rec);
@@ -776,6 +791,7 @@ export function getCloseAuditBackfillQueue(opts = {}) {
 export function stampCloseAuditBackfill(rec, audit, at = new Date().toISOString()) {
   const prev = rec.chain_audit || {};
   const before = ledgerValueOf(rec);
+  dropWholeLifeFigure(rec); // read before chain_audit is replaced
   rec.chain_audit = { at, ...audit };
   if (prev.group) rec.chain_audit.group = prev.group;
   applyWalletNet(rec, audit);
