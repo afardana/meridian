@@ -15,7 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BASE_COMMIT = "45b71cf";
+const BASE_COMMIT = "786bcab";
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "straddle-llm-"));
 process.on("exit", () => fs.rmSync(TMP, { recursive: true, force: true }));
 /** A fake `claude`: records its stdin and prints one result envelope. */
@@ -89,7 +89,7 @@ function rig(o = {}) {
   const deps = {
     mgmt: () => x.mgmt, running: () => o.running !== false, isDraining: () => x.draining,
     getTracked: (a) => (x.tracked[a] ??= { position: a, amount_sol: 1, pool_name: `${a}-SOL` }),
-    ruleDecide: async ({ log, ...o2 }) => { if (x.ruleDecide) return x.ruleDecide({ log, ...o2 }); x.ruleCalls++; log("straddle", "[STRADDLE] rule line"); return o.rule ?? { enforce: true, eligible: true, reason: "up", params: { shape: "spot", bins: 34, ratio: 0.5, maxImpactPct: 3, inPlace: true } }; },
+    ruleDecide: async ({ log, ...o2 }) => { if (x.ruleDecide) return x.ruleDecide({ log, ...o2 }); x.ruleCalls++; log("straddle", "[STRADDLE] rule line"); return { trend_usable: true, ...(o.rule ?? { enforce: true, eligible: true, reason: "up", params: { shape: "spot", bins: 34, ratio: 0.5, maxImpactPct: 3, inPlace: true } }) }; },
     gather: o.gather ?? (async () => ({ pool: { tvl: 1 } })),
     ask: async (q) => { x.asks.push(q); return (o.ask ?? (async () => ({ text: GOOD, model: "m" })))(x.asks.length, q); },
     // rowBlocked: only the fresh read (active bin -418) shows it, not the row the harvest fired on
@@ -248,12 +248,22 @@ test("a cash-out whose close fails: one question, one message, every retry close
   x.closing = "a failed close of this position is backing off";
   for (let i = 0; i < 12; i++) {
     x.clock += 60_000;
-    const a = x.d.intercept(row("A", { pnl_pct: 3.2 + (i % 2) * 0.03 }), HARVEST, { exit_context: null });
+    // Drifts by 0.04 a signal: each is frozen against the one before, not against the first.
+    const a = x.d.intercept(row("A", { pnl_pct: 3.2 + i * 0.04 }), HARVEST, { exit_context: null });
+    if (i % 2) { a.on_close.before(); assert.equal(x.last().executed, true); a.on_close.after("rpc 429"); assert.deepEqual([x.last().executed, x.last().not_executed_why], [false, "the close did not complete: rpc 429"]); }
     assert.deepEqual([a.action, a.rule, a.family, a.reason, a.exit_context], ["CLOSE", "round_trip", "harvest", HARVEST.reason, null], `retry ${i}`);
   }
   assert.equal(x.asks.length, 1); assert.equal(x.notified.length, 1); assert.equal(x.executed.length, 1);
-  assert.deepEqual([x.last().executed, x.last().not_executed_why, x.last().source], [true, null, "llm"], "the record the retried close is built from");
   x.closing = null;
+  const last = x.d.intercept(row("A", { pnl_pct: 3.64 }), HARVEST);
+  assert.equal(x.last().executed, false, "handing the close out is not a close");
+  last.on_close.before(); x.closed.add("A"); last.on_close.after(null);
+  assert.deepEqual([x.last().executed, x.last().not_executed_why, x.last().source], [true, null, "llm"], "the record the retried close is built from");
+  // New capital during the backoff is a new situation: the state behind the decision is gone.
+  const c = rig({ ask: async () => ({ text: CASH, model: "m" }), closes: false });
+  c.d.intercept(row("A"), HARVEST); await c.idle();
+  c.tracked.A = { ...c.tracked.A, amount_sol: 1.7 }; c.closing = "backing off";
+  assert.equal(c.d.intercept(row("A"), HARVEST), false); assert.equal(c.asks.length, 1);
   // Another harvest is a new decision: moved PnL, changed range, a long silence, or a closed position.
   for (const p of [row("A", { pnl_pct: 4.1 }), row("A", { lower_bin: -490 }), row("A")]) {
     const y = rig({ ask: async () => ({ text: CASH, model: "m" }), closes: false });
@@ -268,7 +278,7 @@ test("a cash-out that found nothing free closes at the next signal, announced on
   x.d.intercept(row("A"), HARVEST); await x.idle();
   assert.equal(x.executed.length, 0); assert.equal(x.notified.length, 0);
   assert.equal(x.d.intercept(row("A"), HARVEST).action, "CLOSE"); assert.equal(x.d.intercept(row("A"), HARVEST).action, "CLOSE");
-  assert.equal(x.notified.length, 1); assert.equal(x.asks.length, 1); assert.equal(x.last().executed, true);
+  assert.equal(x.notified.length, 1); assert.equal(x.asks.length, 1); assert.equal(x.last().executed, false);
 
   const r = rig({ ask: async () => { throw new Error("down"); }, rule: { enforce: false, reason: "trend not up" }, closes: false });
   r.d.intercept(row("A"), HARVEST); await r.idle();
@@ -282,7 +292,7 @@ test("a cash-out that found nothing free closes at the next signal, announced on
 test("the trend ceiling in enforce binds the model: not asked, the rule cashes out; in shadow mode it is asked", async () => {
   const { decideHarvestStraddle } = await import("../harvest-straddle.js");
   for (const confirmed of [true, false]) {
-    const spike = { confirmed, reason: "spike", netGainPct: 22, greenCount: 3, candles: [] };
+    const spike = { confirmed, reason: "spike", netGainPct: 22, greenCount: 3, candles: [{}, {}, {}] };
     for (const [ceiling, asks] of [["enforce", 0], ["shadow", 1], ["off", 1]]) {
       const x = rig({ mgmt: { harvestStraddleTrendCeilingMode: ceiling, harvestStraddleMaxTrendNetPct: 15 } });
       x.ruleDecide = (o) => decideHarvestStraddle({ ...o, cfg: x.mgmt, fetchTrend: async () => spike });
@@ -292,6 +302,29 @@ test("the trend ceiling in enforce binds the model: not asked, the rule cashes o
       if (!asks) { assert.equal(x.last().source, "ceiling"); assert.ok(x.logs.some((l) => /not asked — trend ceiling, net \+22\.0%.*the trend rule decides/.test(l))); }
     }
   }
+});
+
+test("no usable candles for the rule → the model is not asked, the rule cashes out (llm and shadow); real candle fetch shapes", async () => {
+  const { decideHarvestStraddle } = await import("../harvest-straddle.js");
+  const { isRebalanceTrendIncreasing } = await import("../tools/rebalance-trend.js");
+  const realFetch = globalThis.fetch;
+  const ohlcv = (n) => ({ ok: true, json: async () => ({ data: { attributes: { ohlcv_list: Array.from({ length: n }, (_, i) => [1000 - i, 1, 1.01, 0.99, 1.005, 10]) } } }) });
+  const fetches = { empty: async () => ohlcv(0), short: async () => ohlcv(2), limited: async () => ({ ok: false, status: 429 }), failed: async () => { throw new Error("offline"); }, enough: async () => ohlcv(5) };
+  try {
+    for (const [name, f] of Object.entries(fetches)) {
+      globalThis.fetch = f;
+      const asks = name === "enough" ? 1 : 0;
+      const decide = (o, cfg) => decideHarvestStraddle({ p: row("A"), tracked: { amount_sol: 1 }, log: () => {}, ...o, cfg, fetchTrend: isRebalanceTrendIncreasing });
+      const x = rig({ mgmt: { harvestStraddleTrendCeilingMode: "enforce" } });
+      x.ruleDecide = (o) => decide(o, x.mgmt);
+      x.d.intercept(row("A"), HARVEST); await x.idle();
+      assert.equal(x.asks.length, asks, name); assert.equal(x.executed[0].action.action, asks ? "STRADDLE" : "CLOSE", name);
+      if (!asks) { assert.equal(x.last().source, "no_candles"); assert.equal(x.last().rule_would, "cash_out"); assert.ok(x.logs.some((l) => /not asked — no usable candles for the trend rule; the trend rule decides/.test(l))); }
+      const s = rig({ mgmt: { harvestStraddleDecisionMode: "shadow" } });
+      s.d.shadow(row("A"), HARVEST, await decide({}, s.mgmt)); await s.idle();
+      assert.equal(s.asks.length, asks, `shadow ${name}`); if (!asks) assert.equal(s.last().source, "no_candles");
+    }
+  } finally { globalThis.fetch = realFetch; }
 });
 
 test("two positions at once: two questions, two executions, never together", async () => {
@@ -329,7 +362,7 @@ test("not asked → false (the rule path): mode, eligibility, wide account, no r
 test("shadow: asked on a copy beside the rule, recorded as not executed, one at a time; other modes ask nothing", async () => {
   const x = rig({ mgmt: { harvestStraddleDecisionMode: "shadow" } });
   assert.equal(x.d.intercept(row("A"), HARVEST), false);
-  assert.equal(x.d.shadow(row("A"), HARVEST, { enforce: false, reason: "down" }), true);
+  assert.equal(x.d.shadow(row("A"), HARVEST, { enforce: false, reason: "down", trend_usable: true }), true);
   assert.equal(x.d.shadow(row("A"), HARVEST, { enforce: false }), false);
   await x.idle();
   assert.equal(x.asks.length, 1); assert.equal(x.ruleCalls, 0, "the rule's decision is the one already taken"); assert.equal(x.executed.length, 0); assert.equal(x.notified.length, 0);
@@ -385,7 +418,8 @@ test("Telegram line: escaped, both sources", () => {
   const e = { source: "llm", action: "straddle", bins_below: 40, bins_above: 20, reason: "vol < cap <b>" };
   assert.equal(D.straddleDecisionHtml(e, "🤖 <code>A-SOL</code>", esc), "🧭 Straddle decision — 🤖 <code>A-SOL</code>: re-centre −40/+20 bins (model: vol &lt; cap &lt;b>)");
   assert.equal(D.straddleDecisionHtml({ ...e, action: "cash_out" }, "A", esc), "🧭 Straddle decision — A: cash out (model: vol &lt; cap &lt;b>)");
-  assert.match(D.straddleDecisionHtml({ source: "ceiling", action: "cash_out", why: "trend ceiling, net +22%" }, "A", esc), /cash out \(model not asked: trend ceiling, net \+22%\)/);
+  assert.match(D.straddleDecisionHtml({ source: "ceiling", action: "cash_out", why: "trend ceiling, net +22%" }, "A", esc), /cash out \(trend rule — model not asked: trend ceiling, net \+22%\)/);
+  assert.match(D.straddleDecisionHtml({ source: "no_candles", action: "cash_out", why: "no usable candles for the trend rule" }, "A", esc), /cash out \(trend rule — model not asked: no usable candles/);
   assert.match(D.straddleDecisionHtml({ source: "timeout", action: "straddle", bins_below: null, why: "no answer within 45 s" }, "A", esc), /re-centre over its own width \(trend rule — no usable model answer: no answer within 45 s\)/);
 });
 
@@ -417,6 +451,14 @@ test("singleCompletion: Claude's text and one [LLM_USAGE] line; every provider d
   __setLlmUsageLoggerForTests(null);
 });
 
+test("cutOffByOwnBudget: a timeout with nothing left, nothing else", async () => {
+  const { cutOffByOwnBudget } = await import("../agent.js");
+  const { default: OpenAI } = await import("openai");
+  const timeout = new OpenAI.APIConnectionTimeoutError();
+  assert.equal(cutOffByOwnBudget(timeout, 0), true); assert.equal(cutOffByOwnBudget(timeout, 5000), false);
+  for (const e of [Object.assign(new Error("401"), { status: 401 }), new OpenAI.APIConnectionError({ message: "refused" }), new Error("fetch failed"), undefined]) assert.equal(cutOffByOwnBudget(e, 0), false);
+});
+
 test("singleCompletion: a last resort cut off by the caller's own short budget is no provider failure; a real one is", () => {
   const hang = path.join(TMP, "claude-hang"); fs.writeFileSync(hang, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
   const run = (script) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
@@ -439,7 +481,7 @@ test("singleCompletion: a last resort cut off by the caller's own short budget i
 test("wiring: both harvest sites ask first; the wait holds no flag; the runner is dropped with the cron jobs", () => {
   const idx = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
   assert.match(idx, /const taken = _straddleDecider\.intercept\(p, exitMap\.get\(p\.position\)\);\s*if \(taken\) \{[^}]*actionMap\.set\(p\.position, taken === true \? \{ action: "STAY"[^}]*\} : taken\);\s*continue;\s*\}\s*actionMap\.set\(p\.position, await buildExitAction\(p, exitMap\.get\(p\.position\)\)\);/);
-  assert.match(idx, /closing: \(addr\) => \{\s*if \(isPositionCloseInFlight\(addr\)\)[^\n]+\s*const retry = _closeRetryState\.get\(addr\);/);
+  assert.match(idx, /closing: \(addr\) => \{\s*if \(isPositionCloseInFlight\(addr\)\)[^\n]+\s*const retry = _closeRetryState\.get\(addr\);\s*return retry && Date\.now\(\) < retry\.retryAt \? /);
   assert.match(idx, /const taken = _straddleDecider\.intercept\(p, exit, \{ exit_context: exitContext \}\);\s*if \(taken === true\) continue;\s*const actionSpec = taken \|\| await buildExitAction\(p, exit, \{ exit_context: exitContext \}\);/);
   assert.match(idx, /\["straddle decision runner", \(\) => \{ _straddleDecisionRuntime = null; \}\]/);
   assert.doesNotMatch(fs.readFileSync(path.join(ROOT, "straddle-decision.js"), "utf8"), /_managementFlag|\.take\(/);
@@ -504,6 +546,9 @@ test("mode llm end to end (index.js wiring, real state, real in-place straddle, 
   assert.equal(up.tracked.straddle_gate_events.length, 1);
   assert.deepEqual([odd.tracked.bin_range.max - odd.tracked.bin_range.min + 1, odd.sent.length], [61, 2], "a 53-bin account widened");
   assert.equal(small.taken, false);
+  // A failed close before the harvest signal: its backoff keeps the question away (index.js closing()).
+  assert.deepEqual([got.backoff.taken, got.backoff.calls.length], [false, 1]);
+  assert.deepEqual([got.few_candles.calls[0][0], got.few_candles.tracked.straddle_decision[0].source], ["close_position", "no_candles"]);
   assert.deepEqual([wide_account.tracked.bin_range.max - wide_account.tracked.bin_range.min + 1, wide_account.tracked.straddle_count], [61, 1], "a 130-bin account shrunk");
   // Refused or stopped after stage A: cashed out in the same section, the decision says why.
   for (const [s, why] of [[pre_check, /refused before anything was sent: buy impact/], [a_landed, /failed at stage A/]]) {
@@ -511,4 +556,13 @@ test("mode llm end to end (index.js wiring, real state, real in-place straddle, 
     assert.equal(s.tracked.closed, true); assert.equal(s.tracked.straddle_decision[0].executed, false); assert.match(s.tracked.straddle_decision[0].not_executed_why, why);
   }
   assert.deepEqual([a_rejected.calls.length, a_rejected.tracked.closed, a_rejected.tracked.bin_range.min], [1, false, -500], "nothing landed: kept");
+});
+
+test("a retried cash-out end to end: executed is true only once the position is closed", () => {
+  const got = drive(ROOT, "llm", { FAKE_CLAUDE: fakeClaude("claude-cash", envelope(CASH)) });
+  assert.deepEqual(got.close_retry.after, [[false, got.close_retry.after[0][1]], [false, "the close did not complete: boom again"], [true, null]]);
+  assert.match(got.close_retry.after[0][1], /the close did not complete: .*boom/);
+  assert.deepEqual(got.close_retry.calls.map((c) => c[0]), Array(3).fill("close_position"));
+  assert.equal(got.close_retry.tracked.closed, true); assert.equal(got.close_retry.html.length, 1, "one decision message");
+  assert.deepEqual(got.close_unconfirmed.after[1], [false, "the close did not complete: sent, not confirmed closed"]);
 });

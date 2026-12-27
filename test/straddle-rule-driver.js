@@ -59,6 +59,14 @@ const SCENARIOS = {
   other_exit: { moves: UP, exit: { action: "OOR_ABOVE", rule: "oor_above", family: "oor_above", reason: "out of range", oor_direction: "above" } },
 };
 
+// Mode llm only: a close that fails first (`closes` = the answers of close_position in order, null = it
+// lands), `signals` = how often the harvest fires; `backoff_first` = a failed close before the first signal.
+if (mode === "llm") Object.assign(SCENARIOS, {
+  close_retry: { moves: UP, closes: [{ error: "boom" }, { error: "boom again" }, null], signals: 3 },
+  close_unconfirmed: { moves: UP, closes: [{ error: "boom" }, { success: true, status: "close_unconfirmed" }], signals: 2 },
+  backoff: { moves: UP, closes: [{ error: "rpc 429" }], backoff_first: true },
+  few_candles: { moves: [1, 2] },
+});
 const out = {};
 let first = true;
 for (const [name, sc] of Object.entries(SCENARIOS)) {
@@ -79,6 +87,8 @@ for (const [name, sc] of Object.entries(SCENARIOS)) {
   globalThis.__tool = async (tool, args) => {
     calls.push([tool, args]);
     if (tool === "rebalance_position") return sc.refuse || sim.dlmm.rebalancePosition(args);
+    const failed = tool === "close_position" ? sc.closes?.shift() : null;
+    if (failed) return failed;
     if (tool === "close_position") { S.recordClose(args.position_address, args.reason); return { success: true }; }
     return { success: true };
   };
@@ -93,9 +103,17 @@ for (const [name, sc] of Object.entries(SCENARIOS)) {
     S.getTrackedPosition(pos).pnl_tick_history = Array(8).fill(3.21);
     globalThis.__SIM.getMyPositions = async () => ({ positions: [{ ...p, lower_bin: sim.acct.lower, upper_bin: sim.acct.upper, active_bin: sim.active(), pnl_management_ready: true }] });
     I.__runtime({ processBlocker: () => null, runExclusive: async (check, work) => { const why = check(); return why ? { ran: false, reason: why } : { ran: true, result: await work() }; } });
+    if (sc.backoff_first) await I.__execute([p], new Map([[pos, { action: "CLOSE", rule: "x", family: "x", reason: "earlier close" }]]), {});
     const taken = I._straddleDeciderForTest.intercept(p, exit, { exit_context: null });
     for (let i = 0; i < 1500 && I._straddleDeciderForTest.isPending(pos); i++) await new Promise((r) => setTimeout(r, 10));
-    out[name] = { taken, calls, html, sent: sim.sent, tracked: S.getTrackedPosition(pos), logs: [...lines] };
+    const decided = () => { const e = S.getTrackedPosition(pos).straddle_decision?.[0]; return e && [e.executed, e.not_executed_why]; };
+    const after = [decided()];
+    for (let n = 1; n < (sc.signals || 1); n++) {
+      const again = I._straddleDeciderForTest.intercept(p, exit, { exit_context: null });
+      if (again?.action) await I.__execute([p], new Map([[pos, again]]), {});
+      after.push(decided());
+    }
+    out[name] = { taken, after, calls, html, sent: sim.sent, tracked: S.getTrackedPosition(pos), logs: [...lines] };
     continue;
   }
   const action = await I.__build(p, exit, { exit_context: null });
