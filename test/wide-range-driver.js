@@ -56,6 +56,7 @@ const connection = {
   getAccountInfo: async (k) => (ARRAYS.has(k.toBase58()) ? { data: Buffer.alloc(0), owner: programId } : null), // bin arrays exist, token accounts do not
   getLatestBlockhash: async () => ({ blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 1 }),
   simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 500_000, logs: [] } }),
+  getBalance: async () => Math.round((now.wallet ?? 5) * 1e9),
   getAddressLookupTable: async () => ({ value: null }),
 };
 const reserve = (b) => new PublicKey(Buffer.alloc(32, b));
@@ -118,6 +119,14 @@ out.strategy = { ...config.strategy };
 await executeTool("update_config", { changes: { maxBinsBelow: 120, minBinsBelow: 40, defaultBinsBelow: 100, wideRangeMaxBins: 200, closeWideInOneTx: true } });
 out.updated = { ...config.strategy };
 out.tx = { ...config.tx };
+// Hot reload: from given values, then from the file as it is on disk.
+const { reloadScreeningThresholds } = await imp("config.js");
+const bins = () => (({ wideRangeMaxBins: w, minBinsBelow, maxBinsBelow, defaultBinsBelow }) => [w, minBinsBelow, maxBinsBelow, defaultBinsBelow])(config.strategy);
+const file = path.join(process.env.MERIDIAN_DATA_DIR, "user-config.json");
+out.reloaded = [{ wideRangeMaxBins: 200, maxBinsBelow: 180, defaultBinsBelow: 150 }, { maxBinsBelow: 190 }, { maxBinsBelow: 190, wideRangeMaxBins: 100 }].map((o) => { reloadScreeningThresholds(o); return bins(); });
+fs.writeFileSync(file, JSON.stringify({ maxBinsBelow: 180 }));
+reloadScreeningThresholds();
+out.reloaded.push(bins());
 out.limits = (await imp("straddle-range.js")).straddleRangeLimits(config.management);
 fs.writeFileSync(process.argv[4], JSON.stringify(out)); // a pipe would be cut by process.exit
 process.exit(0);

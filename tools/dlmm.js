@@ -17,7 +17,8 @@ import {
 import BN from "bn.js";
 import bs58 from "bs58";
 import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, deployBinsBelowLimit } from "../config.js";
-import { WIDE_RANGE, buildWideDeployTransaction, closeTxCount, oneTxClose } from "../wide-range.js";
+import { WIDE_RANGE, buildWideDeployTransaction, closeTxCount, oneTxClose, positionRentSol, straddleUnitsCheck } from "../wide-range.js";
+import { runCloseTxs } from "../close-resume.js";
 import { createPositionReadCoordinator } from "../position-read-coordinator.js";
 import { positionCacheDecision } from "../position-cache-gate.js";
 import { log } from "../logger.js";
@@ -40,6 +41,7 @@ import {
   stampRunupEntry,
   recordReconciledClose,
   pendingFlowFor,
+  noteCloseProgress,
 } from "../state.js";
 import { recordPerformance, getAllPerformance, recordExitBaseline, amendHoldLimitBounceShadow } from "../lessons.js";
 import { holdLimitBounceConfig, isBounceShadowOpen, endBounceShadow, bounceShadowEndLine } from "../hold-limit-bounce-shadow.js";
@@ -670,15 +672,15 @@ export async function closeLandedDespiteUnknownOutcome(error, conn, positionPubK
 const ownTxSendOpts = (positionAddress, opts) => ({ ...(opts || {}), onAttempt: () => noteOwnPositionTx(positionAddress) });
 
 // Positions whose one-transaction close was already tried in this process: whatever became of it, the
-// next attempt sends the SDK's own transactions, so a merged close can never keep a position open.
+// next close call sends the SDK's own transactions, so a merged close can never keep a position open.
 const _oneTxCloseTried = new Set();
 
-/** The close transactions to send for a position over 70 bins: one, when it simulates cleanly. */
-async function wideCloseTransactions({ pool, closeTx, position_address, bins }) {
+/** The one-transaction close of a position over 70 bins when it simulates cleanly, else null. */
+async function mergedCloseTransaction({ pool, closeTx, position_address, bins }) {
   const tag = `${position_address.slice(0, 8)}: ${bins} bins`;
   if (_oneTxCloseTried.has(position_address)) {
     log("close", `[WIDE_CLOSE] ${tag}, one transaction already tried — sending ${closeTx.length}`);
-    return closeTx;
+    return null;
   }
   _oneTxCloseTried.add(position_address);
   const one = await oneTxClose({
@@ -688,7 +690,37 @@ async function wideCloseTransactions({ pool, closeTx, position_address, bins }) 
   log("close", one.tx
     ? `[WIDE_CLOSE] ${tag} in one transaction (${one.units} compute units simulated) instead of ${one.chunks}`
     : `[WIDE_CLOSE] ${tag} in ${closeTx.length} transactions — one transaction not used: ${one.why}`);
-  return one.tx ? [one.tx] : closeTx;
+  return one.tx;
+}
+
+/**
+ * Did a one-transaction close that failed provably not land? Only then may the SDK's transactions
+ * follow in the same call. The rules of stageAFundingRetryAllowed, minus the funding test: every
+ * attempt's signature is known, none is on chain without an error, a signature that is not on chain
+ * was refused before broadcast or has expired, and the position account read at or after the current
+ * slot is byte-identical to the read before the send. Every doubt answers no.
+ */
+export async function closeProvablyNotLanded(sendErr, conn, positionPubKey, rawBefore) {
+  const no = (reason) => ({ proven: false, reason });
+  try {
+    if (sendErr?.name === "TransactionOutcomeUnknownError") return no("the send's outcome is unknown");
+    if (!rawBefore) return no("no account snapshot before the send");
+    const sigs = Array.isArray(sendErr?.attemptSignatures) ? sendErr.attemptSignatures : [];
+    if (sendErr?.attemptSignaturesComplete !== true || sigs.length === 0) return no("not every attempt's signature is known");
+    const statuses = (await conn.getSignatureStatuses(sigs, { searchTransactionHistory: true }))?.value;
+    if (!Array.isArray(statuses) || statuses.length !== sigs.length) return no("signature statuses unreadable");
+    if (statuses.some((st) => st && !st.err)) return no("an attempt is on chain without an error");
+    // Earlier attempts were only repeated after an expiry; the last one is judged by its own error.
+    const over = sendErr?.name === "TransactionExpiredBlockheightExceededError" || /block height exceeded|simulation failed|blockhash not found/i.test(String(sendErr?.message || ""));
+    if (!statuses.at(-1) && !over) return no("the last attempt was sent and may still land");
+    const minContextSlot = Math.max(Number(await conn.getSlot("confirmed")) || 0, ...statuses.map((st) => Number(st?.slot) || 0));
+    if (!(minContextSlot > 0)) return no("current slot unreadable");
+    const after = (await conn.getAccountInfo(positionPubKey, { commitment: "confirmed", minContextSlot }))?.data;
+    if (!after || !Buffer.from(after).equals(Buffer.from(rawBefore))) return no(`position account changed or unreadable at slot ≥ ${minContextSlot}`);
+    return { proven: true, reason: String(sendErr?.message || "failed").replace(/https?:\/\/\S+/g, "<url>").slice(0, 120) };
+  } catch (e) {
+    return no(`check failed: ${String(e?.message || e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 120)}`);
+  }
 }
 
 async function sendCloseTx(conn, tx, signers, label, positionPubKey, opts) {
@@ -1464,6 +1496,16 @@ export async function deployPosition({
     throw new Error(
       `Invalid deploy range: total bins ${totalBinSpan} exceeds Meteora single-account limit of ${binsLimit + 1} bins. Refusing deploy.`
     );
+  }
+  if (totalBinSpan > WIDE_RANGE.accountBins && process.env.DRY_RUN !== "true") {
+    // The one place that knows the final width on every path (bins, percentages, targetDownsidePct,
+    // narrowing): the bigger account's rent must not come out of the gas reserve.
+    const extraRent = positionRentSol(totalBinSpan) - positionRentSol(WIDE_RANGE.accountBins);
+    const need = Number(amount_y ?? amount_sol ?? 0) + Number(config.management.gasReserve ?? 0) + extraRent;
+    const have = (await getConnection().getBalance(getWallet().publicKey, "confirmed")) / 1e9;
+    if (!(have >= need)) {
+      return { success: false, error: `Insufficient SOL: have ${have} SOL, need ${need.toFixed(4)} SOL (deploy + gas reserve + ${extraRent.toFixed(4)} account rent for ${totalBinSpan} bins).` };
+    }
   }
   if (isSingleSidedSol && maxBinId !== activeBin.binId) {
     throw new Error(
@@ -3177,7 +3219,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
   }
 
   const closeStartedAtMs = Date.now();
-  const preCloseCachedPos = _positionsCache?.positions?.find(p => p.position === position_address);
+  // Set when an earlier close of this position stopped half-way (close-resume.js). Its row from before
+  // the first withdrawal is the cache fallback of the record: the live one already lacks what left.
+  const resumedClose = tracked?.close_in_progress ?? null;
+  const preCloseCachedPos = resumedClose?.pre_close_row ?? _positionsCache?.positions?.find(p => p.position === position_address);
   const isManual = _operator_override === true;
 
   try {
@@ -3298,7 +3343,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       if (hasLiquidity) {
         log("close", `Step 2: Removing liquidity and closing account`);
         onProgress?.("withdrawing", "Withdrawing liquidity from Meteora DLMM on Solana…");
-        let closeTx = await pool.removeLiquidity({
+        const closeTx = await pool.removeLiquidity({
           user: wallet.publicKey,
           position: positionPubKey,
           fromBinId: closeFromBinId,
@@ -3306,18 +3351,28 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
           bps: new BN(10000),
           shouldClaimAndClose: true,
         });
-        if (config.tx?.closeWideInOneTx === true && Array.isArray(closeTx) && closeTx.length > 1) {
-          closeTx = await wideCloseTransactions({ pool, closeTx, position_address, bins: closeToBinId - closeFromBinId + 1 });
-        }
-
-        for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
+        const closeTxs = Array.isArray(closeTx) ? closeTx : [closeTx];
+        const merged = config.tx?.closeWideInOneTx === true && closeTxs.length > 1
+          ? await mergedCloseTransaction({ pool, closeTx: closeTxs, position_address, bins: closeToBinId - closeFromBinId + 1 })
+          : null;
+        const rawBefore = merged ? (await closeConnection.getAccountInfo(positionPubKey, "confirmed").catch(() => null))?.data ?? null : null;
+        const sendOne = async (tx) => {
           onProgress?.("withdrawing", "Submitting remove-liquidity transaction to Solana…");
           const { txHash, fee, feePromise, slot } = await sendCloseTx(closeConnection, tx, [wallet], "close:removeLiquidity", positionPubKey, closeSendOpts);
           if (txHash) closeTxHashes.push(txHash);
           if (feePromise) closeFeePromises.push(feePromise); else closeGasLamports += fee;
           lastCloseSendSlot = slot ?? null;
           onProgress?.("confirming", `Solana confirmation received (${String(txHash || "").slice(0, 8)}…)`, { tx: txHash });
-        }
+        };
+        await runCloseTxs({
+          txs: closeTxs, merged, sendOne,
+          notLanded: (sendErr) => closeProvablyNotLanded(sendErr, closeConnection, positionPubKey, rawBefore),
+          onPartial: (landedTxs, total) => {
+            noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, reason, urgent, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
+            log("close", `[CLOSE_RESUME] ${tracked?.pool_name || position_address.slice(0, 8)}: ${landedTxs} of ${total} close transactions landed`);
+          },
+          log: (m) => log("close_warn", `[WIDE_CLOSE] ${position_address.slice(0, 8)}: ${m}`),
+        });
       } else {
         log("close", `Step 2: No position liquidity detected, closing account`);
         if (claimDecision.skip && !recentlyClaimed) {
@@ -3524,8 +3579,9 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       // Explicit dual-denominated values straight from the API (never
       // solMode-dependent) — used for honest ◎/$ display + record dual-write.
       let depSolTrue = 0, depUsdTrue = 0, feesSolTrue = 0, feesUsdTrue = 0;
-      const maxClosedAttempts = isManual ? (preCloseCachedPos ? 0 : 1) : (urgent ? 1 : 6);
-      const closedSleepMs = (isManual || urgent) ? 1000 : 5000;
+      // A resumed close waits for Meteora's record: its live valuation is missing what already left.
+      const maxClosedAttempts = resumedClose ? 6 : isManual ? (preCloseCachedPos ? 0 : 1) : (urgent ? 1 : 6);
+      const closedSleepMs = (isManual || urgent) && !resumedClose ? 1000 : 5000;
       // S3: when the settle sleep was skipped for the early swap, the first closed-PnL read still
       // comes no earlier than 2 s after the landing (key off: 0, nothing waits here).
       const closedPnlHold = closedPnlHoldMs({ sleptMs: settleMs, skipSwap: skip_swap, isManual, successAtMs, nowMs: Date.now() });
@@ -3802,7 +3858,8 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     };
   } catch (error) {
     log("close_error", error.message);
-    return { success: false, error: error.message };
+    const half = tracked && !tracked.closed ? tracked.close_in_progress : null;
+    return { success: false, error: half ? `${error.message} — ${half.landed} of ${half.total} close transactions landed; the bot finishes the close on its next pass` : error.message };
   }
 }
 
@@ -4592,6 +4649,14 @@ export async function straddlePositionInPlace({
       rentPaidSol = sr.growthRentSol(respA);
       if (rentPaidSol > 0 && preSol < rentPaidSol + 0.02) return preRefusal(`the range −${range.below}/+${range.above} grows the account for ◎${rentPaidSol.toFixed(4)} of rent and only ◎${preSol.toFixed(4)} is free`);
     }
+    // Stage C comes after the purchase: if it ran out of compute the token would have to be sold back.
+    // So both stages must fit before anything is sent; the refusal cashes the harvest out.
+    const units = await straddleUnitsCheck({
+      web3: await import("@solana/web3.js"), BN, connection: getConnection(), pool, resp: respA, user: wallet.publicKey,
+      fromBins: widthBefore, toBins: Number(respA.rebalancePosition.upperBinId) - Number(respA.rebalancePosition.lowerBinId) + 1,
+    });
+    if (!units.ok) return preRefusal(`too many bins for one transaction (${units.why})`);
+    if (!units.skipped) log("rebalance", `[STRADDLE] ${label}: ${units.why}`);
     log("rebalance", `[STRADDLE] ${label}: A — re-centre ${chosen ? `(chosen −${range.below}/+${range.above} bins) ` : ""}${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL and ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base (headroom); bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);
     // Check the buy BEFORE anything is sent. The quote used to come after stage A, so a
     // refusal left a re-centred SOL-only half ladder with the other half idle in the wallet

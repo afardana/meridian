@@ -36,6 +36,7 @@ import { rangeWidthBins } from "./perf-record.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
+import { dueCloseResume, buildCloseResumeExit } from "./close-resume.js";
 import { handsOffActive, handsOffUntilLabel, handsOffRowSuffix, parseHandsOffBody, handsOffRefusal, heldPositionAction } from "./hands-off.js";
 import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpAnchor, chainForHold, buildHoldTakeProfitExit, heldBackLine, holdTakeProfitWaitingText, refusedCauseWords } from "./hold-take-profit.js";
 // ── Flow guard (flow-guard.js, 2026-11-27): operator-armed per-position flow stop ──
@@ -106,7 +107,7 @@ import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
 import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
 import { parseShape } from "./bin-shape.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce, noteCloseResumeAttempt, noteCloseResumeFailed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -1473,7 +1474,7 @@ const EXIT_LABEL = {
   oor_below: "OOR below", oor_above: "OOR above", low_yield: "Low yield", surge_decay: "Surge decay",
   toxic_conversion: "Toxic conversion", crash: "Crash fast-path", tvl_floor: "TVL floor",
   hold_limit: "Thin-pool hold limit", probation_stop: "First-entry probation", max_hold: "Max hold",
-  flow_guard: "Flow guard", hold_take_profit: "Take profit on HOLD", grace_backstop: "Grace backstop stop",
+  close_resume: "Finishing a half-finished close", flow_guard: "Flow guard", hold_take_profit: "Take profit on HOLD", grace_backstop: "Grace backstop stop",
 };
 // A rate-limited RPC close should not be retried on every 5-second PnL tick.
 // Keep this in-process because it is only a safety valve for a transient
@@ -1482,6 +1483,23 @@ const EXIT_LABEL = {
 const _closeRetryState = new Map();
 const CLOSE_RETRY_INITIAL_MS = 30_000;
 const CLOSE_RETRY_MAX_MS = 5 * 60_000;
+
+/**
+ * The half-finished close to continue now, or null (close-resume.js). Counts the try and stamps the
+ * marker's way through the HOLD guards; the first try sends one Telegram line.
+ * @returns {{ row: { position, pool, pair }, exit: object } | null}
+ */
+function takeCloseResume(positions) {
+  const pos = dueCloseResume(positions, { inFlight: isPositionCloseInFlight });
+  const marker = pos && noteCloseResumeAttempt(pos.position);
+  if (!marker) return null;
+  const pair = pos.pool_name || pos.position.slice(0, 8);
+  log("close", `[CLOSE_RESUME] ${pair}: try ${marker.attempts} to finish the close started ${marker.started_at} (${marker.landed} of ${marker.total} transactions landed): ${marker.reason}`);
+  if (marker.attempts === 1) {
+    sendHTML(`⚠️ <b>Close stopped half-way</b> — ${tagPair(`<code>${escapeHTML(pair)}</code>`, pos)}\n${marker.landed} of ${marker.total} transactions landed; part of the position is already in the wallet. Finishing the close now (/hold stops it).\n<i>${escapeHTML(marker.reason)}</i>`).catch(() => {});
+  }
+  return { row: { position: pos.position, pool: pos.pool, pair }, exit: buildCloseResumeExit(marker) };
+}
 
 async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null } = {}) {
   const lines = [];
@@ -1595,6 +1613,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       if (ok) {
         _closeRetryState.delete(p.position);
       } else {
+        noteCloseResumeFailed(p.position); // half-finished close: when to try next (no-op otherwise)
         const errorText = String(res?.error || res?.reason || "");
         const rateLimited = /429|too many requests|rate.?limit|rpc/i.test(errorText);
         if (rateLimited) {
@@ -1858,6 +1877,12 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     const tvlLiqReads = await prefetchTvlLiquidityReads(positionData);
     for (const p of positionData) {
       const heldRow = getTrackedPosition(p.position);
+      if (heldRow?.close_in_progress) {
+        // Half-finished close (close-resume.js): no rule judges what is left, the close is re-issued.
+        const resume = takeCloseResume([heldRow]);
+        if (resume) exitMap.set(p.position, resume.exit);
+        continue;
+      }
       const operatorHold = heldRow?.hold_mode === true;
       const valuationUnsafe = p.pnl_management_ready === false;
       // TVL-floor exit — the one rule that also runs on HOLD (and on an unsafe valuation: it
@@ -1953,6 +1978,10 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
         continue;
       }
       const tracked = getTrackedPosition(p.position);
+      if (tracked?.close_in_progress) {
+        actionMap.set(p.position, { action: "STAY", reason: "half-finished close: next try is due shortly" });
+        continue;
+      }
       if (tracked?.hold_mode === true) {
         // Observed in the exit loop above (observeHeldPosition); here only the CLAIM / STAY decision.
         // Hands-off (hands-off.js) does not stop the claim (operator, 2026-11-27 late evening).
@@ -3710,6 +3739,23 @@ export function startCronJobs() {
       if (pollerSlotGate(result)) { _pollGap.noteRefused("slot_regression"); return; }
       _pollGap.noteRead(pollReadStartedAt); // positions read: the unread clock restarts at this read's start
       if (_screenPollShadow.hasPending()) screenFirstTick = _screenPollShadow.beginFirstTick(pollReadStartedAt) === true;
+      // A close that stopped half-way is finished first (close-resume.js), from the tracked rows: it
+      // needs no valuation, and a position whose account is already gone is not in this read.
+      const resume = takeCloseResume(getTrackedPositions(true));
+      if (resume) {
+        const releaseManagementFlag = _managementFlag.take("poller_close_resume");
+        try {
+          const rpt = await executeManagementActions([resume.row], new Map([[resume.row.position, await buildExitAction(resume.row, resume.exit)]]), {});
+          if (getTrackedPosition(resume.row.position)?.closed) clearPriceHistory(resume.row.position);
+          log("state", `[PnL poll] ${resume.row.pair}: ${rpt || "closed"}`);
+        } catch (e) {
+          noteCloseResumeFailed(resume.row.position);
+          log("cron_error", `Resumed close failed: ${e.message}`);
+        } finally {
+          releaseManagementFlag();
+        }
+        return; // one action per tick
+      }
       // The fast path intentionally contains tracked positions only. Do not
       // pass it through observeOrphanPositions: its cleanup treats an absent
       // address as no longer on-chain, which would erase a manual orphan's
@@ -3739,6 +3785,7 @@ export function startCronJobs() {
         // O(1), never throws, no allocation unless the bin moved; HOLD positions included.
         notePollerActiveBin(p.pool, p.active_bin, p.pair);
         const heldRow = getTrackedPosition(p.position);
+        if (heldRow?.close_in_progress) continue; // half-finished close: waiting for its next try
         const operatorHold = heldRow?.hold_mode === true;
         if (operatorHold) {
           // Hold branch (hold-observer.js): record-only trackers + the thin-pool hold limit.
