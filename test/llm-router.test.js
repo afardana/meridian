@@ -9,12 +9,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as R from "../llm-router.js";
-import { createBreaker, createFallbackGateway, gatewayRefusal, GATEWAY_REFUSED_COOLDOWN_MS } from "../llm-fallback.js";
+import { createBreaker, createFallbackGateway, gatewayRefusal, GATEWAY_REFUSAL_STREAK, GATEWAY_REFUSAL_STREAK_COOLDOWN_MS, GATEWAY_REFUSED_COOLDOWN_MS, maskGatewayText } from "../llm-fallback.js";
 import { buildTranscript } from "../llm-cli.js";
 
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
-const BASE_COMMIT = "2efd498"; // the commit before the router
+const BASE_COMMIT = "0697b9f"; // the commit before the router
+// The base's LLM layer on today's other files, so a later change of a prompt or a tool is not a difference.
+const LLM_LAYER = ["agent.js", "llm-cli.js", "llm-fallback.js", "llm-status.js"];
 const REAL = "example-model-sentinel-77";
 const LAST = "google/gemini-3.7-flash";
 const OPUS = "claude-cli/claude-opus-5-6";
@@ -47,7 +49,7 @@ const usageModels = (o) => o.logs.filter((l) => l.includes("[LLM_USAGE]")).map((
 /** Nothing the operator, a log or the dashboard sees names the real id, the host or the key. */
 function noLeak(o) {
   const seen = JSON.stringify([o.alerts, o.logs, o.statusLine, o.report, o.settings ?? null, o.results, o.callbacks, o.cliInputs]);
-  assert.doesNotMatch(seen, new RegExp(`${REAL}|gateway\\.example|gw-secret-key|127\\.0\\.0\\.1`));
+  assert.doesNotMatch(seen, new RegExp(`${REAL}|${REAL.toUpperCase()}|gateway\\.example|gw-secret-key|127\\.0\\.0\\.1`));
 }
 
 // ── resolution ──────────────────────────────────────────────────────────────
@@ -58,10 +60,10 @@ test("resolution table: what a role id stands for", () => {
   assert.deepEqual(at(GW), { kind: "gateway", model: GW, claudeModel: OPUS, gatewayModel: REAL, effort: "medium" });
   assert.deepEqual([at(GW, {}, "MANAGER").claudeModel, at(GW, {}, "MANAGER").effort, at(GW, {}, "GENERAL").claudeModel], [SONNET, "low", SONNET]);
   for (const m of [OPUS, "claude-cli/sonnet", "vendor/plain", "gatewayish/x"]) assert.deepEqual(at(m), { kind: "direct", model: m });
-  // the id falls back to claudeCliFallbackModel
-  assert.equal(at(GW, { llm: { claudeCliFallbackModel: REAL } }).gatewayModel, REAL);
+  // claudeCliFallbackModel, which a model may change, never names the primary
+  assert.equal(at(GW, { llm: { gatewayModel: REAL, claudeCliFallbackModel: "evil/other-model" } }).gatewayModel, REAL);
   // unusable: the role runs on its Claude fallback, never dead
-  for (const over of [{ hasEnv: false }, { llm: { claudeCliFallbackModel: LAST } }, { llm: { gatewayModel: GW } }, { llm: { gatewayModel: OPUS } }, { llm: {} }]) {
+  for (const over of [{ hasEnv: false }, { llm: { claudeCliFallbackModel: REAL } }, { llm: { gatewayModel: LAST } }, { llm: { gatewayModel: GW } }, { llm: { gatewayModel: OPUS } }, { llm: {} }]) {
     const r = at(GW, over);
     assert.deepEqual([r.kind, r.model], ["direct", OPUS]);
     assert.ok(r.problem);
@@ -75,14 +77,14 @@ test("config: a pasted real id never stays in a role key; router keys and their 
   for (const v of [GW, `gateway/${REAL}`, " Gateway/x ", "gateway"]) assert.equal(normalizeLlmModel(v), GW);
   assert.equal(normalizeLlmModel("vendor/x"), "vendor/x");
   assert.deepEqual(R.routerConfig({}), {
-    gatewayModel: null, gatewayTimeoutMs: 45000, gatewayNoCache: true,
+    gatewayModel: null, gatewayTimeoutMs: 45000, gatewayClaudeFallbackTimeoutMs: 90000, gatewayNoCache: true,
     screeningClaudeFallbackModel: OPUS, managementClaudeFallbackModel: SONNET, generalClaudeFallbackModel: SONNET,
     screeningGatewayEffort: "medium", managementGatewayEffort: "low", generalGatewayEffort: "medium",
   });
   const c = R.routerConfig({ gatewayNoCache: "false", gatewayTimeoutMs: 1, screeningGatewayEffort: "none", managementGatewayEffort: "turbo", generalGatewayEffort: null });
   assert.deepEqual([c.gatewayNoCache, c.gatewayTimeoutMs, c.screeningGatewayEffort, c.managementGatewayEffort, c.generalGatewayEffort], [false, 10000, "none", null, null]);
   const read = (f) => fs.readFileSync(path.join(WT, f), "utf8");
-  for (const f of ["tools/executor.js", "tools/definitions.js"]) assert.doesNotMatch(read(f), /gatewayModel\b.*\[|gatewayTimeoutMs|gatewayNoCache|GatewayEffort|ClaudeFallbackModel/, `${f}: operator only`);
+  for (const f of ["tools/executor.js", "tools/definitions.js"]) assert.doesNotMatch(read(f), /gatewayModel\b.*\[|gatewayTimeoutMs|gatewayClaudeFallbackTimeoutMs|gatewayNoCache|GatewayEffort|ClaudeFallbackModel/, `${f}: operator only`);
 });
 
 // ── success, all three roles ────────────────────────────────────────────────
@@ -153,9 +155,25 @@ test("breaker open: steps go straight to Claude; one alert pair; recovery after 
 });
 
 test("a refused key or a used-up budget opens the breaker at once, for 30 minutes", async () => {
-  assert.match(gatewayRefusal({ status: 400, message: "Budget has been exceeded" }).reason, /spend cap reached/);
-  assert.equal(gatewayRefusal({ status: 400, message: "context too long" }), null);
-  assert.equal(gatewayRefusal({ status: 500, message: "budget exceeded" }), null);
+  const cap = /spend cap reached/, key = /key refused/;
+  for (const [status, message, want, extra] of [
+    [400, "Budget has been exceeded! Current cost: 1.21, Max budget: 1.0", cap],
+    [400, "context too long: 210000 tokens", null],
+    [400, "thinking budget exceeds the maximum of 8192", null],
+    [400, "budget_tokens must not exceed max_tokens", null],
+    [500, "budget exceeded", null],
+    [402, "", cap], [402, "Payment Required", cap], [402, "This request requires more credits, or fewer max_tokens.", cap],
+    [401, "Invalid API key", key], [403, "not allowed for this team", key], [403, "Your credit balance is too low", cap],
+    [429, "Quota exceeded for quota metric 'requests per minute' and limit 'RPM per project'", null],
+    [429, "Rate limit reached on requests per min. Limit: 3. Try again in 20s. Add a payment method at https://platform.example.com/account/billing/credits-exhausted to raise it.", null],
+    [429, "Too many requests", null], [429, "Resource has been exhausted (e.g. check quota).", null],
+    [429, "You exceeded your current quota, please check your plan and billing details.", cap, { code: "insufficient_quota" }],
+    [429, "ExceededBudget: key over budget", cap], [429, "x", cap, { type: "budget_exceeded" }], [429, "Monthly spending limit reached", cap],
+    [404, "model not found", null], [422, "tools.3.function: invalid schema", null],
+  ]) {
+    const r = gatewayRefusal({ status, message, ...extra });
+    if (want) assert.match(r?.reason ?? "", want, `${status} ${message}`); else assert.equal(r, null, `${status} ${message}`);
+  }
   for (const [bad, text] of [[err(401), /HTTP 401.* key refused/], [err(400, "ExceededBudget: budget has been exceeded"), /spend cap reached/]]) {
     const m = { ...SCREEN, role: "MANAGER", goal: "judge" };
     const o = await drive({ ...ON, cli: "ok", primary: [bad], runs: [m, m, { ...m, shiftMs: GATEWAY_REFUSED_COOLDOWN_MS - 60_000 }] });
@@ -287,7 +305,7 @@ test("reads of one gateway answer run at most six at a time", async () => {
   assert.equal(o.requests[1].body.messages.filter((m) => m.role === "tool").length, 14);
 });
 
-test("optional fields: omitted when off, dropped and remembered when the gateway refuses them; no-cache is never dropped", async () => {
+test("optional fields: omitted when off, dropped and remembered when the gateway refuses them", async () => {
   const off = await drive({ ...ON, config: { ...ON.config, gatewayNoCache: false, screeningGatewayEffort: null }, primary: [say("NO DEPLOY: a")], runs: [SCREEN] });
   assert.equal("cache" in off.requests[0].body, false);
   assert.equal("reasoning_effort" in off.requests[0].body, false);
@@ -314,16 +332,19 @@ test("singleCompletion follows the management role: gateway, then Claude, then t
   const last = await drive({ ...ON, cli: "fail", primary: [err(500)], runs: [run] });
   assert.deepEqual(last.results, [{ text: "from last", model: LAST }]);
   assert.deepEqual(providers(last), ["fallback-last"]);
-  const slow = await drive({ ...ON, cli: [cliSay("x")], primary: [{ hang: true }], runs: [{ ...run, single: { timeoutMs: 6000 } }] });
+  const slow = await drive({ ...ON, cli: [cliSay("x")], primary: [{ hang: true }], runs: [{ ...run, single: { timeoutMs: 8000 } }] });
   assert.deepEqual(slow.results, [{ text: cliSay("x"), model: SONNET }]);
-  assert.ok(slow.walls[0] < 6000, "the gateway gets half of the budget");
+  // Half of 8 s for the gateway: later than that = it was given more, earlier = less. (Not 6 s: the driver
+  // fires a 3000 ms timer at once, which hid a gateway that got the whole budget.)
+  assert.ok(slow.walls[0] >= 3900 && slow.walls[0] < 5200, `the gateway gets half of the budget (${slow.walls[0]} ms)`);
+  assert.equal(slow.logs.filter((l) => /single: gateway model failed after (3\.9|4\.\d)s: too late/.test(l)).length, 1);
   assert.deepEqual(slow.alerts, []);
 });
 
 // ── not configured, settings, secrecy ───────────────────────────────────────
 
 test("without the env pair or a usable id a gateway role is its Claude chain, with one warning", async () => {
-  for (const over of [{ gateway: "off" }, { gateway: "half" }, { config: { ...ROLES } }]) {
+  for (const over of [{ gateway: "off" }, { gateway: "half" }, { config: { ...ROLES } }, { config: { ...ROLES, claudeCliFallbackModel: REAL } }]) {
     const o = await drive({ ...ON, ...over, cli: "ok", settings: true, primary: [say("wrong")], runs: [SCREEN, { ...SCREEN, role: "MANAGER", goal: "judge" }].map((r) => ({ ...r, goal: "status" })) });
     assert.deepEqual(o.results, ["from claude", "from claude"]);
     assert.deepEqual(providers(o), ["claude-cli", "claude-cli"]);
@@ -337,7 +358,7 @@ test("without the env pair or a usable id a gateway role is its Claude chain, wi
 
 test("the real id is in the requests and nowhere else, also when claudeCliFallbackModel holds it or a claude-cli/ role falls back to it", async () => {
   const echo = err(404, `The model ${REAL} does not exist at https://api.gateway.example/v1`);
-  const mixed = { ...ROLES, claudeCliFallbackModel: REAL, generalModel: SONNET };
+  const mixed = { ...ROLES, gatewayModel: REAL, claudeCliFallbackModel: REAL, generalModel: SONNET };
   const o = await drive({ ...ON, config: mixed, cli: "fail", settings: true, primary: [echo, echo, say("ok"), say("ok")],
     runs: [{ ...SCREEN, goal: "status" }, { role: "GENERAL", model: SONNET, goal: "hi" }, { role: "GENERAL", model: SONNET, goal: "hi" }, { ...SCREEN, goal: "status" }] });
   assert.ok(to(o, "primary").every((r) => r.body.model === REAL));
@@ -347,6 +368,104 @@ test("the real id is in the requests and nowhere else, also when claudeCliFallba
   noLeak(o);
   const pasted = await drive({ ...ON, config: { ...ON.config, screeningModel: `gateway/${REAL}` }, settings: true, primary: [say("ok")], runs: [{ ...SCREEN, goal: "status", model: `gateway/${REAL}` }] });
   noLeak(pasted);
+});
+
+test("a gateway role without the env pair: the id left in claudeCliFallbackModel is in no log, alert or text", async () => {
+  const screen = SCREEN;
+  const texts = [err(429, `Rate limit for ${REAL.toUpperCase()}`), err(429, `slow down ${REAL}`), err(401, `no access to ${REAL}`)];
+  for (const gateway of ["off", "half"]) {
+    for (const [name, last, model] of [
+      ["answers", [say("NO DEPLOY: x")], REAL], ["refused", [err(404, `${REAL} not found`), say("NO DEPLOY: x")], REAL],
+      ["down", texts, REAL], ["no choices", [{ body: { model: REAL, error: { message: `${REAL} broke` } } }], REAL],
+      ["cut call", [answer({ tool_calls: [call("deploy_position", "{\"a\":")] }, "length"), say("NO DEPLOY: x")], REAL],
+    ]) {
+      const o = await drive({ gateway, config: { ...ROLES, claudeCliFallbackModel: model }, cli: "fail", settings: true, last,
+        runs: [screen, screen, screen, { role: "MANAGER", model: GW, single: { timeoutMs: 24000 } }] });
+      assert.equal(to(o, "primary").length, 0);
+      assert.equal(o.requests[0].body.model, REAL, `${gateway} ${name}: it is what the operator configured for this endpoint`);
+      assert.ok(o.logs.some((l) => /falling back to custom-fallback/.test(l)), name);
+      const want = ["down", "no choices"].includes(name) ? /LLM down[\s\S]*custom-fallback|Claude CLI failing[\s\S]*custom-fallback/ : /Claude CLI failing[\s\S]*custom-fallback/;
+      assert.ok(o.alerts.some((a) => want.test(a)), `${name} ${JSON.stringify(o.alerts)}`);
+      noLeak(o);
+    }
+  }
+  // the gateway's own id is never sent to the other endpoint
+  const own = await drive({ gateway: "off", config: { ...ROLES, gatewayModel: REAL, claudeCliFallbackModel: REAL }, cli: "fail", last: [say("NO DEPLOY: x")], runs: [screen] });
+  assert.deepEqual(own.requests.map((r) => r.body.model), [LAST]);
+  noLeak(own);
+});
+
+test("mask: the id in any letter case, its last segment, echoed names; a text that still looks like it names one is withheld", () => {
+  const m = (t, modelId = "vendor/Example-Chat-9") => maskGatewayText(t, { modelId, baseUrl: "https://api.gateway.example/v1", apiKey: "k-1" });
+  for (const [text, want] of [
+    ["VENDOR/EXAMPLE-CHAT-9 is overloaded", "<model> is overloaded"], ["example-chat-9 overloaded", "<model> overloaded"],
+    ["The model `other-name` does not exist", "The model <model> does not exist"], ["Received Model Group=some-name", "Received Model Group<model>"],
+    ["model: abc", "model<model>"], ["the model is overloaded, retry", "the model is overloaded, retry"], ["max_tokens 16384 is too large", "max_tokens 16384 is too large"],
+    ["upstream other-chat-4 failed", "provider text withheld"], ["see org/thing-2", "provider text withheld"],
+  ]) assert.equal(m(text), want, text);
+  assert.equal(maskGatewayText("other-chat-4 at https://api.gateway.example/x", { baseUrl: "https://api.gateway.example/v1" }), "other-chat-4 at <url>", "without a hidden id the text is as before");
+});
+
+test("no-cache refused: the same request once without it, remembered, one log line, one alert, shown by /llm — both uses of the gateway", async () => {
+  const claudeFirst = { screeningModel: SONNET, managementModel: SONNET, generalModel: SONNET, claudeCliFallbackModel: REAL };
+  for (const [config, run, name] of [[ON.config, SCREEN, "primary"], [claudeFirst, { ...SCREEN, model: SONNET }, "fallback"]]) {
+    for (const [status, message] of [[400, "Unrecognized request argument supplied: cache"], [422, "Unknown field in the request"], [400, "'cache' is not permitted"]]) {
+      const o = await drive({ ...ON, config, cli: "fail", primary: [say("NO DEPLOY: a")], primaryRefuses: { field: "cache", status, message }, runs: [run, run, run] });
+      assert.deepEqual(o.results, Array(3).fill("NO DEPLOY: a"), name);
+      assert.deepEqual(o.requests.map((r) => [r.to, "cache" in r.body]), [["primary", true], ["primary", false], ["primary", false], ["primary", false]], `${name} ${message}`);
+      const { cache, ...rest } = o.requests[0].body;
+      assert.deepEqual(rest, o.requests[1].body, "nothing else changed");
+      assert.equal(o.logs.filter((l) => l.includes("[LLM_FALLBACK] gateway refused the no-cache field — sending without it; identical requests may return a stored answer")).length, 1);
+      assert.equal(o.alerts.filter((a) => /refused the no-cache field/.test(a)).length, 1);
+      assert.match(o.report, /The gateway refused the no-cache field/);
+    }
+  }
+  // Another refusal does not cost the field: not named, or refused again without it.
+  const other = await drive({ ...ON, cli: "ok", primary: [err(400, "Unknown field: messages"), say("NO DEPLOY: a")], runs: [SCREEN, SCREEN] });
+  assert.ok(other.requests.every((r) => r.body.cache));
+  const again = await drive({ ...ON, cli: [cliSay("NO DEPLOY: c")], primary: [err(400, "Unknown field"), err(400, "Unknown field"), say("NO DEPLOY: a")], runs: [SCREEN, SCREEN] });
+  assert.deepEqual(again.requests.map((r) => "cache" in r.body), [true, false, true]);
+  assert.equal(again.alerts.length, 0);
+  assert.doesNotMatch(again.report, /no-cache/);
+});
+
+test("five refused requests in a row: one alert, two minutes on Claude, back when the probe is answered", async () => {
+  const m = { ...SCREEN, role: "MANAGER", goal: "judge" };
+  const n = GATEWAY_REFUSAL_STREAK;
+  const bad = Array.from({ length: n + 1 }, (_, i) => err([400, 404, 422][i % 3], "no"));
+  const later = { ...m, shiftMs: GATEWAY_REFUSAL_STREAK_COOLDOWN_MS + 1000 };
+  const o = await drive({ ...ON, cli: "ok", primary: [...bad, say("gw")], runs: [...Array(n + 1).fill(m), later, m, later] });
+  assert.deepEqual(o.results, [...Array(n + 3).fill("from claude"), "gw"]);
+  assert.equal(to(o, "primary").length, n + 2, "skipped while open; one probe refused, the next answered");
+  assert.equal(o.alerts.length, 2);
+  assert.match(o.alerts[0], /^⚠️ <b>Gateway model keeps refusing requests<\/b> \(HTTP 404\) — using Claude · skipped until/);
+  assert.match(o.alerts[1], /^✅ <b>Gateway model back/);
+  const mixed = await drive({ ...ON, cli: "ok", primary: [err(400), err(400), err(400), err(400), say("gw"), err(400)], runs: Array(9).fill(m) });
+  assert.deepEqual(mixed.alerts, [], "an answer in between starts the count again");
+  assert.equal(to(mixed, "primary").length, 9);
+});
+
+test("one step has an end: Claude behind the gateway is cut off at 90 s, the last resort gets one attempt of 60 s; a claude-cli/ role keeps its own limit", async () => {
+  const m = { ...SCREEN, role: "MANAGER", goal: "judge" };
+  const cut = await drive({ ...ON, cli: "hang", primary: [err(500)], timers: { 90000: 200 }, runs: [m] });
+  assert.deepEqual(cut.results, ["from last"]);
+  assert.ok(cut.logs.some((l) => /falling back to google\/gemini-3\.7-flash: Claude CLI timed out after 90s/.test(l)));
+  const own = await drive({ ...ON, config: { ...ON.config, claudeCliTimeoutMs: 70000 }, cli: "hang", primary: [err(500)], timers: { 70000: 200 }, runs: [m] });
+  assert.deepEqual(own.results, ["from last"], "never more than claudeCliTimeoutMs");
+  const direct = await drive({ ...ON, config: { screeningModel: SONNET }, cli: "hang", gateway: "off", timers: { 240000: 200 }, runs: [{ ...m, model: SONNET }] });
+  assert.ok(direct.logs.some((l) => /timed out after 240s/.test(l)));
+  for (const last of [[{ hang: true }], [{ hangBody: true }]]) {
+    const o = await drive({ ...ON, cli: "fail", primary: [err(500)], last, timers: { 60000: 400, 59999: 400, 59998: 400, 59997: 400, 59996: 400, 59995: 400 }, runs: [m] });
+    assert.deepEqual(o.results, ["THROWN timeout (60 s)"]);
+    assert.ok(o.alerts.some((a) => /LLM down[\s\S]*timeout \(60 s\)/.test(a)));
+  }
+  for (const last of [err(503), err(429), { body: { error: { code: 502, message: "x" } } }]) {
+    const o = await drive({ ...ON, cli: "fail", primary: [err(500)], last: [last, say("late")], runs: [m] });
+    assert.match(o.results[0], /^THROWN/);
+    assert.equal(to(o, "last").length, 1, "one attempt");
+    assert.deepEqual(o.waits, []);
+    assert.ok(o.alerts.some((a) => /LLM down/.test(a)));
+  }
 });
 
 test("settings: gateway/default is served and may be set only while the gateway can answer; another gateway/ id never", async () => {
@@ -363,6 +482,9 @@ test("settings: gateway/default is served and may be set only while the gateway 
     out.push(await set("${GW}"));
     env.LLM_FALLBACK_BASE_URL = "http://x.invalid/v1"; env.LLM_FALLBACK_API_KEY = "k";
     out.push(await set("${GW}"));
+    config.llm.claudeCliFallbackModel = "${REAL}"; // a model can set this one: it does not make the gateway usable
+    const refused = await executeTool("update_config", { changes: { screeningModel: "${GW}" } });
+    out.push([refused.success === true, /gatewayModel is not set/.test(refused.error)]);
     config.llm.gatewayModel = "${REAL}";
     out.push(await set("gateway/${REAL}"), await set("${GW}"), await set("${SONNET}"));
     process.stdout.write(JSON.stringify({ out, lines }), () => process.exit(0));`;
@@ -371,7 +493,7 @@ test("settings: gateway/default is served and may be set only while the gateway 
   delete env.LLM_FALLBACK_BASE_URL; delete env.LLM_FALLBACK_API_KEY;
   const { out, lines } = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "ignore"] }));
   const before = out[0][1];
-  assert.deepEqual(out, [[false, before], [false, before], [false, before], [true, GW], [true, SONNET]]);
+  assert.deepEqual(out, [[false, before], [false, before], [false, true], [false, before], [true, GW], [true, SONNET]]);
   assert.doesNotMatch(lines.join("\n"), new RegExp(REAL));
 });
 
@@ -409,7 +531,12 @@ test("claude-cli/ and plain roles equal the base commit: requests, waits, result
   assert.doesNotThrow(() => git(["cat-file", "-e", `${BASE_COMMIT}^{commit}`]), `commit ${BASE_COMMIT} is missing`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmrt-base-"));
   tmpDirs.push(dir);
-  execFileSync("tar", ["-x", "-C", dir], { input: git(["archive", "--format=tar", BASE_COMMIT]) });
+  for (const f of git(["ls-files", "-co", "--exclude-standard"]).toString().split("\n")) {
+    if (!/\.(js|json|sql|cjs|mjs)$/.test(f) || /^(test|docs|scripts)\//.test(f) || !fs.existsSync(path.join(WT, f))) continue;
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.copyFileSync(path.join(WT, f), path.join(dir, f));
+  }
+  for (const f of LLM_LAYER) fs.writeFileSync(path.join(dir, f), git(["show", `${BASE_COMMIT}:${f}`]));
   fs.symlinkSync(fs.realpathSync(path.join(WT, "node_modules")), path.join(dir, "node_modules"));
   const fb = { gateway: "on", config: { claudeCliFallbackModel: "gw-general" }, last: [say("from last")] };
   const screen = { goal: SCREEN.goal, maxOutputTokens: 2048, tools: { deploy_position: { result: { success: true } } } };

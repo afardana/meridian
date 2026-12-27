@@ -958,8 +958,9 @@ export const config = {
     fallbackTimeoutMs:      fallbackTimeoutFrom(u.fallbackTimeoutMs),
     // Gateway as PRIMARY (llm-router.js): a role model "gateway/default" runs gateway → Claude CLI →
     // last resort. Read at startup, operator only (none is an update_config key):
-    //   gatewayModel          the gateway's real model id; absent → claudeCliFallbackModel
+    //   gatewayModel          the gateway's real model id; absent → the role runs on its Claude chain
     //   gatewayTimeoutMs      one attempt incl. the body, 45000 (10 s … 5 min)
+    //   gatewayClaudeFallbackTimeoutMs  Claude's time for a step the gateway did not answer, 90000
     //   gatewayNoCache        true: ask for a fresh answer on every gateway request, fallback included
     //   <role>ClaudeFallbackModel  claude-cli/ id behind the gateway (screening: Opus, others: Sonnet)
     //   <role>GatewayEffort   none|minimal|low|medium|high; null or unknown → field not sent

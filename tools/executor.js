@@ -1217,7 +1217,7 @@ const toolMap = {
     };
 
     // A gateway/… role model (llm-router.js): only the placeholder, and only while the gateway can
-    // answer. Refused before anything is logged, because what was typed may be the gateway's real id.
+    // answer (env pair and the operator's gatewayModel). Refused before anything is logged, because what was typed may be the gateway's real id.
     for (const [key, val] of Object.entries(changes)) {
       if (!/^(screening|management|general)Model$/i.test(key) || !isGatewayRoleModel(val)) continue;
       const problem = val !== GATEWAY_ROLE_ID ? `a gateway role model is written exactly ${GATEWAY_ROLE_ID}`

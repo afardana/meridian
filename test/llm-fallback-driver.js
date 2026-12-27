@@ -9,6 +9,8 @@
 // stdin is recorded. run.tools = { name: { ms, result } }: the tools are not executed; a toolGate
 // answers for them (other names get {}) and out.tools records every start and end.
 // Without run.tools the real executor runs (DRY_RUN); sc.state = the state.json it reads.
+// sc.primaryRefuses = { field, status, message }: a request that carries the field gets this error
+// instead of the next answer. sc.timers = { "90000": 300 }: such a timer fires early. cli "hang": never answers.
 // An answer is { status?, body?, hang?, hangBody? }; the last one repeats. No live endpoint is used.
 import fs from "node:fs";
 import http from "node:http";
@@ -27,6 +29,7 @@ console.error = (...a) => { out.logs.push(a.join(" ")); };
 const LOOP_WAITS = new Set([3000, 5000, 6000, 10000, 15000, 30000]);
 const realSetTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (fn, ms, ...rest) => {
+  if (sc.timers?.[ms]) return realSetTimeout(fn, sc.timers[ms], ...rest);
   if (!LOOP_WAITS.has(ms)) return realSetTimeout(fn, ms, ...rest);
   out.waits.push(ms);
   return realSetTimeout(fn, 1, ...rest);
@@ -43,8 +46,10 @@ function serve(name, answers) {
     let raw = "";
     req.on("data", (d) => { raw += d; });
     req.on("end", () => {
-      const a = answers[Math.min(n++, answers.length - 1)];
-      out.requests.push({ to: name, url: req.url, auth: req.headers.authorization, body: JSON.parse(raw) });
+      const body = JSON.parse(raw);
+      const no = name === "primary" && sc.primaryRefuses && sc.primaryRefuses.field in body ? sc.primaryRefuses : null;
+      const a = no ? { status: no.status, body: { error: { message: no.message } } } : answers[Math.min(n++, answers.length - 1)];
+      out.requests.push({ to: name, url: req.url, auth: req.headers.authorization, body });
       if (a.hang) return;
       res.writeHead(a.status ?? 200, { "content-type": "application/json", "retry-after-ms": "1" });
       if (a.hangBody) { res.write('{"choices":['); return; }
@@ -61,6 +66,7 @@ const reply = path.join(dir, "reply.json");
 fs.writeFileSync(reply, JSON.stringify({ type: "result", is_error: false, result: JSON.stringify({ action: "respond", content: "from claude" }) }));
 fs.writeFileSync(claude, sc.cli === "ok"
   ? `#!/bin/sh\ncat >/dev/null\ncat '${reply}'\n`
+  : sc.cli === "hang" ? "#!/bin/sh\nexec sleep 20\n"
   : "#!/bin/sh\ncat >/dev/null\necho 'scripted cli failure' >&2\nexit 1\n", { mode: 0o755 });
 const cliLog = path.join(dir, "cli-inputs.jsonl");
 if (Array.isArray(sc.cli)) {

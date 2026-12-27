@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
  * Preflight for roles on `gateway/default` (llm-router.js): run on the server BEFORE a role is
- * switched. It only calls the gateway, one request at a time, with synthetic data; it reads the
+ * switched. It only calls the gateway (one request at a time, three at once in one check) with synthetic data; it reads the
  * configuration and changes nothing (no state, no config, no transaction, no Claude call).
  *
  *   cd /opt/meridian && sudo -u angga node scripts/research/gateway-preflight.mjs > /tmp/gateway-preflight.json
  *
  * URL and key: LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY (.env). Model: GATEWAY_PREFLIGHT_MODEL,
- * else gatewayModel / claudeCliFallbackModel from user-config.json, as the router resolves it.
+ * else gatewayModel from user-config.json, as the router resolves it.
  * PASS / FAIL / INFO lines go to stderr, one JSON summary to stdout; neither names the model, the
  * host or the key. Exit 0 = every required check passed, 1 = one failed, 2 = not configured.
  *
- * Cost of one run: 28 requests and about 0.15M prompt tokens, i.e. about USD 0.01–0.02 at the rate
+ * Cost of one run: 32–33 requests and about 0.17M prompt tokens, i.e. about USD 0.01–0.02 at the rate
  * seen in the capability probes (USD 0.08 per million prompt tokens, output included); 3–6 minutes.
  */
 import { randomBytes } from "node:crypto";
@@ -27,6 +27,8 @@ import {
 import { isNoDeployAnswer } from "../../llm-cli.js";
 import { buildSystemPrompt } from "../../prompt.js";
 import { getToolsForRole } from "../../role-tools.js";
+import { buildStraddleContext, resolveStraddleAnswer, STRADDLE_SYSTEM_PROMPT, straddleDecisionTimeoutMs, summarizeCandles } from "../../straddle-decision.js";
+import { straddleRangeLimits } from "../../straddle-range.js";
 
 const env = gatewayEnv();
 const model = process.env.GATEWAY_PREFLIGHT_MODEL?.trim() || primaryGatewayModel(config.llm, FALLBACK_LLM_MODEL);
@@ -36,6 +38,8 @@ if (!env || !model) {
   process.stdout.write(`${JSON.stringify({ ok: false, configured: false })}\n`, () => process.exit(2));
   await new Promise(() => {});
 }
+const roleReady = !!primaryGatewayModel(config.llm, FALLBACK_LLM_MODEL);
+if (!roleReady) print("NOTE gatewayModel is not set in user-config.json: a gateway/default role would run on Claude until it is");
 const deadlineMs = config.llm.gatewayTimeoutMs;
 const TX = new Set(["deploy_position", "close_position", "claim_fees", "swap_token", "rebalance_position"]);
 const mask = (t) => maskGatewayText(t, { ...env, modelId: model });
@@ -181,9 +185,12 @@ if (checks[0].ok) {
 
   // e) parallel calls
   const all = getToolsForRole("GENERAL", "hello there");
-  const par = await step("GENERAL", chat("GENERAL", `In one answer call get_wallet_balance, get_my_positions, and get_token_info for each of the queries AAA, BBB and CCC. (${nonce()})`), all, { requested: 16384 });
+  const par = await step("GENERAL", chat("GENERAL", `Two independent reads: call get_wallet_balance and get_my_positions together, both in this one answer. (${nonce()})`), all, { requested: 16384 });
   const n = par.message?.tool_calls?.length ?? 0;
-  report("e", "several calls in one answer, each with valid JSON arguments", n > 0 && !badCalls(par.message, all).length, `${n} call(s), ${all.length} tools offered, ${secs(par.ms)}`, { data: { calls: n, tools_offered: all.length, ms: par.ms } });
+  const validCalls = n > 0 && !badCalls(par.message, all).length;
+  const oneByOne = validCalls && n === 1; // the router works either way, it only takes more steps
+  report("e", "two independent reads come back as two calls in one answer", validCalls && n >= 2,
+    `${oneByOne ? "the model returns one call per answer; reads will take one step each" : `${n} call(s)${validCalls || !n ? "" : ", not all valid"}`}, ${all.length} tools offered, ${secs(par.ms)}`, { required: !oneByOne, data: { calls: n, tools_offered: all.length, ms: par.ms } });
 
   // f) a cut-off tool call
   for (const cap of [12, 40]) {
@@ -201,11 +208,18 @@ if (checks[0].ok) {
   const textOf = (r) => r.json?.choices?.[0]?.message?.content ?? null;
   const first = await ask(cacheBody, { noCache: false });
   const again = await ask(cacheBody, { noCache: false });
-  const stored = textOf(first) != null && textOf(first) === textOf(again);
-  report("g1", "without the no-cache field a repeated request returns the stored answer", stored, `${secs(first.ms)} then ${secs(again.ms)}, texts ${stored ? "identical" : "different"}`, { required: false, data: { stored, ms: [first.ms, again.ms] } });
+  const plainRuns = [first, again];
+  const isStored = () => textOf(first) != null && plainRuns.slice(1).some((r) => textOf(r) === textOf(first));
+  if (!isStored()) { // the store may be written after the answer went out
+    await new Promise((r) => setTimeout(r, 5000));
+    plainRuns.push(await ask(cacheBody, { noCache: false }));
+  }
+  const stored = isStored();
+  report("g1", "without the no-cache field a repeated request returns the stored answer", stored, `${plainRuns.map((r) => secs(r.ms)).join(", ")}, texts ${stored ? "identical" : "different, also after 5 s"}`, { required: false, data: { stored, ms: plainRuns.map((r) => r.ms) } });
   const fresh = [await ask(cacheBody), await ask(cacheBody)];
   const texts = [textOf(first), ...fresh.map(textOf)];
-  report("g2", "with the no-cache field every answer is new", texts.every((t) => t != null) && new Set(texts).size === 3, fresh.map((r) => (r.json ? secs(r.ms) : `HTTP ${r.status} ${r.error}`)).join(" and "), { data: { ms: fresh.map((r) => r.ms), distinct: new Set(texts).size } });
+  report("g2", "with the no-cache field every answer is new", texts.every((t) => t != null) && new Set(texts).size === 3, fresh.map((r) => (r.json ? secs(r.ms) : `HTTP ${r.status} ${r.error}`)).join(" and "), { data: { ms: fresh.map((r) => r.ms), distinct: new Set(texts).size, bypass_proven: stored } });
+  if (!stored) print("NOTE g) bypass not proven: this gateway stored nothing even without the field, so g2 does not show that the field works");
 
   // h) reasoning effort
   const used = new Set(Object.keys(ROUTER_ROLES).map(effortOf).filter(Boolean));
@@ -226,6 +240,28 @@ if (checks[0].ok) {
   const ms = runs.map((x) => x.r.ms).sort((a, b) => a - b);
   report("l", "five screening steps in a row, all usable and inside the deadline", runs.every((x) => x.decided) && ms[4] < deadlineMs, `min ${secs(ms[0])}, median ${secs(ms[2])}, max ${secs(ms[4])}; usable ${runs.filter((x) => x.decided).length}/5`, { data: { ms, usable: runs.filter((x) => x.decided).length } });
 
+  // m) the straddle question at its real size, in the gateway's half of its time
+  const c = (n, sec) => summarizeCandles(Array.from({ length: n }, (_, i) => ({ timestamp: i * sec, open: 1 + i / 100, high: 1.02 + i / 100, low: 0.99 + i / 100, close: 1.01 + i / 100, volume: 21000 + i * 900 })));
+  const now = Date.now();
+  const context = buildStraddleContext({
+    p: { pair: "TESTA-SOL", lower_bin: -469, upper_bin: -400, active_bin: -392, bin_step: 100, pnl_pct: 3.42 }, cfg: config.management, now,
+    tracked: { amount_sol: 2, tvl_lane: "normal", deployed_at: new Date(now - 7_200_000).toISOString(), base_token_created_at: new Date(now - 90 * 3_600_000).toISOString() },
+    m: { proceeds_sol: 2.068, c5: c(12, 300), c15: c(8, 900), c1h: c(24, 3600), rule: { enforce: true, reason: "3/3 green 5m candles, net +2.1 %" }, quote: { sol_converted: 1.034, impact_pct: 0.41 }, grace_min: 60,
+      pool: { tvl: 164000, volume_24h: 2_100_000, fee_tvl_24h: 9.4, volume_1h: 120000, fee_tvl_1h: 0.62, dynamic_fee_pct: 1.2, mcap: 2_400_000, holders: 5210 },
+      history: [1, 2, 3, 4, 5].map((i) => ({ pnl_pct: i - 2.5, minutes_held: 60 * i, closed_at: new Date(now - i * 18_000_000).toISOString() })) },
+  });
+  // Collecting the context may use up to 8 s of the budget (index.js gatherStraddleContext) before the gateway gets its half.
+  const straddleShareMs = Math.round((straddleDecisionTimeoutMs(config.management) - 8000) / 2);
+  const straddleBody = { max_tokens: primaryOutputTokens(600, effortOf("MANAGER")), ...primaryOptionalFields({ role: "MANAGER", effort: effortOf("MANAGER"), hasTools: false }) };
+  const straddleMessages = [{ role: "system", content: STRADDLE_SYSTEM_PROMPT }, { role: "user", content: `DATA:\n${JSON.stringify({ ...context, run: nonce() })}` }];
+  const straddle = await ask({ messages: portableMessages(gatewayMessages(straddleMessages, "MANAGER")), ...straddleBody });
+  const verdict = resolveStraddleAnswer(straddle.json && normalizePrimaryResponse(straddle.json).choices?.[0]?.message?.content, { binStep: 100, proceedsSol: 2.068, limits: straddleRangeLimits(config.management) });
+  report("m", `the straddle question is answered usably inside its share of ${secs(straddleShareMs)}`, verdict.ok && straddle.ms < straddleShareMs, `${straddle.json ? (verdict.ok ? verdict.decision.action : verdict.why) : `HTTP ${straddle.status} ${straddle.error}`}, ${secs(straddle.ms)}, ${straddle.json?.usage?.prompt_tokens ?? "?"} prompt tokens`, { data: { ms: straddle.ms, share_ms: straddleShareMs, action: verdict.ok ? verdict.decision.action : null } });
+
+  // n) screening, management and chat can overlap
+  const together = await Promise.all(["SCREENER", "MANAGER", "GENERAL"].map((role) => step(role, chat(role, role === "SCREENER" ? screenGoal(nonce(), false) : role === "MANAGER" ? mGoal.replace(/\([0-9a-f]{12}\)/, `(${nonce()})`) : `show my open positions (${nonce()})`), role === "SCREENER" ? sTools : role === "MANAGER" ? mTools : gTools)));
+  report("n", "three requests at the same time, one per role", together.every((r) => r.message && r.ms < deadlineMs), together.map((r) => `${r.why ?? "ok"} ${secs(r.ms)}`).join(", "), { data: { ms: together.map((r) => r.ms) } });
+
   // j) error shapes, last: a refused key must not disturb the checks above
   const tiny = { messages: [{ role: "user", content: "hi" }], max_tokens: 16 };
   const badModel = await ask({ ...tiny, model: "example-model-that-does-not-exist" });
@@ -236,7 +272,8 @@ if (checks[0].ok) {
   report("j3", "a wrong key is recognised as refused", !!badKey.raw && !!gatewayRefusal(badKey.raw), `HTTP ${badKey.status}`, { data: { status: badKey.status } });
 }
 
+print("NOTE not checked here: the Claude fallback behind the gateway (this script makes no Claude call). Before switching, confirm that /llm shows Claude answering.");
 const failed = checks.filter((c) => c.required && !c.ok).map((c) => c.id);
 const ok = failed.length === 0;
 print(`${ok ? "PASS" : "FAIL"} preflight: ${checks.filter((c) => c.ok).length}/${checks.length} checks, required failures: ${failed.join(", ") || "none"}; ${totals.requests} requests, ${totals.prompt_tokens} prompt + ${totals.completion_tokens} completion tokens`);
-process.stdout.write(`${JSON.stringify({ ok, model: GATEWAY_ROLE_ID, deadline_ms: deadlineMs, efforts: Object.fromEntries(Object.entries(ROUTER_ROLES).map(([role, r]) => [r.name, effortOf(role)])), failed, totals, checks }, null, 2)}\n`, () => process.exit(ok ? 0 : 1));
+process.stdout.write(`${JSON.stringify({ ok, model: GATEWAY_ROLE_ID, gateway_model_set: roleReady, deadline_ms: deadlineMs, efforts: Object.fromEntries(Object.entries(ROUTER_ROLES).map(([role, r]) => [r.name, effortOf(role)])), failed, totals, checks }, null, 2)}\n`, () => process.exit(ok ? 0 : 1));
