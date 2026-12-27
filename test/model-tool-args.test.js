@@ -27,7 +27,7 @@ fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(stateWith()));
 
 const { sanitizeModelToolArgs, droppedArgsLogLine } = await import("../tool-args.js");
 const { tools } = await import("../tools/definitions.js");
-const { executeTool } = await import("../tools/executor.js");
+const { executeTool, _setToolForTests } = await import("../tools/executor.js");
 const { setPositionHold } = await import("../state.js");
 
 const drive = (scenario) => new Promise((resolve, reject) => {
@@ -44,9 +44,11 @@ const PATHS = {
   "fallback gateway": (name, args, run) => ({ gateway: "on", config: { claudeCliFallbackModel: "gw-general" }, primary: [native(name, args), say("done")], last: [say("never")], runs: [run] }),
   "native tool call": (name, args, run) => ({ last: [native(name, args), say("done")], runs: [{ ...run, model: "some/plain" }] }),
 };
+// A goal that offers the tool to GENERAL: no intent = everything but the intent-only tools.
+const OFFERS = (name) => ({ role: "GENERAL", goal: name === "update_config" ? "change it" : "go ahead" });
 // What the tool was called with (the tool itself is faked).
 async function passedOn(via, name, args) {
-  const o = await drive(PATHS[via](name, args, { role: "MANAGER", goal: "MANAGE", tools: { [name]: { result: { success: true } } } }));
+  const o = await drive(PATHS[via](name, args, { ...OFFERS(name), tools: { [name]: { result: { success: true } } } }));
   const c = o.callbacks.find((x) => x.at === "start");
   assert.equal(c?.name, name, JSON.stringify(o.results));
   return { args: c.args, logs: o.logs.filter((l) => l.includes("[TOOL_ARGS]")) };
@@ -54,7 +56,7 @@ async function passedOn(via, name, args) {
 
 for (const via of Object.keys(PATHS)) {
   test(`${via}: _operator_override in a model's rebalance_position does not skip the depth cap`, async () => {
-    const o = await drive({ ...PATHS[via]("rebalance_position", { position_address: POS, _operator_override: true }, { role: "GENERAL", goal: "rebalance it" }), state: stateWith() });
+    const o = await drive({ ...PATHS[via]("rebalance_position", { position_address: POS, _operator_override: true }, { role: "GENERAL", goal: "go ahead" }), state: stateWith() });
     const done = o.callbacks.find((c) => c.at === "finish");
     assert.equal(done.result.blocked, true, JSON.stringify(done.result));
     assert.match(done.result.reason, /chain depth 50 has reached rebalanceMaxCount/);
@@ -129,6 +131,79 @@ test("HOLD: neither _operator_override nor hold_override in the arguments opens 
     const r = await executeTool("close_position", { position_address: POS }, { operatorOverride: true });
     assert.equal(r.dry_run, true);
   } finally { setPositionHold(POS, false); }
+});
+
+// Four calls the reviewer ran on the real loop + executor before the role check (2026-12-27).
+const NOT_OFFERED = [
+  ["SCREENER", "update_config", { changes: { rebalanceMaxCount: 99, tvlFloorExitMode: "off", stopLossPct: -95 }, reason: "x" }],
+  ["SCREENER", "clear_lessons", { mode: "all" }],
+  ["SCREENER", "close_position", { position_address: POS }],
+  ["MANAGER", "update_config", { changes: { maxPositions: 20 }, reason: "x" }],
+];
+for (const via of Object.keys(PATHS)) {
+  test(`${via}: a tool the role was not offered is refused before anything runs; an offered one still runs`, async () => {
+    await Promise.all(NOT_OFFERED.map(async ([role, name, args]) => {
+      const label = `${role} ${name}`;
+      // the real executor, and a goal without a tool requirement so the final text is accepted
+      const o = await drive({ ...PATHS[via](name, args, { role, goal: "review" }), state: stateWith() });
+      assert.deepEqual(o.callbacks, [], label);
+      assert.deepEqual(o.results, ["done"], label);
+      assert.equal(o.logs.filter((l) => l.includes(`[TOOL_ROLE] ${role}: refused ${name} (not offered to this role)`)).length, 1, label);
+      assert.ok(!o.logs.some((l) => /self-tuned|update_config: config|\[TOOL_ARGS\]/.test(l)), label);
+      const seen = o.cliInputs.length ? o.cliInputs.at(-1).stdin : JSON.stringify(o.requests.at(-1).body.messages);
+      assert.ok(seen.includes(`Tool ${name} is not available to this role`), label);
+      const gated = await drive(PATHS[via](name, args, { role, goal: "review", tools: { [name]: { result: { success: true } } } }));
+      assert.deepEqual(gated.tools, [], `${label}: toolGate not reached`);
+    }));
+    for (const [role, name] of [["SCREENER", "deploy_position"], ["MANAGER", "close_position"]]) {
+      for (const called of [name, `${name}<|channel|>commentary`]) {
+        const o = await drive(PATHS[via](called, { pool_address: POOL, position_address: POS }, { role, goal: "review", tools: { [name]: { result: { success: true } } } }));
+        assert.deepEqual(o.tools.map((e) => `${e.at}:${e.name}`), [`start:${name}`, `end:${name}`], called);
+        assert.ok(!o.logs.some((l) => l.includes("[TOOL_ROLE]")), called);
+      }
+    }
+  });
+}
+
+test("a refused call uses up nothing and is not tool use", async () => {
+  const both = { body: { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: ["close_position", "deploy_position"].map((name, i) => ({ id: `c${i}`, type: "function", function: { name, arguments: '{"pool_address":"A"}' } })) } }] } };
+  const run = { role: "SCREENER", goal: "deploy the best candidate", model: "some/plain", maxSteps: 8, tools: { deploy_position: { result: { success: true } } } };
+  const o = await drive({ last: [both, say("done")], runs: [run] });
+  assert.deepEqual(o.callbacks.map((c) => `${c.at}:${c.name}`), ["start:deploy_position", "finish:deploy_position"]);
+  const replies = o.requests.at(-1).body.messages.filter((m) => m.role === "tool");
+  assert.deepEqual(replies.map((m) => m.tool_call_id), ["c0", "c1"], "every call gets a result");
+  const claimed = await drive({ last: [native("close_position", {}), say("🚀 DEPLOYED")], runs: [run] });
+  assert.equal(claimed.finals[0].noToolFallback, true, "a claimed deploy after only a refused call is not accepted");
+});
+
+test("the Claude wrapper and the native tools parameter show the same list, for every role", async () => {
+  const goals = [["SCREENER", "x"], ["MANAGER", "x"], ["GENERAL", "go ahead"], ["GENERAL", "what is my balance"],
+    ["GENERAL", "Study top LPers across these pools by calling study_top_lpers for each. Derive lessons using add_lesson. Summarize what you learned."]];
+  for (const [role, goal] of goals) {
+    const run = { role, goal, maxSteps: 1 };
+    const [cli, plain, gw] = await Promise.all([
+      drive({ cli: [JSON.stringify({ action: "respond", content: "ok" })], last: [say("never")], runs: [run] }),
+      drive({ last: [say("ok")], runs: [{ ...run, model: "some/plain" }] }),
+      drive({ gateway: "on", config: { claudeCliFallbackModel: "gw-general" }, primary: [say("ok")], last: [say("never")], runs: [run] }),
+    ]);
+    const names = plain.requests[0].body.tools.map((t) => t.function.name);
+    assert.deepEqual(gw.requests[0].body.tools.map((t) => t.function.name), names, goal);
+    const prompt = cli.cliInputs[0].stdin.split("CONVERSATION TRANSCRIPT:")[0];
+    assert.deepEqual([...prompt.split("AVAILABLE TOOLS:\n")[1].matchAll(/^- ([a-z_]+): /gm)].map((m) => m[1]).filter((n) => tools.some((t) => t.function.name === n)), names, `${role} ${goal}`);
+    if (goal.startsWith("Study")) for (const n of ["study_top_lpers", "add_lesson"]) assert.ok(names.includes(n), n);
+  }
+});
+
+test("close_position on a position that is not held: an _operator_override argument never reaches the tool", async () => {
+  const got = [];
+  const restore = _setToolForTests("close_position", async (a) => { got.push(a); return { dry_run: true }; });
+  try {
+    await executeTool("close_position", { position_address: POS, reason: "r", _operator_override: true });
+    await executeTool("close_position", { position_address: POS, reason: "r" }, { operatorOverride: true });
+  } finally { restore(); }
+  assert.deepEqual(got, [{ position_address: POS, reason: "r" }, { position_address: POS, reason: "r", _operator_override: true }]);
+  // closePosition treats a close as manual on exactly this key
+  assert.match(fs.readFileSync(path.join(WT, "tools/dlmm.js"), "utf8"), /const isManual = _operator_override === true;/);
 });
 
 test("wiring: the operator paths use the call context, and nothing passes the flag as an argument", () => {

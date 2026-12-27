@@ -3,7 +3,7 @@ import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
 import { executeTool, TX_TOOLS } from "./tools/executor.js";
 import { tools } from "./tools/definitions.js";
-import { sanitizeModelToolArgs, droppedArgsLogLine } from "./tool-args.js";
+import { sanitizeModelToolArgs, droppedArgsLogLine, cleanName } from "./tool-args.js";
 
 // Cache unsupported model capabilities to avoid repeating API failures across cycles
 const _unsupportedRequiredModels = new Set();
@@ -243,8 +243,7 @@ function messagesChars(messages) {
  * See llm-cli.js. Throws on CLI failure/rate-limit so the caller can degrade to the
  * fallback (the gateway when configured, else the existing client).
  */
-async function createClaudeCliMessage(messages, model, agentType, goal, cliId) {
-  const roleTools = getToolsForRole(agentType, goal);
+async function createClaudeCliMessage(messages, model, agentType, roleTools, cliId) {
   const toolSummaries = roleTools.map((t) => ({
     name: t.function.name,
     description: t.function.description,
@@ -326,7 +325,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const NO_RETRY_TOOLS = new Set(["deploy_position"]);
   const firedOnce = new Set();
   const mustUseRealTool = shouldRequireRealToolUse(goal, agentType, interactive);
-  let sawToolCall = false;
+  // The one tool list of this call: every provider is shown it, and nothing outside it runs.
+  const offeredTools = getToolsForRole(agentType, goal);
+  const offeredNames = new Set(offeredTools.map((t) => t.function.name));
+  let sawToolCall = false; // an offered tool was called (a refused one is not tool use)
   let sawTxCall = false; // a transaction tool was called (executed or refused by its checks)
   let noToolRetryCount = 0;
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
@@ -376,7 +378,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           if (isClaudeCliModel(usedModel)) {
             try {
               const t0 = Date.now();
-              const cli = await createClaudeCliMessage(messages, usedModel, agentType, goal, ++cliCallCounter);
+              const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter);
               response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel });
               recordLlmUsage({ role: agentType, step, provider: "claude-cli", model: usedModel, usage: cli.usage, wallMs: Date.now() - t0, promptChars: () => cli.promptChars });
@@ -396,7 +398,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               if (useGateway) {
                 const t0 = Date.now();
                 const gw = await fallbackGateway.attempt({
-                  model: gwModel, messages, tools: getToolsForRole(agentType, goal), toolChoice,
+                  model: gwModel, messages, tools: offeredTools, toolChoice,
                   temperature: config.llm.temperature, maxTokens: fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens),
                 });
                 if (gw.ok) {
@@ -415,7 +417,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           const reqParams = {
             model: usedModel,
             messages,
-            tools: getToolsForRole(agentType, goal),
+            tools: offeredTools,
             temperature: config.llm.temperature,
             max_tokens: usedModel === activeModel ? maxOutputTokens ?? config.llm.maxTokens : fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens),
           };
@@ -590,8 +592,20 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         log("agent", msg.content);
         return { content: msg.content, userMessage: goal };
       }
-      sawToolCall = true;
+      if (msg.tool_calls.some((tc) => offeredNames.has(toolNameOf(tc)))) sawToolCall = true;
       emptyStreak = 0;
+
+      // A tool this role was not offered: refused before the once-per-session check, the deploy
+      // claim, the callbacks, the toolGate and the executor. The model gets an error result.
+      const refuseToolCall = (toolCall) => {
+        const name = cleanName(toolNameOf(toolCall));
+        log("agent", `[TOOL_ROLE] ${agentType}: refused ${name} (not offered to this role)`);
+        return {
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({ error: `Tool ${name} is not available to this role. Nothing was executed.` }),
+        };
+      };
 
       const firedBefore = new Set(firedOnce); // once-per-session tools used up before this answer
       const runToolCall = async (toolCall) => {
@@ -666,6 +680,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       // checks (free slots, duplicates, balance) see what the previous one did. The rest run in parallel.
       let lastTx = null;
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
+        if (!offeredNames.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
         if (!TX_TOOLS.has(toolNameOf(toolCall))) return runToolCall(toolCall);
         sawTxCall = true;
         lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);

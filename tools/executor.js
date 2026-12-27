@@ -2649,8 +2649,8 @@ async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
       // Until now it bypassed every deploy gate (no TVL/fee/volatility/bin-step
       // re-validation, no chain cap). Re-validate the pool exactly as a deploy
       // would, and hard-cap the chain depth (rebalance_count 3–4 existed in prod
-      // against rebalanceMaxCount 2). Operator override (/rebalance) skips only
-      // the depth cap, never the pool validation.
+      // against rebalanceMaxCount 2). Operator override (/rebalance) skips both:
+      // the pool re-validation and the depth cap.
       if (operatorOverride === true) {
         // Explicit operator /rebalance: same trust as a manual /deploy — the
         // autonomous gates below are for the engine, not the operator.
