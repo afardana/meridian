@@ -40,7 +40,7 @@ import { dueCloseResume, buildCloseResumeExit } from "./close-resume.js";
 import { handsOffActive, handsOffUntilLabel, handsOffRowSuffix, parseHandsOffBody, handsOffRefusal, heldPositionAction } from "./hands-off.js";
 import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpAnchor, chainForHold, buildHoldTakeProfitExit, heldBackLine, holdTakeProfitWaitingText, refusedCauseWords } from "./hold-take-profit.js";
 // ── Flow guard (flow-guard.js, 2026-11-27): operator-armed per-position flow stop ──
-import { parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
+import { flowGuardMode, parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
@@ -107,7 +107,7 @@ import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
 import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
 import { parseShape } from "./bin-shape.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce, noteCloseResumeAttempt, noteCloseResumeFailed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, setCloseDroppedNotifier, dropRevokedCloseResume, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce, noteCloseResumeAttempt, noteCloseResumeFailed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -1485,20 +1485,48 @@ const CLOSE_RETRY_INITIAL_MS = 30_000;
 const CLOSE_RETRY_MAX_MS = 5 * 60_000;
 
 /**
- * The half-finished close to continue now, or null (close-resume.js). Counts the try and stamps the
- * marker's way through the HOLD guards; the first try sends one Telegram line.
+ * The half-finished close to continue now, or null (close-resume.js). Not due while the rate-limit
+ * back-off of its last close runs: executeManagementActions would not send it. The try is counted and
+ * announced there, when the close is really sent.
  * @returns {{ row: { position, pool, pair }, exit: object } | null}
  */
 function takeCloseResume(positions) {
-  const pos = dueCloseResume(positions, { inFlight: isPositionCloseInFlight });
-  const marker = pos && noteCloseResumeAttempt(pos.position);
+  const guardArmed = flowGuardMode(config.management) === "armed";
+  const open = (positions || []).filter((pos) => pos?.close_in_progress && !dropRevokedCloseResume(pos.position, guardArmed));
+  const pos = dueCloseResume(open, { inFlight: isPositionCloseInFlight, retryAt: (addr) => _closeRetryState.get(addr)?.retryAt });
+  const marker = pos && noteCloseResumeAttempt(pos.position); // the stamp for the HOLD guards
   if (!marker) return null;
-  const pair = pos.pool_name || pos.position.slice(0, 8);
+  return { row: { position: pos.position, pool: pos.pool, pair: pos.pool_name || pos.position.slice(0, 8) }, exit: buildCloseResumeExit(marker) };
+}
+
+/** The close of a half-closed position is being sent: count it, log it, tell the operator the first time. */
+function announceCloseResume(position) {
+  const marker = noteCloseResumeAttempt(position, { sent: true });
+  if (!marker) return;
+  const pos = getTrackedPosition(position);
+  const pair = pos.pool_name || position.slice(0, 8);
   log("close", `[CLOSE_RESUME] ${pair}: try ${marker.attempts} to finish the close started ${marker.started_at} (${marker.landed} of ${marker.total} transactions landed): ${marker.reason}`);
   if (marker.attempts === 1) {
     sendHTML(`⚠️ <b>Close stopped half-way</b> — ${tagPair(`<code>${escapeHTML(pair)}</code>`, pos)}\n${marker.landed} of ${marker.total} transactions landed; part of the position is already in the wallet. Finishing the close now (/hold stops it).\n<i>${escapeHTML(marker.reason)}</i>`).catch(() => {});
   }
-  return { row: { position: pos.position, pool: pos.pool, pair }, exit: buildCloseResumeExit(marker) };
+}
+
+/** Poller: continue a half-finished close when one is due. Runs after the tick's other work. */
+async function finishHalfClosed() {
+  const resume = takeCloseResume(getTrackedPositions(true));
+  if (!resume) return;
+  const { row, exit } = resume;
+  const releaseManagementFlag = _managementFlag.take("poller_close_resume");
+  try {
+    const rpt = await executeManagementActions([row], new Map([[row.position, await buildExitAction(row, exit)]]), {});
+    if (getTrackedPosition(row.position)?.closed) clearPriceHistory(row.position);
+    log("state", `[PnL poll] ${row.pair}: ${rpt || "closed"}`);
+  } catch (e) {
+    noteCloseResumeFailed(row.position, e.message);
+    log("cron_error", `Resumed close failed: ${e.message}`);
+  } finally {
+    releaseManagementFlag();
+  }
 }
 
 async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null } = {}) {
@@ -1599,6 +1627,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       markStateChanged(); // announce even if the close ultimately fails — a failed close matters too
       const closeCtx = { pair: p.pair, reason, key: `close:${p.position}` };
       await liveMessage?.toolStart("close_position", closeCtx);
+      if (heldNow?.close_in_progress) announceCloseResume(p.position);
       act.on_close?.before(); // straddle-decision.js: a kept cash-out records whether its close completed
       const res = await executeTool("close_position", {
         position_address: p.position,
@@ -1613,8 +1642,11 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       if (ok) {
         _closeRetryState.delete(p.position);
       } else {
-        noteCloseResumeFailed(p.position); // half-finished close: when to try next (no-op otherwise)
         const errorText = String(res?.error || res?.reason || "");
+        const stuck = noteCloseResumeFailed(p.position, errorText); // half-finished close: when to try next (no-op otherwise)
+        if (stuck) {
+          sendHTML(`🚨 <b>Close still not finished</b> — ${tagPair(`<code>${escapeHTML(p.pair)}</code>`, heldNow)}\n${stuck.attempts} more tries since ${fmtWib(stuck.started_at, "datetime")}, ${stuck.landed} of ${stuck.total} transactions landed. Last error: ${escapeHTML(stuck.last_error)}. The bot keeps trying; /hold stops it.`).catch(() => {});
+        }
         const rateLimited = /429|too many requests|rate.?limit|rpc/i.test(errorText);
         if (rateLimited) {
           const delayMs = Math.min(
@@ -3715,6 +3747,7 @@ export function startCronJobs() {
     }
     if (getTrackedPositions(true).length === 0) { _pollGap.noteIdle(); return; }
     let screenFirstTick = false; // Q1 shadow: this tick is the first read after a screening cycle that refused ticks
+    let resumeCloses = false; // the positions were read: a half-finished close may be continued at the end
     _pnlPollBusy = true;
     _pnlPollTickActive = true;
     const pollReadStartedAt = Date.now();
@@ -3739,27 +3772,11 @@ export function startCronJobs() {
       if (pollerSlotGate(result)) { _pollGap.noteRefused("slot_regression"); return; }
       _pollGap.noteRead(pollReadStartedAt); // positions read: the unread clock restarts at this read's start
       if (_screenPollShadow.hasPending()) screenFirstTick = _screenPollShadow.beginFirstTick(pollReadStartedAt) === true;
-      // A close that stopped half-way is finished first (close-resume.js), from the tracked rows: it
-      // needs no valuation, and a position whose account is already gone is not in this read.
-      const resume = takeCloseResume(getTrackedPositions(true));
-      if (resume) {
-        const releaseManagementFlag = _managementFlag.take("poller_close_resume");
-        try {
-          const rpt = await executeManagementActions([resume.row], new Map([[resume.row.position, await buildExitAction(resume.row, resume.exit)]]), {});
-          if (getTrackedPosition(resume.row.position)?.closed) clearPriceHistory(resume.row.position);
-          log("state", `[PnL poll] ${resume.row.pair}: ${rpt || "closed"}`);
-        } catch (e) {
-          noteCloseResumeFailed(resume.row.position);
-          log("cron_error", `Resumed close failed: ${e.message}`);
-        } finally {
-          releaseManagementFlag();
-        }
-        return; // one action per tick
-      }
       // The fast path intentionally contains tracked positions only. Do not
       // pass it through observeOrphanPositions: its cleanup treats an absent
       // address as no longer on-chain, which would erase a manual orphan's
       // first-seen dwell timer on every 5s tick before discovery can adopt it.
+      resumeCloses = true; // after this tick's evaluation, see below
       if (!result.positions.length) return;
 
       // Fresh-deploy fast publish: a brand-new position won't reach the
@@ -4044,6 +4061,9 @@ export function startCronJobs() {
         log("cron_warn", `tick notify build error (ignored): ${e.message}`);
       }
     } finally {
+      // A close that stopped half-way (close-resume.js) goes on last, from the tracked rows (its account
+      // may be gone from this read): sending it can take a minute, every other position comes first.
+      if (resumeCloses) await finishHalfClosed().catch((e) => log("cron_error", `Resumed close failed: ${e.message}`));
       if (screenFirstTick) _screenPollShadow.finishFirstTick(); // Q1 shadow summary line (never throws)
       _pnlPollBusy = false;
       _pnlPollTickActive = false;
@@ -4272,6 +4292,9 @@ export function startCronJobs() {
   });
   // Thin-pool hold limit on the cost basis of what is left after a partial withdrawal
   // (state.recordAvgCostBasisOnSettle decides when; text only, fire-and-forget).
+  setCloseDroppedNotifier((d) => {
+    sendHTML(`ℹ️ <b>Half-finished close stopped</b> — ${tagPair(`<code>${escapeHTML(d.pair)}</code>`, ownerOf({ position: d.position }))}\n${escapeHTML(d.why)}: ${d.landed} of ${d.total} transactions had landed. The rest of the position stays open; the SOL and tokens already withdrawn stay in the wallet, the tokens unsold until the next claim or close. A transaction being sent right now may still land.`).catch(() => {});
+  });
   setAvgCostBasisNotifier((info) => {
     sendHTML(avgCostBasisAlertText({ ...info, owner: ownerOf({ position: info.position_address }) })).catch(() => {});
   });

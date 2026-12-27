@@ -153,10 +153,13 @@ test("bin arrays: a range that needs a new one is narrowed; not usable then → 
   near(b.base_share, R.straddleBaseShare(b.chosen_range.below, b.chosen_range.above, 100), 1e-9, "share follows the narrowed range");
 });
 
+/** The compute check of an account or target over 90 bins passes. */
+const fits = async () => ({ value: { err: null, unitsConsumed: 700_000 } });
+
 test("a 122-bin account shrinks to the chosen range; the rent it frees is neither spent nor booked as a flow", async () => {
   for (const landed of [true, false]) {
     const straddled = async (lower) => {
-      const sim = await createSim(ROOT, { sol: 2, lower, upper: -431, landed });
+      const sim = await createSim(ROOT, { sol: 2, lower, upper: -431, landed, simulate: fits });
       const res = await go(sim, 40, 20);
       assert.equal(res.success, true, res.error);
       return sim;
@@ -262,7 +265,7 @@ test("HOLD and DRY_RUN: nothing is sent", async () => {
 
 test("over 70 bins (harvestStraddleLlmMaxBins raised): the account grows, its rent is not taken from the proceeds", async () => {
   const run = async (above70, wallet = { sol: 0.5, base: 0 }) => {
-    const sim = await createSim(ROOT, { sol: 2, wallet });
+    const sim = await createSim(ROOT, { sol: 2, wallet, simulate: fits });
     sim.config.management.harvestStraddleLlmMaxBins = 120;
     try { return { sim, res: await go(sim, above70 ? 60 : 35, above70 ? 59 : 34) }; } finally { sim.config.management.harvestStraddleLlmMaxBins = 69; }
   };
@@ -283,15 +286,24 @@ test("compute: a wide account whose stage A or C needs too much is refused befor
   const own = (lower, simulate) => createSim(ROOT, { sol: 2, lower, upper: -431, simulate });
   const rule = (sim) => sim.dlmm.straddlePositionInPlace({ position_address: sim.position, straddle_ratio: 0.5 });
   // Rule mode re-centres over the account's own width; here stage A deposits SOL only.
-  for (const [lower, cu, ok] of [[-550, 900_000, true], [-550, 930_000, false], [-580, 1_350_000, false], [-580, 900_000, true], [-512, 1_300_000, true]]) {
+  for (const [lower, cu, ok] of [[-550, 900_000, true], [-550, 1_210_000, false], [-580, 1_350_000, false], [-580, 900_000, true], [-512, 1_300_000, true]]) {
     const sim = await own(lower, units(cu));
     const res = await rule(sim);
     assert.equal(res.success, ok, `${-431 - lower + 1} bins at ${cu}: ${res.error}`);
     if (!ok) { assert.equal(res.pre_check, true); assert.match(res.error, /too many bins for one transaction/); assert.equal(sim.sent.length + sim.swaps.length, 0); }
   }
-  // No simulation: the model lets 120 bins pass and refuses 150.
-  assert.equal((await rule(await own(-550))).success, true);
-  assert.equal((await rule(await own(-580))).pre_check, true);
+  // No figure (RPC down): kept and put off three times in a row, then the model lets 120 pass and refuses 150.
+  const { straddleFailureNextStep } = await import("../harvest-straddle.js");
+  for (const [lower, ok] of [[-550, true], [-580, false]]) {
+    const sim = await own(lower);
+    for (let i = 1; i <= 3; i++) {
+      const res = await rule(sim);
+      assert.deepEqual([res.success, res.deferred, straddleFailureNextStep(res)], [false, true, "keep"]);
+      assert.match(res.error, new RegExp(`deferred ${i}/3`)); assert.equal(sim.sent.length + sim.swaps.length, 0);
+    }
+    const res = await rule(sim);
+    assert.equal(res.success, ok, res.error); if (!ok) assert.equal(res.pre_check, true);
+  }
   const llm = await own(-580, units(1_253_614));
   const refused = await go(llm, 40, 20);
   assert.equal(refused.pre_check, true); assert.equal(llm.sent.length, 0);

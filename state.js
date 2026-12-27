@@ -8,7 +8,7 @@
  * - Actions taken (claims, rebalances)
  */
 
-import { closeProgressMarker, closeResumeNextAt } from "./close-resume.js";
+import { closeProgressMarker, closeResumeFailed, closeResumeRevoked } from "./close-resume.js";
 import fs from "fs";
 import { config, setBeforeConfigReload } from "./config.js";
 import { log } from "./logger.js";
@@ -4058,6 +4058,28 @@ function clearCloseInProgress(pos) {
   if (pos.close_in_progress != null) pos.close_in_progress = null;
 }
 
+let _closeDroppedNotifier = null;
+/** index.js registers one Telegram line per half-finished close the operator stopped. */
+export function setCloseDroppedNotifier(fn) { _closeDroppedNotifier = typeof fn === "function" ? fn : null; }
+
+/** The operator stopped a half-finished close: what is left stays open, what was withdrawn stays in the wallet. */
+function dropCloseInProgress(pos, position_address, why) {
+  const marker = pos.close_in_progress;
+  if (!marker) return;
+  clearCloseInProgress(pos);
+  log("state", `[CLOSE_RESUME] ${pos.pool_name || position_address}: ${why} — the half-finished close (${marker.landed} of ${marker.total}) is dropped, the position is kept with what is left`);
+  try { _closeDroppedNotifier?.({ position: position_address, pair: pos.pool_name || position_address.slice(0, 8), landed: marker.landed, total: marker.total, why }); } catch { /* message only */ }
+}
+
+/** Drops the marker when the flow guard that started the close was disarmed or switched off. → dropped? */
+export function dropRevokedCloseResume(position_address, flowGuardArmed) {
+  if (!closeResumeRevoked(peekTrackedPosition(position_address), flowGuardArmed)) return false;
+  const state = load();
+  dropCloseInProgress(posAt(state, position_address), position_address, "flow guard disarmed or off");
+  save(state);
+  return true;
+}
+
 /**
  * Transaction `landed` of `total` of a close landed and more are to come. Saved before the next send.
  * Not written when the operator set HOLD or hands-off after this close call began (`callStartedMs`).
@@ -4066,28 +4088,34 @@ export function noteCloseProgress(position_address, { callStartedMs = NaN, ...fi
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos || pos.closed) return;
-  if ([pos.hold_mode === true && pos.hold_set_at, pos.hands_off_set_at].some((at) => at && Date.parse(at) >= callStartedMs)) return;
+  if ([pos.hold_mode === true && pos.hold_set_at, pos.hands_off_set_at].some((at) => at && Date.parse(at) >= callStartedMs)) return false;
   pos.close_in_progress = closeProgressMarker(pos.close_in_progress, fields);
   save(state);
+  return true;
 }
 
-/** A resumed close is about to be issued: count it and stamp its way through the HOLD guards. → the marker, or null */
-export function noteCloseResumeAttempt(position_address, nowMs = Date.now()) {
+/**
+ * Stamps the marker's way through the HOLD guards (`resume_at`). `sent`: the close is handed to the
+ * executor now, which is what counts as a try. → the marker, or null
+ */
+export function noteCloseResumeAttempt(position_address, { sent = false, nowMs = Date.now() } = {}) {
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos || pos.closed || !pos.close_in_progress) return null;
-  pos.close_in_progress = { ...pos.close_in_progress, attempts: (pos.close_in_progress.attempts || 0) + 1, resume_at: new Date(nowMs).toISOString() };
+  pos.close_in_progress = { ...pos.close_in_progress, attempts: (pos.close_in_progress.attempts || 0) + (sent ? 1 : 0), resume_at: new Date(nowMs).toISOString() };
   save(state);
   return pos.close_in_progress;
 }
 
-/** A close of a half-closed position failed again: when to try next. */
-export function noteCloseResumeFailed(position_address, nowMs = Date.now()) {
+/** A close of a half-closed position failed again: when to try next. → the marker when the operator is to be told, else null */
+export function noteCloseResumeFailed(position_address, errorText = "", nowMs = Date.now()) {
   const state = load();
   const pos = posAt(state, position_address);
-  if (!pos || pos.closed || !pos.close_in_progress) return;
-  pos.close_in_progress = { ...pos.close_in_progress, next_at: closeResumeNextAt(pos.close_in_progress.attempts, nowMs) };
+  if (!pos || pos.closed || !pos.close_in_progress) return null;
+  const { marker, alert } = closeResumeFailed(pos.close_in_progress, errorText, nowMs);
+  pos.close_in_progress = marker;
   save(state);
+  return alert ? marker : null;
 }
 
 /** On close: the guard ends with the position; a summary is kept for this close's perf record. */
@@ -4128,7 +4156,7 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
   if (!v.ok) return { ok: false, status: v.status, error: v.error };
   const iso = new Date(v.untilMs).toISOString();
   pos.hands_off_until = iso;
-  clearCloseInProgress(pos); // a newer instruction than the close that stopped half-way
+  dropCloseInProgress(pos, position_address, "hands-off set");
   pos.hands_off_set_at = new Date(nowMs).toISOString();
   pos.hands_off_thin_logged_at = null;
   pos.hold_thin_limit = null; // no streak, no HOLD-override stamp of the thin-pool limit
@@ -4190,10 +4218,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
 
   const hold = !!enabled;
   const wasHeld = pos.hold_mode === true;
-  if (hold && pos.close_in_progress) {
-    log("state", `[CLOSE_RESUME] ${pos.pool_name || position_address}: HOLD set — the half-finished close is dropped, the position is kept with what is left`);
-    clearCloseInProgress(pos);
-  }
+  if (hold) dropCloseInProgress(pos, position_address, "HOLD set");
   pos.hold_mode = hold;
   pos.hold_set_at = hold ? new Date().toISOString() : null;
   if (hold) pos.ever_held = true; // sticky: marks the perf record (`was_held`) even after a release

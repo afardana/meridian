@@ -37,7 +37,7 @@ import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { holdThinLimitConfig, HOLD_LIMIT_HOLD_OVERRIDE, youngTokenStatus } from "./hold-thin-limit.js";
 import { handsOffActive } from "./hands-off.js";
-import { CLOSE_RESUME_HOLD_OVERRIDE } from "./close-resume.js";
+import { CLOSE_RESUME_HOLD_OVERRIDE, closeResumeRevoked } from "./close-resume.js";
 import { FLOW_GUARD_HOLD_OVERRIDE, flowGuardMode } from "./flow-guard.js";
 import { HOLD_TAKE_PROFIT_HOLD_OVERRIDE, holdTakeProfitEnforcing, profitGraceActive } from "./hold-take-profit.js";
 
@@ -85,6 +85,8 @@ export const HOLD_OVERRIDE_RULES = Object.freeze({
     stampOf: (tracked) => tracked?.close_in_progress?.resume_at ?? null,
     enforcing: () => true,
     overridesHandsOff: true,
+    // Started by the flow guard, which the operator has disarmed or switched off since.
+    blocked: (tracked, mgmt) => closeResumeRevoked(tracked, flowGuardMode(mgmt) === "armed"),
   }),
 });
 

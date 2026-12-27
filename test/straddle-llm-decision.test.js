@@ -345,6 +345,10 @@ test("a chosen range that did not land: recorded, and the rule decides for 30 mi
   y.d.intercept(row("A"), HARVEST); y.closed.add("A"); await y.idle(); // refused → closed to cash
   assert.match(y.last().not_executed_why, /refused before anything was sent: buy impact/);
   assert.equal(y.d.intercept(row("A"), HARVEST), true); await y.idle();
+  const z = rig({ result: { success: false, in_place: true, position_intact: true, changed: false, deferred: true, stage: "pre", error: "compute check unavailable" } });
+  z.d.intercept(row("A"), HARVEST); await z.idle();
+  assert.match(z.last().not_executed_why, /deferred before anything was sent/);
+  assert.equal(z.d.intercept(row("A"), HARVEST), true, "put off, not failed: the model is asked again"); await z.idle();
 });
 
 test("not asked → false (the rule path): mode, eligibility, wide account, no runner, > 6 questions an hour", async () => {

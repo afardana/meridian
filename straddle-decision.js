@@ -374,10 +374,10 @@ export function createStraddleDecider(deps) {
             return;
           }
           const stage = res?.stage ? ` at stage ${res.stage}` : "";
-          failed(`straddle ${res?.pre_check ? "refused before anything was sent" : `failed${stage}`}: ${res?.error || res?.reason || "unknown"}`);
+          failed(`straddle ${res?.pre_check || res?.deferred ? `${res.deferred ? "deferred" : "refused"} before anything was sent` : `failed${stage}`}: ${res?.error || res?.reason || "unknown"}`);
           refused = !(res?.in_place && res?.position_intact) || res?.pre_check === true || res?.changed === true;
           // Nothing landed and the position is kept: do not send the same kind of range again at once.
-          if (q.source === "llm" && !res?.pre_check && res?.changed !== true) ruleUntil.set(addr, now() + STRADDLE_RANGE_FAIL_COOLDOWN_MS);
+          if (q.source === "llm" && !res?.pre_check && !res?.deferred && res?.changed !== true) ruleUntil.set(addr, now() + STRADDLE_RANGE_FAIL_COOLDOWN_MS);
         },
       });
       if (deps.isClosed(addr)) cash.delete(addr);
