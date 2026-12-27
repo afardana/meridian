@@ -10,11 +10,11 @@
 // >= +20 % hour no two-sided range beat the SOL-only ladder after costs. 54 / 5 was the least harmful
 // pair (−0.28 % of capital per entry, 90 % CI −0.75 … +0.09). Built on the operator's instruction.
 //
-// Pure: no I/O and no config import. The one piece of state is the set of mints a run-up entry is
-// buying right now (reserveMint), which the dust sweeper must not sell before they are deposited.
+// Pure: no I/O and no config import.
 
 import { modeFor } from "./rule-mode.js";
 import { straddleBaseShare } from "./straddle-range.js";
+import { canonicalShape } from "./bin-shape.js";
 
 export const RUNUP_ENTRY_MODES = Object.freeze(["off", "shadow", "enforce"]);
 export const RUNUP_DEFAULTS = Object.freeze({ minChangePct: 20, binsBelow: 54, binsAbove: 5 });
@@ -110,11 +110,15 @@ const RANGE_ARGS = ["bins_below", "bins_above", "downside_pct", "upside_pct", "s
 /**
  * May the executor choose the range? Yes when the caller left it to the bot: a screening cycle or
  * /deploy <n> (`defaultRange`, from the call context: their bins come from the volatility formula), or a
- * call with no range or shape argument. A request for upside exposure is never taken over: it is refused as before.
+ * call with no range or shape argument. A shape the caller names is its own decision: anything but spot
+ * keeps the SOL-only ladder it asked for. `botStrategy` = the configured strategy, which the screener is
+ * told to pass and so does not choose. A request for upside exposure is never taken over: refused as before.
  */
-export function rangeIsBotsChoice(args = {}, defaultRange = false) {
+export function rangeIsBotsChoice(args = {}, defaultRange = false, botStrategy = null) {
   const given = (k) => args[k] != null && String(args[k]).trim() !== "";
   if (Number(args.upside_pct ?? 0) > 0 || Number(args.bins_above ?? 0) > 0) return false;
+  if (given("shape") && canonicalShape(args.shape) !== "spot") return false;
+  if (given("strategy") && args.strategy !== botStrategy && canonicalShape(args.strategy) !== "spot") return false;
   return defaultRange === true || !RANGE_ARGS.some(given);
 }
 
@@ -163,7 +167,9 @@ export function runupFallbackStamp(plan, why, { impactPct = null } = {}) {
 export function runupEntryStamp(plan, buy, { depositedTokens, leftoverTokens, entryCostSol, solPerBase, source }) {
   return {
     ...base(plan),
-    bought_tokens: buy.tokens, buy_sol: buy.sol, buy_impact_pct: r(buy.impact_pct, 3), buy_tx: buy.tx ?? null,
+    // impact: what landed against the active-bin price; the order's own figure beside it
+    bought_tokens: buy.tokens, buy_sol: buy.sol, buy_impact_pct: r(buy.impact_pct, 3), buy_order_impact_pct: r(buy.order_impact_pct, 3),
+    buy_tx: buy.tx ?? null, ...(buy.tx ? {} : { buy_tx_missing: buy.tx_missing ?? "unknown" }),
     deposited_tokens: depositedTokens, leftover_tokens: leftoverTokens, deposit_price_sol: solPerBase, amounts_source: source,
     entry_cost_sol: r(entryCostSol, 6), fallback: null,
   };
@@ -211,20 +217,8 @@ export function runupCandidateLine({ changePct, binStep, timeframe }, cfg) {
 /** The sentence that replaced the anti-chase rule; null in shadow / off. */
 export function runupPromptSentence(cfg) {
   if (cfg.mode !== "enforce") return null;
-  return `RUN-UP ENTRY: a candidate with a "runup_entry:" line just rose ${cfg.minChangePct} % or more; the executor opens it ${cfg.below} bins below / ${cfg.above} above the price on its own (you still pass bins_above=0), so judge it on the same conviction bar as any other candidate.`;
+  return `RUN-UP ENTRY: a candidate with a "runup_entry:" line just rose ${cfg.minChangePct} % or more; the executor opens it ${cfg.below} bins below / ${cfg.above} above the price on its own (you still pass bins_above=0; naming shape=curve or shape=bidask keeps your own SOL-only ladder instead), so judge it on the same conviction bar as any other candidate.`;
 }
 
-// ─── Mints being bought right now ────────────────────────────────────────────
-const _reserved = new Map();
-/** Keep the dust sweeper off a mint until its tokens are deposited or sold back. → release() */
-export function reserveMint(mint) {
-  _reserved.set(mint, (_reserved.get(mint) || 0) + 1);
-  let held = true;
-  return () => {
-    if (!held) return;
-    held = false;
-    const n = (_reserved.get(mint) || 1) - 1;
-    if (n > 0) _reserved.set(mint, n); else _reserved.delete(mint);
-  };
-}
-export function isMintReserved(mint) { return _reserved.has(mint); }
+// Mints being bought right now (mint-reservation.js).
+export { reserveMint, isMintReserved } from "./mint-reservation.js";

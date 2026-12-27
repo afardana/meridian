@@ -12,7 +12,6 @@ import { fileURLToPath } from "node:url";
 import { REMOVED, withoutChaseRule } from "./removed-chase-rule.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BASE_COMMIT = "2efd498"; // the commit this change was built on
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "runup-"));
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
@@ -20,18 +19,20 @@ const T = await loadTree(ROOT);
 const { config, state, executor } = T;
 const R = await import("../runup-entry.js");
 const D = await import("../runup-entry-deploy.js");
+const P = await import("../runup-pending.js");
 const { straddleBaseShare } = await import("../straddle-range.js");
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b} (±${tol})`);
 const DEFAULTS = { runupEntryMode: "enforce", runupEntryMinChangePct: 20, runupEntryBinsBelow: 54, runupEntryBinsAbove: 5, runupEntryMaxImpactPct: null };
 
 let notices = [], sleeps = 0;
-executor._setRunupDepsForTests({ sleep: async () => { sleeps++; }, notify: (kind, info) => notices.push([kind, D.runupNoticeHtml(kind, info)]) });
+let CUR = null; // the scenario whose clock runs
+executor._setRunupDepsForTests({ sleep: async (ms) => { sleeps++; CUR?.advance(ms / 200); }, flush: async () => {}, notify: (kind, info) => notices.push([kind, D.runupNoticeHtml(kind, info)]) });
 /** One deploy in enforce → { res, row, log, builds, s, kinds, notices }. */
 async function go(o = {}, args = {}, opts = undefined) {
   Object.assign(config.screening, DEFAULTS);
-  notices = []; sleeps = 0;
-  const r = await T.run(scenario(o), args, opts);
+  notices = []; sleeps = 0; D._clearUndoneForTests(); CUR = scenario(o);
+  const r = await T.run(CUR, args, opts);
   return { ...r, kinds: r.log.map((x) => x[0]), notices, sleeps };
 }
 const isLadder = (r, why) => {
@@ -45,7 +46,7 @@ const isLadder = (r, why) => {
   assert.equal(r.notices.length, 0);
 };
 const nothingTracked = (r) => { assert.equal(r.res.success, false); assert.equal(r.res.position, undefined); assert.equal(state.getTrackedPositions(true).length, 0); };
-const closeAll = () => { for (const p of state.getTrackedPositions(true)) state.recordClose(p.position, "test"); };
+const closeAll = () => { for (const p of state.getTrackedPositions(true)) state.recordClose(p.position, "test"); for (const p of state.getTrackedPositions(false)) p.closed_at = "2026-01-01T00:00:00Z"; for (const e of P.pendingEntries()) P.pendingHandle(e).close(); P._reloadPendingForTests(); };
 const t = (name, fn) => test(name, async () => { closeAll(); await fn(); });
 
 // ── Pure parts ───────────────────────────────────────────────────────────────
@@ -152,7 +153,7 @@ t("a stale wallet read after the buy does not hide the tokens", async () => {
   const seen = [];
   const r = await go({ read: (n, o) => { seen.push(o); return n === 1 ? { balance: null, behind: true } : n === 2 ? { balance: 0, behind: false, slot: 1000 } : undefined; } });
   assert.equal(r.res.success, true); assert.equal(r.res.entry_shape, "runup_two_sided"); assert.equal(r.sleeps, 2);
-  assert.equal(seen[1].afterSignature, "BUYSIG");
+  assert.equal(seen[1].minContextSlot, 1010, "pinned at the purchase");
   closeAll();
   // the wallet never becomes readable: the confirmed transaction's own figure is enough
   const u = await go({ read: (n) => (n === 0 ? undefined : new Error("rpc down")) });
@@ -190,22 +191,28 @@ t("a purchase that provably did not happen: the ladder", async () => {
   isLadder(never, /buy failed: Swap V2 order failed: 429/); assert.equal(never.sleeps, 0);
   closeAll();
   // sent, answered negatively, and the wallet still shows nothing after the blockhash has expired
-  const failed = await go({ buy: () => ({ success: false, error: "Swap failed on-chain: code=-1000" }) });
-  isLadder(failed, /code=-1000/); assert.equal(failed.sleeps, 15);
+  const failed = await go({ buy: (a) => { a.on_signed("LOST"); return { success: false, error: "Swap failed on-chain: code=-1000" }; } });
+  isLadder(failed, /code=-1000/); assert.ok(failed.s.slot > 1150, "only once its blockhash has expired");
+  closeAll();
+  const err = await go({ buy: (a) => { a.on_signed("ERRSIG"); CUR.txs.set("ERRSIG", { slot: 1001, err: "x" }); CUR.advance(5); return { success: false, error: "Swap failed on-chain: code=1" }; } });
+  isLadder(err, /code=1/); assert.equal(err.sleeps, 0, "confirmed with an error: no wait");
 });
 
 t("a purchase whose answer was lost: found in the wallet → deposited; wallet unreadable → nothing opened, said so", async () => {
-  const o = {};
-  o.buy = () => { o.s.landBuy(0.081088); return { success: false, error: "fetch failed" }; };
-  Object.assign(config.screening, DEFAULTS); notices = [];
-  o.s = scenario({ buy: o.buy });
-  const r = await T.run(o.s);
-  assert.equal(r.res.entry_shape, "runup_two_sided"); assert.equal(r.builds.length, 1);
-  assert.equal(r.row.runup_entry.buy_tx, null);
+  for (const [sig, missing] of [["BUYSIG", undefined], [null, undefined]]) { // null: the fee payer was not us
+    const r = await go({ buy: (a) => { a.on_signed(sig); CUR.landBuy(0.081088); return { success: false, error: "fetch failed" }; } });
+    assert.equal(r.res.entry_shape, "runup_two_sided"); assert.equal(r.builds.length, 1);
+    assert.equal(r.row.runup_entry.buy_tx, "BUYSIG", "found, so the close audit can read it"); assert.equal(r.row.runup_entry.buy_tx_missing, missing);
+    assert.equal(P.pendingEntries().length, 0);
+    closeAll();
+  }
+  const no = await go({ buy: (a) => { a.on_signed(null); CUR.landBuy(0.081088); CUR.txs.set("OTHER", { slot: CUR.slot }); return { success: false, error: "fetch failed" }; } });
+  assert.equal(no.row.runup_entry.buy_tx, null); assert.match(no.row.runup_entry.buy_tx_missing, /2 transactions on the token account/);
   closeAll();
-  const u = await go({ buy: () => ({ success: false, error: "fetch failed" }), read: (n) => (n === 0 ? undefined : new Error("rpc")) });
+  let up = false;
+  const u = await go({ buy: (a) => { a.on_signed("X"); up = true; return { success: false, error: "fetch failed" }; }, fail: () => up });
   nothingTracked(u); assert.equal(u.builds.length, 0);
-  assert.deepEqual(u.notices.map((x) => x[0]), ["unknown"]);
+  assert.deepEqual(u.notices.map((x) => x[0]), ["unknown"]); assert.equal(P.pendingEntries().length, 1);
 });
 
 // ── The deposit fails after the buy ──────────────────────────────────────────
@@ -214,7 +221,7 @@ t("deposit refused → the bought tokens are sold back, nothing tracked, one not
   for (const sendError of errors) {
     const r = await go({ sendError, base: 5n });
     nothingTracked(r);
-    assert.deepEqual(r.kinds, ["quote", "buy", "send", "recover", "sell"]);
+    assert.deepEqual(r.kinds, ["quote", "buy", "send", "sell"]);
     assert.equal(r.log.at(-1)[1], String(r.s.bought), "exactly what was bought, not what was there before");
     assert.equal(r.s.base, 5n);
     assert.match(r.res.error, /sold back for ◎0\.0\d+\. Nothing was opened\./);
@@ -241,38 +248,28 @@ t("selling back: retried, never twice; a failure is said aloud with the tokens l
   const twice = await go({ sendError: new Error("boom"), sell: () => (n++ === 0 ? { success: false, error: "Swap V2 order failed: 429" } : null) });
   assert.equal(twice.kinds.filter((k) => k === "sell").length, 2); assert.equal(twice.res.runup_unwind.sold, true); assert.equal(twice.s.base, 0n);
   // the first sale landed although it answered a failure: the wallet read shows it, no second sale
-  Object.assign(config.screening, DEFAULTS); notices = [];
-  const s = scenario({ sendError: new Error("boom") });
-  s.sell = (a) => { s.landSell(BigInt(a.amount_raw)); return { success: false, error: "fetch failed" }; };
-  const lost = await T.run(s);
+  const lost = await go({ sendError: new Error("boom"), sell: (a) => { a.on_signed("S1"); CUR.landSell(BigInt(a.amount_raw), "S1"); return { success: false, error: "fetch failed" }; } });
   assert.equal(lost.log.filter((x) => x[0] === "sell").length, 1); assert.equal(lost.res.runup_unwind.sold, true);
   const stuck = await go({ sendError: new Error("boom"), sell: () => ({ success: false, error: "Swap V2 order failed: 500 <no route>" }) });
   nothingTracked(stuck);
   assert.equal(stuck.kinds.filter((k) => k === "sell").length, 3);
-  assert.match(stuck.res.error, /could NOT be sold back .* tokens are left in the wallet/);
+  assert.match(stuck.res.error, /could NOT be sold back yet .* tokens are left in the wallet/);
   assert.deepEqual(stuck.notices.map((x) => x[0]), ["stranded"]); assert.match(stuck.notices[0][1], /tokens left in the wallet/);
   assert.match(D.runupNoticeHtml("stranded", { pair: "A<B", buy_sol: 0.1, error: "<x>", sell_error: "<y>" }, (v) => v.replaceAll("<", "&lt;")), /A&lt;B.*&lt;x>.*&lt;y>/s);
 });
 
-t("deposit reported failed but landed: recovered into the state with its entry fields; unseen → not sold, positions re-read", async () => {
-  Object.assign(config.screening, DEFAULTS); notices = [];
-  const s = scenario({ sendError: Object.assign(new Error("timeout"), { confirmedSignature: "SIG" }) });
-  s.recover = (a) => {
-    const row = { position: a.positionPubkey, pool: POOL, pair: "X-SOL", base_mint: MINT, lower_bin: a.minBinId, upper_bin: a.maxBinId, active_bin: -420, bin_step: 100, age_minutes: 0 };
-    assert.ok(state.adoptOrphanPosition(row, { reason: "post-failure deploy verification", extra: a.extra }));
-    return row;
-  };
-  const r = await T.run(s);
-  assert.equal(r.res.recovered_after_error, true); assert.ok(!r.log.some((x) => x[0] === "sell"));
-  assert.deepEqual([r.row.entry_shape, r.row.amount_sol, r.row.entry_cost_source, r.row.runup_entry.amounts_source], ["runup_two_sided", 1, "runup_entry", "sent"]);
-  assert.equal(notices.length, 0);
-  closeAll();
-  // the send threw, the landed position was not seen, but the tokens are gone from the wallet
-  const g = scenario({ sendError: new Error("timeout") });
-  g.recover = () => { g.base = 0n; return null; };
-  const u = await T.run(g);
-  assert.ok(!u.log.some((x) => x[0] === "sell")); assert.match(u.res.error, /may have landed after all/);
-  assert.deepEqual(notices.map((x) => x[0]), ["gone"]);
+t("deposit reported failed but landed: tracked as the bot's own, nothing sold", async () => {
+  const r = await go({ sendError: new Error("timeout"), beforeSendError: (tx) => CUR.landDeposit(tx) });
+  assert.equal(r.res.success, true); assert.equal(r.res.recovered_after_error, true); assert.ok(!r.kinds.includes("sell"));
+  assert.deepEqual([r.row.adopted, r.row.entry_shape, r.row.amount_sol, r.row.entry_cost_source, r.row.runup_entry.amounts_source], [false, "runup_two_sided", 1, "runup_entry", "sent"]);
+  assert.equal(r.notices.length, 0); assert.equal(P.pendingEntries().length, 0);
+});
+
+/** Another sale took the tokens: said so, nothing sold. */
+t("the deposit did not land and the tokens are gone: not sold, said as it is", async () => {
+  const u = await go({ sendError: new Error("boom"), beforeSendError: () => { CUR.base = 0n; CUR.slot += 5; CUR.mark(); } });
+  nothingTracked(u); assert.ok(!u.kinds.includes("sell")); assert.match(u.res.error, /another sale of the same token took it/);
+  assert.deepEqual(u.notices.map((x) => x[0]), ["gone"]);
 });
 
 // ── The deploy checks still hold ─────────────────────────────────────────────
@@ -306,8 +303,15 @@ t("caller-chosen ranges are left alone; a /deploy without one is not", async () 
   const free = await go({}, { bins_below: undefined, bins_above: undefined, strategy: undefined }, {});
   assert.equal(free.res.entry_shape, "runup_two_sided");
   closeAll();
-  const shaped = await go({}, { shape: "bidask" }); // a screening cycle: the shape is the bot's too
-  assert.equal(shaped.builds[0].type, 0);
+  // a screening cycle: the bins are the formula's, but a shape the model names is its own decision
+  for (const [args, type] of [[{ shape: "bidask" }, 2], [{ shape: "curve" }, 1], [{ strategy: "bid_ask" }, 2]]) {
+    const shaped = await go({}, args);
+    assert.deepEqual([shaped.builds[0].type, shaped.builds[0].min, shaped.builds[0].x], [type, -482, "0"]); assert.equal(shaped.row.runup_entry, undefined);
+    closeAll();
+  }
+  assert.equal((await go({}, { shape: "spot" })).res.entry_shape, "runup_two_sided"); closeAll();
+  assert.equal(R.rangeIsBotsChoice({ strategy: "bid_ask" }, true, "bid_ask"), true, "the configured strategy, which the prompt tells the model to pass");
+  assert.equal(R.rangeIsBotsChoice({ shape: "zigzag" }, true), false);
   const idx = read("index.js");
   assert.match(idx, /initial_value_usd: candidate\.tvl \?\? candidate\.active_tvl \?\? null,\n\s+\}, \{ defaultRange: true \}\);/); // /deploy <n>
   assert.equal((idx.match(/defaultRangeDeploys: true/g) || []).length, 3); // the screening cycle and the two REPL goals
@@ -318,7 +322,7 @@ t("the mint is reserved while the entry is being built: the dust sweeper leaves 
   await go({ buy: () => { during = R.isMintReserved(MINT); return null; } });
   assert.equal(during, true); assert.equal(R.isMintReserved(MINT), false);
   const src = read("tools/executor.js");
-  assert.match(src.slice(src.indexOf("async function sweepWalletDustInner")), /if \(isMintReserved\(t\.mint\)\) continue;/);
+  assert.match(src.slice(src.indexOf("async function sweepWalletDustInner")), /if \(isMintReserved\(t\.mint\) \|\| hasPendingMint\(t\.mint\)\) continue;/);
   const a = R.reserveMint("M"), b = R.reserveMint("M"); a(); a(); assert.equal(R.isMintReserved("M"), true); b(); assert.equal(R.isMintReserved("M"), false);
 });
 
@@ -409,7 +413,7 @@ t("records: the perf record, the report row, the Telegram lines", async () => {
   const pr = (tracked) => PR.closePositionPerfRecord({ tracked, position_address: "p", poolAddress: POOL, poolMeta: { name: "X-SOL" }, closeBaseMint: MINT, pnlSol: 0.01, pnlTrueUsd: 1, feesSolTrue: 0, feesUsdTrue: 0, depSolTrue: 1, depUsdTrue: 100, minutesHeld: 60, minutesOOR: 0, reason: "t", close_gas_sol: 0 });
   const rec = pr(state.getTrackedPosition(r.res.position));
   assert.equal(rec.entry_shape, "runup_two_sided"); assert.equal(rec.entry_cost_source, "runup_entry"); assert.ok(rec.straddle_leftover.tokens > 0);
-  assert.deepEqual(Object.keys(rec.runup_entry).sort(), ["amounts_source", "base_share", "bins_above", "bins_below", "bought_tokens", "buy_impact_pct", "buy_sol", "buy_tx", "change_pct", "deposit_price_sol", "deposited_tokens", "entry_cost_sol", "fallback", "leftover_tokens", "mode", "timeframe"]);
+  assert.deepEqual(Object.keys(rec.runup_entry).sort(), ["amounts_source", "base_share", "bins_above", "bins_below", "bought_tokens", "buy_impact_pct", "buy_order_impact_pct", "buy_sol", "buy_tx", "change_pct", "deposit_price_sol", "deposited_tokens", "entry_cost_sol", "fallback", "leftover_tokens", "mode", "timeframe"]);
   for (const k of ["entry_shape", "runup_entry", "runup_entry_shadow"]) assert.ok(!(k in pr({ pool: POOL, amount_sol: 1, bin_range: {} })), k);
   assert.match(read("report.js"), /\?\.entry_shape \? \{ entry_shape: /);
   assert.equal(R.runupEntryText(r.row.runup_entry), "two-sided after a run-up (pool +31.0 % in 1h): 54 bins below / 5 above, ◎0.0811 bought as the token");
@@ -421,10 +425,10 @@ t("records: the perf record, the report row, the Telegram lines", async () => {
 });
 
 // ── Shadow and off against the base commit ───────────────────────────────────
-function baseTree() {
+function baseTree(BASE_COMMIT = "2efd498") {
   const git = (args) => execFileSync("git", ["-C", ROOT, ...args], { maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
   assert.doesNotThrow(() => git(["cat-file", "-e", `${BASE_COMMIT}^{commit}`]), `commit ${BASE_COMMIT} is missing`);
-  const dir = path.join(TMP, "base");
+  const dir = path.join(TMP, BASE_COMMIT);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir);
     execFileSync("tar", ["-x", "-C", dir], { input: git(["archive", "--format=tar", BASE_COMMIT]) });
@@ -441,6 +445,13 @@ function drive(root, modes) {
   return JSON.parse(norm.replace(/\b[1-9A-HJ-NP-Za-km-z]{43,44}\b/g, (k) => ([MINT, SOL, POOL].includes(k) ? k : (keys.has(k) || keys.set(k, `KEY${keys.size}`), keys.get(k)))));
 }
 
+function driveRepro(root) {
+  const dir = fs.mkdtempSync(path.join(TMP, "data-")), out = path.join(dir, "out.json"), cfg = path.join(dir, "cfg.json");
+  fs.writeFileSync(cfg, JSON.stringify({ root, out, repro: true }));
+  execFileSync(process.execPath, [path.join(ROOT, "test/runup-entry-driver.js"), cfg], { env: { ...process.env, MERIDIAN_DATA_DIR: dir }, stdio: ["ignore", "ignore", "pipe"] });
+  return JSON.parse(fs.readFileSync(out, "utf8"));
+}
+
 test("off = the base commit: results, transactions, tracked rows and logs; shadow only adds its line and stamp", () => {
   const before = drive(baseTree(), ["off"]).off;
   assert.deepEqual([before.filter((c) => c.runs[0].res.success).length, before.filter((c) => c.runs[0].res.blocked).length], [5, 6], "the cases deploy and refuse");
@@ -455,7 +466,220 @@ test("off = the base commit: results, transactions, tracked rows and logs; shado
     c.lines = lines;
     assert.deepEqual(c, before[i], `case ${i}`);
   }
-  assert.ok(stamped >= 3);
+  assert.ok(stamped >= 2);
+});
+
+// ── The three failures the review of 0697b9f found ───────────────────────────
+const REVIEWED = "0697b9f";
+test("review findings: each is reproduced on 0697b9f and gone here", () => {
+  const run = (root) => Object.fromEntries(driveRepro(root).map((r) => [r.name, r]));
+  const old = run(baseTree(REVIEWED)), now = run(ROOT);
+  // 1. a node behind the purchase answers the first read of the unwind
+  assert.deepEqual([old.behind.held, old.behind.sold, old.behind.notices], [old.behind.bought, "0", ["gone"]], "tokens stranded, called gone");
+  assert.deepEqual([now.behind.held, now.behind.sold, now.behind.notices], ["0", now.behind.bought, ["undone"]]);
+  // 2. the deposit landed, its send failed: A a wallet read behind the deposit, B no wallet read at all
+  assert.equal(old.landed_behind.position, true); assert.equal(old.landed_behind.tracked, null);
+  assert.ok(BigInt(old.landed_behind.held) < BigInt(old.landed_behind.pre), "sold tokens held before the entry"); assert.match(old.landed_behind.error, /Nothing was opened/);
+  assert.equal(old.landed_unreadable.tracked, null); assert.match(old.landed_unreadable.error, /Nothing was opened/);
+  for (const k of ["landed_behind", "landed_unreadable"]) {
+    assert.deepEqual([now[k].position, now[k].tracked, now[k].sold, now[k].notices], [true, "runup_two_sided", "0", []], k);
+    assert.ok(BigInt(now[k].held) >= BigInt(now[k].pre));
+  }
+  // 3. quoted at 1 %, the order itself 25 % under the pool price
+  assert.deepEqual([old.bad_order.tracked, old.bad_order.impact], ["runup_two_sided", 1]);
+  assert.equal(now.bad_order.tracked, "ladder"); assert.match(now.bad_order.fallback, /order's impact is 25\.00% against the active-bin price, over the 2% cap/); assert.ok(!now.bad_order.kinds.includes("buy"));
+});
+
+t("the recorded impact is what landed, the order's own beside it", async () => {
+  const r = await go({ impact: 1, orderImpact: 1.5, fillImpact: 3.4 });
+  assert.deepEqual([r.row.runup_entry.buy_order_impact_pct, r.row.runup_entry.buy_impact_pct], [1.5, 3.4]);
+  closeAll();
+  const none = await go({ noOut: true }); isLadder(none, /names no output amount/);
+});
+
+// ── Unsettled purchases: the record, the resolver, the shutdown ──────────────
+const pass = async () => { CUR.advance(900); return executor.settlePendingRunupEntries(); }; // one management cycle later
+process.env.DRY_RUN = "false";
+
+t("killed between buy and deposit: the record is on disk before the send; the next start sells back", async () => {
+  let disk = null;
+  const r = await go({ buy: () => { disk = JSON.parse(fs.readFileSync(path.join(process.env.MERIDIAN_DATA_DIR ?? ROOT, "runup-pending.json"), "utf8")); return null; } });
+  assert.deepEqual([disk.entries.length, disk.entries[0].purchase.signed, disk.entries[0].mint, disk.entries[0].plan.bins_below], [1, false, MINT, 54]);
+  assert.equal(P.pendingEntries().length, 0, "removed when the entry is done"); assert.equal(r.res.success, true);
+  closeAll();
+  // the process dies while the deposit is being built
+  for (const [sig, base] of [["BUYSIG", 0n], [null, 0n], ["BUYSIG", 7_000_000_000n]]) {
+    notices = []; CUR = scenario({ base }); await T.run(CUR, {}, {}).catch(() => {}); closeAll(); notices = []; // binds the fakes
+    CUR = scenario({ base }); T.bind(CUR);
+    const h = P.openPending({ ...disk.entries[0], pre_raw: String(base), purchase: { ...disk.entries[0].purchase, signed: true, signature: sig, order_raw: String(CUR.outFor(0.081088, 1)) } });
+    CUR.landBuy(0.081088); P._reloadPendingForTests();
+    assert.equal(h.rec.buy, null);
+    let last; for (let i = 0; i < 4 && P.pendingEntries().length; i++) [last] = await pass();
+    assert.equal(last.outcome, "sold"); assert.equal(CUR.base, base, "only what the entry bought"); assert.equal(P.pendingEntries().length, 0);
+    assert.equal(notices.at(-1)[0], "undone"); assert.ok(notices.length <= 2);
+  }
+});
+
+t("killed while the deposit was being sent: a landed one becomes the bot's position, another is sold back", async () => {
+  let rec = null;
+  const probe = await go({ sendError: new Error("x"), beforeSendError: () => { rec = structuredClone(P.pendingEntries()[0]); } });
+  assert.equal(probe.res.success, false); closeAll();
+  for (const lands of [true, false]) {
+    CUR = scenario(); T.bind(CUR); notices = [];
+    CUR.landBuy(0.081088); if (lands) CUR.landDeposit({ ...probe.builds[0], position: rec.deposit.position });
+    const { id: _i, ...f } = structuredClone(rec); f.deposit.position = lands ? rec.deposit.position : "11111111111111111111111111111112"; f.deposit.track.position = f.deposit.position;
+    P.openPending(f); P._reloadPendingForTests();
+    if (lands) { // no second position in the token while the first one may exist
+      const again = await executor.executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: 1, bins_below: 62, bins_above: 0, strategy: "spot", bin_step: 100, volatility: 2.1 }, {});
+      assert.match(again.reason, /is not settled yet: its position may exist/);
+    }
+    const r = await pass(), r2 = lands ? r : await pass();
+    assert.equal(r2.at(-1).outcome, lands ? "tracked" : "sold");
+    const row = state.getTrackedPosition(f.deposit.position);
+    if (lands) assert.deepEqual([row.adopted, row.entry_shape, row.amount_sol, row.bin_range.min, row.entry_cost_source, row.pool], [false, "runup_two_sided", 1, -474, "runup_entry", POOL]);
+    else assert.equal(CUR.base, 0n);
+    assert.equal(P.pendingEntries().length, 0); closeAll();
+  }
+  // the wallet discovery was faster and adopted it as the operator's: it becomes the bot's
+  const { ownerTag } = await import("../owner-tag.js");
+  CUR = scenario(); T.bind(CUR); CUR.landBuy(0.081088); CUR.landDeposit({ ...probe.builds[0], position: "SysvarC1ock11111111111111111111111111111111" });
+  const f = structuredClone(rec); f.deposit.position = "SysvarC1ock11111111111111111111111111111111"; f.deposit.track.position = "SysvarC1ock11111111111111111111111111111111";
+  state.adoptOrphanPosition({ position: "SysvarC1ock11111111111111111111111111111111", pool: POOL, pair: "X-SOL", base_mint: MINT, lower_bin: -474, upper_bin: -415, active_bin: -420, bin_step: 100, age_minutes: 0 }, {});
+  assert.equal(ownerTag(state.getTrackedPosition("SysvarC1ock11111111111111111111111111111111")).owner, "manual");
+  P.openPending(f); P._reloadPendingForTests(); await pass();
+  const row = state.getTrackedPosition("SysvarC1ock11111111111111111111111111111111");
+  assert.deepEqual([ownerTag(row).owner, row.entry_shape, row.amount_sol], ["bot", "runup_two_sided", 1]);
+});
+
+t("shutting down while the outcome is open: no 45 s wait, the record stays for the next start", async () => {
+  const { startDraining, _resetTxActivityForTests } = await import("../tx-activity.js");
+  try {
+    const r = await go({ buy: (a) => { a.on_signed("LATE"); startDraining(); return { success: false, error: "fetch failed" }; } });
+    nothingTracked(r); assert.ok(r.sleeps <= 1); assert.equal(P.pendingEntries().length, 1);
+    assert.deepEqual(await executor.settlePendingRunupEntries().then((x) => x.length), 0, "nothing new is started while draining");
+  } finally { _resetTxActivityForTests(); }
+  for (let i = 0; i < 3 && P.pendingEntries().length; i++) await pass();
+  assert.equal(P.pendingEntries().length, 0, "it never landed: nothing to undo");
+});
+
+t("tokens that cannot be sold: tried every cycle, told once, given up with a last word", async () => {
+  const r = await go({ sendError: new Error("boom"), sell: () => ({ success: false, error: "Swap V2 order failed: no route" }) });
+  assert.deepEqual(r.notices.map((x) => x[0]), ["stranded"]);
+  const { beginMintSale } = await import("../mint-reservation.js"), end = beginMintSale(MINT);
+  assert.deepEqual(await pass(), [], "not beside another sale of the token"); end();
+  for (let i = 0; i < D.MAX_SELL_PASSES + 2; i++) await pass();
+  assert.deepEqual(notices.map((x) => x[0]), ["stranded", "given_up"]); assert.equal(P.pendingEntries().length, 0);
+});
+
+t("a damaged record file: no new purchase, the ladder", async () => {
+  const file = path.join(process.env.MERIDIAN_DATA_DIR ?? ROOT, "runup-pending.json");
+  fs.writeFileSync(file, "{"); P._reloadPendingForTests();
+  try { const r = await go(); isLadder(r, /runup-pending\.json is damaged/); } finally { fs.rmSync(file); P._reloadPendingForTests(); }
+});
+
+t("one run-up entry per pool in 30 minutes after a failed one; the ladder is not blocked", async () => {
+  await go({ sendError: new Error("boom") });
+  CUR = scenario(); const again = await T.run(CUR);
+  assert.equal(again.res.success, true); assert.equal(again.builds[0].x, "0"); assert.match(again.row.runup_entry.fallback, /failed 0 min ago \(one per 30 min\)/);
+});
+
+// ── Other sales of the same token ────────────────────────────────────────────
+t("a sale of the same token and an entry never overlap", async () => {
+  const S = await import("../mint-reservation.js");
+  // a sale is running, a deferred one waits, a position just closed → the ladder
+  const end = S.beginMintSale(MINT); isLadder(await go(), /a sale of this token is running/); end(); closeAll();
+  state.recordDeferredExitSwap(MINT, {}); isLadder(await go(), /deferred exit swap/); state.clearDeferredExitSwap(MINT);
+  for (const p of state.getTrackedPositions(true)) state.recordClose(p.position, "test");
+  isLadder(await go(), /closed less than a minute ago/); closeAll();
+  // an after-close swap that starts during the entry waits for it, then sells what is there
+  const order = [];
+  let sale;
+  const deps = { sleep: async () => { order.push("wait"); await new Promise((r) => setImmediate(r)); }, getWalletBalances: async () => { order.push(`sells, reserved=${S.isMintReserved(MINT)}`); return { tokens: [], sol_price: 100 }; } };
+  await go({ buy: () => { sale = executor.swapBaseToSolWithRetry(MINT, "dust sweep", { deps }); return null; } });
+  await sale;
+  assert.equal(order[0], "wait"); assert.equal(order.at(-1), "sells, reserved=false"); assert.equal(S.isMintBeingSold(MINT), false);
+  // the model's own swap is refused meanwhile
+  const release = S.reserveMint(MINT);
+  try { assert.match((await executor.executeTool("swap_token", { input_mint: MINT, output_mint: SOL, amount: 1 })).reason, /just bought for a run-up entry/); } finally { release(); }
+});
+
+// ── Fuzz ─────────────────────────────────────────────────────────────────────
+t("fuzz: lost answers, late landings, lagging and failing nodes, outages, kills", async () => {
+  const runs = Number(process.env.RUNUP_FUZZ_RUNS || 1500), seen = {};
+  let x = Number(process.env.RUNUP_FUZZ_SEED || 20261228);
+  const rnd = () => { x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + 0x9e3779b9) | 0; let y = x; y ^= y >>> 12; y = Math.imul(y, 0x297a2d39); y ^= y >>> 15; return (y >>> 0) / 2 ** 32; };
+  const file = path.join(process.env.MERIDIAN_DATA_DIR ?? ROOT, "runup-pending.json");
+  const quiet = console.error, quietOut = console.log; console.error = () => {}; console.log = () => {};
+  const bad = [], fsync = fs.fsyncSync; fs.fsyncSync = () => {}; // thousands of record writes
+  try {
+    for (let i = 0; i < runs; i++) {
+      const seed = x, pre = rnd() < 0.5 ? 0n : 90_000_000_000n, f = rnd() < 0.5 ? 0 : 0.35, l = rnd() < 0.5 ? 0 : 0.35, far = rnd() < 0.5 ? 40 : 150;
+      // a provider outage: from the nth read on, for a while, nothing answers
+      let reads = 0; const outAt = rnd() < 0.4 ? Math.floor(rnd() * 14) : Infinity, outLen = 10 + Math.floor(rnd() * 150);
+      let calls = { buy: 0, deposit: 0 }, dead = false, disk = null, killAt = rnd() < 0.4 ? Math.floor(rnd() * 45) : -1, step = 0;
+      closeAll(); D._clearUndoneForTests(); notices = []; Object.assign(config.screening, DEFAULTS);
+      const die = () => { if (!dead && step++ === killAt) { dead = true; disk = fs.existsSync(file) ? fs.readFileSync(file) : null; } if (dead) throw new Error("killed"); };
+      const s = CUR = scenario({ base: pre, fail: () => { die(); const n = reads++; return (n >= outAt && n < outAt + outLen) || rnd() < f; }, lag: () => (rnd() < l ? Math.floor(rnd() * far) : 0) });
+      // what a sent transaction does: lands now, lands later, never lands, or fails on chain; the answer may be lost
+      const fate = (sig, land) => {
+        const k = rnd(), later = 1 + Math.floor(rnd() * 145);
+        if (k < 0.45) return { r: land(), now: true };
+        if (k < 0.65) { s.later.push({ slot: s.slot + later, run: land }); return {}; }
+        if (k < 0.8) { s.later.push({ slot: s.slot + later, run: () => s.txs.set(sig, { slot: s.slot, err: "x" }) }); return {}; }
+        return {};
+      };
+      const swap = (a, name, land) => {
+        die();
+        if (rnd() < 0.1) return { success: false, error: "Swap V2 order failed: 429" };
+        const own = rnd() < 0.8, sig = `${name}${s.txs.size}_${step}`;
+        a.on_signed(own ? sig : null); die();
+        if (name === "BUY") calls.buy++;
+        const t = fate(sig, () => land(sig)); die();
+        if (t.now && !t.r.error && rnd() < 0.6) return rnd() < 0.7 ? t.r : { ...t.r, amount_out_landed: null, amount_out_source: "quote" };
+        return { success: false, error: "fetch failed" };
+      };
+      s.buy = (a) => swap(a, "BUY", (sig) => s.landBuy(a.amount, { tx: sig }));
+      s.sell = (a) => swap(a, "SELL", (sig) => s.landSell(BigInt(a.amount_raw), sig));
+      const land = s.landDeposit;
+      s.landDeposit = (tx, keep) => {
+        if (BigInt(tx.x) === 0n) { die(); return land(tx, keep); } // the ladder
+        calls.deposit++; die();
+        const ok = () => (s.base < BigInt(tx.x) ? (s.txs.set("DEPOSITSIG", { slot: s.slot, err: "funds" }), { bad: true }) : land(tx, keep));
+        if (rnd() < 0.15) throw Object.assign(new Error("Simulation failed. \nMessage: x"), { attemptSignatures: ["DEPOSITSIG"], attemptSignaturesComplete: true });
+        const t = fate("DEPOSITSIG", ok); die();
+        if (t.now && !t.r.bad && rnd() < 0.6) return t.r;
+        const known = rnd() < 0.7;
+        throw Object.assign(new Error("block height exceeded"), { attemptSignatures: known ? ["DEPOSITSIG"] : [], attemptSignaturesComplete: known });
+      };
+      const r = await T.run(s).catch((e) => ({ res: { success: false, error: e.message } }));
+      const bought = () => s.bought ?? 0n, held = () => s.base - pre;
+      const check = (cond, what) => { if (!cond) bad.push([seed, i, what]); };
+      const twoSided = () => [...s.accounts.keys()][0] ?? null;
+      // a new process: the file as it was at the kill, nothing else
+      const restart = () => { if (disk) fs.writeFileSync(file, disk); else fs.rmSync(file, { force: true }); P._reloadPendingForTests(); notices = []; dead = false; killAt = -1; };
+      if (dead) restart();
+      else if (!r.res.success && held() > 0n) check(P.pendingEntries().length === 1 && notices.length > 0, "tokens left without a record and a notice");
+      for (let k = 0; k < 80 && P.pendingEntries().length; k++) { s.advance(900); await executor.settlePendingRunupEntries(); if (dead) restart(); }
+      s.advance(2000);
+      const pos = twoSided();
+      const opened = notices.some(([k]) => ["undone", "gone", "given_up"].includes(k));
+      check(P.pendingEntries().length === 0, "settles in the end");
+      check((s.sold ?? 0n) <= bought(), "sold more than was bought");
+      check(s.base >= pre, "sold tokens held before");
+      check(calls.buy <= 1 && calls.deposit <= 1, "one buy, one deposit");
+      if (pos && s.deposited > 0n) {
+        const row = state.getTrackedPosition(pos);
+        check(row && !row.closed && !row.adopted, "a landed position is tracked as the bot's");
+        check(!opened, "said nothing was opened although the position exists");
+        check((s.sold ?? 0n) === 0n, "sold although the deposit landed");
+      } else if (held() > 0n) check(notices.some(([k]) => k === "given_up"), `tokens left silently (${held()})`);
+      if (r.res.success && !r.res.entry_shape && r.res.position) check(bought() === 0n, "a ladder beside a landed purchase");
+      const end = pos && s.deposited > 0n ? "position" : bought() > 0n ? (held() > 0n ? "left" : "sold back") : "no purchase"; seen[end] = (seen[end] || 0) + 1;
+    }
+  } finally { fs.fsyncSync = fsync; console.error = quiet; console.log = quietOut; }
+  assert.deepEqual(bad.slice(0, 5), [], `${bad.length} violations in ${runs} runs; ${JSON.stringify(seen)}`);
+  assert.ok(seen.position > runs / 10 && seen["sold back"] > runs / 20 && seen["no purchase"] > runs / 20, JSON.stringify(seen));
+  if (process.env.RUNUP_FUZZ_RUNS) console.error(`FUZZSTAT ${JSON.stringify(seen)}`);
 });
 
 // ── What the model reads ─────────────────────────────────────────────────────
@@ -479,7 +703,7 @@ test("the removed sentences are gone from every mode, and nothing else changed i
   assert.doesNotMatch(text("shadow"), /RUN-UP|runup/i);
   const sentence = R.runupPromptSentence(R.runupEntryConfig(DEFAULTS, {}));
   assert.equal(text("enforce").replace(`3. ${sentence}\n`, ""), text("shadow"), "enforce adds exactly one item");
-  assert.match(sentence, /54 bins below \/ 5 above the price on its own \(you still pass bins_above=0\)/);
+  assert.match(sentence, /54 bins below \/ 5 above the price on its own \(you still pass bins_above=0; naming shape=curve or shape=bidask keeps your own SOL-only ladder instead\)/);
   for (const role of ["MANAGER", "GENERAL"]) { assert.equal(text("enforce", role), text("off", role)); assert.doesNotMatch(text("enforce", role), /runupEntry/); }
 });
 

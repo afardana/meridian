@@ -1654,6 +1654,18 @@ export function stampRunupEntry(position_address, fields) {
   save(state);
   return true;
 }
+/** The same for a landed deposit the wallet discovery adopted as the operator's before it was settled. */
+export function claimRunupPosition(position_address, fields, { amount_sol, strategy }) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos) return false;
+  // Owner = the bot (owner-tag.js); the adoption's basis and capital were read off a live valuation.
+  pos.strategy = strategy;
+  pos.strategy_source = "bot_recovery";
+  pos.amount_sol = amount_sol;
+  pos.adoption_basis = null;
+  return stampRunupEntry(position_address, fields);
+}
 
 /**
  * Registry row for a position that was opened AND closed while the bot was down

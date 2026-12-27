@@ -77,6 +77,9 @@ fresh-lane-pending.json
 # Profit-skimmer send journal (append-only; the record of every skim sent — never delete by hand)
 skim-journal.jsonl
 flow-readings.jsonl
+# Run-up entries whose purchase is not settled yet (runup-pending.js)
+runup-pending.json
+.runup-pending.json.*.tmp
 skim-ledger.json
 # Telegram-set skim destination + its hold (/skim address; never in user-config.json)
 skim-destination.json

@@ -671,6 +671,25 @@ export async function fetchSwapTxOutcome(conn, signature, { wallet, outputMint, 
 }
 
 /**
+ * The signature of a purchase that was seen only in the wallet (its answer was lost and the fee payer
+ * was not us). One bounded look: the mint's own token accounts, their newest signatures at or after
+ * `minSlot`. Exactly one successful transaction → it; anything else → why not. Never throws.
+ */
+export async function findPurchaseSignature(mint, { minSlot = null } = {}) {
+  try {
+    const conn = getConnection();
+    const { value } = await conn.getParsedTokenAccountsByOwner(getWallet().publicKey, { mint: new PublicKey(mint) }, "confirmed");
+    const found = new Set();
+    for (const { pubkey } of value.slice(0, 2)) {
+      for (const s of await conn.getSignaturesForAddress(pubkey, { limit: 10 }, "confirmed")) {
+        if (!s.err && (minSlot == null || s.slot > minSlot)) found.add(s.signature);
+      }
+    }
+    return found.size === 1 ? { signature: [...found][0] } : { signature: null, reason: `${found.size} transactions on the token account since the purchase started` };
+  } catch (e) { return { signature: null, reason: `token account history unreadable (${e.message})` }; }
+}
+
+/**
  * Read-only `GET /swap/v2/build` quote (efficiency review J1, jupiter-build-shadow.js; LOG ONLY).
  * Nothing is signed or sent: the answer is a quote plus raw instructions, and only the quote is
  * read. `taker` is a required parameter of /build (a request without it answers 400 "Required"),
@@ -745,6 +764,12 @@ async function swapTokenInner({
   // Log-only hook (efficiency review J1): called once, only after /execute accepted the swap.
   // Only the after-close exit swap passes one, and only with jupiterBuildShadowMode=shadow.
   after_execute = null,
+  // Run-up entry (runup-entry-deploy.js, 2026-12-28); functions, so never from a model's arguments.
+  //   before_sign(order)    → a reason to refuse this order: nothing is signed or sent
+  //   on_signed(signature)  between signing and sending (null when the fee payer is somebody else,
+  //                         so the transaction's id is not ours to know); a throw stops the send
+  before_sign = null,
+  on_signed = null,
 }) {
   input_mint  = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -807,11 +832,18 @@ async function swapTokenInner({
     }
 
     const { transaction: unsignedTx, requestId } = order;
+    if (typeof before_sign === "function") {
+      const refusal = before_sign({ out_amount: order.outAmount ?? null, router: order.router ?? null });
+      if (refusal) throw new Error(`Swap V2 order refused before signing: ${refusal}`);
+    }
 
     // ─── Deserialize and sign ─────────────────────────────────
     const tx = VersionedTransaction.deserialize(Buffer.from(unsignedTx, "base64"));
     tx.sign([wallet]);
     const signedTx = Buffer.from(tx.serialize()).toString("base64");
+    if (typeof on_signed === "function") {
+      on_signed(tx.message.staticAccountKeys[0].equals(wallet.publicKey) ? bs58.encode(tx.signatures[0]) : null);
+    }
 
     // ─── Execute ───────────────────────────────────────────────
     // No deadline here, on purpose (see JUPITER_ORDER_TIMEOUT_MS above): the transaction is

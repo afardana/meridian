@@ -34,11 +34,12 @@ The operator saw these figures and chose 54 / 5.
 
 ## Capture
 Position and perf record: `entry_shape: "runup_two_sided"`, `runup_entry` (price change, bins, share,
-tokens and SOL of the purchase, its quoted impact, entry cost, or `fallback` = why the deploy stayed
+tokens and SOL of the purchase, its landed impact and the order's, entry cost, or `fallback` = why the deploy stayed
 SOL-only); in shadow `runup_entry_shadow` (what enforce would have opened, before any quote).
 
 A purchase under ◎0.05 is not made. At 54 / 5 that is every deploy under about ◎0.62 (bin step 100),
-including the lower-conviction size, so those stay SOL-only.
+including the lower-conviction size, so those stay SOL-only. So does a deploy whose shape the model named
+itself (curve, bidask).
 
 ## Review rule
 Written before any data. Report to the operator at 20 closed two-sided run-up entries, or 21 days
