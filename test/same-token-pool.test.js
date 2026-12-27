@@ -289,6 +289,32 @@ test("refusals that are not about the pool do not mark it", async () => {
   } finally { config.risk.maxDeployAmount = max; config.risk.maxPositions = slots; delete config.screening.minFeeActiveTvlRatio; }
 });
 
+// The duplicate-pool / duplicate-token / balance refusals say something about the wallet, not about
+// the pool. The deploy tool is the stub above, so nothing can be sent with DRY_RUN off.
+test("duplicate pool, duplicate token and too little SOL do not mark the pool", async () => {
+  const attempt = async (re) => {
+    const res = await executeTool("deploy_position", { pool_address: POOLS.hi, pool_name: "X-SOL", amount_y: 0.5, bins_below: 62, bins_above: 0 });
+    assert.equal(res.blocked, true, JSON.stringify(res)); assert.match(res.reason, re);
+    assert.equal(P.deployRefusalOf(POOLS.hi), null, res.reason);
+  };
+  const source = config.pnl.source, slots = config.risk.maxPositions, netFetch = globalThis.fetch;
+  let open = [];
+  const json = (body) => ({ ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) });
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("/portfolio/open")) return json({ pools: open });
+    if (u.includes("dlmm.datapi.meteora.ag")) return json({ positions: [] });
+    return netFetch(url, init);
+  };
+  const held = (poolAddress, tokenXMint) => ({ poolAddress, tokenXMint, tokenYMint: SOL, tokenX: "X", tokenY: "SOL", listPositions: [Keypair.generate().publicKey.toString()] });
+  try {
+    config.pnl.source = "meteora"; config.risk.maxPositions = 5; // the portfolio read path, one position open
+    open = [held(POOLS.hi, MINT)]; await attempt(/Cannot open duplicate/);
+    open = [held(POOLS.lo, MINT)]; await attempt(/Already holding base token/);
+    open = []; process.env.DRY_RUN = "false"; await attempt(/Insufficient SOL/);
+  } finally { process.env.DRY_RUN = "true"; config.pnl.source = source; config.risk.maxPositions = slots; globalThis.fetch = netFetch; }
+});
+
 test("opportunity log names the pool whose score qualified the token", () => {
   const own = (x) => x.s;
   const p = { fee_pct: 3, s: 12, _poolChoice: { others: [{ pool: POOLS.lo, fee_pct: 1, degen_score: 100 }] } };
