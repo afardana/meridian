@@ -1,3 +1,5 @@
+import { deployBinsBelowLimit } from "../config.js";
+
 export const tools = [
   // ═══════════════════════════════════════════
   //  SCREENING TOOLS
@@ -132,7 +134,12 @@ WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`,
           },
           bins_below: {
             type: "number",
-            description: "Number of bins below the current active bin (maximum 69 to stay within Meteora's 70-bin single position account limit for 1-click rebalancing). For single-side SOL deploys, this is the main range input: lower bin = active bin - bins_below, upper bin = active bin."
+            // Read per request: the maximum follows maxBinsBelow once wideRangeMaxBins allows over 69.
+            get description() {
+              const limit = deployBinsBelowLimit();
+              const max = limit > 69 ? `maximum ${limit}` : "maximum 69 to stay within Meteora's 70-bin single position account limit for 1-click rebalancing";
+              return `Number of bins below the current active bin (${max}). For single-side SOL deploys, this is the main range input: lower bin = active bin - bins_below, upper bin = active bin.`;
+            },
           },
           bins_above: {
             type: "number",

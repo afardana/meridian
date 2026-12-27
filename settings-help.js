@@ -286,8 +286,8 @@ export const SETTINGS_HELP = Object.freeze({
   maxBinsBelow: {
     label: "Max bins", page: "strategy", kind: "number", unit: "bins", digits: 0,
     check: { integer: true },
-    help: "Widest range the screener picks, in bins below the price, used for the most volatile pools (volatility 5 and up). Never above 69 (one position account) and never below Min bins.",
-    accepts: "a whole number (values outside 35–69 are clamped to it)",
+    help: "Widest range the screener picks, in bins below the price, used for the most volatile pools (volatility 5 and up). Never below Min bins and never above 69 (one standard position account), unless wideRangeMaxBins in user-config.json allows more; a wider range earns fewer fees per SOL.",
+    accepts: "a whole number (values outside 35–69 are clamped to it; the upper end is wideRangeMaxBins − 1 when that key is set)",
   },
   harvestStraddleDecisionMode: {
     label: "Straddle decision", page: "strategy", kind: "choice", choices: ["rule", "shadow", "llm"], button: "Straddle",

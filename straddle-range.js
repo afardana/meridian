@@ -13,7 +13,9 @@
  *  - The account is resized by the same RebalanceLiquidity instruction (shrinkMode ShrinkBoth). Its
  *    size is max(width, DEFAULT_BIN_PER_POSITION = 70) bins (l. 13236), so a range of ≤ 70 bins
  *    needs no reallocation on an account of ≤ 70 bins, and a wider account shrinks to 70 and hands
- *    the difference in rent back to the wallet (shrinkRentRefundSol). Growing past 70 is not used.
+ *    the difference in rent back to the wallet (shrinkRentRefundSol). Past 70 (only with
+ *    harvestStraddleLlmMaxBins over 70, 2026-12-28) the account grows and the wallet pays rent for
+ *    it (growthRentSol), refunded at the close; bounds and measurements in wide-range.js.
  *  - A new bin array costs ◎0.0714 that is not refunded (BIN_ARRAY_FEE); clipToBinArrays keeps the
  *    range inside the arrays that exist.
  * Verified by simulation on 2026-12-27, not by a landed transaction (30 runs of
@@ -22,12 +24,14 @@
  * (the balanced builder on the 122-bin account: 955k).
  */
 
+import { WIDE_RANGE } from "./wide-range.js";
+
 /** Limits the code never exceeds, whatever a model or a config key says. */
 export const STRADDLE_RANGE_HARD = Object.freeze({
   minSide: 5,          // fewer bins on a side is a one-sided ladder in practice
   minTotal: 20,        // bins incl. the active one; narrower leaves the range within minutes
-  maxTotal: 70,        // DEFAULT_BIN_PER_POSITION: no reallocation, closes in one transaction
-  maxOwnWidth: 161,    // of the ACCOUNT: 70 + MAX_RESIZE_LENGTH (91), the most the program resizes in one instruction; 122 simulated
+  maxTotal: WIDE_RANGE.straddleMaxTotal, // only reached when the operator raises harvestStraddleLlmMaxBins; over 70 the account grows and closes in several transactions
+  maxOwnWidth: WIDE_RANGE.straddleAccountMax, // of the ACCOUNT: 70 + MAX_RESIZE_LENGTH (91), the most the program resizes in one instruction
   maxBaseShare: 0.8,   // the cap the fixed ratio has always had (straddlePositionInPlace)
   minConvertSol: 0.06, // stage B refuses under ◎0.05; a little above it
 });
@@ -44,10 +48,19 @@ export function shrinkRentRefundSol(resp) {
   return lamports < 0 ? -lamports / 1e9 : 0;
 }
 
+/**
+ * Rent (SOL) the wallet pays because a simulated rebalance grows the account, else 0. It is missing
+ * from the wallet next to the withdrawn SOL but is not a loss of proceeds.
+ */
+export function growthRentSol(resp) {
+  const lamports = Number(resp?.simulationResult?.rentalCostLamports?.toString?.() ?? 0);
+  return lamports > 0 ? lamports / 1e9 : 0;
+}
+
 const BIN_ARRAY_SIZE = 70; // MAX_BIN_PER_ARRAY
 const POSITION_MAX_LENGTH = 1400;
 
-/** The limits in force: operator keys, only ever tighter than STRADDLE_RANGE_HARD; junk → default. */
+/** The limits in force: operator keys, never past STRADDLE_RANGE_HARD; junk → default. */
 export function straddleRangeLimits(cfg = {}) {
   const H = STRADDLE_RANGE_HARD;
   const D = STRADDLE_RANGE_DEFAULTS;

@@ -16,7 +16,8 @@ import {
 } from "@solana/web3.js";
 import BN from "bn.js";
 import bs58 from "bs58";
-import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW } from "../config.js";
+import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, deployBinsBelowLimit } from "../config.js";
+import { WIDE_RANGE, buildWideDeployTransaction, closeTxCount, oneTxClose } from "../wide-range.js";
 import { createPositionReadCoordinator } from "../position-read-coordinator.js";
 import { positionCacheDecision } from "../position-cache-gate.js";
 import { log } from "../logger.js";
@@ -668,6 +669,28 @@ export async function closeLandedDespiteUnknownOutcome(error, conn, positionPubK
  */
 const ownTxSendOpts = (positionAddress, opts) => ({ ...(opts || {}), onAttempt: () => noteOwnPositionTx(positionAddress) });
 
+// Positions whose one-transaction close was already tried in this process: whatever became of it, the
+// next attempt sends the SDK's own transactions, so a merged close can never keep a position open.
+const _oneTxCloseTried = new Set();
+
+/** The close transactions to send for a position over 70 bins: one, when it simulates cleanly. */
+async function wideCloseTransactions({ pool, closeTx, position_address, bins }) {
+  const tag = `${position_address.slice(0, 8)}: ${bins} bins`;
+  if (_oneTxCloseTried.has(position_address)) {
+    log("close", `[WIDE_CLOSE] ${tag}, one transaction already tried — sending ${closeTx.length}`);
+    return closeTx;
+  }
+  _oneTxCloseTried.add(position_address);
+  const one = await oneTxClose({
+    sdk: await import("@meteora-ag/dlmm"), BN, web3: await import("@solana/web3.js"),
+    pool, txs: closeTx, user: getWallet().publicKey, bins, connection: getConnection(),
+  });
+  log("close", one.tx
+    ? `[WIDE_CLOSE] ${tag} in one transaction (${one.units} compute units simulated) instead of ${one.chunks}`
+    : `[WIDE_CLOSE] ${tag} in ${closeTx.length} transactions — one transaction not used: ${one.why}`);
+  return one.tx ? [one.tx] : closeTx;
+}
+
 async function sendCloseTx(conn, tx, signers, label, positionPubKey, opts) {
   try {
     return await sendAndConfirmWithRetry(conn, tx, signers, label, undefined, opts);
@@ -718,12 +741,12 @@ const BASE_FEE_LAMPORTS = 5000; // per signature
  * the most any exit transaction is ever allowed to bid) stops a stale high cached fee
  * from inflating the estimate.
  */
-export function exitGasLamports(microLamportsPerCU = 0, capMicroLamportsPerCU = Infinity) {
+export function exitGasLamports(microLamportsPerCU = 0, capMicroLamportsPerCU = Infinity, closeTxs = 1) {
   const fee = Math.max(0, Number(microLamportsPerCU) || 0);
   const cap = Number.isFinite(Number(capMicroLamportsPerCU)) ? Math.max(0, Number(capMicroLamportsPerCU)) : Infinity;
   const perCU = Math.min(fee, cap);
   let total = 0;
-  for (const tx of EXIT_GAS_TXS) total += BASE_FEE_LAMPORTS + (perCU * tx.computeUnits) / 1e6;
+  for (const tx of EXIT_GAS_TXS) total += (BASE_FEE_LAMPORTS + (perCU * tx.computeUnits) / 1e6) * (tx.label === "close" ? Math.max(1, closeTxs) : 1);
   return total;
 }
 
@@ -737,11 +760,12 @@ export function exitGasLamports(microLamportsPerCU = 0, capMicroLamportsPerCU = 
  * maxExitPriorityFeeMicroLamports. Fixed 2026-10-20: the old model added the µL/CU
  * figure to 5,000 lamports as if it were lamports, for 5 transactions (DOPE-SOL showed
  * ◎0.0178 of "gas" against a real ≈ ◎0.00002–0.0003).
+ * `bins` = the position's width: over 70 bins the close is one transaction per 70 bins (2026-12-28).
  */
-export function estimateExitGasCost() {
+export function estimateExitGasCost(bins = null) {
   const priorityFee = cachedPriorityFeeValue("normal");
   const cap = config.tx?.maxExitPriorityFeeMicroLamports ?? 3_000_000;
-  return exitGasLamports(priorityFee, cap) / 1e9; // SOL
+  return exitGasLamports(priorityFee, cap, closeTxCount(bins)) / 1e9; // SOL
 }
 
 function getWallet() {
@@ -769,6 +793,21 @@ function getDlmmProgramId() {
 function formatSolFee(value) {
   const number = Number(value ?? 0);
   return Number.isFinite(number) ? number.toFixed(8).replace(/0+$/, "").replace(/\.$/, "") : "unknown";
+}
+
+/**
+ * bins_below of a deploy over 70 bins, narrowed to the bin arrays that exist below the price. Never
+ * under `floor` (the standard 69 or a higher configured minimum): with even those arrays missing the
+ * check below refuses, as it always has.
+ */
+async function wideBinsBelowInExistingArrays(pool, activeId, below, above, floor) {
+  const sdk = await import("@meteora-ag/dlmm");
+  const { binArraysOf, clipToBinArrays } = await import("../straddle-range.js");
+  const indexes = binArraysOf(activeId - below, activeId + above);
+  const keys = indexes.map((i) => sdk.deriveBinArray(pool.pubkey, new BN(i), pool.program.programId)[0]);
+  const accounts = await getConnection().getMultipleAccountsInfo(keys, "confirmed");
+  const clip = clipToBinArrays({ activeId, below, above, exists: (i) => !!accounts[indexes.indexOf(i)] });
+  return clip ? Math.max(Math.min(below, floor), clip.below) : below;
 }
 
 async function assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, maxBinId) {
@@ -1283,7 +1322,7 @@ export async function deployPosition({
             Math.log(activePrice / targetPrice) / Math.log(1 + actualBinStep / 10000)
           );
           const configMin = config.strategy.minBinsBelow ?? 35;
-          const configMax = Math.min(MAX_SAFE_BINS_BELOW, config.strategy.maxBinsBelow ?? MAX_SAFE_BINS_BELOW);
+          const configMax = Math.min(deployBinsBelowLimit(), config.strategy.maxBinsBelow ?? deployBinsBelowLimit());
           activeBinsBelow = Math.max(configMin, Math.min(configMax, binsBelowCalculated));
           log("deploy", `Dynamic range scaling: target downside ${targetDownsidePct}% resolves to target price ${targetPrice.toFixed(6)} and requires ${binsBelowCalculated} bins (clamped bins_below: ${activeBinsBelow}, config: [${configMin}, ${configMax}])`);
         } else {
@@ -1330,9 +1369,10 @@ export async function deployPosition({
   if (!Number.isInteger(activeBinsBelow) || !Number.isInteger(activeBinsAbove)) {
     throw new Error("Invalid bin range: bins_below and bins_above must be whole-bin integers.");
   }
-  if (activeBinsBelow > MAX_SAFE_BINS_BELOW) {
-    log("deploy", `Clamping activeBinsBelow from ${activeBinsBelow} to ${MAX_SAFE_BINS_BELOW} to preserve single position account (<= 70 total bins for Meteora UI rebalance)`);
-    activeBinsBelow = MAX_SAFE_BINS_BELOW;
+  const binsLimit = deployBinsBelowLimit(); // 69, or a higher configured maxBinsBelow (wideRangeMaxBins)
+  if (activeBinsBelow > binsLimit) {
+    log("deploy", `Clamping activeBinsBelow from ${activeBinsBelow} to ${binsLimit} to preserve single position account (<= ${binsLimit + 1} total bins${binsLimit > 69 ? "" : " for Meteora UI rebalance"})`);
+    activeBinsBelow = binsLimit;
   }
   // Plan #12 phase 3: a steady-lane deploy carries the lane preset's floor (executor-
   // derived lane_min_bins); the global minBinsBelow applies to everything else. The
@@ -1344,8 +1384,8 @@ export async function deployPosition({
     ? Math.max(MIN_SAFE_BINS_BELOW, Math.round(Number(lane_min_bins)))
     : Math.max(MIN_SAFE_BINS_BELOW, Number(config.strategy.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
   let totalBins = activeBinsBelow + activeBinsAbove;
-  if (totalBins > MAX_SAFE_BINS_BELOW) {
-    activeBinsBelow = Math.max(0, MAX_SAFE_BINS_BELOW - activeBinsAbove);
+  if (totalBins > binsLimit) {
+    activeBinsBelow = Math.max(0, binsLimit - activeBinsAbove);
     totalBins = activeBinsBelow + activeBinsAbove;
   }
   if (totalBins < minBinsBelow) {
@@ -1402,16 +1442,27 @@ export async function deployPosition({
     };
   }
 
-  const minBinId = activeBin.binId - activeBinsBelow;
   const maxBinId = isSingleSidedSol ? activeBin.binId : activeBin.binId + activeBinsAbove;
+  let rangeClipped = null;
+  if (maxBinId - (activeBin.binId - activeBinsBelow) + 1 > WIDE_RANGE.accountBins) {
+    // The arrays far below the price often do not exist yet; opening one costs ◎0.07 for good.
+    const below = await wideBinsBelowInExistingArrays(pool, activeBin.binId, activeBinsBelow, maxBinId - activeBin.binId, Math.max(WIDE_RANGE.accountBins - 1, minBinsBelow));
+    if (below < activeBinsBelow) {
+      rangeClipped = `${activeBinsBelow} bins below narrowed to ${below} (no bin array beyond)`;
+      log("deploy", `${pool_name || pool_address.slice(0, 8)}: ${rangeClipped}`);
+      activeBinsBelow = below;
+      totalBins = activeBinsBelow + activeBinsAbove;
+    }
+  }
+  const minBinId = activeBin.binId - activeBinsBelow;
 
   if (minBinId > maxBinId) {
     throw new Error(`Invalid bin range: ${minBinId} -> ${maxBinId}`);
   }
   const totalBinSpan = maxBinId - minBinId + 1;
-  if (totalBinSpan > 70) {
+  if (totalBinSpan > binsLimit + 1) {
     throw new Error(
-      `Invalid deploy range: total bins ${totalBinSpan} exceeds Meteora single-account limit of 70 bins. Refusing deploy.`
+      `Invalid deploy range: total bins ${totalBinSpan} exceeds Meteora single-account limit of ${binsLimit + 1} bins. Refusing deploy.`
     );
   }
   if (isSingleSidedSol && maxBinId !== activeBin.binId) {
@@ -1479,9 +1530,16 @@ export async function deployPosition({
     const txHashes = deployTxHashes;
     let totalGasLamports = 0;
 
-    // Single position account (≤70 bins incl. the active bin) — the >69-bin
-    // multi-account path was removed 2026-09-25 (audit 01 §3).
-    const tx = await pool.initializePositionAndAddLiquidityByStrategy({
+    // One position account in one transaction. Up to 70 bins (incl. the active bin) that is the
+    // SDK's own method; wider, the account is created at 70 and grown in the same transaction
+    // (wide-range.js), so there is never a half-built position. The multi-transaction path removed
+    // 2026-09-25 (audit 01 §3) is not back.
+    const wideParams = totalBinSpan > WIDE_RANGE.accountBins && {
+      sdk: await import("@meteora-ag/dlmm"), BN, web3: await import("@solana/web3.js"), pool,
+      position: newPosition.publicKey, user: wallet.publicKey,
+      totalXAmount: totalXLamports, totalYAmount: totalYLamports, minBinId, maxBinId, strategyType, slippage: deploySlippagePct,
+    };
+    const tx = wideParams ? await buildWideDeployTransaction(wideParams) : await pool.initializePositionAndAddLiquidityByStrategy({
       positionPubKey: newPosition.publicKey,
       user: wallet.publicKey,
       totalXAmount: totalXLamports,
@@ -1619,6 +1677,7 @@ export async function deployPosition({
       ...(runup ? runupResult(runupFields) : {}),
       txs: txHashes,
       gas_cost_sol: deploy_gas_sol,
+      ...(rangeClipped ? { range_clipped: rangeClipped } : {}),
     };
   } catch (error) {
     log("deploy_error", error.message);
@@ -3239,7 +3298,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       if (hasLiquidity) {
         log("close", `Step 2: Removing liquidity and closing account`);
         onProgress?.("withdrawing", "Withdrawing liquidity from Meteora DLMM on Solana…");
-        const closeTx = await pool.removeLiquidity({
+        let closeTx = await pool.removeLiquidity({
           user: wallet.publicKey,
           position: positionPubKey,
           fromBinId: closeFromBinId,
@@ -3247,6 +3306,9 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
           bps: new BN(10000),
           shouldClaimAndClose: true,
         });
+        if (config.tx?.closeWideInOneTx === true && Array.isArray(closeTx) && closeTx.length > 1) {
+          closeTx = await wideCloseTransactions({ pool, closeTx, position_address, bins: closeToBinId - closeFromBinId + 1 });
+        }
 
         for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
           onProgress?.("withdrawing", "Submitting remove-liquidity transaction to Solana…");
@@ -4389,6 +4451,7 @@ export async function straddlePositionInPlace({
       return { success: false, in_place: true, error: msg };
     }
     const preSol = Number(pre.sol || 0);
+    let rentPaidSol = 0; // account rent a chosen range over 70 bins costs at stage A
     const preX = Number(pre.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);
     const mintInfoX = await getConnection().getParsedAccountInfo(new PublicKey(baseMint));
     const decX = mintInfoX.value?.data?.parsed?.info?.decimals ?? 9;
@@ -4525,6 +4588,10 @@ export async function straddlePositionInPlace({
       respA = await simulateA();
       if (respA.binArrayCount > 0) return preRefusal(`the range −${range.below}/+${range.above} still needs a new bin array`);
     }
+    if (chosen) {
+      rentPaidSol = sr.growthRentSol(respA);
+      if (rentPaidSol > 0 && preSol < rentPaidSol + 0.02) return preRefusal(`the range −${range.below}/+${range.above} grows the account for ◎${rentPaidSol.toFixed(4)} of rent and only ◎${preSol.toFixed(4)} is free`);
+    }
     log("rebalance", `[STRADDLE] ${label}: A — re-centre ${chosen ? `(chosen −${range.below}/+${range.above} bins) ` : ""}${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL and ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base (headroom); bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);
     // Check the buy BEFORE anything is sent. The quote used to come after stage A, so a
     // refusal left a re-centred SOL-only half ladder with the other half idle in the wallet
@@ -4657,7 +4724,8 @@ export async function straddlePositionInPlace({
     // proceeds, so stage B does not spend it. The flows are booked from the pool's reserves and
     // never contain it.
     const rentBackSol = chosen ? sr.shrinkRentRefundSol(respA) : 0;
-    const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol - rentBackSol);
+    const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol - rentBackSol + rentPaidSol);
+    if (rentPaidSol > 0) log("rebalance", `[STRADDLE] ${label}: the account grew from ${widthBefore} bins — ◎${rentPaidSol.toFixed(4)} of rent paid from the wallet (refunded at the close), not taken from the proceeds`);
     if (rentBackSol > 0) log("rebalance", `[STRADDLE] ${label}: the account shrank from ${widthBefore} bins — ◎${rentBackSol.toFixed(4)} of rent back in the wallet, not counted as proceeds`);
     // Base stage A handed back (its X headroom), read before the buy so it is not booked as bought.
     const midX = rebalanceSnapshotProblem(mid) ? null : Number(mid.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);

@@ -32,6 +32,7 @@ import { noteTvlLiquidityRef, noteTvlLiquidityRefReplace, noteTvlFloorLiquidityR
 import { runGraceReleaseShadow } from "./grace-release-shadow.js";
 import { fetchPoolCandles } from "./tools/rebalance-trend.js";
 import { tickMarketPnlFields } from "./market-pnl.js";
+import { rangeWidthBins } from "./perf-record.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
@@ -5405,7 +5406,7 @@ async function runNetCostMaintenance({ positions = [], acted = 0 } = {}) {
     // Base side unknown (fallback valuation row, missing decimals): no estimate — never a zero.
     if (!base || !p.base_mint || !Number.isFinite(decX)) { recordNetCostTracking(id, { exit_cost_est_tried_at: nowIso }); continue; }
     const stale = exitEstimateStale(getTrackedPosition(id), base);
-    const gasSol = estimateExitGasCost();
+    const gasSol = estimateExitGasCost(rangeWidthBins({ min: p.lower_bin, max: p.upper_bin }));
     if (base.value_sol < MIN_EXIT_BASE_SOL) {
       // Nothing meaningful to sell (an all-SOL ladder): gas only, no quote spent — try the next one.
       recordNetCostTracking(id, { exit_cost_est_impact_pct: 0, exit_cost_est_gas_sol: gasSol, exit_cost_est_base_sol: Math.round(base.value_sol * 1e6) / 1e6, exit_cost_est_at: nowIso, exit_cost_est_tried_at: nowIso });
@@ -5503,7 +5504,7 @@ async function evaluateCloseEfficiencyGate(p, kind) {
       quotedImpactPct = 0;
     }
 
-    const gasSol = estimateExitGasCost();
+    const gasSol = estimateExitGasCost(rangeWidthBins({ min: p.lower_bin, max: p.upper_bin }));
     const decision = evaluateCloseEfficiency({
       grossPnlPct,
       positionValueSol,
