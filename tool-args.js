@@ -30,9 +30,12 @@ export function sanitizeModelToolArgs(tool, args) {
   return { args: out, dropped };
 }
 
+/** A model-written name made safe for a log line or a message. */
+export const cleanName = (name) => String(name).replace(/[^\w.-]/g, "?").slice(0, 40);
+
 /** The log line for dropped arguments: names only (model-written, so cleaned and capped), never values. */
 export function droppedArgsLogLine(tool, dropped) {
-  const names = dropped.slice(0, 10).map((k) => k.replace(/[^\w.-]/g, "?").slice(0, 40));
+  const names = dropped.slice(0, 10).map(cleanName);
   const more = dropped.length > names.length ? ` (+${dropped.length - names.length} more)` : "";
   return `[TOOL_ARGS] ${tool}: dropped non-schema argument(s) ${names.join(", ")}${more} from a model call`;
 }
