@@ -116,32 +116,42 @@ function reasonError(gatewayReason, extra = {}) {
   return Object.assign(new Error(gatewayReason), { gatewayReason, ...extra });
 }
 
+const ERROR_TEXT_MAX = 4_000; // some patterns below are quadratic; an error page can be large
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** `text` without the given model ids, in any letter case, nor their last path segment (vendor/NAME). */
+/** The id's letters and digits with any separator, or none, between them: Name-Chat-9 = name_chat_9 = NameChat9. */
+const spellingRe = (chars) => new RegExp([...chars].map(escapeRe).join("[-_./\\s]*"), "gi");
+
+/** `text` without the given model ids, in any letter case or spelling, nor their last path segment (vendor/NAME). */
 export function maskModelIds(text, ids) {
   let s = String(text ?? "");
   for (const id of ids) {
-    if (typeof id !== "string" || !id.trim()) continue;
-    const tail = id.trim().split("/").at(-1);
-    for (const part of [id.trim(), ...(tail.length >= 5 ? [tail] : [])]) s = s.replace(new RegExp(escapeRe(part), "gi"), "<model>");
+    if (typeof id !== "string") continue;
+    const [full, tail] = [id, id.trim().split("/").at(-1)].map((v) => v.replace(/[-_./\s]/g, ""));
+    if (full) s = s.replace(spellingRe(full), "<model>");
+    if (tail.length >= 5) s = s.replace(spellingRe(tail), "<model>");
   }
   return s;
 }
 
-// "model 'x'", "model=x", "model_group: x", "model vendor/x": whatever name a provider echoes.
-const MODEL_ECHO_RE = /(\bmodel(?:[ _-]?(?:name|id|group))?\b["']?\s*)(?:["'`“][^"'`”\s]+["'`”]|[=:]\s*["'`]?[^\s"'`,;)}\]]+["'`]?|(?=\S*[-/.:\d])(?!<model>)[^\s"'`,;)}\]]+)/gi;
-// A word joined by - or / that carries a digit ("name-chat-4", "vendor/name-2") still looks like a model name.
-const NAME_LIKE_RE = /(?<![\w<])[a-z][\w.]*(?:[-/][\w.]+)+/gi;
+// Shapes in which a provider names other models. After "model": a quoted word, a value behind = or :, a
+// comma, or a word joined by - or /. Anywhere: a joined word that carries a digit, stands in a list, or
+// follows = or :. A lone "name-chat" elsewhere is not recognised (it looks like any hyphenated word).
+const NAMES_A_MODEL = [
+  /\bmodels?(?:\b|_).*?(?:["'`“”‘’]|[=:]\s*\S|,|\w[-/]\w)/i,
+  /(?<!\w)[a-z][\w.]*(?:[-/][\w.]+)*[-/][\w.]*\d|(?<!\w)[a-z][\w.]*\d[\w.]*[-/]\w/i,
+  /\w[-/][\w.]+["'`]?\s*(?:,|\||\bor\b|\band\b)\s*["'`]?\w|\w["'`]?\s*(?:,|\||\bor\b|\band\b)\s*["'`]?[\w.]+[-/]\w/i,
+  /[=:]\s*["'`[]?[\w.]+[-/]\w/,
+];
 const WITHHELD = "provider text withheld";
 
 /**
  * Log detail without URLs, the gateway's domain, IP addresses or anything shaped like a key. With
- * `modelId` also without that id and any model name the provider echoes; a text that still holds
- * something shaped like a model name is withheld as a whole.
+ * `modelId` also without that id; a text that seems to name another model (NAMES_A_MODEL) is withheld
+ * as a whole.
  */
 export function maskGatewayText(text, { baseUrl = "", apiKey = "", modelId = "" } = {}) {
-  let s = String(text ?? "");
+  let s = String(text ?? "").slice(0, ERROR_TEXT_MAX);
   if (modelId) s = maskModelIds(s, [modelId]);
   if (apiKey) s = s.split(apiKey).join("***");
   if (baseUrl) s = s.split(baseUrl).join("<url>");
@@ -161,8 +171,8 @@ export function maskGatewayText(text, { baseUrl = "", apiKey = "", modelId = "" 
     .replace(/\s+/g, " ")
     .trim();
   if (modelId) {
-    s = s.replace(MODEL_ECHO_RE, "$1<model>");
-    if ((s.match(NAME_LIKE_RE) ?? []).some((w) => /\d/.test(w))) return WITHHELD;
+    const rest = s.replace(/<(?:model|url|host|ip)>|\*\*\*/g, " ");
+    if (NAMES_A_MODEL.some((re) => re.test(rest))) return WITHHELD;
   }
   return s.slice(0, 200);
 }
@@ -187,7 +197,7 @@ const TOKEN_BUDGET_RE = /(?:thinking|reasoning|token)[ _]budget|budget[ _]tokens
 export function gatewayRefusal(error) {
   const status = Number(error?.status);
   if (!(status >= 400 && status < 500)) return null;
-  const text = `${error?.code ?? ""} ${error?.type ?? ""} ${errText(error)}`.replace(/\bhttps?:\/\/\S+|\b[\w-]+(?:\.[\w-]+)+\/\S*/gi, " ");
+  const text = `${error?.code ?? ""} ${error?.type ?? ""} ${errText(error)}`.slice(0, ERROR_TEXT_MAX).replace(/\bhttps?:\/\/\S+|\b[\w-]+(?:\.[\w-]+)+\/\S*/gi, " ");
   if (status === 402 || (BUDGET_RE.test(text) && !TOKEN_BUDGET_RE.test(text))) return { reason: `spend cap reached (HTTP ${status})` };
   return status === 401 || status === 403 ? { reason: `${describeGatewayError(error)} — key refused` } : null;
 }
@@ -360,7 +370,8 @@ function refusesCacheField(error, params) {
  * request.optional: extra body fields; one the gateway refuses by name is dropped and remembered.
  * noCache ()=>bool: the gateway stores whole answers and would serve an identical question an old
  * one, so every request asks for a fresh one. A gateway that refuses the field gets the same request
- * without it; once that was answered the field stays off and onNoCacheRefused() is called (once).
+ * without it; only when exactly that request is answered does the field stay off, and
+ * onNoCacheRefused() is called (once). Any other change to the request asks with the field again.
  * As PRIMARY (llm-router.js): `normalize` runs on the raw answer, `maskModel` keeps the model id out
  * of the log detail, `strictRefusals` opens the breaker at once on a refused key / used-up budget and
  * for a short while after GATEWAY_REFUSAL_STREAK refused requests in a row (onDown kind "refusing").
@@ -390,7 +401,7 @@ export function createFallbackGateway({
       for (const [k, v] of Object.entries(optional)) if (!refusedFields.has(k)) params[k] = v;
       try {
         const response = await client.chat.completions.create(params, { signal, timeout: timeoutMs });
-        // Learned only now: a refusal for another reason would have come again without the field.
+        // Learned only now, from a request that lacked nothing but the field.
         if (dropCache && !cacheRefused) { cacheRefused = true; onNoCacheRefused?.(); }
         const message = usableMessage(normalize(response), txTools);
         if (toolChoice === "required" && choice === "auto") noRequired.add(model);
@@ -400,10 +411,10 @@ export function createFallbackGateway({
         // A refusal of the tool_choice value is not an outage: same request, weaker choice.
         const refused = error?.status === 400 || error?.status === 422;
         const field = refused && Object.keys(optional).find((k) => k in params && errText(error).includes(k));
-        if (field) { refusedFields.add(field); onFieldRefused?.(field); continue; }
+        if (field) { refusedFields.add(field); onFieldRefused?.(field); dropCache = false; continue; }
         if (refused && params.cache && refusesCacheField(error, params)) { dropCache = true; continue; }
-        if (refused && choice === "required") { choice = "auto"; continue; }
-        if (refused && choice && /tool_choice/i.test(errText(error))) { choice = null; continue; }
+        if (refused && choice === "required") { choice = "auto"; dropCache = false; continue; }
+        if (refused && choice && /tool_choice/i.test(errText(error))) { choice = null; dropCache = false; continue; }
         throw error;
       }
     }
