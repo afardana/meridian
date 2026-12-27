@@ -220,6 +220,12 @@ export const SETTINGS_HELP = Object.freeze({
     help: "Largest degen deploy as a % of the pool's TVL: the normal size is cut to it, and the deploy is refused when that is under the minimum deploy size. Applies to manual /deploy too. No effect unless Degen lane is enforce.",
     accepts: `a % in the range ${degenRangeText("degenMaxPoolSharePct")}`,
   },
+  degenMaxBotHoldersPct: {
+    label: "Degen max bots", page: "screen", kind: "number", unit: "%", digits: 0, nullable: true,
+    check: { min: 1, max: 100 },
+    help: "Largest share of bot holders (%, Jupiter audit) a degen-lane candidate may have before it is dropped. Higher lets more tokens through. Off (the default) = the normal limit, maxBotHoldersPct, which always applies to normal-lane candidates. No effect unless Degen lane is enforce.",
+    accepts: `a % in the range ${degenRangeText("degenMaxBotHoldersPct")}, or "off" to use the normal limit`,
+  },
   degenGraceMinutes: {
     label: "Degen grace", page: "screen", kind: "number", unit: "min", digits: 0,
     help: "Profit grace (minutes) of a degen-lane position, after adoption or a straddle, instead of the normal one. Stops and profit rules start sooner when it is shorter. Used only when shorter than the grace it replaces and while Degen lane is enforce; it also changes graces already running after an adoption.",

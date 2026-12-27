@@ -1061,6 +1061,7 @@ const toolMap = {
       degenLaneMode: ["screening", "degenLaneMode"],
       degenMinTvlUsd: ["screening", "degenMinTvlUsd"],
       degenMaxPoolSharePct: ["screening", "degenMaxPoolSharePct"],
+      degenMaxBotHoldersPct: ["screening", "degenMaxBotHoldersPct"],
       degenGraceMinutes: ["management", "degenGraceMinutes"],
       sameTokenPoolPreference: ["screening", "sameTokenPoolPreference"],
       // Run-up entry (runup-entry.js): two-sided entry after a price rise. off | shadow | enforce.
@@ -1285,6 +1286,10 @@ const toolMap = {
         normalizedVal = val === null ? null : Number(val);
       }
       if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
+      if (match[0] === "degenMaxBotHoldersPct") {
+        if (!isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
+        normalizedVal = val === null ? null : Number(val);
+      }
       if (match[0] === "degenMinTvlUsd" || match[0] === "degenMaxPoolSharePct" || match[0] === "degenGraceMinutes") {
         // Ranges: degenRangeText (tvl-lane.js); the band must stay under the normal minimum.
         if (!isValidDegenValue(match[0], val, { minTvl: changes.minTvl ?? config.screening.minTvl })) { unknown.push(key); continue; }

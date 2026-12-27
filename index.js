@@ -121,7 +121,7 @@ import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { poolChoiceLine, tokenBestScore, tokenScoreText } from "./same-token-pool.js";
 import { runupCandidateLine, runupEntryConfig, runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
-import { degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
+import { botHolderExcess, botHolderLimitFor, degenBotHolderLimit, degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
@@ -2539,10 +2539,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
         return false;
       }
       const botPct = ti?.audit?.bot_holders_pct;
-      const maxBotHoldersPct = config.screening.maxBotHoldersPct;
-      if (botPct != null && maxBotHoldersPct != null && botPct > maxBotHoldersPct) {
-        log("screening", `Bot-holder filter: dropped ${pool.name} — bots ${botPct}% > ${maxBotHoldersPct}%`);
-        filteredOut.push({ name: pool.name, reason: `bot holders ${botPct}% > ${maxBotHoldersPct}%` });
+      const overBots = botHolderExcess(pool, botPct, config.screening);
+      if (overBots) {
+        log("screening", `Bot-holder filter: dropped ${pool.name} — bots ${overBots}`);
+        filteredOut.push({ name: pool.name, reason: `bot holders ${overBots}` });
         return false;
       }
       // Rug-signal filter — inert unless rugFilterMode says otherwise (see config.js).
@@ -5657,7 +5657,7 @@ function stageCandidateSignals({ pool, sw, n, ti }, lpStudy) {
   });
 }
 
-function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
+export function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
   if (!pool) return "missing candidate data";
   const tokenInfo = ti || {};
   const hasNarrative = !!n?.narrative;
@@ -5678,8 +5678,9 @@ function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
   if (Number.isFinite(top10Pct) && top10Pct > config.screening.maxTop10Pct) {
     return `top10 concentration ${top10Pct}% above maximum ${config.screening.maxTop10Pct}%`;
   }
-  if (Number.isFinite(botPct) && botPct > config.screening.maxBotHoldersPct) {
-    return `bot holders ${botPct}% above maximum ${config.screening.maxBotHoldersPct}%`;
+  const botLimit = botHolderLimitFor(pool, config.screening);
+  if (Number.isFinite(botPct) && botPct > botLimit.limit) {
+    return `bot holders ${botPct}% above maximum ${botLimit.limit}%${botLimit.note}`;
   }
 
   // Risk flags need strong conviction (degen) to deploy solo.
@@ -9285,7 +9286,7 @@ Commands:
       console.log(`  minTvl:               ${s.minTvl}`);
       console.log(`  maxTvl:               ${s.maxTvl}`);
       console.log(`  minTokenFeesSol:      ${s.minTokenFeesSol}`);
-      console.log(`  maxBotHoldersPct:     ${s.maxBotHoldersPct}`);
+      console.log(`  maxBotHoldersPct:     ${s.maxBotHoldersPct}${degenBotHolderLimit(s) != null ? ` (degen lane ${degenBotHolderLimit(s)})` : ""}`);
       console.log(`  maxTop10Pct:          ${s.maxTop10Pct}`);
       console.log(`  timeframe:            ${s.timeframe}`);
       const perf = getPerformanceSummary();
