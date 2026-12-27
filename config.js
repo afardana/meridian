@@ -15,6 +15,7 @@ import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
 import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
+import { degenLaneConfig, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
@@ -39,6 +40,7 @@ function shapeSetting(key, raw, fallback = "spot") {
 }
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
+setDegenLaneWarn(warnConfig); // degen lane reader: an unusable band or share warns once (load + reload)
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
 setDeploySlippageWarn(warnConfig); // deploy price tolerance reader: invalid / clamped values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
@@ -191,6 +193,15 @@ export const config = {
     scoutTierEnabled:   u.scoutTierEnabled   ?? true,
     scoutSizeSol:       u.scoutSizeSol       ?? 0.15,
     scoutMaxPositions:  u.scoutMaxPositions  ?? 2,
+    // ── Degen lane (tvl-lane.js, 2026-12-27, operator): a second entry path for pools with TVL in
+    //    [degenMinTvlUsd, minTvl), full pipeline otherwise unchanged. off | shadow (default: logs
+    //    [DEGEN_LANE_SHADOW], admits nothing) | enforce. Size = normal sizing capped at
+    //    degenMaxPoolSharePct % of the pool's TVL. degenMinTvlUsd must be ≥ the $10k rug floor and
+    //    < minTvl, else the lane is inert (one config_warn). The shorter profit grace of a
+    //    position stamped degen is management.degenGraceMinutes.
+    degenLaneMode:        degenLaneConfig(u, { warn: null }).configuredMode,
+    degenMinTvlUsd:       u.degenMinTvlUsd ?? DEGEN_DEFAULT_MIN_TVL_USD,
+    degenMaxPoolSharePct: degenLaneConfig(u).sharePct,
     // ── Probe tier (plan #12, 2026-08-22) — removed 2026-10-10 (operator). A
     //    lower-conviction pick is deployed at management.deployAmountSol instead
     //    (deploy_position conviction:"low", deploy-sizing.js), with no slot cap.
@@ -654,6 +665,12 @@ export const config = {
     // Operator (adopted) positions: no profit-taking rule (trailing TP, take-profit, harvest)
     // for this many minutes after adoption. 0 = off. The stop-class rules: see the next key.
     adoptedProfitGraceMinutes: u.adoptedProfitGraceMinutes ?? 60,
+    // Degen lane (tvl-lane.js, degenLaneMode=enforce only): the profit grace of a position whose
+    // pool TVL at entry was in the degen band — replaces adoptedProfitGraceMinutes and, after a
+    // straddle, harvestStraddleGraceMinutes. Must be > 0 and shorter than the one it replaces,
+    // else the normal grace is used. Default 5: the 2026-12-27 study's registered default rule
+    // picked it; the data could not prove any value under 60 better (docs/experiments/degen-lane.md).
+    degenGraceMinutes: u.degenGraceMinutes ?? DEGEN_DEFAULT_GRACE_MIN,
     // A profit grace (this adoption window, or a straddle's profit_grace_until) also pauses the
     // stop loss, the young-token stop and the first-entry probation (2026-10-17, operator: "The
     // grace is supposed to let everything happen within the timeframe"). The TVL exit and the
@@ -1095,6 +1112,15 @@ export const config = {
   },
 };
 
+// The EFFECTIVE degen-lane mode ("off" when the band is unusable), mirrored read-only into the
+// management section: the grace helpers (state.js, grace-*.js, hold-take-profit.js) receive only
+// that section. Enumerable, so a copy of config.management carries the value.
+Object.defineProperty(config.management, "degenLaneMode", {
+  enumerable: true, configurable: true,
+  get: () => degenLaneConfig(config.screening).mode,
+  set: () => { /* derived from config.screening — assignments are ignored */ },
+});
+
 /**
  * Compute the optimal deploy amount for a given wallet balance.
  * Scales position size with wallet growth (compounding).
@@ -1144,6 +1170,12 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.minMcap        != null) s.minMcap        = fresh.minMcap;
     if (fresh.maxMcap        != null) s.maxMcap        = fresh.maxMcap;
     if (fresh.minTvl         != null) s.minTvl         = fresh.minTvl;
+    // Degen lane (tvl-lane.js): same reader as the startup load (absent / unknown mode → shadow).
+    if (overrides == null || fresh.degenLaneMode !== undefined) s.degenLaneMode = degenLaneConfig(fresh, { warn: null }).configuredMode;
+    if (fresh.degenMinTvlUsd != null) s.degenMinTvlUsd = fresh.degenMinTvlUsd;
+    if (fresh.degenMaxPoolSharePct != null) s.degenMaxPoolSharePct = degenLaneConfig({ ...s, degenMaxPoolSharePct: fresh.degenMaxPoolSharePct }).sharePct;
+    if (fresh.degenGraceMinutes != null) config.management.degenGraceMinutes = fresh.degenGraceMinutes;
+    degenLaneConfig(s); // warns once when the band became unusable
     if (fresh.maxTvl         !== undefined) s.maxTvl   = fresh.maxTvl;
     if (fresh.minBinStep     != null) s.minBinStep     = fresh.minBinStep;
     if (fresh.maxBinStep     != null) s.maxBinStep     = fresh.maxBinStep;

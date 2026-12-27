@@ -32,6 +32,7 @@ import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guar
 import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
+import { degenLaneConfig, graceMinutesFor, tvlLaneOf } from "./tvl-lane.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
@@ -137,7 +138,7 @@ export function clearRecentActiveBins(positionAddress) {
   _recentActiveBins.delete(positionAddress);
 }
 export function adoptedProfitGraceRemainingMin(pos, mgmtConfig = {}) {
-  const graceMin = Number(mgmtConfig.adoptedProfitGraceMinutes ?? 0);
+  const graceMin = graceMinutesFor(pos, mgmtConfig, "adoption"); // tvl-lane.js: shorter on a degen-lane position
   if (!(graceMin > 0) || !pos?.adopted || !pos?.adopted_at) return 0;
   if (pos.profit_grace_released_at) return 0; // operator ended the grace early
   const elapsedMin = (Date.now() - new Date(pos.adopted_at).getTime()) / 60_000;
@@ -182,7 +183,7 @@ export function isStopPausedByGrace(pos, mgmtConfig = {}) {
  * Value basis (amount_sol) is unchanged — the SOL→base swap happened at market. Meteora's
  * deposits do NOT stay unchanged (every RebalanceLiquidity re-deposit counts), so pnl %
  * is measured on amount_sol for straddled positions (pnlPctBasisSol in tools/pnl.js). Peak/trailing/harvest state is reset and a profit grace
- * (harvestStraddleGraceMinutes, default 60) is set so the new two-sided range runs.
+ * (harvestStraddleGraceMinutes, default 60; degenGraceMinutes in the degen lane) is set so the new two-sided range runs.
  */
 /** Keep what the straddle trend gate saw at a harvest (capture only; last 6). */
 export function noteStraddleGate(position_address, gate) {
@@ -199,7 +200,7 @@ export function recordInPlaceStraddle(position_address, { bin_range, strategy, a
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos) return null;
-  const graceMin = Number(config.management?.harvestStraddleGraceMinutes ?? 60);
+  const graceMin = graceMinutesFor(pos, config.management, "straddle"); // tvl-lane.js: degenGraceMinutes on a degen-lane position
   pos.bin_range = { ...(pos.bin_range || {}), ...(bin_range || {}) };
   if (strategy) pos.strategy = strategy;
   pos.amount_x = (Number(pos.amount_x) || 0) + (Number(amount_x) || 0);
@@ -1424,6 +1425,9 @@ function newTrackedRow({
   cumulative_fees_claimed_true_usd = 0,
   total_fees_claimed_sol = 0,
   total_fees_claimed_true_usd = 0,
+  // Degen lane (tvl-lane.js): a rebalance child inherits its parent's frozen lane; every other
+  // row is stamped from entry_tvl here, or later (stampTvlLane) when entry_tvl arrives.
+  tvl_lane = null,
   // Plan #15: Meteora lifetime deposits/withdrawals/fees of the account at
   // adoption time. Close paths subtract it so an adopted operator account's
   // recorded PnL covers the bot-managed span only (see applyAdoptionBasis).
@@ -1432,6 +1436,7 @@ function newTrackedRow({
   const deployedAtIso = deployed_at || new Date().toISOString();
   const storedStrategy = normalizePositionStrategy(strategy) || strategy || null;
   const storedStrategySource = strategy_source || (adopted ? "manual_adoption" : "bot_deploy");
+  const tvlLane = degenLaneConfig(config.screening).mode === "off" ? null : (tvl_lane || tvlLaneOf(entry_tvl, config.screening));
   return {
     position,
     pool,
@@ -1458,6 +1463,7 @@ function newTrackedRow({
     initial_value_usd,
     entry_mcap,
     entry_tvl,
+    ...(tvlLane ? { tvl_lane: tvlLane } : {}),
     entry_volume,
     entry_holders,
     entry_price_change_pct: Number.isFinite(Number(entry_price_change_pct)) && entry_price_change_pct != null
@@ -1763,6 +1769,7 @@ export function rebalancePositionState({
     rebalance_count: oldRebalanceCount + 1,
     parent_position: old_position_address,
     lane: lane ?? oldPos?.lane ?? null,
+    tvl_lane: oldPos?.tvl_lane ?? null,
     cumulative_fees_claimed_sol: cumulativeFeesSol,
     cumulative_fees_claimed_true_usd: cumulativeFeesTrueUsd,
     total_fees_claimed_sol: 0,
@@ -2331,6 +2338,39 @@ export function setAdoptionEnricher(fn) {
 }
 
 /**
+ * Degen lane (tvl-lane.js, 2026-12-27): stamp `tvl_lane` on an open row from its entry TVL — once,
+ * never changed afterwards. Nothing without an entry TVL, under the degen minimum, or while the
+ * lane is off. Mutates `pos`; returns true when it stamped (the caller saves).
+ */
+function stampTvlLane(pos) {
+  if (!pos || pos.closed || pos.tvl_lane) return false;
+  const lane = tvlLaneOf(pos.entry_tvl, config.screening);
+  if (!lane) return false;
+  const mgmt = config.management;
+  const before = graceMinutesFor(pos, mgmt, "adoption");
+  pos.tvl_lane = lane;
+  if (lane === "degen") {
+    const after = graceMinutesFor(pos, mgmt, "adoption");
+    const grace = pos.adopted && after < before && !pos.profit_grace_released_at ? ` — adoption grace ${after} min instead of ${before}` : "";
+    log("state", `[DEGEN_LANE] ${pos.pool_name || pos.position}: tvl_lane=degen (pool TVL at entry $${Math.round(Number(pos.entry_tvl)).toLocaleString("en-US")})${grace}`);
+  }
+  return true;
+}
+
+/** Lazy stamp of every open position that has an entry TVL and no lane yet (management cycle). */
+export function stampOpenTvlLanes() {
+  if (degenLaneConfig(config.screening).mode === "off") return 0;
+  const state = load();
+  let n = 0;
+  for (const row of getTrackedPositions(true)) {
+    if (row.tvl_lane || row.entry_tvl == null) continue;
+    if (stampTvlLane(posAt(state, row.position))) n++;
+  }
+  if (n) save(state);
+  return n;
+}
+
+/**
  * Fill entry-market fields on a tracked position that are still null. Used by the
  * adoption enricher; never overwrites a value the deploy path already captured.
  * Returns the list of fields written.
@@ -2349,6 +2389,7 @@ export function attachEntryMetrics(positionAddress, metrics = {}) {
   };
   setIfNull("entry_mcap", metrics.entry_mcap);
   setIfNull("entry_tvl", metrics.entry_tvl);
+  const laneStamped = stampTvlLane(pos); // degen lane: from the entry TVL just written (once)
   setIfNull("entry_volume", metrics.entry_volume);
   setIfNull("entry_holders", metrics.entry_holders);
   setIfNull("fee_tvl_ratio", metrics.fee_tvl_ratio);
@@ -2360,7 +2401,7 @@ export function attachEntryMetrics(positionAddress, metrics = {}) {
     pos.base_mint = metrics.base_mint;
     written.push("base_mint");
   }
-  if (written.length) save(state);
+  if (written.length || laneStamped) save(state);
   return written;
 }
 
@@ -5592,6 +5633,15 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     } else {
       log("state", `[STRADDLE_GRACE] ${pos.pool_name || position_address}: straddled position — profit-taking rules (trailing TP, take-profit, harvest) suppressed for ${Math.ceil(profitGraceMin)}m after the straddle; ${downside}`);
     }
+  }
+  // Degen lane in shadow (tvl-lane.js): what the grace of a degen position would be — once, log only.
+  if (profitGrace && pos.tvl_lane === "degen" && !pos.degen_grace_shadow_logged && mgmtConfig?.degenLaneMode === "shadow") {
+    const kind = graceWindow(pos, mgmtConfig, nowMs)?.kind || "adoption";
+    const now = graceMinutesFor(pos, mgmtConfig, kind);
+    const would = graceMinutesFor(pos, mgmtConfig, kind, { ignoreMode: true });
+    pos.degen_grace_shadow_logged = true;
+    changed = true;
+    if (would < now) log("state", `[DEGEN_LANE_SHADOW] ${pos.pool_name || position_address}: grace would be ${would} min instead of ${now} (${kind}, degenLaneMode=shadow)`);
   }
   if (profitGrace && !pos.profit_grace_active) {
     pos.profit_grace_active = true;

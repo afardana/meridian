@@ -18,6 +18,7 @@ const imp = (f) => import(pathToFileURL(path.join(root, f)).href);
 const S = await imp("state.js");
 const { buildPerfRecord } = await imp("perf-record.js");
 const { config } = await imp("config.js");
+config.screening.degenLaneMode = "off"; // degen lane (2026-12-27) postdates the base tree: off = byte-identical (proves it)
 await S.ensureStateInitialized();
 
 const mgmt = (mode, over = {}) => ({

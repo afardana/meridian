@@ -16,7 +16,7 @@ import {
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens, STRICT_EXIT_SWAP_LABELS, resolveExitSwapToken } from "../exit-swap-wait.js";
-import { getSolPriceUsd } from "../sol-price.js";
+import { getSolPriceUsd, isSolPriceStale } from "../sol-price.js";
 import { getCachedSymbol } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
 import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
@@ -62,6 +62,7 @@ import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
+import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
 import { FRESH_LANE_MODES, isValidFreshLanePollSec, isValidFreshLaneTrackHours } from "../fresh-lane.js";
@@ -218,9 +219,12 @@ const ENTRY_RULES = {
  *   existingPosition: truthy = the rebalance / straddle re-check of a position already held
  *   scoutTierEnabled, rugFloor: "minTvl" only
  * → { refuse, reason (string | null), entryRuleOnly (violated, passed because held),
- *     scoutTier: true (only present when a new deploy under minTvl becomes a scout) }
+ *     scoutTier: true (only present when a new deploy under minTvl becomes a scout),
+ *     degenLane: true (only present when a new deploy under minTvl is a degen-lane deploy:
+ *     the caller passes degenLane when the TVL is in the band and the lane is in enforce — it
+ *     takes precedence over the scout tier) }
  */
-export function entryRuleDecision({ rule, value, bound, min, max, existingPosition = false, scoutTierEnabled = false, rugFloor = RUG_FLOOR_TVL } = {}) {
+export function entryRuleDecision({ rule, value, bound, min, max, existingPosition = false, scoutTierEnabled = false, rugFloor = RUG_FLOOR_TVL, degenLane = false } = {}) {
   const spec = ENTRY_RULES[rule];
   if (!spec) throw new Error(`entryRuleDecision: unknown rule ${rule}`);
   const held = !!existingPosition;
@@ -229,6 +233,7 @@ export function entryRuleDecision({ rule, value, bound, min, max, existingPositi
   const violation = spec.violation({ value, bound, min, max });
   if (violation == null) return { refuse: false, reason: null, entryRuleOnly: false };
   if (held) return { refuse: false, reason: null, entryRuleOnly: true };
+  if (spec.scoutAlternative && degenLane === true) return { refuse: false, reason: null, entryRuleOnly: false, degenLane: true };
   if (spec.scoutAlternative && scoutTierEnabled) return { refuse: false, reason: null, entryRuleOnly: false, scoutTier: true };
   return { refuse: true, reason: violation, entryRuleOnly: false };
 }
@@ -238,11 +243,12 @@ export function tvlAboveCap(tvl, maxTvl, { existingPosition = false } = {}) {
   return entryRuleDecision({ rule: "maxTvl", value: tvl, bound: maxTvl, existingPosition }).refuse;
 }
 
-// → { pass, scout, exempt, reason? }; exempt = under minTvl but held (rug floor passed).
-export function tvlFloorDecision(tvl, minTvl, { existingPosition = false, scoutTierEnabled = false, rugFloor = RUG_FLOOR_TVL } = {}) {
-  const d = entryRuleDecision({ rule: "minTvl", value: tvl, bound: minTvl, existingPosition, scoutTierEnabled, rugFloor });
+// → { pass, scout, exempt, reason?, degen? }; exempt = under minTvl but held (rug floor passed);
+// degen: true only for a new deploy admitted by the degen lane (tvl-lane.js).
+export function tvlFloorDecision(tvl, minTvl, { existingPosition = false, scoutTierEnabled = false, rugFloor = RUG_FLOOR_TVL, degenLane = false } = {}) {
+  const d = entryRuleDecision({ rule: "minTvl", value: tvl, bound: minTvl, existingPosition, scoutTierEnabled, rugFloor, degenLane });
   if (d.refuse) return { pass: false, scout: false, exempt: false, reason: d.reason };
-  return { pass: true, scout: d.scoutTier === true, exempt: d.entryRuleOnly };
+  return { pass: true, scout: d.scoutTier === true, exempt: d.entryRuleOnly, ...(d.degenLane === true ? { degen: true } : {}) };
 }
 
 // → { pass, exempt, reason? }; exempt = under the bar (or unknown) but held.
@@ -282,6 +288,23 @@ export function duplicateBaseTokenDecision({ positions = [], poolBaseMint = null
 // → { refuse, reason, entryRuleOnly } (the entryRuleDecision shape; no scout alternative).
 export function binStepDecision({ binStep, minBinStep, maxBinStep, existingPosition = false } = {}) {
   return entryRuleDecision({ rule: "binStep", value: binStep, min: minBinStep, max: maxBinStep, existingPosition });
+}
+
+/** Cap a degen-lane deploy's SOL amount in `args` (tvl-lane.js degenSizeCap) and log it; { ok, reason }. */
+export function applyDegenSize(args, { tvlUsd, sharePct }, { solPriceUsd, minDeploySol }) {
+  const requested = Number(args.amount_y ?? args.amount_sol ?? 0);
+  const cap = degenSizeCap({ requestedSol: requested, tvlUsd, sharePct, solPriceUsd, minDeploySol });
+  const label = args.pool_name || String(args.pool_address).slice(0, 8);
+  if (!cap.ok) {
+    log("executor", `[DEGEN_LANE] refusing ${label}: ${cap.reason}`);
+    return cap;
+  }
+  log("executor", `[DEGEN_LANE] ${label}: size ◎${requested} → ◎${cap.amount} (${sharePct} % of pool TVL $${Math.round(tvlUsd)} = ◎${cap.capSol})`);
+  if (cap.capped) {
+    if (args.amount_y != null || args.amount_sol == null) args.amount_y = cap.amount;
+    if (args.amount_sol != null) args.amount_sol = cap.amount;
+  }
+  return cap;
 }
 
 async function validateDeployPoolThresholds(args) {
@@ -342,7 +365,11 @@ async function validateDeployPoolThresholds(args) {
     };
   }
   const existingPosition = args?.existing_position === true;
-  const tvlFloor = tvlFloorDecision(tvl, minTvl, { existingPosition, scoutTierEnabled: !!config.screening.scoutTierEnabled });
+  // Degen lane (tvl-lane.js): in enforce a new deploy into the band is allowed; its size is capped
+  // against this TVL in the deploy safety block. off / shadow: the floor applies as before.
+  const degenCfg = degenLaneConfig(config.screening);
+  const inDegenBand = degenCfg.mode === "enforce" && tvlLaneOf(tvl, config.screening) === "degen";
+  const tvlFloor = tvlFloorDecision(tvl, minTvl, { existingPosition, degenLane: inDegenBand, scoutTierEnabled: !!config.screening.scoutTierEnabled });
   if (!tvlFloor.pass) return { pass: false, reason: tvlFloor.reason };
   // One rule (audit 01 §5 Q3, 2026-09-26): full size at/above minTvl, scout size below.
   // No clean-history exemption, no Top-Performer branch — the executor is the size and
@@ -538,7 +565,7 @@ async function validateDeployPoolThresholds(args) {
   // fresh pool detail we already fetched, so it costs nothing extra. Read by the
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
-  return { pass: true, entryMarketData, baseMint, scoutTier };
+  return { pass: true, entryMarketData, baseMint, scoutTier, ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
 /**
@@ -1009,6 +1036,11 @@ const toolMap = {
       scoutTierEnabled: ["screening", "scoutTierEnabled"],
       scoutSizeSol: ["screening", "scoutSizeSol"],
       scoutMaxPositions: ["screening", "scoutMaxPositions"],
+      // Degen lane (tvl-lane.js): second entry path under minTvl. off | shadow | enforce.
+      degenLaneMode: ["screening", "degenLaneMode"],
+      degenMinTvlUsd: ["screening", "degenMinTvlUsd"],
+      degenMaxPoolSharePct: ["screening", "degenMaxPoolSharePct"],
+      degenGraceMinutes: ["management", "degenGraceMinutes"],
       // Plan #12 (2026-08-22): steady-pool envelope. (The probe tier keys were removed
       // 2026-10-10 — lower-conviction deploys use deployAmountSol.)
       rankSteadyEnvelopeEnabled: ["screening", "rankSteadyEnvelopeEnabled"],
@@ -1213,6 +1245,12 @@ const toolMap = {
         const shape = canonicalShape(val);
         if (!shape) { unknown.push(key); continue; }
         normalizedVal = shape;
+      }
+      if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
+      if (match[0] === "degenMinTvlUsd" || match[0] === "degenMaxPoolSharePct" || match[0] === "degenGraceMinutes") {
+        // Ranges: degenRangeText (tvl-lane.js); the band must stay under the normal minimum.
+        if (!isValidDegenValue(match[0], val, { minTvl: changes.minTvl ?? config.screening.minTvl })) { unknown.push(key); continue; }
+        normalizedVal = Number(val);
       }
       if (match[0] === "profitGraceStopLossMode" && !PROFIT_GRACE_STOP_LOSS_MODES.includes(val)) { unknown.push(key); continue; }
       // off | shadow only: enforce (a close inside the profit grace, 2026-12-18) is set by the operator in
@@ -2172,6 +2210,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           feeTvl24h: trackedNew?.fee_tvl_ratio ?? null,
           volatility: trackedNew?.volatility ?? null,
           momentum: trackedNew?.organic_momentum?.classification ?? null,
+          owner: { adopted: false, tvl_lane: trackedNew?.tvl_lane ?? null }, // 🤖 + the lane mark
         }).catch((e) => log("telegram_error", `notifyDeploy failed: ${e.message}`));
       } else if (name === "close_position") {
         // Resolve currencies explicitly before notifying: under solMode the
@@ -2601,6 +2640,18 @@ async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
       const lowConviction = applyLowConvictionSize(args, minDeploySol, { skip: !!poolThresholds.scoutTier });
       if (lowConviction.applied) {
         log("executor", `[MIN_SIZE] ${args.pool_name || args.pool_address}: lower-conviction deploy sized ${lowConviction.from} → ${lowConviction.to} SOL`);
+      }
+
+      // ── Degen lane (tvl-lane.js, 2026-12-27): size = the requested / normal size capped at a
+      // share of the pool's TVL. Refused without a SOL price or when the cap is under the minimum
+      // deploy size — never raised to it. Manual /deploy follows the same rule.
+      if (poolThresholds.degenLane) {
+        let solPriceUsd = getSolPriceUsd();
+        if (isSolPriceStale()) {
+          solPriceUsd = Number((await getWalletBalances())?.sol_price) || 0;
+        }
+        const cap = applyDegenSize(args, poolThresholds.degenLane, { solPriceUsd, minDeploySol });
+        if (!cap.ok) return { pass: false, reason: cap.reason };
       }
 
       // Check amount limits

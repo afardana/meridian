@@ -21,6 +21,7 @@
  * injected (state.evaluateTrailingTakeProfit) so there is one copy of it.
  */
 import { graceWindow } from "./grace-release-shadow.js";
+import { graceMinutesFor } from "./tvl-lane.js";
 import { fmtWib } from "./wib-time.js";
 
 /** graceShadowEnabled (default true) — false stops new readings; an open record stays as is. */
@@ -87,6 +88,9 @@ export function advanceGraceShadow(pos, { pnlPct, confirmTicks = 2, nowMs = Date
     return { changed: false, event: null };
   } else {
     s = { ...s };
+    // The planned length can shrink inside a grace: an adopted position is stamped with the degen
+    // lane (tvl-lane.js) seconds after its adoption.
+    s.planned_min = Math.round(window.elapsed_min + window.remaining_min);
   }
   const now = iso(nowMs);
   const ticks = Math.max(1, Number(confirmTicks) || 1);
@@ -194,8 +198,11 @@ export function finishGraceShadow(pos, { endedBy, endPct = null, nowMs = Date.no
   const end = endPct != null && Number.isFinite(Number(endPct)) ? round2(endPct) : s.last_pct;
   const startMs = new Date(s.started_at).getTime();
   const elapsed = Number.isFinite(startMs) ? Math.max(0, (nowMs - startMs) / 60_000) : null;
+  // A stamp that ended the grace at once leaves no reading to refresh the planned length on.
+  const planned = s.kind === "adoption" ? graceMinutesFor(pos, mgmt, "adoption") : NaN;
   pos.grace_shadow = {
     ...s,
+    ...(pos.tvl_lane === "degen" && planned > 0 ? { planned_min: Math.round(planned) } : {}),
     ended_by: endedBy === "release" ? "release" : "timer",
     ended_at: iso(nowMs),
     end_pct: end,

@@ -19,6 +19,7 @@ const S = await imp("state.js");
 const T = await imp("trail-reread-shadow.js");
 const { buildPerfRecord } = await imp("perf-record.js");
 const { config } = await imp("config.js");
+config.screening.degenLaneMode = "off"; // degen lane (2026-12-27) postdates the base tree: off = byte-identical (proves it)
 config.management.graceBackstopStopMode = "off"; // grace backstop (2026-12-18) postdates both trees: off = byte-identical records
 await S.ensureStateInitialized();
 

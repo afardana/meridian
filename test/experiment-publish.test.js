@@ -55,7 +55,7 @@ const records = () => {
 };
 const build = (over = {}) => buildBoard({ records: records(), modes: {}, modesSource: "user_config", schedule: SCHEDULE, decisions: DECISIONS, docs: DOCS, readme: README, previousDoc: null, now: NOW, botCommit: "abc1234", ...over });
 
-const TOP_KEYS = ["schema_version", "generated_at", "publisher", "grader", "summary", "objective", "experiments", "enforced", "finished", "rejected", "ungraded", "warnings"];
+const TOP_KEYS = ["schema_version", "generated_at", "publisher", "grader", "summary", "objective", "lanes", "experiments", "enforced", "finished", "rejected", "ungraded", "warnings"];
 const EXP_KEYS = ["id", "title", "doc_path", "kind", "rule_kind", "mode", "mode_note", "config", "enforce_built", "registered_at", "shadow_since", "verdict", "verdict_reason", "verdict_source", "action", "progress", "schedule", "next_decision", "status", "flags", "waiting_on_operator", "operator_question", "attention", "last_evidence", "detail"];
 const sortK = (o) => Object.keys(o).sort();
 

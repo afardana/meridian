@@ -1,0 +1,46 @@
+---
+id: degen-lane
+config_key: degenLaneMode
+status: registered (operator instruction; forward records only)
+mode: shadow by default; the operator switches enforce on
+registered_at: 2026-12-27
+enforce_built: true
+---
+
+# Degen lane: entries into pools with TVL $15k–$100k
+
+## Claim
+Operator instruction of 2026-12-27: a second entry path for thinner pools, beside the normal
+$100k one, with a shorter profit grace. In enforce the bot may deploy into pools with TVL in
+[`degenMinTvlUsd` 15,000, `minTvl` 100,000), after the normal candidates and with every other gate
+unchanged, at the normal size capped at `degenMaxPoolSharePct` (2 %) of the pool's TVL. Every
+position whose pool TVL at entry was in the band, the operator's own included, carries
+`tvl_lane: "degen"` and has `degenGraceMinutes` instead of the 60-minute grace.
+
+## Evidence before the start
+Against the band: 280 closes to 2026-07-27, entry TVL $30–60k: mean -0.83 %, 8.9 % at -10 % or
+worse; $60–100k: mean -2.13 %, 14.8 %, the worst band of all; $100k and more: no close at -10 %.
+The lane is the operator's decision, not a tested result.
+
+## Grace length
+Study of 2026-12-27 on 291 operator grace windows since 2026-10-05 (rule registered before the
+outcomes were computed); there are zero bot closes in the band. The data could not prove any value
+under 60 minutes better than 60. The registered default rule (best average rank) picked 5, which is
+the code default. Closes at -10 % or worse fell from 29 at 60 min to 17 at 5 min; the Σ gain rests
+on three positions; SOL-only entries were worse with a short grace.
+
+## Review rule
+Written before any data. Report to the operator at 20 bot closes stamped degen or 21 days after the
+lane went live (first bot degen deploy), whichever comes first. "Keep" needs all of:
+
+1. Σ `pnl_sol_net` of the bot's degen closes > 0
+2. the same sum > 0 without the best record
+3. their share at -10 % or worse is not above 2× the bot's normal-lane share over the same window
+
+Otherwise: a proposal to switch `degenLaneMode` back to shadow. The operator decides; nothing is
+switched automatically. With no normal-lane close in the window check 3 has no answer and the
+report says so. Operator positions, scouts, rebalance legs and lanes derived from `entry_tvl` are
+shown in the lanes block and not counted here.
+
+## Grading log
+- 2026-12-27: registered, no records yet (0 / 20).

@@ -316,6 +316,7 @@ describe("(a)(c) every existing row field and every request is the parent's", ()
     // shadow; it is tested against the parent in test/redeposit-basis.test.js. Off here, so the
     // tracked rows end exactly as the parent leaves them.
     config.management.redepositBasisMode = "off";
+    config.screening.degenLaneMode = "off"; // degen lane (2026-12-27) postdates the parent: its row fields are absent while off
     mock.timers.enable({ apis: ["Date"], now: NOW });
     routeFetch();
     try {
@@ -556,7 +557,9 @@ describe("(f) the model never sees the market fields", () => {
         const a = cur.buildSystemPrompt(role, portfolio, positions, { open: 2 }, "lesson", null);
         // 2026-12-06: the hold-override line no longer lists "crash" among the automatic actions
         // (the crash / rug exit rules were removed); that is the only other text change since the parent.
-        const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health");
+        const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health")
+          // The parent serialises today's config: the five degen-lane entries (2026-12-27) are left out of the prompt now.
+          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|degenGraceMinutes)":\s*(?:"[a-z]+"|[\d.]+),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
         assert.equal(a, b, String(role));
         for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
       }

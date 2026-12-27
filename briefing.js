@@ -12,6 +12,7 @@ import { config } from "./config.js";
 import { getSolPriceUsd } from "./sol-price.js";
 import { formatLedgerTruthLine, flowsBetween } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
+import { degenLaneConfig, laneOfRecord } from "./tvl-lane.js";
 import { fmtWib } from "./wib-time.js";
 
 /** "◎1.2345 ($172.80)" — $ only from the cached SOL price (never a SOL-valued *_usd field). */
@@ -66,6 +67,26 @@ export function ownerSplitLine(records) {
   if (!s.bot.closes && !s.manual.closes) return null;
   const part = (tag, b) => `${tag.emoji} ${tag.label}: ${b.closes} closed${b.closes ? ` · ${b.pnlSol >= 0 ? "+" : "−"}◎${Math.abs(b.pnlSol).toFixed(4)} · ${Math.round((b.wins / b.closes) * 100)}% win` : ""}`;
   return `${part(ownerTag({ adopted: false }), s.bot)}  |  ${part(ownerTag({ adopted: true }), s.manual)}`;
+}
+
+/**
+ * The 24h result split by TVL lane (tvl-lane.js), null when no degen-lane record closed. A record
+ * without a stamp (closed before the lane existed) is placed by its entry TVL and the current
+ * thresholds; unknown TVL or under the band → "Other", shown only when there is one. Pure.
+ */
+export function laneSplitLine(records, screening = config.screening) {
+  if (degenLaneConfig(screening, { warn: null }).mode === "off") return null;
+  const mk = () => ({ closes: 0, pnlSol: 0, wins: 0 });
+  const out = { degen: mk(), normal: mk(), other: mk() };
+  for (const r of records || []) {
+    const b = out[laneOfRecord(r, screening).lane || "other"];
+    b.closes++;
+    if (r.pnl_sol != null && Number.isFinite(Number(r.pnl_sol))) b.pnlSol += Number(r.pnl_sol);
+    if (isWinningRecord(r)) b.wins++;
+  }
+  if (!out.degen.closes) return null;
+  const part = (label, b) => `${label}: ${b.closes} closed${b.closes ? ` · ${b.pnlSol >= 0 ? "+" : "−"}◎${Math.abs(b.pnlSol).toFixed(4)} · ${Math.round((b.wins / b.closes) * 100)}% win` : ""}`;
+  return [part("🎲 Degen", out.degen), part("Normal", out.normal), ...(out.other.closes ? [part("Other", out.other)] : [])].join("  |  ");
 }
 
 /** Sum a set of perf records in their explicit units (pnl_sol, *_true), never the legacy *_usd fields. */
@@ -139,10 +160,12 @@ export async function generateBriefingData() {
   let pnl24TrueUsd = null, fees24TrueUsd = null, fees24Sol = null;
   let allTimeSolEra = null, allTimeEarlyUsd = null;
   let ownerLine = null;
+  let laneLine = null;
   try {
     const allRecs = getAllPerformance() || [];
     const rec24 = allRecs.filter((r) => r.recorded_at && new Date(r.recorded_at) > last24h);
     ownerLine = ownerSplitLine(rec24);
+    laneLine = laneSplitLine(rec24);
     if (rec24.some((r) => r.pnl_usd_true != null)) {
       // Each record's own SOL and real-USD figures, summed — not the legacy pnl_usd (rounded
       // to 2 decimals, and it has carried dollars on some records) and not SOL × today's price.
@@ -307,6 +330,7 @@ export async function generateBriefingData() {
     `<b>Performance (24h)</b>`,
     `💰 Net PnL: ${netPnl24 >= 0 ? "+" : ""}${fmtPerfMoney(netPnl24, { trueUsd: pnl24TrueUsd })} · 💎 Fees: ${fmtPerfMoney(fees24, { trueUsd: fees24TrueUsd })} · 📈 Win: ${winRate24h}`,
     ownerLine,
+    laneLine,
     ranked.length >= 1 ? `🏆 Best: ${fmtPerf(ranked[0])}` : null,
     ranked.length >= 2 ? `💔 Worst: ${fmtPerf(ranked[ranked.length - 1])}` : null,
     "",

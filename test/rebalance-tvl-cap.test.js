@@ -56,7 +56,7 @@ assert.deepEqual(tvlFloorDecision(5000, null), { pass: true, scout: false, exemp
 
 // The validation uses the decision, with existing_position read strictly (=== true).
 assert.match(src, /const existingPosition = args\?\.existing_position === true;/);
-assert.match(src, /tvlFloorDecision\(tvl, minTvl, \{ existingPosition, scoutTierEnabled: !!config\.screening\.scoutTierEnabled \}\)/);
+assert.match(src, /tvlFloorDecision\(tvl, minTvl, \{ existingPosition, degenLane: inDegenBand, scoutTierEnabled: !!config\.screening\.scoutTierEnabled \}\)/);
 assert.match(src, /const scoutTier = tvlFloor\.scout;/);
 
 // ── minTxPerMin is an entry rule too (2026-10-11; 10-10 21:25 WIB: tx/min 1.98 < 2 refused a straddle) ──

@@ -104,7 +104,7 @@ import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
 import { parseShape } from "./bin-shape.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -118,6 +118,7 @@ import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
+import { degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
@@ -1660,6 +1661,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       });
       rememberRollingMessage("management", liveMessage?.getMessageId?.());
     }
+    // Degen lane (tvl-lane.js): stamp open positions that have an entry TVL but no lane yet.
+    try { stampOpenTvlLanes(); } catch (e) { log("cron_warn", `[DEGEN_LANE] lane stamp failed: ${e.message}`); }
     const livePositions = await getMyPositions({ force: true }).catch(() => null);
     positions = livePositions?.positions || [];
     if (positions.length > 0) {
@@ -2618,6 +2621,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       const scoutLine = pool._scoutTier
         ? `  scout_tier: TVL below the $${config.screening.minTvl} floor — admitted as a HISTORY-BUILDING scout. The executor will cap the deploy at ${config.screening.scoutSizeSol ?? 0.12} SOL regardless of the amount you pass. Judge it on token quality and momentum; the small size already prices in the thin-pool risk.`
         : null;
+      const degenLine = pool._degenLane ? degenCandidateLine(pool.tvl ?? pool.active_tvl, degenLaneConfig(config.screening).sharePct) : null;
       const simLine = formatPoolSimLine(pool, {
         deposit_usd: deployUsd,
         minBinsBelow: config.strategy.minBinsBelow,
@@ -2663,6 +2667,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         `  audit: top10=${top10Pct}%, bots=${botPct}%, fees=${feesSol}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
         pvpLine,
         scoutLine,
+        degenLine,
         pool.steady_envelope
           ? `  steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the ${config.screening.timeframe} burst floor — fee/TVL 24h ${pool.fee_active_tvl_ratio_24h != null ? pool.fee_active_tvl_ratio_24h.toFixed(2) + "%" : "?"} (own hourly avg ${pool.fee_active_tvl_ratio_24h != null ? (pool.fee_active_tvl_ratio_24h / 24).toFixed(3) + "%/hr" : "?"}) vs this ${config.screening.timeframe} window ${pool.fee_active_tvl_ratio != null ? Number(pool.fee_active_tvl_ratio).toFixed(3) + "%" : "?"}. Steady ≠ calm: check the pool_price_change line below — a SOL-below ladder opened at the top of an up-move goes OOR-above on the first uptick and earns nothing (GTA6-SOL 2026-08-22: +18% window move → OOR in 7 min, 0 fees, low-yield close).`
           : null,
@@ -2733,7 +2738,7 @@ ${candidateBlocks.join("\n\n")}
 STEPS:
 1. Decide whether any candidate is worth deploying. A single remaining candidate is the NORMAL state in this thin universe (most cycles surface 0–1 pools) — it is not evidence that nothing is good enough, and not automatically good either. Judge it on its own merits.
 2. Deploy the best candidate when it has real conviction from at least one of: narrative quality, strong degen/pool-metric conviction, or ACCELERATING flow with a clean safety profile. Smart wallets are a CONFIDENCE BOOST, never a requirement — "zero smart wallets" is not a reason to skip. Skip when none of those hold or a safety flag is present.
-   LOWER CONVICTION: if the best candidate is safety-clean but you are less sure, call deploy_position with conviction="low" instead of NO DEPLOY — the executor sizes it at ${minDeployAmountSol(config.management.deployAmountSol)} SOL whatever amount you pass. Use it for conviction gaps only, never to get around a safety flag or a hard skip rule.
+   LOWER CONVICTION: if the best candidate is safety-clean but you are less sure, call deploy_position with conviction="low" instead of NO DEPLOY — the executor sizes it at ${minDeployAmountSol(config.management.deployAmountSol)} SOL whatever amount you pass. Use it for conviction gaps only, never to get around a safety flag or a hard skip rule.${passing.some((c) => c.pool?._degenLane) && degenPromptSentence(config.screening) ? `\n   ${degenPromptSentence(config.screening)}` : ""}
 3. If a pool qualifies, call deploy_position (active_bin is pre-fetched above — no need to call get_active_bin).
    strategy = ${config.strategy.strategy} (always use this, never change it).
    shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
@@ -3312,6 +3317,7 @@ export function startCronJobs() {
     // after-the-fact message instead of announcing a position no longer open.
     setTimeout(async () => {
       try {
+        await waitForEntryTvl(p.position); // degen lane: the enricher stamps the lane seconds after the adoption
         const current = getTrackedPosition(p.position);
         const live = await isPositionAccountLive(p.position);
         if (!current || current.closed || live !== true) {
@@ -3319,7 +3325,7 @@ export function startCronJobs() {
           return;
         }
         const dwellSeconds = Math.max(10, Math.round((Date.now() - candidate.firstSeenAt) / 1000));
-        await sendMessage(`🩹 <b>Position Adopted</b>\n<code>${p.position.slice(0, 8)}…</code> (${tagPair(escapeHTML(p.pair), current)}) remained untracked for ~${dwellSeconds}s and was adopted — now tracked and protected. PnL baseline = value at adoption.`, "HTML");
+        await sendMessage(`🩹 <b>Position Adopted</b>\n<code>${p.position.slice(0, 8)}…</code> (${tagPair(escapeHTML(p.pair), current)}) remained untracked for ~${dwellSeconds}s and was adopted — now tracked and protected. PnL baseline = value at adoption.${degenAdoptionNote(current)}`, "HTML");
       } catch (error) {
         log("telegram_error", `Position adoption notification failed: ${error.message}`);
       }
@@ -5426,7 +5432,8 @@ function buildFunnelReport(stageCounts, allFiltered = []) {
   const sc = stageCounts;
   // Rank-admission stage counts (tools/screening.js getTopCandidatesRank stage_counts).
   const order = ["universe", "safety", "gates", "admitted"];
-  const stageLine = "funnel[rank]: " + order.filter((k) => sc[k] != null).map((k) => `${k}=${sc[k]}`).join(" → ");
+  const stageLine = "funnel[rank]: " + order.filter((k) => sc[k] != null).map((k) => `${k}=${sc[k]}`).join(" → ") +
+    (sc.admitted_degen ? ` (degen ${sc.admitted_degen})` : "");
   // Compact reason breakdown from the accumulated pushFilteredReason list.
   const reasonCounts = {};
   for (const f of allFiltered) {
@@ -6500,6 +6507,23 @@ async function applySettingsMenuCallback(msg) {
 }
 
 // ─── Interactive Position Manager ─────────────────────────────
+
+/** Wait (≤ 6 s) for the adoption enricher's entry TVL so the adoption message can name the lane; no wait while the lane is off. */
+async function waitForEntryTvl(position, { maxMs = 6_000, stepMs = 500 } = {}) {
+  if (degenLaneConfig(config.screening).mode === "off") return;
+  for (let waited = 0; waited < maxMs; waited += stepMs) {
+    const t = getTrackedPosition(position);
+    if (!t || t.closed || t.entry_tvl != null) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+}
+
+/** Extra line of the adoption message for a degen-lane position (tvl-lane.js); "" otherwise. */
+export function degenAdoptionNote(pos, mgmt = config.management) {
+  if (pos?.tvl_lane !== "degen") return "";
+  const grace = graceMinutesFor(pos, mgmt, "adoption");
+  return `\n🎲 Degen lane: pool TVL at entry ${usdInt(pos.entry_tvl)}${grace > 0 ? ` · profit grace ${grace} min` : ""}.`;
+}
 
 /**
  * Who opened this position, for the 🤖 / 🧑 tag (owner-tag.js). A live position row

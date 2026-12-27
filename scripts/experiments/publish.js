@@ -33,7 +33,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { REPO_ROOT, dataPath } from "../../repo-root.js";
 import { EXPERIMENTS, UNGRADED } from "./definitions.js";
-import { gradeAll } from "./lib.js";
+import { gradeAll, laneSplit } from "./lib.js";
 import * as SB from "./scoreboard.js";
 
 export const BOARD_KEY = "experiments-board";
@@ -51,6 +51,7 @@ export const EXPORT_ALLOW = Object.freeze([
   "firstEntryProbationPct", "firstEntryProbationMin", "pumpGateMax24hPct", "feeEdgeGateMin",
   "reentryGateMinWinPct", "reentryGateMinGapMin", "reentryGateMaxGapMin", "postStopCooldownHours",
   "deployAmountSol", "maxPositions", "freshLanePollSec", "freshLaneTrackHours",
+  "minTvl", "degenMinTvlUsd", "degenMaxPoolSharePct", "degenGraceMinutes",
 ]);
 // A camelCase word of a key that marks a secret / endpoint: such a key is never copied, whatever names it.
 const SECRET_WORDS = new Set(["key", "keys", "secret", "token", "private", "password", "passphrase", "mnemonic", "wallet", "rpc", "url", "seed", "auth"]);
@@ -758,6 +759,8 @@ export function buildBoard({ records, modes = {}, modesSource = "user_config", s
       sample_frozen: frozen,
       frozen_note: frozen ? (newestBot == null ? "no bot close in the records" : `no bot close since ${SB.wibDateTime(newestBot)}`) : null,
     },
+    // Additive (2026-12-27, schema_version unchanged): closes per TVL lane × owner (lib.js laneSplit).
+    lanes: report.lanes ?? laneSplit(recs, { cfg: graderConfig(modes), now }),
     experiments,
     enforced,
     finished,
