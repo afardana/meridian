@@ -3224,6 +3224,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
   const resumedClose = tracked?.close_in_progress ?? null;
   const preCloseCachedPos = resumedClose?.pre_close_row ?? _positionsCache?.positions?.find(p => p.position === position_address);
   const isManual = _operator_override === true;
+  let partial = null; // { landed, total } once a transaction that is not the last landed in this call
 
   try {
     log("close", `Closing position: ${position_address}`);
@@ -3368,7 +3369,8 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
           txs: closeTxs, merged, sendOne,
           notLanded: (sendErr) => closeProvablyNotLanded(sendErr, closeConnection, positionPubKey, rawBefore),
           onPartial: (landedTxs, total) => {
-            noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, reason, urgent, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
+            partial = { landed: landedTxs, total };
+            noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, reason, urgent, authority: hold_override, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
             log("close", `[CLOSE_RESUME] ${tracked?.pool_name || position_address.slice(0, 8)}: ${landedTxs} of ${total} close transactions landed`);
           },
           log: (m) => log("close_warn", `[WIDE_CLOSE] ${position_address.slice(0, 8)}: ${m}`),
@@ -3859,7 +3861,9 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
   } catch (error) {
     log("close_error", error.message);
     const half = tracked && !tracked.closed ? tracked.close_in_progress : null;
-    return { success: false, error: half ? `${error.message} — ${half.landed} of ${half.total} close transactions landed; the bot finishes the close on its next pass` : error.message };
+    if (!half && !partial) return { success: false, error: error.message };
+    const { landed, total } = half ?? partial;
+    return { success: false, error: `${error.message} — ${landed} of ${total} close transactions landed; ${half ? "the bot finishes the close on its next pass" : "the operator stopped the close meanwhile, the rest is kept"}` };
   }
 }
 
@@ -4299,6 +4303,7 @@ export async function rebalancePosition({
 }
 
 class StraddleAbort extends Error {}
+const _unitsUnavailable = new Map(); // position → harvests deferred in a row because the compute check could not run
 
 /**
  * May a failed stage-A send be sent once more (2026-12-18, review of e70e873)? A second landing
@@ -4655,6 +4660,18 @@ export async function straddlePositionInPlace({
       web3: await import("@solana/web3.js"), BN, connection: getConnection(), pool, resp: respA, user: wallet.publicKey,
       fromBins: widthBefore, toBins: Number(respA.rebalancePosition.upperBinId) - Number(respA.rebalancePosition.lowerBinId) + 1,
     });
+    if (units.unavailable) {
+      // Not the pool's fault: keep the position, the harvest fires again. After three times the model decides.
+      const n = (_unitsUnavailable.get(position_address) ?? 0) + 1;
+      if (n <= WIDE_RANGE.straddleDeferrals) {
+        _unitsUnavailable.set(position_address, n);
+        const why = `compute check unavailable, harvest deferred ${n}/${WIDE_RANGE.straddleDeferrals} (${units.why})`;
+        log("rebalance_warn", `[STRADDLE] ${label}: ${why}; position untouched`);
+        return { success: false, rebalanced: false, in_place: true, position_intact: true, changed: false, deferred: true, stage: "pre", aborted: true, error: why, txs: [] };
+      }
+      log("rebalance_warn", `[STRADDLE] ${label}: compute check unavailable again after ${WIDE_RANGE.straddleDeferrals} deferrals — the model decides`);
+    }
+    _unitsUnavailable.delete(position_address);
     if (!units.ok) return preRefusal(`too many bins for one transaction (${units.why})`);
     if (!units.skipped) log("rebalance", `[STRADDLE] ${label}: ${units.why}`);
     log("rebalance", `[STRADDLE] ${label}: A — re-centre ${chosen ? `(chosen −${range.below}/+${range.above} bins) ` : ""}${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL and ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base (headroom); bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);

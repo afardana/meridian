@@ -32,6 +32,8 @@ export const WIDE_RANGE = Object.freeze({
   straddleBothSidesFactor: 1.3, // stage C deposits two sides; stage A often only SOL (measured ≤ 1.29)
   straddleModelMargin: 1.25,    // on the model above when a simulation is not available
   straddleCheckMs: 4000,
+  straddleRecheckMs: 2000,      // one more try when the first gave no figure
+  straddleDeferrals: 3,         // harvests put off in a row while the check cannot run; then the model decides
   straddleAccountMax: 161,  // widest ACCOUNT the in-place straddle takes (accountBins + resizeBinsPerIx)
   closeBinsPerTx: 70,       // SDK chunk of removeLiquidity
   closeOneTxMaxTotal: 250,  // and only when its own simulation stays under closeOneTxMaxUnits
@@ -84,16 +86,22 @@ export const rebalanceUnitsModel = (withdrawBins, depositBins) =>
 
 /**
  * Compute check of an in-place straddle, before anything is sent. Stage A is simulated on chain as it
- * would be sent. Stage C cannot be (its token is not bought yet): it withdraws the target width and
- * deposits both sides, so it is stage A's figure × straddleBothSidesFactor when stage A deposits one
- * side only, plus the withdrawal of bins the account grew by. No usable simulation → the model.
- * `resp` = the SDK's stage-A simulation. → { ok, stageA, stageC, source, why }. Never throws.
+ * would be sent. Stage C cannot be (its token is not bought yet). It withdraws and deposits the target
+ * width, both sides, so it is the LOWER of
+ *   - stage A × straddleBothSidesFactor (× 1 when stage A deposits both sides) + the bins grown, and
+ *   - the model for target ↔ target, raised by as much as stage A exceeded its own model.
+ * The second covers an account that shrinks (stage A withdraws bins stage C never sees). Without a
+ * figure for stage A both stages are the model: within the pools the model covers, that is never
+ * less than the simulated path gives.
+ * `resp` = the SDK's stage-A simulation. → { ok, stageA, stageC, source, unavailable, why }. Never throws.
  */
-export async function straddleUnitsCheck({ web3, BN, connection, pool, resp, user, fromBins, toBins, timeoutMs = WIDE_RANGE.straddleCheckMs }) {
+export async function straddleUnitsCheck({ web3, BN, connection, pool, resp, user, fromBins, toBins, timeouts = [WIDE_RANGE.straddleCheckMs, WIDE_RANGE.straddleRecheckMs] }) {
   const W = WIDE_RANGE;
   if (!(Math.max(fromBins, toBins) > W.straddleCheckAboveBins)) return { ok: true, skipped: true };
-  let stageA = null, source = "simulated", note = "";
-  try {
+  const modelA = rebalanceUnitsModel(fromBins, toBins), modelC = rebalanceUnitsModel(toBins, toBins);
+  let stageA = null, note = "";
+  for (const timeoutMs of timeouts) {
+   try {
     stageA = await within((async () => {
       const { initBinArrayInstructions, rebalancePositionInstruction } = await pool.rebalancePosition(resp, new BN(3), user, 100);
       const budget = web3.ComputeBudgetProgram;
@@ -106,18 +114,23 @@ export async function straddleUnitsCheck({ web3, BN, connection, pool, resp, use
       if (!(units > 0)) throw new Error("simulation without compute units");
       return units;
     })(), timeoutMs, "the simulation");
-  } catch (e) {
-    source = "model"; note = ` (${String(e?.message || e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 140)})`;
-    stageA = rebalanceUnitsModel(fromBins, toBins);
+    break;
+   } catch (e) {
+    note = ` (${String(e?.message || e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 140)})`;
+   }
   }
+  const unavailable = stageA == null;
+  const source = unavailable ? "model" : "simulated";
+  if (unavailable) stageA = modelA; else note = "";
   const s = resp?.simulationResult ?? {};
   const has = (v) => Number(v?.toString?.() ?? 0) > 0;
   const bothSides = has(s.amountXDeposited) && has(s.amountYDeposited);
-  const stageC = source === "model" ? rebalanceUnitsModel(toBins, toBins)
-    : Math.round(stageA * (bothSides ? 1 : W.straddleBothSidesFactor) + Math.max(0, toBins - fromBins) * 4150 * W.straddleModelMargin);
+  const stageC = unavailable ? modelC : Math.round(Math.min(
+    stageA * (bothSides ? 1 : W.straddleBothSidesFactor) + Math.max(0, toBins - fromBins) * 4150 * W.straddleModelMargin,
+    modelC * Math.max(1, stageA / modelA)));
   const need = Math.max(stageA, stageC);
   const text = `stage A ${Math.round(stageA / 1000)}k, stage C ≈ ${Math.round(stageC / 1000)}k compute units for ${fromBins} → ${toBins} bins, ${source}${note}`;
-  return { ok: need <= W.straddleMaxUnits, stageA, stageC, source, why: `${text}; limit ${W.straddleMaxUnits / 1000}k` };
+  return { ok: need <= W.straddleMaxUnits, stageA, stageC, source, unavailable, why: `${text}; limit ${W.straddleMaxUnits / 1000}k` };
 }
 
 /** Upper bin ids of the increase_position_length2 steps from the first 70 bins to `maxBinId`. */

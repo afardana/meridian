@@ -26,6 +26,7 @@ const resume = (sim) => {
   const pos = R.dueCloseResume([S.getTrackedPosition(sim.position)]);
   if (!pos) return null;
   const exit = R.buildCloseResumeExit(S.noteCloseResumeAttempt(sim.position));
+  S.noteCloseResumeAttempt(sim.position, { sent: true }); // executeManagementActions, as it sends
   return executeTool("close_position", { position_address: sim.position, reason: exit.reason, urgent: exit.urgent, hold_override: exit.hold_override });
 };
 
@@ -64,11 +65,13 @@ test("a resumed close that fails again waits longer each time; one in flight is 
   const sim = createPosition(bot, { lower: 0, upper: 160, send: ["ok", expired, expired, "ok"] });
   await close(sim);
   assert.equal((await resume(sim)).success, false);
-  S.noteCloseResumeFailed(sim.position, 1_000_000);
+  S.noteCloseResumeFailed(sim.position, "", 1_000_000);
   const m = S.getTrackedPosition(sim.position).close_in_progress;
   assert.equal(Date.parse(m.next_at), 1_015_000);
   const at = (nowMs, o) => !!R.dueCloseResume([S.getTrackedPosition(sim.position)], { nowMs, ...o });
   assert.deepEqual([at(1_014_999), at(1_015_000), at(1_015_000, { inFlight: () => true })], [false, true, false]);
+  assert.equal(at(1_015_000, { retryAt: () => 1_300_000 }), false, "not before the rate-limit back-off ends");
+  assert.equal(at(1_300_000, { retryAt: () => 1_300_000 }), true);
   assert.deepEqual([0, 1, 4, 99, NaN].map((a) => Date.parse(R.closeResumeNextAt(a, 0))), [5000, 15_000, 120_000, 120_000, 5000]);
   S.noteCloseResumeAttempt(sim.position);
   assert.equal((await close(sim, { reason: "stop loss: something else" })).success, true, "any other close finishes it as well");
@@ -124,6 +127,73 @@ test("a close of up to 70 bins leaves no marker, failed or not", async () => {
   assert.equal((await close(sim)).success, false);
   assert.equal(S.getTrackedPosition(sim.position).close_in_progress ?? null, null);
   assert.equal((await close(sim)).success, true);
+  // Landed, but the account still reads as open: nothing is half-finished.
+  const open = createPosition(bot, { lower: 0, upper: 69 });
+  open.conn.getAccountInfo = async () => ({ data: Buffer.from("still there") });
+  const res = await close(open);
+  assert.deepEqual([res.success, res.status, open.sent.length], [false, "close_unconfirmed", 1]);
+  assert.equal(S.getTrackedPosition(open.position).close_in_progress ?? null, null);
+  S.getTrackedPosition(open.position).closed = true;
+});
+
+test("the marker is written after every transaction but the last", async () => {
+  const seen = [];
+  const io = { sendOne: async (t) => { seen.push(t); }, notLanded: async () => ({ proven: false }), onPartial: (k, n) => seen.push(`${k}/${n}`) };
+  await R.runCloseTxs({ ...io, txs: ["a", "b", "c"] });
+  await R.runCloseTxs({ ...io, txs: ["only"] });
+  await R.runCloseTxs({ ...io, txs: ["x", "y"], merged: "one" });
+  assert.deepEqual(seen, ["a", "1/3", "b", "2/3", "c", "only", "one"]);
+});
+
+test("a close that keeps failing: told after 10 tries or 30 minutes, then at most hourly, with the error class only", () => {
+  const start = Date.UTC(2026, 11, 28);
+  const m = (o) => ({ reason: REASON, started_at: new Date(start).toISOString(), attempts: 3, alerted_at: null, ...o });
+  const f = (marker, min, text = "429 https://rpc.example/?key=abc") => R.closeResumeFailed(marker, text, start + min * 60_000);
+  assert.equal(f(m(), 5).alert, false);
+  const ten = f(m({ attempts: 10 }), 5);
+  assert.deepEqual([ten.alert, ten.marker.last_error], [true, "RPC rate limit"]);
+  assert.equal(f(m(), 30).alert, true);
+  assert.deepEqual([64, 65].map((t) => f(ten.marker, t).alert), [false, true]);
+  assert.deepEqual(["Transaction s1 was sent but its outcome is unknown", "Signature x has expired: block height exceeded.", "fetch failed", "Close txs sent but position account still exists on-chain", "odd"].map(R.closeErrorClass),
+    ["transaction outcome unknown", "transaction expired", "RPC or network error", "account still open after the close", "other error"]);
+});
+
+test("flow guard: disarmed or switched off after transaction 1, its close of a held position stops; other closes go on", async () => {
+  const dropped = [];
+  S.setCloseDroppedNotifier((d) => dropped.push(d));
+  const half = async (authority, held) => {
+    const sim = createPosition(bot, { lower: 0, upper: 139, send: ["ok", expired] });
+    const pos = S.getTrackedPosition(sim.position);
+    if (held) { S.setPositionHold(sim.position, true, "operator"); pos.hold_set_at = new Date(Date.now() - 60_000).toISOString(); }
+    pos.flow_guard = { armed_at: new Date().toISOString(), confirmed_at: new Date().toISOString() };
+    await close(sim, authority ? { hold_override: authority } : {}, authority ? undefined : { operatorOverride: true });
+    assert.equal(pos.close_in_progress.authority, authority);
+    return [sim, pos];
+  };
+  for (const [stop, armed] of [[(pos) => S.setFlowGuard(pos.position, null), true], [() => {}, false]]) {
+    const [, pos] = await half("flow_guard", true);
+    assert.equal(S.dropRevokedCloseResume(pos.position, true), false, "still armed");
+    stop(pos);
+    assert.equal(S.dropRevokedCloseResume(pos.position, armed), true);
+    assert.equal(pos.close_in_progress, null);
+    assert.match(dropped.pop().why, /flow guard/);
+    pos.closed = true;
+  }
+  const [sim, pos] = await half("flow_guard", true);
+  S.noteCloseResumeAttempt(sim.position);
+  assert.equal(holdOverrideActive(pos, { flowGuardMode: "off" }, "close_resume"), false, "the guards refuse it as well");
+  assert.equal(holdOverrideActive(pos, {}, "close_resume"), true);
+  pos.closed = true;
+  for (const [authority, held] of [[null, true], ["flow_guard", false]]) {
+    const [, p] = await half(authority, held);
+    p.flow_guard = null;
+    assert.equal(S.dropRevokedCloseResume(p.position, false), false);
+    p.closed = true;
+  }
+  const [h] = await half(null, true);
+  S.setPositionHold(h.position, true, "stop");
+  assert.deepEqual([dropped.length, dropped[0].landed, dropped[0].total], [1, 1, 2]);
+  S.setCloseDroppedNotifier(null);
 });
 
 // ── the one-transaction close ──────────────────────────────────────────────────────────────
@@ -172,7 +242,7 @@ test("merged close failed to land, proven → the SDK's in the same call; any do
 // ── compute check of the straddle ──────────────────────────────────────────────────────────
 
 const units = (value, { from = 120, to = 120, x = 1, y = 1 } = {}) => W.straddleUnitsCheck({
-  web3, BN, user: bot.wallet.publicKey, fromBins: from, toBins: to, timeoutMs: 50,
+  web3, BN, user: bot.wallet.publicKey, fromBins: from, toBins: to, timeouts: [50, 20],
   pool: { rebalancePosition: async () => ({ initBinArrayInstructions: [], rebalancePositionInstruction: [web3.ComputeBudgetProgram.setComputeUnitLimit({ units: 7 })] }) },
   resp: { simulationResult: { amountXDeposited: new BN(x), amountYDeposited: new BN(y) } },
   connection: { getLatestBlockhash: async () => ({ blockhash: "11111111111111111111111111111111" }), simulateTransaction: async () => { if (value instanceof Error) throw value; if (value === "hang") return new Promise(() => {}); return { value }; } },
@@ -183,14 +253,35 @@ test("straddle compute: both stages within 1.2M, stage C from stage A, the model
   assert.deepEqual(await units({ unitsConsumed: 1 }, { from: 90, to: 70 }), { ok: true, skipped: true });
   assert.deepEqual(await ok({ err: null, unitsConsumed: 1_196_637 }), [true, "simulated", 1_196_637, 1_196_637]);
   assert.deepEqual(await ok({ err: null, unitsConsumed: 1_253_614 }), [false, "simulated", 1_253_614, 1_253_614]);
-  assert.deepEqual(await ok({ err: null, unitsConsumed: 935_438 }, { x: 0 }), [false, "simulated", 935_438, 1_216_069], "only SOL at stage A: C costs more");
+  assert.deepEqual(await ok({ err: null, unitsConsumed: 935_438 }, { x: 0 }), [true, "simulated", 935_438, 1_140_000], "only SOL at stage A: C costs more, at most the model");
   assert.equal((await units({ err: null, unitsConsumed: 700_000 }, { from: 70, to: 120 })).stageC, 959_375, "the bins the account grew by");
   assert.equal((await ok({ err: { InstructionError: [2, "ProgramFailedToComplete"] }, unitsConsumed: 1_400_000 }))[0], false);
   for (const v of [new Error("429 https://rpc.example/?key=abc"), "hang", { err: { InstructionError: [1, { Custom: 6004 }] }, unitsConsumed: 40_000 }, { err: null }]) {
     const r = await units(v);
-    assert.deepEqual([r.ok, r.source, r.stageA], [true, "model", 1_140_000]); assert.doesNotMatch(r.why, /key=/);
+    assert.deepEqual([r.ok, r.source, r.unavailable, r.stageA], [true, "model", true, 1_140_000]); assert.doesNotMatch(r.why, /key=/);
     assert.equal((await units(v, { from: 150, to: 150 })).ok, false);
   }
+});
+
+test("straddle compute: a shrinking account is judged by the bins stage C touches; the model never passes what a simulation inside it refuses", async () => {
+  const shrink = await units({ err: null, unitsConsumed: 950_000 }, { from: 150, to: 70, x: 0 });
+  assert.deepEqual([shrink.ok, shrink.stageC], [true, W.rebalanceUnitsModel(70, 70)]);
+  // A pool dearer than the model for stage A is dearer for stage C too.
+  const dear = await units({ err: null, unitsConsumed: Math.round(W.rebalanceUnitsModel(110, 95) * 1.05) }, { from: 110, to: 95, x: 0 });
+  assert.equal(dear.stageC, Math.round(W.rebalanceUnitsModel(95, 95) * dear.stageA / W.rebalanceUnitsModel(110, 95)));
+  for (let from = 70; from <= 161; from += 7) for (let to = 20; to <= 120; to += 10) for (const share of [0.6, 0.8, 1]) for (const x of [0, 1]) {
+    const model = await units(new Error("down"), { from, to, x });
+    if (model.skipped || !model.ok) continue;
+    const sim = await units({ err: null, unitsConsumed: Math.floor(W.rebalanceUnitsModel(from, to) * share) }, { from, to, x });
+    assert.equal(sim.ok, true, `${from} → ${to}, ${share}: the model passes it, the simulation must too`);
+  }
+});
+
+test("straddle compute: one more try after a hiccup", async () => {
+  let n = 0;
+  const r = await W.straddleUnitsCheck({ web3, BN, user: bot.wallet.publicKey, fromBins: 100, toBins: 100, resp: {}, pool: { rebalancePosition: async () => ({ initBinArrayInstructions: [], rebalancePositionInstruction: [] }) },
+    connection: { getLatestBlockhash: async () => ({ blockhash: "11111111111111111111111111111111" }), simulateTransaction: async () => { if (!n++) throw new Error("429"); return { value: { err: null, unitsConsumed: 800_000 } }; } } });
+  assert.deepEqual([n, r.source, r.unavailable, r.stageA], [2, "simulated", false, 800_000]); assert.doesNotMatch(r.why, /429/);
 });
 
 test("the model covers every measured rebalance", () => {
@@ -206,11 +297,13 @@ test("the model covers every measured rebalance", () => {
 test("index.js: both loops finish a half-finished close before any rule looks at the position", () => {
   const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
   const poll = src.slice(src.indexOf("_pollGap.noteRead(pollReadStartedAt)"));
-  assert.ok(poll.indexOf("takeCloseResume(getTrackedPositions(true))") < poll.indexOf("if (!result.positions.length) return;"), "also when nothing was read");
+  assert.match(poll, /resumeCloses = true;[^\n]*\n\s+if \(!result\.positions\.length\) return;/, "also when nothing was read");
+  assert.match(poll, /\} finally \{\n(?:\s+\/\/[^\n]*\n)+\s+if \(resumeCloses\) await finishHalfClosed\(\)\.catch\([^\n]*\n[\s\S]{0,200}_pnlPollBusy = false;/, "last in the tick");
+  assert.equal(src.split("finishHalfClosed(").length, 3, "nowhere else");
   assert.match(poll, /const heldRow = getTrackedPosition\(p\.position\);\n\s+if \(heldRow\?\.close_in_progress\) continue;/);
   const mgmt = src.slice(src.indexOf("startTvlLiquidityRefCaptures(positionData);"));
   assert.ok(mgmt.indexOf("takeCloseResume([heldRow])") < mgmt.indexOf("await checkTvlFloorExit("));
   assert.match(mgmt, /if \(tracked\?\.close_in_progress\) \{\n\s+actionMap\.set\(p\.position, \{ action: "STAY"/);
-  assert.match(src, /noteCloseResumeFailed\(p\.position\);[^\n]*\n\s+const errorText/);
-  assert.match(src, /dueCloseResume\(positions, \{ inFlight: isPositionCloseInFlight \}\)/);
+  assert.match(src, /setCloseDroppedNotifier\(/);
+  assert.match(src, /dueCloseResume\(open, \{ inFlight: isPositionCloseInFlight, retryAt: /);
 });
