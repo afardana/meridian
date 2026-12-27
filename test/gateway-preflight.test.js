@@ -2,7 +2,7 @@
 // one that serves stored answers although asked not to, and never prints the model id, host or key.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -13,7 +13,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REAL = "example-model-sentinel-77";
 const KEY = "gw-secret-key";
 
-function fakeGateway({ ignoresNoCache = false, stores = true, calls = 2, refusesCache = false } = {}) {
+function fakeGateway({ ignoresNoCache = false, stores = true, calls = 2, refusesCache = false, closesCutCalls = false } = {}) {
   let open = 0;
   let maxOpen = 0;
   const store = new Map();
@@ -40,7 +40,7 @@ function fakeGateway({ ignoresNoCache = false, stores = true, calls = 2, refuses
       const c = (name, args) => ({ id: `c${n}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
       let finish = "stop";
       let message = { content: `words ${++n}` };
-      if (b.max_tokens < 100 && b.tools) { finish = "length"; message = { content: null, tool_calls: [{ id: "x", type: "function", function: { name: "deploy_position", arguments: '{"pool_address":"Syn' } }] }; }
+      if (b.max_tokens < 100 && b.tools) { finish = "length"; message = { content: null, tool_calls: [{ id: "x", type: "function", function: { name: "deploy_position", arguments: closesCutCalls ? '{"pool_address":"Syn"}' : '{"pool_address":"Syn' } }] }; }
       else if (b.messages.some((m) => m.role === "tool")) message = { content: `It is ${JSON.parse(b.messages.find((m) => m.role === "tool").content).positions[0].age_minutes} minutes old.` };
       else if (/SCREENING CYCLE/.test(goal)) message = /GROWING/.test(goal) ? { content: null, tool_calls: [c("deploy_position", { pool_address: "SyntheticPool2" })] } : { content: "NO DEPLOY: all three are fading." };
       else if (/both in this one answer/.test(goal)) message = calls ? { content: null, tool_calls: [c("get_wallet_balance", {}), c("get_my_positions", {})].slice(0, calls) } : { content: "I would call both." };
@@ -97,6 +97,41 @@ test("a sound gateway passes; the summary is JSON without the id, host or key", 
   assert.doesNotMatch(r.stderr, /bypass not proven|gatewayModel is not set/);
   assert.ok(r.untouched);
   noLeak(r);
+});
+
+test("a cut-off deploy whose arguments the gateway closed itself is dropped too", async () => {
+  const r = await run({ closesCutCalls: true });
+  assert.equal(r.code, 0, r.stderr);
+  for (const id of ["f12", "f40"]) {
+    const c = r.json.checks.find((x) => x.id === id);
+    assert.deepEqual([c.ok, c.finish_reason, c.arguments_valid, c.dropped], [true, "length", true, true]);
+  }
+});
+
+test("the repo's .env is enough: a checkout with a .env and nothing exported is configured, and nothing of it is printed", async () => {
+  const gw = await fakeGateway();
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "preflight-repo-")));
+  try {
+    const files = execFileSync("git", ["-C", ROOT, "ls-files", "-co", "--exclude-standard"], { encoding: "utf8" }).split("\n")
+      .filter((f) => /\.(js|mjs|cjs|json)$/.test(f) && !/^(test|docs)\//.test(f) && fs.existsSync(path.join(ROOT, f)));
+    for (const f of files) {
+      fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, f), path.join(dir, f));
+    }
+    fs.symlinkSync(fs.realpathSync(path.join(ROOT, "node_modules")), path.join(dir, "node_modules"));
+    fs.writeFileSync(path.join(dir, ".env"), `LLM_FALLBACK_BASE_URL=${gw.url}\nLLM_FALLBACK_API_KEY=${KEY}\nPERSIST_BACKEND=json\nWALLET_PRIVATE_KEY=other-secret-value\n`);
+    fs.writeFileSync(path.join(dir, "user-config.json"), JSON.stringify({ gatewayModel: REAL }));
+    const r = await new Promise((resolve) => execFile(process.execPath, [path.join(dir, "scripts/research/gateway-preflight.mjs")], { maxBuffer: 1 << 24, cwd: os.tmpdir(), env: {} },
+      (err, stdout, stderr) => resolve({ code: err?.code ?? 0, stdout, stderr })));
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).ok, true);
+    assert.ok(gw.seen.length > 20);
+    noLeak(r);
+    assert.doesNotMatch(r.stdout + r.stderr, /other-secret-value|LLM_FALLBACK_API_KEY=/);
+  } finally {
+    gw.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("one call per answer is INFO, no call at all fails; nothing stored: asked a third time, bypass not proven", async () => {

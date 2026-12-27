@@ -310,8 +310,11 @@ export function toolNameOf(toolCall) {
 /**
  * Why the tool calls of an answer must not be run, or null. "Repairing" arguments runs a tool with
  * whatever happened to survive (`"conviction":` cut off became null, a full-size deploy), so a
- * transaction tool needs a valid JSON object, whatever finish_reason says. Other tools may be
- * repaired by the caller, unless the output cap cut the answer off.
+ * transaction tool needs a valid JSON object, whatever finish_reason says. When the output cap ended
+ * the answer, a transaction tool is refused even with valid arguments: a provider can close the object
+ * at the cut (seen on the gateway: a deploy call at max_tokens 12 came back as valid JSON), and an
+ * optional field such as `conviction` is then silently missing. Other tools may be repaired by the
+ * caller, unless the output cap cut the answer off.
  */
 export function toolCallProblem(choice, txTools = new Set()) {
   const calls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
@@ -320,6 +323,7 @@ export function toolCallProblem(choice, txTools = new Set()) {
     try { args = JSON.parse(tc?.function?.arguments); } catch { args = undefined; }
     if (args === undefined && choice.finish_reason === "length") return "tool call cut off by the output token cap";
     const name = typeof tc?.function?.name === "string" ? toolNameOf(tc) : "";
+    if (txTools.has(name) && choice.finish_reason === "length") return `${name} in an answer cut off by the output token cap`;
     if (txTools.has(name) && (!args || typeof args !== "object" || Array.isArray(args))) return `invalid arguments for ${name}`;
   }
   return null;
