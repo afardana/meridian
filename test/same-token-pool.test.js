@@ -9,7 +9,7 @@ process.env.WALLET_PRIVATE_KEY = bs58.encode(Keypair.generate().secretKey);
 process.env.RPC_URL = "http://127.0.0.1:9";
 delete process.env.TELEGRAM_BOT_TOKEN;
 
-import { test, after, beforeEach } from "node:test";
+import { test, after, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -82,13 +82,14 @@ test("a higher tier that fails a gate does not cost the token its other pool", (
 });
 
 test("a pool dropped by a pool gate hands over to the next one; a token-level drop does not", async () => {
-  const run = async (bad, { pvp = false } = {}) => {
+  const run = async (bad, { pvp = false, mark = false } = {}) => {
     const u = [pool("HI", "M", 5, 150_000, 9), pool("MID", "M", 3, 150_000, 1), pool("LO", "M", 1, 150_000, 4), pool("Z", "Z", 1, 150_000, 2)];
     const ranked = admit(u);
     const filteredOut = ranked.rejected.map((x) => ({ name: x.name, reason: x.reason, pool_address: x.pool }));
     const prepare = (sv) => { sv.pool._poolChoice = { others: sv.alternates.map((o) => ({ fee_pct: o.pool.fee_pct })) }; return sv.pool; };
     let admitted = ranked.admitted.map((s) => s.pool);
     const gate = async (l) => { const k = l.filter((p) => { if (!bad.includes(p.name)) return true; filteredOut.push({ name: p.name, reason: "pump gate: x", pool_address: p.pool }); return false; }); l.splice(0, l.length, ...k); };
+    if (mark) Object.assign(admitted.find((p) => p.name === "HI"), { is_pvp: true, pvp_risk: "high", pvp_rival_mint: "RIVAL", pvp_rival_tvl: 9 });
     if (pvp) admitted = admitted.filter((p) => p.name !== "HI");
     const beforeGates = [...admitted];
     await gate(admitted);
@@ -103,6 +104,10 @@ test("a pool dropped by a pool gate hands over to the next one; a token-level dr
   assert.deepEqual((await run(["HI", "MID"])).out, ["LO", "Z"]);
   assert.deepEqual((await run(["HI", "MID", "LO"])).out, ["Z"]);
   assert.deepEqual((await run([], { pvp: true })).out, ["Z"]);
+  // the PVP warning is about the token: the fallback pool keeps it
+  const flagged = await run(["HI"], { mark: true });
+  assert.deepEqual([flagged.rep[0].name, flagged.rep[0].is_pvp, flagged.rep[0].pvp_rival_mint, flagged.rep[0].pvp_rival_tvl], ["MID", true, "RIVAL", 9]);
+  assert.equal(one.rep[0].is_pvp, undefined);
 });
 
 test("candidate line and token score", () => {
@@ -173,6 +178,7 @@ after(() => { restore?.(); globalThis.fetch = realFetch; Object.assign(console, 
 beforeEach(() => {
   Object.assign(config.screening, { ...SC, maxTvl: 800_000, topPerformersEnabled: false, avoidPvpSymbols: false, pumpGateMode: "off", sameTokenPoolPreference: "fee_pct" });
   Object.assign(config.management, { deployAmountSol: 0.4 });
+  P._resetDeployRefusalsForTests();
   setSolPriceUsd(100); logs.length = 0;
 });
 
@@ -217,6 +223,79 @@ test("a deploy into the lower tier is allowed and logged, without a request more
   const old = await deploy(POOLS.lo);
   assert.equal(old.note.length, 0); assert.equal(old.n, lo.n);
   assert.equal(P.higherFeePoolNote({ name: "X", mint: MINT, pool: POOLS.lo, feePct: 1 }, Date.now() + P.ELIGIBLE_POOLS_TTL_MS + 1), null, "stale");
+});
+
+test("a chosen pool refused on its own threshold gives way to the token's next pool for 30 min", async () => {
+  const hi = universe.find((r) => r.pool_address === POOLS.hi), before = { ...hi };
+  const deploy = (over = {}) => { logs.length = 0; return executeTool("deploy_position", { pool_address: POOLS.hi, pool_name: "X-SOL", amount_y: 0.5, bins_below: 62, bins_above: 0, ...over }); };
+  const chosen = async () => (await scr.getTopCandidates({ limit: 5 })).candidates;
+  const cases = {
+    "fee floor": [{ fee_active_tvl_ratio: 0.0445 }, /minFeeActiveTvlRatio/],
+    "tx/min": [{ swap_count: 6 }, /tx\/min/i],
+    "volume/TVL": [{ volume: 10 }, /minVolumeTvlRatio/],
+    "bin step": [{ dlmm_params: { bin_step: 20 } }, /bin_step/],
+    "max TVL": [{ tvl: 900_000 }, /maxTvl/],
+    "degen cap": [{ tvl: 20_000 }, /under the minimum deploy amount/, () => setSolPriceUsd(1500)],
+  };
+  config.screening.minFeeActiveTvlRatio = 0.05;
+  try {
+    for (const [label, [over, re, setup]] of Object.entries(cases)) {
+      P._resetDeployRefusalsForTests(); setSolPriceUsd(100); Object.assign(hi, before);
+      assert.deepEqual((await chosen()).map((c) => c.pool), [POOLS.hi], label);
+      Object.assign(hi, over); setup?.();
+      const res = await deploy();
+      assert.equal(res.blocked, true, label); assert.match(res.reason, re, label);
+      assert.equal(logs.filter((l) => l.includes("[POOL_FEE_PREF] X-SOL: the 3 % pool was refused at deploy (") && l.includes("next eligible pool for 30 min")).length, 1, label);
+      Object.assign(hi, before); // eligible again for admission, still remembered
+      const next = await chosen();
+      assert.deepEqual(next.map((c) => c.pool), [POOLS.lo], label);
+      assert.match(P.poolChoiceLine(next[0]), /^pool choice: 1 % fee tier; the 3 % pool was dropped \(refused at deploy: /, label);
+    }
+    // a list fetched before the refusal is not reused; the lone pool of a token is still admitted
+    P._resetDeployRefusalsForTests(); setSolPriceUsd(100);
+    const list = await chosen();
+    assert.equal((await scr.recheckSharedCandidates(list)).ok, true);
+    P.noteDeployRefusal({ name: "X", pool: POOLS.hi, mint: MINT, feePct: 3, reason: "r" });
+    assert.match((await scr.recheckSharedCandidates(list)).reason, /refused at deploy/);
+    assert.deepEqual(names(admit([pool("only", "M", 3, 150_000, 1, { pool: POOLS.hi })])), ["only"]);
+    // expiry and bound
+    const t = Date.now();
+    assert.ok(P.deployRefusalOf(POOLS.hi, t)); assert.equal(P.deployRefusalOf(POOLS.hi, t + P.DEPLOY_REFUSAL_TTL_MS + 1000), null);
+    P.noteDeployRefusal({ pool: "first", reason: "r" });
+    for (let i = 0; i < 100; i++) P.noteDeployRefusal({ pool: `p${i}`, reason: "r" });
+    assert.equal(P.deployRefusalOf("first"), null); assert.ok(P.deployRefusalOf("p99"));
+  } finally { Object.assign(hi, before); delete config.screening.minFeeActiveTvlRatio; }
+});
+
+test("refusals that are not about the pool do not mark it", async () => {
+  const max = config.risk.maxDeployAmount, slots = config.risk.maxPositions;
+  const attempt = async (args, re) => {
+    const res = await executeTool("deploy_position", { pool_address: POOLS.hi, pool_name: "X-SOL", amount_y: 0.5, bins_below: 62, bins_above: 0, ...args });
+    assert.equal(res.blocked, true); assert.match(res.reason, re);
+    assert.equal(P.deployRefusalOf(POOLS.hi), null, res.reason);
+  };
+  try {
+    await attempt({ bin_step: 20 }, /outside the allowed range/); // the caller's argument, not the pool
+    await attempt({ amount_x: 1 }, /single-side/);
+    await attempt({ amount_y: 0.01 }, /minimum deploy amount/);
+    config.risk.maxDeployAmount = 0.45; await attempt({}, /maximum allowed/); config.risk.maxDeployAmount = max;
+    config.risk.maxPositions = 0; await attempt({}, /max positions/i); config.risk.maxPositions = slots;
+    config.screening.degenMinTvlUsd = 15_000;
+    const hi = universe.find((r) => r.pool_address === POOLS.hi), tvl = hi.tvl;
+    hi.tvl = 50_000; mock.timers.enable({ apis: ["Date"], now: Date.now() + 31 * 60_000 }); // the cached SOL price is stale
+    try { await attempt({}, /no SOL price/); } finally { hi.tvl = tvl; mock.timers.reset(); }
+    config.screening.minFeeActiveTvlRatio = 9; config.screening.sameTokenPoolPreference = "fee_rate";
+    await attempt({}, /minFeeActiveTvlRatio/); // the older order remembers nothing
+  } finally { config.risk.maxDeployAmount = max; config.risk.maxPositions = slots; delete config.screening.minFeeActiveTvlRatio; }
+});
+
+test("opportunity log names the pool whose score qualified the token", () => {
+  const own = (x) => x.s;
+  const p = { fee_pct: 3, s: 12, _poolChoice: { others: [{ pool: POOLS.lo, fee_pct: 1, degen_score: 100 }] } };
+  assert.equal(P.tokenScoreText(p, own), "100.0 (from the token's 1 % pool 3Ey68w4b; the chosen 3 % pool's own 12.0)");
+  assert.equal(P.tokenScoreText({ ...p, s: 100 }, own), "100.0");
+  const idx = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
+  assert.match(idx, /\[Opportunity\] \$\{trigger\.c\.name\} degen \$\{tokenScoreText\(trigger\.c, /);
 });
 
 test("setting: default, unknown value, reload, update_config, prompts", async () => {

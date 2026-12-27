@@ -28,9 +28,14 @@ export function feeTierPct(pool) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-/** `list` (survivors in the older order) with the highest fee tier first; stable, so ties keep it. */
-export function byFeeTier(list) {
-  return [...list].sort((a, b) => (feeTierPct(b.pool) ?? -1) - (feeTierPct(a.pool) ?? -1));
+/**
+ * `list` (survivors in the older order) with the highest fee tier first; stable, so ties keep it.
+ * A pool the deploy check refused in the last 30 min goes behind the token's other pools (it is
+ * still taken when it is the only one, so no token is lost).
+ */
+export function byFeeTier(list, now = Date.now()) {
+  const late = (sv) => (deployRefusalOf(sv.pool?.pool, now) ? 1 : 0);
+  return [...list].sort((a, b) => late(a) - late(b) || (feeTierPct(b.pool) ?? -1) - (feeTierPct(a.pool) ?? -1));
 }
 
 const pct = (n) => (n == null ? "?" : String(Number(n.toFixed(4))));
@@ -54,9 +59,23 @@ export function poolChoiceLine(pool) {
  * trigger): without this, choosing the higher tier could lose a token its other pool qualified.
  */
 export function tokenBestScore(pool, scoreOf) {
-  const own = scoreOf(pool);
-  const others = (pool?._poolChoice?.others || []).map((o) => Number(o.degen_score)).filter(Number.isFinite);
-  return Math.max(own, ...others);
+  return bestScoreOf(pool, scoreOf).score;
+}
+
+function bestScoreOf(pool, scoreOf) {
+  let best = { score: scoreOf(pool), from: null };
+  for (const o of pool?._poolChoice?.others || []) {
+    const score = Number(o.degen_score);
+    if (Number.isFinite(score) && score > best.score) best = { score, from: o };
+  }
+  return best;
+}
+
+/** "12.0", or, when another pool of the token gave the score: whose it is, and the chosen pool's own. */
+export function tokenScoreText(pool, scoreOf) {
+  const { score, from } = bestScoreOf(pool, scoreOf);
+  if (!from) return score.toFixed(1);
+  return `${score.toFixed(1)} (from the token's ${pct(from.fee_pct)} % pool ${String(from.pool).slice(0, 8)}; the chosen ${pct(feeTierPct(pool))} % pool's own ${scoreOf(pool).toFixed(1)})`;
 }
 
 // ── Last admission's eligible pools, for one log line at deploy time (no request) ────────────
@@ -67,7 +86,7 @@ export function noteEligiblePools(pools, now = Date.now()) {
   const byMint = new Map();
   for (const p of pools || []) {
     const mint = p?.base?.mint, fee = feeTierPct(p);
-    if (!mint || !p.pool || fee == null) continue;
+    if (!mint || !p.pool) continue;
     if (!byMint.has(mint)) byMint.set(mint, []);
     byMint.get(mint).push({ pool: p.pool, fee_pct: fee });
   }
@@ -77,7 +96,37 @@ export function noteEligiblePools(pools, now = Date.now()) {
 /** The text of the deploy-time note when a higher-fee pool of the token was eligible, else null. */
 export function higherFeePoolNote({ name, mint, pool, feePct }, now = Date.now()) {
   if (!mint || feePct == null || now - _eligible.at > ELIGIBLE_POOLS_TTL_MS) return null;
-  const best = Math.max(-1, ...(_eligible.byMint.get(mint) || []).filter((o) => o.pool !== pool).map((o) => o.fee_pct));
+  const best = Math.max(-1, ...(_eligible.byMint.get(mint) || []).filter((o) => o.pool !== pool && !deployRefusalOf(o.pool, now)).map((o) => o.fee_pct ?? -1));
   if (!(best > feePct)) return null;
   return `[POOL_FEE_PREF] ${name}: deploying into the ${pct(feePct)} % pool while an eligible ${pct(best)} % pool of the same token exists`;
 }
+
+// ── Pools the deploy check refused on a threshold of their own (in memory, lost on restart) ──
+export const DEPLOY_REFUSAL_TTL_MS = 30 * 60_000;
+const DEPLOY_REFUSAL_MAX = 100;
+const _refused = new Map(); // pool → { at, reason }
+
+/** The live refusal of a pool, { at, reason }, or null. */
+export function deployRefusalOf(pool, now = Date.now()) {
+  const r = pool ? _refused.get(pool) : null;
+  if (!r) return null;
+  if (now - r.at < DEPLOY_REFUSAL_TTL_MS) return r;
+  _refused.delete(pool);
+  return null;
+}
+
+/**
+ * Remember a pool-specific refusal. Returns the log line when the last admission had another
+ * eligible, not refused pool of the token, else null (nothing to switch to).
+ */
+export function noteDeployRefusal({ name, pool, mint, feePct, reason }, now = Date.now()) {
+  if (!pool) return null;
+  _refused.delete(pool); // re-insert: oldest first
+  _refused.set(pool, { at: now, reason: String(reason) });
+  if (_refused.size > DEPLOY_REFUSAL_MAX) _refused.delete(_refused.keys().next().value);
+  if (now - _eligible.at > ELIGIBLE_POOLS_TTL_MS) return null;
+  if (!(_eligible.byMint.get(mint) || []).some((o) => o.pool !== pool && !deployRefusalOf(o.pool, now))) return null;
+  return `[POOL_FEE_PREF] ${name}: the ${pct(feePct)} % pool was refused at deploy (${reason}) — using the token's next eligible pool for 30 min`;
+}
+
+export function _resetDeployRefusalsForTests() { _refused.clear(); }

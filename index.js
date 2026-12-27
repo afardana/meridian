@@ -119,7 +119,7 @@ import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
-import { poolChoiceLine, tokenBestScore } from "./same-token-pool.js";
+import { poolChoiceLine, tokenBestScore, tokenScoreText } from "./same-token-pool.js";
 import { runupCandidateLine, runupEntryConfig, runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
 import { degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
@@ -4095,7 +4095,7 @@ export function startCronJobs() {
         const smartTag = trigger.smart.length
           ? ` + smart wallet [${trigger.smart.map((w) => w.name || w.address?.slice(0, 4)).join(", ")}] (bar lowered ${minScore}→${floor})`
           : "";
-        log("cron", `[Opportunity] ${trigger.c.name} degen ${trigger.s.toFixed(1)} >= ${trigger.smart.length ? floor : minScore}${smartTag} — triggering screening deploy decision`);
+        log("cron", `[Opportunity] ${trigger.c.name} degen ${tokenScoreText(trigger.c, (p) => degenScore(p, config.opportunity))} >= ${trigger.smart.length ? floor : minScore}${smartTag} — triggering screening deploy decision`);
         runScreeningCycle({ silent: true }).catch((e) => log("cron_error", `Opportunity-triggered screening failed: ${e.message}`));
       } catch (e) {
         log("cron_error", `Opportunity poll failed: ${e.message}`);

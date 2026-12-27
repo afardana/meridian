@@ -11,7 +11,7 @@ import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
 import { degenLaneConfig, tvlLaneOf } from "../tvl-lane.js";
-import { byFeeTier, feeTierPct, noteEligiblePools, sameTokenPreference } from "../same-token-pool.js";
+import { byFeeTier, deployRefusalOf, feeTierPct, noteEligiblePools, sameTokenPreference } from "../same-token-pool.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
@@ -646,6 +646,8 @@ export async function recheckSharedCandidates(candidates, { occupancy = null } =
     if (p.dev && isDevBlocked(p.dev)) return { ok: false, reason: `${name}: blocked deployer` };
     if (openPools.has(p.pool)) return { ok: false, reason: `${name}: open position in this pool` };
     if (p.base?.mint && heldMints.has(p.base.mint)) return { ok: false, reason: `${name}: base token already held` };
+    // Refused at deploy since the list was fetched, and the token has another pool: choose again.
+    if (deployRefusalOf(p.pool) && p._poolChoice?.others?.some((o) => !deployRefusalOf(o.pool))) return { ok: false, reason: `${name}: refused at deploy` };
     if (isPoolOnCooldown(p.pool)) return { ok: false, reason: `${name}: pool cooldown` };
     if (isBaseMintOnCooldown(p.base?.mint)) return { ok: false, reason: `${name}: token cooldown` };
     const ps = postStopFor ? postStopFor(p.pool) : null;
@@ -799,7 +801,7 @@ export async function replaceDroppedPools({ admitted, beforeGates, ranked, prepa
       const list = [p];
       await gate(list);
       if (list.length) {
-        p._poolChoice = { others: p._poolChoice?.others || [], dropped: lost };
+        p._poolChoice = { others: p._poolChoice?.others || [], dropped: [...lost, ...(p._poolChoice?.dropped || [])] };
         log("screening", `[POOL_FEE_PREF] ${sv.name}: the ${lost[0].fee_pct ?? "?"} % pool was dropped (${lost[0].reason}) — using the token's ${feeTierPct(p) ?? "?"} % pool`);
         replacedBy.set(sv.pool, next);
         break;
@@ -886,8 +888,11 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
     }
     // Same-token pool choice (same-token-pool.js): what the other eligible pools of the token were.
     if (sv.alternates?.length) {
+      const refused = (o) => deployRefusalOf(o.address);
+      const dropped = sv.alternates.filter(refused).map((o) => ({ fee_pct: feeTierPct(o.pool), reason: `refused at deploy: ${refused(o)?.reason}` }));
       p._poolChoice = {
-        others: sv.alternates.map((o) => ({ pool: o.address, fee_pct: feeTierPct(o.pool), tvl: o.tvl, degen_score: degenScore(o.pool, config.opportunity) })),
+        ...(dropped.length ? { dropped } : {}),
+        others: sv.alternates.filter((o) => !refused(o)).map((o) => ({ pool: o.address, fee_pct: feeTierPct(o.pool), tvl: o.tvl, degen_score: degenScore(o.pool, config.opportunity) })),
       };
     }
     return p;
@@ -1269,7 +1274,7 @@ function onePoolPerTokenByFeeTier(survivors, rejected = []) {
     const top = feeTierPct(chosen.pool);
     for (const o of alternates) {
       const own = feeTierPct(o.pool);
-      rejected.push({ name: o.name, pool: o.address, reason: top === own ? "same base token as a better-ranked pool" : `same base token as a higher-fee pool (${top} % over ${own ?? "?"} %)` });
+      rejected.push({ name: o.name, pool: o.address, reason: deployRefusalOf(o.address) ? "same base token as another pool, and refused at deploy in the last 30 min" : top === own ? "same base token as a better-ranked pool" : `same base token as a higher-fee pool (${top} % over ${own ?? "?"} %)` });
     }
   }
   return ranked.sort(compareSurvivors);
