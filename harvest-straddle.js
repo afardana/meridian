@@ -29,9 +29,9 @@ export function evaluateHarvestStraddle({ tracked, cfg = {}, trend = null }) {
   const minProceeds = Number(cfg.harvestStraddleMinProceedsSol ?? 0.3);
   const amt = Number(tracked.amount_sol ?? 0);
   if (!(amt >= minProceeds)) return { ...base, reason: `position ◎${amt.toFixed(3)} below harvestStraddleMinProceedsSol ◎${minProceeds}` };
-  // An account this wide cannot be re-centred in one instruction: stage A or, after the token was
-  // bought, stage C runs out of compute, and a failed stage A re-fires for ever. Cash out instead.
-  // Operator positions keep today's behaviour until a range over 70 bins is configured.
+  // Wider than this the re-centre hardly ever fits into one instruction: cash out without asking. Up
+  // to it, and for operator positions while no range over 70 bins is configured, the compute check
+  // before stage A decides (wide-range.js straddleUnitsCheck).
   const width = Number(tracked.bin_range?.max) - Number(tracked.bin_range?.min) + 1;
   if (cfg.harvestStraddleInPlace !== false && !canRecentreInPlace(width)
     && (tracked.adopted !== true || Number(cfg.harvestStraddleLlmMaxBins) > WIDE_RANGE.accountBins)) {

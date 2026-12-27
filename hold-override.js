@@ -27,12 +27,17 @@
  * `hold_take_profit.streak.confirmed_at`, enforcing only with holdTakeProfitMode=enforce and a
  * level in force; refused under hands-off (like the TVL exit and the thin-pool limit) and while a
  * profit grace is active (the rule never stamps there; belt and braces).
+ * Finishing a half-finished close (close-resume.js, 2026-12-28): `hold_override: "close_resume"`. Not a
+ * rule: the close was authorised when it started (by a rule above or by the operator) and part of it
+ * has landed. Its stamp is `close_in_progress.resume_at`; a HOLD or hands-off set AFTER the close
+ * started removes the marker, so it never works against a newer instruction.
  */
 import { tvlFloorExitConfig, TVL_FLOOR_CONFIRM_TTL_MS, TVL_FLOOR_HOLD_OVERRIDE } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { holdThinLimitConfig, HOLD_LIMIT_HOLD_OVERRIDE, youngTokenStatus } from "./hold-thin-limit.js";
 import { handsOffActive } from "./hands-off.js";
+import { CLOSE_RESUME_HOLD_OVERRIDE } from "./close-resume.js";
 import { FLOW_GUARD_HOLD_OVERRIDE, flowGuardMode } from "./flow-guard.js";
 import { HOLD_TAKE_PROFIT_HOLD_OVERRIDE, holdTakeProfitEnforcing, profitGraceActive } from "./hold-take-profit.js";
 
@@ -74,6 +79,12 @@ export const HOLD_OVERRIDE_RULES = Object.freeze({
     // A profit grace pauses the take-profit (as for a non-held position): the rule writes no stamp
     // there; a stamp that somehow exists does not open the guards either.
     blocked: (tracked, mgmt) => profitGraceActive(tracked, mgmt),
+  }),
+  [CLOSE_RESUME_HOLD_OVERRIDE]: Object.freeze({
+    label: "half-finished close",
+    stampOf: (tracked) => tracked?.close_in_progress?.resume_at ?? null,
+    enforcing: () => true,
+    overridesHandsOff: true,
   }),
 });
 

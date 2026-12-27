@@ -15,9 +15,16 @@ import * as R from "../straddle-range.js";
 import { evaluateHarvestStraddle } from "../harvest-straddle.js";
 import { rangeWidthBins } from "../perf-record.js";
 import { exitGasLamports } from "../tools/dlmm.js";
+import { chunkTxs as sdkCloseTxs } from "./wide-close-harness.js";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const BASE = "2efd498";
+// The commit before the one that added wide-range.js. Not resolvable (shallow clone) = a failure.
+const git = (args, opts = {}) => execFileSync("git", args, { cwd: ROOT, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], ...opts });
+const baseCommit = () => {
+  const added = String(git(["log", "--diff-filter=A", "--format=%H", "--", "wide-range.js"])).trim().split("\n").at(-1);
+  assert.match(added, /^[0-9a-f]{40}$/, "the commit that added wide-range.js must be in the history");
+  return `${added}^`;
+};
 const tmp = [];
 after(() => { for (const d of tmp) fs.rmSync(d, { recursive: true, force: true }); });
 const tmpDir = (p) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), p)); tmp.push(d); return d; };
@@ -60,9 +67,8 @@ test("resize steps, close transactions, rent and exit gas by width", () => {
   assert.equal(rangeWidthBins({ min: -249, max: 0 }), 250);
 });
 
-test("no key set: deploys, prompts, tool schemas, stored settings and limits equal the base commit", (t) => {
-  let tar;
-  try { tar = execFileSync("git", ["archive", BASE], { cwd: ROOT, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] }); } catch { t.skip(`base commit ${BASE} not available`); return; }
+test("no key set: deploys, prompts, tool schemas, stored settings and limits equal the commit before", () => {
+  const tar = git(["archive", baseCommit()]);
   const base = tmpDir("wide-base-");
   execFileSync("tar", ["-x", "-C", base], { input: tar });
   let nm = ROOT; while (!fs.existsSync(path.join(nm, "node_modules"))) nm = path.dirname(nm);
@@ -78,9 +84,19 @@ test("no key set: deploys, prompts, tool schemas, stored settings and limits equ
     const a = drive(base, cfg, cases), b = drive(ROOT, cfg, cases);
     assert.equal(b.strategy.wideRangeMaxBins, 70);
     assert.equal(b.tx.closeWideInOneTx, false);
-    for (const o of [b.strategy, b.updated]) delete o.wideRangeMaxBins;
-    delete b.tx.closeWideInOneTx;
-    assert.deepEqual(b, a);
+    // Later commits may change other parts of the prompts and tools, so only what states a width counts.
+    const seen = (o) => ({
+      cases: o.cases, limits: o.limits, reloaded: o.reloaded.map((r) => r.slice(1)),
+      ...Object.fromEntries(["strategy", "updated"].map((k) => [k, ["minBinsBelow", "maxBinsBelow", "defaultBinsBelow", "targetDownsidePct"].map((f) => o[k][f])])),
+      prompt: o.prompt.map((p) => p.split("\n").filter((l) => /total bins|bins_below <=/.test(l))),
+      tool: JSON.parse(o.tools).find((t) => t.function.name === "deploy_position").function.parameters.properties.bins_below,
+    });
+    if (process.env.WIDE_FULL_DIFF) { assert.deepEqual(b.prompt, a.prompt); assert.equal(b.tools, a.tools); }
+    const wide = b.reloaded;
+    a.reloaded = b.reloaded = []; // the cases below set the key; checked in its own test
+    assert.ok(wide.length === 4);
+    assert.deepEqual(seen(b), seen(a));
+    assert.ok(seen(a).prompt[0].length > 0);
     assert.ok(a.cases.filter((c) => c.sent.length).length > 8, "the cases reach the send");
     assert.equal(b.updated.maxBinsBelow, 69);
   }
@@ -127,7 +143,7 @@ test("wide deploys: narrowed to existing bin arrays, never under 69 or the confi
   assert.equal(a.bin_range.bins_below, 70); assert.match(a.result.range_clipped, /150 bins below narrowed to 70/);
   assert.equal(b.sent.length, 0); assert.match(b.result.error, /missing Meteora bin-array/);
   assert.equal(c.bin_range.bins_below, 140);
-  assert.equal(poor.sent.length, 0); assert.match(poor.result.reason, /account rent for 200 bins/);
+  assert.equal(poor.sent.length, 0); assert.match(poor.result.error, /account rent for 200 bins/);
   assert.equal(enough.result.success, true);
   // One transaction: refused or lost → nothing tracked; landed although the send threw → adopted.
   assert.equal(tol.result.price_tolerance_refused, true); assert.equal(tol.bin_range, null);
@@ -135,6 +151,13 @@ test("wide deploys: narrowed to existing bin arrays, never under 69 or the confi
   assert.equal(landed.result.recovered_after_error, true); assert.notEqual(landed.bin_range, null);
   const m = drive(ROOT, { ...cfg, minBinsBelow: 100 }, [{ args: { bins_below: 150 }, missing: [-8] }]);
   assert.equal(m.cases[0].sent.length, 0, "not under the configured minimum");
+  // The width can also come from a percentage: the same rent, the same check, on the final width.
+  const t = drive(ROOT, { wideRangeMaxBins: 250, maxBinsBelow: 249, targetDownsidePct: 90, gasReserve: 0.2 }, [
+    { args: {}, wallet: 0.705 }, { args: {}, wallet: 0.7681 }, { args: { downside_pct: 90 }, wallet: 0.705 }, { args: { downside_pct: 40 }, wallet: 0.705 },
+    { args: {}, wallet: 0.705, missing: [-8] }, // narrowed to 71 bins: its rent fits
+  ]);
+  assert.deepEqual(t.cases.map((x) => [x.sent.length, x.result.success]), [[0, false], [1, true], [0, false], [1, true], [1, true]]);
+  assert.match(t.cases[0].result.error, /account rent for 233 bins/);
 });
 
 test("update_config stores bins up to the operator's cap and cannot move the cap", () => {
@@ -142,7 +165,11 @@ test("update_config stores bins up to the operator's cap and cannot move the cap
   assert.deepEqual([o.updated.minBinsBelow, o.updated.maxBinsBelow, o.updated.defaultBinsBelow, o.updated.wideRangeMaxBins], [40, 109, 100, 110]);
   assert.equal(o.tx.closeWideInOneTx, false);
   assert.equal(o.strategy.maxBinsBelow, 69, "the cap alone widens nothing");
-  assert.equal(drive(ROOT, { harvestStraddleLlmMaxBins: 500 }, []).limits.maxTotal, 150);
+  assert.equal(drive(ROOT, { harvestStraddleLlmMaxBins: 500 }, []).limits.maxTotal, 120);
+});
+
+test("hot reload: the cap moves with the file, before the bins keys it bounds; a removed key is 70 again", () => {
+  assert.deepEqual(drive(ROOT, {}, []).reloaded, [[200, 40, 180, 150], [200, 40, 190, 150], [100, 40, 99, 99], [70, 40, 69, 69]]);
 });
 
 // ── close ──────────────────────────────────────────────────────────────────────────────────
@@ -152,22 +179,7 @@ const key = (b) => new web3.PublicKey(Buffer.alloc(32, b));
 const program = sdk.createProgram(conn);
 const pool = { pubkey: key(9), program };
 const user = key(5);
-/** What the SDK's removeLiquidity builds per 70-bin chunk. */
-async function chunkTxs(lower, upper, { reward = false } = {}) {
-  const txs = [];
-  for (const { lowerBinId: lo, upperBinId: hi } of sdk.chunkBinRange(lower, upper)) {
-    const arrays = sdk.getBinArrayAccountMetasCoverage(new BN(lo), new BN(hi), pool.pubkey, program.programId);
-    const common = { position: key(6), lbPair: pool.pubkey, reserveX: key(10), reserveY: key(11), tokenXMint: key(12), tokenYMint: key(13), userTokenX: key(14), userTokenY: key(15), memoProgram: sdk.MEMO_PROGRAM_ID, sender: user };
-    const ixs = [
-      await program.methods.removeLiquidityByRange2(lo, hi, 10000, { slices: [] }).accountsPartial({ ...common, binArrayBitmapExtension: program.programId, tokenXProgram: key(16), tokenYProgram: key(16) }).remainingAccounts(arrays).instruction(),
-      await program.methods.claimFee2(lo, hi, { slices: [] }).accountsPartial({ ...common, tokenProgramX: key(16), tokenProgramY: key(16) }).remainingAccounts(arrays).instruction(),
-      ...(reward ? [await program.methods.claimReward2(new BN(1), lo, hi, { slices: [] }).accountsPartial({ lbPair: pool.pubkey, sender: user, position: key(6), rewardVault: key(17), rewardMint: key(18), tokenProgram: key(16), userTokenAccount: key(19), memoProgram: sdk.MEMO_PROGRAM_ID }).remainingAccounts(arrays).instruction()] : []),
-      await program.methods.closePositionIfEmpty().accountsPartial({ rentReceiver: user, position: key(6), sender: user }).instruction(),
-    ];
-    txs.push(new web3.Transaction({ blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 1, feePayer: user }).add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: 1 }), ...ixs));
-  }
-  return txs;
-}
+const chunkTxs = (lower, upper, o = {}) => sdkCloseTxs({ program, pool: pool.pubkey, user, position: key(6), lower, upper, ...o });
 const plain = (ix) => ({ p: ix.programId.toBase58(), d: Buffer.from(ix.data).toString("hex"), k: ix.keys.map((k) => [k.pubkey.toBase58(), k.isSigner, k.isWritable]) });
 
 test("one close transaction = the SDK's instructions over the whole width", async () => {
@@ -202,28 +214,16 @@ test("oneTxClose: only after a clean simulation inside the compute bound; never 
   assert.equal((await run({ err: null, unitsConsumed: 5 }, 251)).tx, null);
 });
 
-// ── wiring in closePosition (source checks: the function needs a chain) ─────────────────────
-
-test("closePosition: the merge is behind its key, tried once per position, and replaces only the transaction list", () => {
-  const src = fs.readFileSync(path.join(ROOT, "tools/dlmm.js"), "utf8");
-  assert.match(src, /if \(config\.tx\?\.closeWideInOneTx === true && Array\.isArray\(closeTx\) && closeTx\.length > 1\) \{\n\s+closeTx = await wideCloseTransactions\(/);
-  const fn = src.slice(src.indexOf("async function wideCloseTransactions("), src.indexOf("async function sendCloseTx("));
-  assert.ok(fn.indexOf("_oneTxCloseTried.has(") > 0 && fn.indexOf("_oneTxCloseTried.has(") < fn.indexOf("_oneTxCloseTried.add(") && fn.indexOf("_oneTxCloseTried.add(") < fn.indexOf("await oneTxClose("));
-  assert.match(fn, /return one\.tx \? \[one\.tx\] : closeTx;/);
-  assert.doesNotMatch(fn, /sendAndConfirm|sendCloseTx/);
-});
-
 // ── straddle ───────────────────────────────────────────────────────────────────────────────
 
-test("straddle limits: the operator key raises the model's maximum to 150, the default stays 69", () => {
+test("straddle limits: the operator key raises the model's maximum to 120, the default stays 69", () => {
   const max = (v) => R.straddleRangeLimits({ harvestStraddleLlmMaxBins: v }).maxTotal;
-  assert.deepEqual([undefined, "x", 60, 70, 71, 122, 150, 151, 500].map(max), [69, 69, 60, 70, 71, 122, 150, 150, 150]);
+  assert.deepEqual([undefined, "x", 60, 70, 71, 122, 150, 151, 500].map(max), [69, 69, 60, 70, 71, 120, 120, 120, 120]);
   const limits = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: 150 });
   const c = (below, above) => { const r = R.clampStraddleRange({ below, above, binStep: 100, limits }); return [r.below, r.above, r.total, r.changed.length]; };
-  assert.deepEqual(c(61, 60), [61, 60, 122, 0], "a 122-bin account keeps its width");
-  assert.deepEqual(c(75, 74), [75, 74, 150, 0]);
-  assert.deepEqual(c(100, 100).slice(2), [150, 1]);
-  assert.deepEqual(c(300, 20).slice(2), [150, 1]);
+  assert.deepEqual(c(60, 59), [60, 59, 120, 0]);
+  assert.deepEqual(c(100, 100).slice(2), [120, 1]);
+  assert.deepEqual(c(300, 20).slice(2), [120, 1]);
 });
 
 test("harvest: an account over 161 bins is cashed out, operator positions only once wide ranges are on", () => {

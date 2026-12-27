@@ -8,6 +8,7 @@
  * - Actions taken (claims, rebalances)
  */
 
+import { closeProgressMarker, closeResumeNextAt } from "./close-resume.js";
 import fs from "fs";
 import { config, setBeforeConfigReload } from "./config.js";
 import { log } from "./logger.js";
@@ -218,6 +219,7 @@ export function straddleDecisionBlocker(position_address, asked, row = null, mgm
   const pos = peekTrackedPosition(position_address);
   if (!pos) return "position not tracked";
   if (pos.closed) return "position already closed";
+  if (pos.close_in_progress) return "a close of this position is half-finished";
   if (pos.hold_mode === true) return "position is on HOLD";
   if (handsOffActive(pos, nowMs)) return "position is hands-off";
   if (mgmtConfig.roundTripHarvestEnabled !== true) return "the round-trip harvest was switched off";
@@ -1770,6 +1772,7 @@ export function rebalancePositionState({
     clearAvgCostBasis(oldPos); // the cost basis ends with the position (summary kept for the record)
     clearHandsOff(oldPos); // the operator's hands-off ends with the position
     clearFlowGuard(oldPos); // the operator-armed flow guard ends with the position (summary kept for the record)
+    clearCloseInProgress(oldPos); // half-finished close (close-resume.js): done
     oldPos.closed_at = new Date().toISOString();
     // Record / display only (the dashboard shows it when the leg has no perf record): no rule reads
     // a tracked row's close_reason. The leg's perf record carries its own "rebalance: <reason>".
@@ -2825,6 +2828,7 @@ export function recordClose(position_address, reason) {
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
+  clearCloseInProgress(pos); // half-finished close (close-resume.js): done
   pos.closed_at = new Date().toISOString();
   pos.close_reason = reason;
   pos.tvl_floor_exit = null; // streak / HOLD-override stamp end with the position
@@ -4049,6 +4053,43 @@ export function noteFlowGuardShadowReading(position_address, input, ctx = {}, no
   return res;
 }
 
+/** Half-finished close (close-resume.js): the marker ends with the close, or with a newer HOLD / hands-off. */
+function clearCloseInProgress(pos) {
+  if (pos.close_in_progress != null) pos.close_in_progress = null;
+}
+
+/**
+ * Transaction `landed` of `total` of a close landed and more are to come. Saved before the next send.
+ * Not written when the operator set HOLD or hands-off after this close call began (`callStartedMs`).
+ */
+export function noteCloseProgress(position_address, { callStartedMs = NaN, ...fields }) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed) return;
+  if ([pos.hold_mode === true && pos.hold_set_at, pos.hands_off_set_at].some((at) => at && Date.parse(at) >= callStartedMs)) return;
+  pos.close_in_progress = closeProgressMarker(pos.close_in_progress, fields);
+  save(state);
+}
+
+/** A resumed close is about to be issued: count it and stamp its way through the HOLD guards. → the marker, or null */
+export function noteCloseResumeAttempt(position_address, nowMs = Date.now()) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed || !pos.close_in_progress) return null;
+  pos.close_in_progress = { ...pos.close_in_progress, attempts: (pos.close_in_progress.attempts || 0) + 1, resume_at: new Date(nowMs).toISOString() };
+  save(state);
+  return pos.close_in_progress;
+}
+
+/** A close of a half-closed position failed again: when to try next. */
+export function noteCloseResumeFailed(position_address, nowMs = Date.now()) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || pos.closed || !pos.close_in_progress) return;
+  pos.close_in_progress = { ...pos.close_in_progress, next_at: closeResumeNextAt(pos.close_in_progress.attempts, nowMs) };
+  save(state);
+}
+
 /** On close: the guard ends with the position; a summary is kept for this close's perf record. */
 function clearFlowGuard(pos) {
   if (!pos) return;
@@ -4087,6 +4128,7 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
   if (!v.ok) return { ok: false, status: v.status, error: v.error };
   const iso = new Date(v.untilMs).toISOString();
   pos.hands_off_until = iso;
+  clearCloseInProgress(pos); // a newer instruction than the close that stopped half-way
   pos.hands_off_set_at = new Date(nowMs).toISOString();
   pos.hands_off_thin_logged_at = null;
   pos.hold_thin_limit = null; // no streak, no HOLD-override stamp of the thin-pool limit
@@ -4148,6 +4190,10 @@ export function setPositionHold(position_address, enabled = true, reason = null)
 
   const hold = !!enabled;
   const wasHeld = pos.hold_mode === true;
+  if (hold && pos.close_in_progress) {
+    log("state", `[CLOSE_RESUME] ${pos.pool_name || position_address}: HOLD set — the half-finished close is dropped, the position is kept with what is left`);
+    clearCloseInProgress(pos);
+  }
   pos.hold_mode = hold;
   pos.hold_set_at = hold ? new Date().toISOString() : null;
   if (hold) pos.ever_held = true; // sticky: marks the perf record (`was_held`) even after a release
@@ -5097,6 +5143,7 @@ export function evaluateTrailingTakeProfit(peakPnlPct, currentPnlPct, opts = {})
  */
 function reconcileExternalCapital(state, pos, position_address, positionData, mgmtConfig = {}, { suspect = false, nowMs = Date.now() } = {}) {
   const out = { changed: false, capitalChanged: false, fromSol: null, toSol: null, deltaSol: null };
+  if (pos.close_in_progress) return out; // our own half-finished close, not the operator's withdrawal
   const onChainNetSol = positionData.net_deposit_sol;
   const onChainNetUsd = positionData.net_deposit_usd;
   const ownFlowNet = Number.isFinite(Number(pos.expected_net_deposit_sol)) ? Number(pos.expected_net_deposit_sol) : null;
@@ -5654,6 +5701,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos || pos.closed) return null;
+  if (pos.close_in_progress) return null; // being closed already (close-resume.js)
   if (pos.hold_mode === true) return null;
   if (positionData.pnl_management_ready === false) return null;
   // Rule PnL must be SOL-denominated (tools/pnl.js, getMyPositions): a USD basis
@@ -6548,6 +6596,7 @@ export function syncOpenPositions(active_addresses, { authoritative = false } = 
     clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
+  clearCloseInProgress(pos); // half-finished close (close-resume.js): done
     pos.closed_at = new Date().toISOString();
     pos.notes.push(`Auto-closed during state sync (not found on-chain)`);
     pos.external_close_pending = true;
@@ -6580,6 +6629,7 @@ export function markPositionClosedAfterFailedRebalance(position_address, reason 
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
+  clearCloseInProgress(pos); // half-finished close (close-resume.js): done
   pos.closed_at = new Date().toISOString();
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
@@ -6611,6 +6661,7 @@ export function markPositionClosedByReconciliation(position_address, {
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
+  clearCloseInProgress(pos); // half-finished close (close-resume.js): done
   pos.closed_at = new Date().toISOString();
   pos.tvl_floor_exit = null;
   pos.hold_thin_limit = null;
@@ -6651,6 +6702,7 @@ export function recordReconciledClose(position_address, {
   clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
+  clearCloseInProgress(pos); // half-finished close (close-resume.js): done
   if (!pos.close_reason && note) pos.close_reason = note;
   if (Number.isFinite(closedAtMs)) pos.closed_at = new Date(closedAtMs).toISOString();
   else if (!pos.closed_at) pos.closed_at = new Date().toISOString();
@@ -6836,6 +6888,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
     clearAvgCostBasis(pos); // the cost basis ends with the position (summary kept for the record)
   clearHandsOff(pos); // the operator's hands-off ends with the position
   clearFlowGuard(pos); // the operator-armed flow guard ends with the position (summary kept for the record)
+  clearCloseInProgress(pos); // half-finished close (close-resume.js): done
     pos.closed_at = new Date().toISOString();
     pos.notes.push("Auto-closed during state reconciliation (not found on-chain)");
     pos.external_close_pending = true;

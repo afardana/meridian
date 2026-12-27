@@ -16,19 +16,27 @@
  *  - CLOSE: the SDK cuts it into 70-bin transactions sent one after another (≈ 350k CU each). One
  *    remove_liquidity_by_range2 + claim_fee2 + close over the whole width passes up to 231 bins at
  *    1.01M CU (≈ 4.4k per bin); 336 bins exceed 1.4M.
- *  - STRADDLE (rebalance_liquidity withdraws and deposits in one instruction): ≈ 30k + 4.15k per bin
- *    withdrawn + 3.2k per bin deposited (up to 5 % more on some pools), and it grows the account by
- *    at most 91 bins; an 18-bin account went to 161 in one step.
+ *  - STRADDLE (rebalance_liquidity withdraws and deposits in one instruction): 30k + 4.15k per bin
+ *    withdrawn + 3.2k per bin deposited is the cheap end; the same widths cost up to 25 % more in
+ *    other pools (157 → 150 bins 1.38M, 152 → 150 1.35M, 154 → 150 1.25M, 152 → 120 1.25M). A side
+ *    with nothing to deposit is cheaper: both sides cost up to 1.29 × one side on the same account.
+ *    So the width alone does not decide: straddleUnitsCheck measures before anything is sent.
  */
 export const WIDE_RANGE = Object.freeze({
   accountBins: 70,          // DEFAULT_BIN_PER_POSITION: what initialize_position creates at most
   resizeBinsPerIx: 91,      // MAX_RESIZE_LENGTH
   deployMaxTotal: 250,      // one atomic transaction; the program's heap ends at 256
-  straddleMaxTotal: 150,    // stage C over 150 ↔ 150 bins ≈ 1.15M of 1.4M CU (161 ↔ 161: 1.19–1.26M)
+  straddleMaxTotal: 120,    // 150 ↔ 150 bins costs up to 1.35M of 1.4M; 120 ↔ 120 ≤ 1.14M (model)
+  straddleMaxUnits: 1_200_000,  // refuse a straddle whose stage A or estimated stage C needs more
+  straddleCheckAboveBins: 90,   // no check when account and target are this narrow (≤ 100 bins: ≤ 0.9M)
+  straddleBothSidesFactor: 1.3, // stage C deposits two sides; stage A often only SOL (measured ≤ 1.29)
+  straddleModelMargin: 1.25,    // on the model above when a simulation is not available
+  straddleCheckMs: 4000,
   straddleAccountMax: 161,  // widest ACCOUNT the in-place straddle takes (accountBins + resizeBinsPerIx)
   closeBinsPerTx: 70,       // SDK chunk of removeLiquidity
   closeOneTxMaxTotal: 250,  // and only when its own simulation stays under closeOneTxMaxUnits
   closeOneTxMaxUnits: 1_250_000,
+  closeOneTxCheckMs: 3000,  // blockhash + simulation of the merged close; slower → the SDK's transactions
   maxUnits: 1_400_000,      // per transaction (runtime)
   accountBytes: 8120,       // 8 + POSITION_MIN_SIZE
   bytesPerBin: 112,         // POSITION_BIN_DATA_SIZE
@@ -58,12 +66,59 @@ export function closeTxCount(bins) {
 }
 
 /**
- * Whether the balanced builder should re-centre an account of this width in place: every bin is
- * withdrawn and deposited again in one instruction. Six accounts of 192–233 bins (2026-12-28): 1.01M
- * to 1.37M units for stage A on three, three over the 1.4M limit; stage C has both sides to deposit
- * and needs more, after the token has been bought.
+ * Whether an account of this width is considered for an in-place re-centre at all. Up to here
+ * straddleUnitsCheck decides per pool; six accounts of 192–233 bins (2026-12-28) needed 1.01M to
+ * 1.37M units for stage A on three and more than 1.4M on the other three.
  */
 export const canRecentreInPlace = (bins) => !(Number(bins) > WIDE_RANGE.straddleAccountMax);
+
+const within = (promise, ms, what) => {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms); })])
+    .finally(() => clearTimeout(timer));
+};
+
+/** Upper end of what a rebalance_liquidity over these widths needs, from the measurements above. */
+export const rebalanceUnitsModel = (withdrawBins, depositBins) =>
+  Math.round((30_000 + 4150 * withdrawBins + 3200 * depositBins) * WIDE_RANGE.straddleModelMargin);
+
+/**
+ * Compute check of an in-place straddle, before anything is sent. Stage A is simulated on chain as it
+ * would be sent. Stage C cannot be (its token is not bought yet): it withdraws the target width and
+ * deposits both sides, so it is stage A's figure × straddleBothSidesFactor when stage A deposits one
+ * side only, plus the withdrawal of bins the account grew by. No usable simulation → the model.
+ * `resp` = the SDK's stage-A simulation. → { ok, stageA, stageC, source, why }. Never throws.
+ */
+export async function straddleUnitsCheck({ web3, BN, connection, pool, resp, user, fromBins, toBins, timeoutMs = WIDE_RANGE.straddleCheckMs }) {
+  const W = WIDE_RANGE;
+  if (!(Math.max(fromBins, toBins) > W.straddleCheckAboveBins)) return { ok: true, skipped: true };
+  let stageA = null, source = "simulated", note = "";
+  try {
+    stageA = await within((async () => {
+      const { initBinArrayInstructions, rebalancePositionInstruction } = await pool.rebalancePosition(resp, new BN(3), user, 100);
+      const budget = web3.ComputeBudgetProgram;
+      const ixs = [budget.setComputeUnitLimit({ units: W.maxUnits }), ...[...initBinArrayInstructions, ...rebalancePositionInstruction].filter((ix) => !ix.programId.equals(budget.programId))];
+      const { blockhash } = await connection.getLatestBlockhash("confirmed");
+      const message = new web3.TransactionMessage({ payerKey: user, recentBlockhash: blockhash, instructions: ixs }).compileToLegacyMessage();
+      const { value } = await connection.simulateTransaction(new web3.VersionedTransaction(message), { sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" });
+      const units = Number(value.unitsConsumed);
+      if (value.err && !(units >= W.maxUnits * 0.95)) throw new Error(`simulation: ${JSON.stringify(value.err).slice(0, 100)}`);
+      if (!(units > 0)) throw new Error("simulation without compute units");
+      return units;
+    })(), timeoutMs, "the simulation");
+  } catch (e) {
+    source = "model"; note = ` (${String(e?.message || e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 140)})`;
+    stageA = rebalanceUnitsModel(fromBins, toBins);
+  }
+  const s = resp?.simulationResult ?? {};
+  const has = (v) => Number(v?.toString?.() ?? 0) > 0;
+  const bothSides = has(s.amountXDeposited) && has(s.amountYDeposited);
+  const stageC = source === "model" ? rebalanceUnitsModel(toBins, toBins)
+    : Math.round(stageA * (bothSides ? 1 : W.straddleBothSidesFactor) + Math.max(0, toBins - fromBins) * 4150 * W.straddleModelMargin);
+  const need = Math.max(stageA, stageC);
+  const text = `stage A ${Math.round(stageA / 1000)}k, stage C ≈ ${Math.round(stageC / 1000)}k compute units for ${fromBins} → ${toBins} bins, ${source}${note}`;
+  return { ok: need <= W.straddleMaxUnits, stageA, stageC, source, why: `${text}; limit ${W.straddleMaxUnits / 1000}k` };
+}
 
 /** Upper bin ids of the increase_position_length2 steps from the first 70 bins to `maxBinId`. */
 export function resizeSteps(minBinId, maxBinId) {
@@ -187,17 +242,19 @@ export function mergeCloseInstructions({ sdk, BN, web3, pool, txs }) {
 /**
  * One close transaction instead of the SDK's chunks when it is proven to work right now: merged,
  * simulated, no error, and inside the compute bound. Anything else → { tx: null, why } and the caller
- * sends the chunks. Never throws.
+ * sends the chunks, in the same call. Its two reads share closeOneTxCheckMs. Never throws.
  */
-export async function oneTxClose({ sdk, BN, web3, pool, txs, user, bins, connection }) {
+export async function oneTxClose({ sdk, BN, web3, pool, txs, user, bins, connection, timeoutMs = WIDE_RANGE.closeOneTxCheckMs }) {
   try {
     if (!(bins <= WIDE_RANGE.closeOneTxMaxTotal)) return { tx: null, why: `${bins} bins, over ${WIDE_RANGE.closeOneTxMaxTotal}` };
     const ixs = mergeCloseInstructions({ sdk, BN, web3, pool, txs });
     if (!ixs) return { tx: null, why: "the chunks do not have the expected instructions" };
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+    const deadline = Date.now() + timeoutMs;
+    const left = (promise, what) => within(promise, Math.max(1, deadline - Date.now()), what);
+    const { blockhash, lastValidBlockHeight } = await left(connection.getLatestBlockhash("confirmed"), "the blockhash");
     const limit = (units) => web3.ComputeBudgetProgram.setComputeUnitLimit({ units });
     const message = new web3.TransactionMessage({ payerKey: user, recentBlockhash: blockhash, instructions: [limit(WIDE_RANGE.maxUnits), ...ixs] }).compileToLegacyMessage();
-    const { value } = await connection.simulateTransaction(new web3.VersionedTransaction(message), { sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" });
+    const { value } = await left(connection.simulateTransaction(new web3.VersionedTransaction(message), { sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }), "the simulation");
     if (value.err) return { tx: null, why: `simulation: ${JSON.stringify(value.err).slice(0, 120)}` };
     const units = Number(value.unitsConsumed);
     if (!(units > 0 && units <= WIDE_RANGE.closeOneTxMaxUnits)) return { tx: null, why: `${value.unitsConsumed ?? "unknown"} compute units` };

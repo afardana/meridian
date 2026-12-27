@@ -44,7 +44,6 @@ import { getTokenInfo, getTokenHolders, getTokenNarrative } from "./token.js";
 import { gatewayEnv } from "../llm-fallback.js";
 import { GATEWAY_ROLE_ID, gatewayRoleConfigured, gatewayRoleProblem, isGatewayRoleModel } from "../llm-router.js";
 import { config, FALLBACK_LLM_MODEL, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW, binsBelowCap, deployBinsBelowLimit, PLAYSTYLE_PRESETS } from "../config.js";
-import { WIDE_RANGE, positionRentSol } from "../wide-range.js";
 import { getRecentDecisions } from "../decision-log.js";
 import fs from "fs";
 import { execSync, spawn } from "child_process";
@@ -2805,17 +2804,13 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
 
       // Check SOL balance
       if (process.env.DRY_RUN !== "true") {
-        // A range over 70 bins needs a bigger account: its extra rent (refunded at the close) must not
-        // come out of the gas reserve.
-        const deployBins = args.downside_pct != null ? binsLimit + 1 : requestedTotalBins + 1;
-        const extraRent = deployBins > WIDE_RANGE.accountBins ? positionRentSol(deployBins) - positionRentSol(WIDE_RANGE.accountBins) : 0;
         const balance = await getWalletBalances();
         const gasReserve = config.management.gasReserve;
         const minRequired = amountY + gasReserve;
-        if (balance.sol < minRequired + extraRent) {
+        if (balance.sol < minRequired) {
           return {
             pass: false,
-            reason: `Insufficient SOL: have ${balance.sol} SOL, need ${minRequired + extraRent} SOL (${amountY} deploy + ${gasReserve} gas reserve${extraRent ? ` + ${extraRent.toFixed(4)} account rent for ${deployBins} bins` : ""}).`,
+            reason: `Insufficient SOL: have ${balance.sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve).`,
           };
         }
       }

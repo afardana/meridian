@@ -243,6 +243,7 @@ test("the replay above is closePosition's own code (source pin)", () => {
     "close_gas_sol = closeGasLamports / 1e9;",
     "close_slot: closeSlot,",
   ]) assert.ok(body.includes(line), `missing in closePositionUnchecked: ${line}`);
-  // The removeLiquidity loop assigns the slot per transaction (the last one wins, a null resets it).
-  assert.match(body, /for \(const tx of Array\.isArray\(closeTx\) \? closeTx : \[closeTx\]\) \{[\s\S]{0,600}lastCloseSendSlot = slot \?\? null;\n[\s\S]{0,200}\}/);
+  assert.match(body, /await runCloseTxs\(\{\n\s+txs: closeTxs, merged, sendOne,/);
+  // The removeLiquidity loop (close-resume.js runCloseTxs) assigns the slot per transaction (the last one wins, a null resets it).
+  assert.match(body, /const sendOne = async \(tx\) => \{[\s\S]{0,600}lastCloseSendSlot = slot \?\? null;\n[\s\S]{0,200}\}/);
 });

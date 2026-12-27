@@ -78,6 +78,7 @@ export async function createSim(root, opts = {}) {
   const missing = new Set(o.missingArrays.map((i) => sdk.deriveBinArray(poolPk, new BN(i), new PublicKey(sdk.LBCLMM_PROGRAM_IDS["mainnet-beta"]))[0].toBase58()));
   const programId = new PublicKey(sdk.LBCLMM_PROGRAM_IDS["mainnet-beta"]);
   const connection = {
+    ...(o.simulate ? { getLatestBlockhash: async () => ({ blockhash: "11111111111111111111111111111111" }), simulateTransaction: o.simulate } : {}), // compute check of wide accounts
     getMinimumBalanceForRentExemption: async (n) => 890880 + n * 6960,
     getMultipleAccountsInfo: async (keys) => keys.map((k) => (missing.has(k.toBase58()) ? null : { data: Buffer.alloc(0) })),
     getParsedAccountInfo: async () => ({ value: { data: { parsed: { info: { decimals: DEC_X, extensions: [] } } } } }),

@@ -45,7 +45,7 @@ test("base share: buying it at the active price gives every bin the same liquidi
 test("limits: operator keys stay inside the hard limits, junk falls back", () => {
   assert.deepEqual(R.straddleRangeLimits({}), { minSide: 5, minTotal: 20, maxTotal: 69, maxBaseShare: 0.8, minConvertSol: 0.06 });
   const wide = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: 500, harvestStraddleLlmMinBins: 1, harvestStraddleLlmMinSideBins: 0 });
-  assert.deepEqual([wide.minSide, wide.minTotal, wide.maxTotal], [5, 20, 150]);
+  assert.deepEqual([wide.minSide, wide.minTotal, wide.maxTotal], [5, 20, 120]);
   const tight = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: "40", harvestStraddleLlmMinBins: 60, harvestStraddleLlmMinSideBins: 12 });
   assert.deepEqual([tight.minSide, tight.minTotal, tight.maxTotal], [12, 40, 40]);
   for (const junk of ["x", null, NaN, 30.5, true, {}]) assert.equal(R.straddleRangeLimits({ harvestStraddleLlmMaxBins: junk }).maxTotal, 69);
@@ -263,17 +263,36 @@ test("HOLD and DRY_RUN: nothing is sent", async () => {
 test("over 70 bins (harvestStraddleLlmMaxBins raised): the account grows, its rent is not taken from the proceeds", async () => {
   const run = async (above70, wallet = { sol: 0.5, base: 0 }) => {
     const sim = await createSim(ROOT, { sol: 2, wallet });
-    sim.config.management.harvestStraddleLlmMaxBins = 150;
-    try { return { sim, res: await go(sim, above70 ? 75 : 35, above70 ? 74 : 34) }; } finally { sim.config.management.harvestStraddleLlmMaxBins = 69; }
+    sim.config.management.harvestStraddleLlmMaxBins = 120;
+    try { return { sim, res: await go(sim, above70 ? 60 : 35, above70 ? 59 : 34) }; } finally { sim.config.management.harvestStraddleLlmMaxBins = 69; }
   };
   const { sim, res } = await run(true);
   assert.equal(res.success, true, res.error);
-  assert.deepEqual(res.chosen_range, { below: 75, above: 74 });
-  assert.deepEqual(sim.sent.map((t) => t.range), [[-495, -346], [-495, -346]]);
-  const share = R.straddleBaseShare(75, 74, 100);
-  near(sim.swaps[0].amount / (2 * share), 0.995, 2e-3, "the whole share is converted although ◎0.06 of rent left the wallet");
+  assert.deepEqual(res.chosen_range, { below: 60, above: 59 });
+  assert.deepEqual(sim.sent.map((t) => t.range), [[-480, -361], [-480, -361]]);
+  const share = R.straddleBaseShare(60, 59, 100);
+  near(sim.swaps[0].amount / (2 * share), 0.995, 2e-3, "the whole share is converted although ◎0.04 of rent left the wallet");
   const poor = await run(true, { sol: 0.05, base: 0 });
   assert.equal(poor.res.pre_check, true); assert.match(poor.res.error, /grows the account for ◎0\.0\d+ of rent/);
   assert.equal(poor.sim.sent.length, 0);
   assert.equal((await run(false, { sol: 0.05, base: 0 })).res.success, true, "no rent, no refusal, up to 70 bins");
+});
+
+test("compute: a wide account whose stage A or C needs too much is refused before anything is sent, in both modes", async () => {
+  const units = (unitsConsumed) => async () => ({ value: { err: null, unitsConsumed } });
+  const own = (lower, simulate) => createSim(ROOT, { sol: 2, lower, upper: -431, simulate });
+  const rule = (sim) => sim.dlmm.straddlePositionInPlace({ position_address: sim.position, straddle_ratio: 0.5 });
+  // Rule mode re-centres over the account's own width; here stage A deposits SOL only.
+  for (const [lower, cu, ok] of [[-550, 900_000, true], [-550, 930_000, false], [-580, 1_350_000, false], [-580, 900_000, true], [-512, 1_300_000, true]]) {
+    const sim = await own(lower, units(cu));
+    const res = await rule(sim);
+    assert.equal(res.success, ok, `${-431 - lower + 1} bins at ${cu}: ${res.error}`);
+    if (!ok) { assert.equal(res.pre_check, true); assert.match(res.error, /too many bins for one transaction/); assert.equal(sim.sent.length + sim.swaps.length, 0); }
+  }
+  // No simulation: the model lets 120 bins pass and refuses 150.
+  assert.equal((await rule(await own(-550))).success, true);
+  assert.equal((await rule(await own(-580))).pre_check, true);
+  const llm = await own(-580, units(1_253_614));
+  const refused = await go(llm, 40, 20);
+  assert.equal(refused.pre_check, true); assert.equal(llm.sent.length, 0);
 });
