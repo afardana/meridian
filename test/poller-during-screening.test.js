@@ -352,8 +352,8 @@ test("what the deploy re-validates at send time (source-level: executor.js has n
 test("index.js / agent.js wiring: the gate only in enforce, the whole executeTool inside it, the flag still spans the cycle (source-level)", () => {
   const ag = read("agent.js");
   assert.match(ag, /const \{ interactive = false, onToolStart = null, onToolFinish = null, toolGate = null \} = options;/);
-  assert.match(ag, /const result = typeof toolGate === "function"\n\s+\? await toolGate\(functionName, \(\) => executeTool\(functionName, functionArgs\)\)\n\s+: await executeTool\(functionName, functionArgs\);/);
-  assert.equal((ag.match(/executeTool\(functionName, functionArgs\)/g) || []).length, 2);
+  assert.match(ag, /const execute = \(\) => \(defaultRangeDeploys && functionName === "deploy_position"\n\s+\? executeTool\(functionName, functionArgs, \{ defaultRange: true \}\)\n\s+: executeTool\(functionName, functionArgs\)\);\n\s+const result = typeof toolGate === "function" \? await toolGate\(functionName, execute\) : await execute\(\);/);
+  assert.equal((ag.match(/executeTool\(functionName, functionArgs/g) || []).length, 2);
   // index.js: toolGate only in enforce; the gate runs transaction tools in the section
   assert.match(IDX, /\.\.\.\(_screeningCycleMode === "enforce" \? \{ toolGate: \(name, run\) => screeningToolGate\(name, run, \(r\) => \{ gateRefusal = r; \}\) \} : \{\}\),/);
   assert.match(IDX, /async function screeningToolGate\(name, run, onRefused = null\) \{\n\s+if \(!TX_TOOLS\.has\(name\)\) return run\(\);\n\s+const r = await _screeningExclusive\.run\(name, run\);\n\s+if \(r\.ran\) return r\.value;/);

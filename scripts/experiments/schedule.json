@@ -179,6 +179,15 @@
       "on_met_kind": "operator_decision", "operator_question": null,
       "config_keys": ["harvestStraddleDecisionMode", "harvestStraddleMode"]
     },
+    "runup-entry": {
+      "by": "records", "recheck_days": 7,
+      "how": "grade.js on the daily export (report_runup_entry); the SOL-only ladder on the same entries by hand with the bin model (docs/experiments/runup-entry.md, Counterfactual). report_by = 21 days after the registration: move it to 21 days after the first two-sided entry",
+      "need": { "metric": "bot closes opened two-sided after a run-up (entry_shape runup_two_sided; SOL-only fallbacks and shadow records not counted)", "target": 20 },
+      "time_arm": null, "report_by": "2027-01-18",
+      "on_met": "report to the operator: keep the shape, or a proposal to switch runupEntryMode to shadow (never automatic)",
+      "on_met_kind": "operator_decision", "operator_question": null,
+      "config_keys": ["runupEntryMode", "runupEntryMinChangePct", "runupEntryBinsBelow", "runupEntryBinsAbove", "runupEntryMaxImpactPct"]
+    },
     "grace-shadow": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none (context for the grace experiments)", "on_met_kind": "none", "operator_question": null },
     "grace-early-release": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },
     "straddle-trend-ceiling": { "by": "report", "recheck_days": 7, "need": null, "time_arm": null, "report_by": null, "on_met": "none", "on_met_kind": "none", "operator_question": null },

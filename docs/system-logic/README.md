@@ -99,7 +99,7 @@ and the Meteora **Top Performers** tab (10, 24h-ranked, *not* re-fetched). Then,
 7. **LLM suppressors** — identical-set fingerprint (30 min; compared only the COUNT of passing candidates from 2c81df0 until the 2026-12-01 fix, now the pool addresses), per-pool verdict cache (reads fields the
    condensed candidate does not carry → effectively never skips).
 8. **SCREENER prompt** — pick ≤1 pool, `bins_below = round(45 + vol/5·24)` clamped [45,69], `bins_above=0`,
-   SOL only, optional `conviction=low` (minimum size), lane width line wins when present, ANTI-LVR judgment on
+   SOL only, optional `conviction=low` (minimum size), lane width line wins when present, ANTI-LVR judgment (removed 2026-12-28, see runup-entry) on
    `pool_price_change`. The model calls `deploy_position`; the executor re-validates everything.
 
 Measured funnel (1,506 cycles, Sep 18–25): universe 24.9 → safety 20.8 → prescore pool 10 →

@@ -1,4 +1,5 @@
 import { tagPair } from "./owner-tag.js";
+import { runupEntryText } from "./runup-entry.js";
 import fs from "fs";
 import { log } from "./logger.js";
 import { dataPath } from "./repo-root.js";
@@ -555,7 +556,8 @@ export function formatToolFinish(name, result, success, context = null) {
     }
     case "deploy_position": {
       const pos = result?.position ? ` (pos ${result.position.slice(0, 8)}...)` : "";
-      return `🚀 Deployed${poolTo || pairDirect}${pos}`;
+      const shape = runupEntryText(result?.runup_entry);
+      return `🚀 Deployed${poolTo || pairDirect}${pos}${shape ? ` — ${escapeHTML(shape)}` : ""}`;
     }
     default: {
       const summary = summarizeToolResult(name, result);
@@ -875,7 +877,7 @@ export function stopPolling() {
  * crowd momentum — the "why we entered" snapshot for later reconciliation
  * against the close + exit-review messages).
  */
-export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceRange, rangeCoverage, binStep, baseFee, lazy, strategy, binCount, entryMcap, feeTvl24h, volatility, momentum, owner = { adopted: false } }) {
+export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceRange, rangeCoverage, binStep, baseFee, lazy, strategy, binCount, entryMcap, feeTvl24h, volatility, momentum, entryShape = null, owner = { adopted: false } }) {
   if (isCoveredByLiveMessage("deploy_position", pair, position, pool)) return;
   const solPrice = getSolPriceUsd();
   const entryPriceStr = solPrice > 0 ? ` · SOL @ $${solPrice.toFixed(2)}` : "";
@@ -902,6 +904,7 @@ export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceR
     `🚀 <b>Deployed${lazy ? " (Lazy LP)" : ""}</b> ${tagPair(`<code>${escapeHTML(pair)}</code>`, owner)}\n` +
     `• <b>Size:</b> <code>${fmtSolUsd(amountSol)}</code>${entryPriceStr}\n` +
     (rangeBits ? `• <b>Range:</b> <code>${rangeBits}</code>\n` : "") +
+    (entryShape ? `• <b>Entry:</b> ${escapeHTML(entryShape)}\n` : "") +
     (poolBits ? `• <b>Pool:</b> <code>${poolBits}</code>\n` : "") +
     (links ? `🔗 ${links}` : (position ? `Position: <code>${position.slice(0, 8)}...</code>` : ""))
   );

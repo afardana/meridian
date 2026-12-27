@@ -388,6 +388,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // screening cycle passes one only with screeningPollerMode=enforce, to run transaction tools in
   // its exclusive section). Absent → executeTool is called directly, exactly as before.
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
+  const { defaultRangeDeploys = false } = options;
   const resolvedModel = normalizeLlmModel(model) || DEFAULT_MODEL;
   // Build dynamic system prompt with the current wallet and position state (not read for
   // SCREENER — see loadPromptPortfolio)
@@ -745,9 +746,12 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
         await onToolStart?.({ name: functionName, args: functionArgs, step });
 
-        const result = typeof toolGate === "function"
-          ? await toolGate(functionName, () => executeTool(functionName, functionArgs))
-          : await executeTool(functionName, functionArgs);
+        // defaultRangeDeploys: the goal left the range to the bot (a screening cycle), so the bins in
+        // the call are the formula's and the executor may open its own shape (runup-entry.js).
+        const execute = () => (defaultRangeDeploys && functionName === "deploy_position"
+          ? executeTool(functionName, functionArgs, { defaultRange: true })
+          : executeTool(functionName, functionArgs));
+        const result = typeof toolGate === "function" ? await toolGate(functionName, execute) : await execute();
         await onToolFinish?.({
           name: functionName,
           args: functionArgs,

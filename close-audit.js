@@ -38,6 +38,7 @@
 // rent back. That rent is set aside like v8's (route_account_rent_sol).
 
 import { fmtWib } from "./wib-time.js";
+import { isRunupEntry } from "./runup-entry.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest, rawTxMentions } from "./tx-version.js";
 
 const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -555,7 +556,8 @@ export function evaluateCloseAudit(record, flows) {
   // else), so they cannot be attributed. A straddle's buy is the position's own even when it
   // was unwound instead of deposited. (A UI zap's purchase is deposited in the same slot and
   // never reaches here.)
-  const straddled = Number(record?.straddle_count) > 0 || record?.lane === "straddle";
+  // (a run-up entry's purchase likewise: runup-entry.js)
+  const straddled = Number(record?.straddle_count) > 0 || record?.lane === "straddle" || isRunupEntry(record);
   if (num(flows.wallet_bought_tokens) > 0 && !straddled) {
     return { status: "incomplete", why: "the wallet acquired this token without depositing it into this position", ...base };
   }
@@ -582,7 +584,7 @@ export function evaluateCloseAudit(record, flows) {
  * Fetch the transactions for one closed position. `rpc(fn)` runs fn(connection) on the read pool.
  * The wallet side is limited to [first position tx, last position tx + tailSec].
  */
-export async function fetchCloseFlows({ rpc, PublicKey, wallet, positionAddress, baseMint, tailSec = 180, maxWalletPages = 4 }) {
+export async function fetchCloseFlows({ rpc, PublicKey, wallet, positionAddress, baseMint, tailSec = 180, maxWalletPages = 4, buySignature = null }) {
   const posSigs = (await rpc((c) => c.getSignaturesForAddress(new PublicKey(positionAddress), { limit: 300 }))).reverse();
   if (!posSigs.length) return null;
   const t0 = posSigs[0].blockTime, t1 = posSigs[posSigs.length - 1].blockTime + tailSec;
@@ -597,6 +599,8 @@ export async function fetchCloseFlows({ rpc, PublicKey, wallet, positionAddress,
     before = batch[batch.length - 1].signature;
     if (batch[batch.length - 1].blockTime < t0) { reachedStart = true; break; }
   }
+  // A run-up entry bought its token side BEFORE the position's first transaction (runup-entry.js).
+  if (buySignature && !inPos.has(buySignature) && !walletSigs.some((s) => s.signature === buySignature)) walletSigs.push({ signature: buySignature });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // A version-1 transaction is refused at version 0 (-32015): read it ONCE with the raw jsonParsed
   // request (tx-version.js) and use it like any other; the version-0 loop is unchanged.

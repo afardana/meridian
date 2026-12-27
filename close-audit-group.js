@@ -26,6 +26,7 @@
 import { summarizeFlows, isPositionOperation, nonSolQuotedReason, CLOSE_AUDIT_VERSION, walletTokenAccounts, tailCutoffWhy, preAdoptionSolOf, holdsWholeLifeFigure, walletScopeNote, reReadNote } from "./close-audit.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest } from "./tx-version.js";
 import { modeFor } from "./rule-mode.js";
+import { isRunupEntry, runupBuySignature } from "./runup-entry.js";
 
 // Bump when the group method changes: stored group verdicts of an older version are redone.
 export const CLOSE_AUDIT_GROUP_VERSION = 1;
@@ -300,7 +301,7 @@ export function evaluateGroupAudit(group, flows) {
     if (num(flows.limit_order_ops) > 0) return { status: "group_incomplete", why: "a limit order in this token overlapped the group's window", ...part };
     // The wallet acquired the token and no member deposited it (and no member straddled: a
     // straddle's buy is the position's own even when it was unwound instead of deposited).
-    const straddled = members.some((r) => Number(r.straddle_count) > 0 || r.lane === "straddle");
+    const straddled = members.some((r) => Number(r.straddle_count) > 0 || r.lane === "straddle" || isRunupEntry(r));
     if (num(flows.wallet_bought_tokens) > 0 && !straddled) return { status: "group_incomplete", why: "the wallet acquired this token without depositing it into a member position", ...part };
     const px = num(flows.last_swap_sol_per_token);
     const residualSol = px != null ? Math.abs(residualTok) * px : null;
@@ -435,6 +436,11 @@ export async function fetchGroupFlows({ rpc, PublicKey, wallet, group, tailSec =
         if (batch[batch.length - 1].blockTime < t0 || batch.length < 1000) { reached = true; break; }
       }
       if (!reached) complete = false;
+    }
+    // A run-up entry's purchase precedes its position's first transaction (runup-entry.js).
+    for (const r of group.members) {
+      const sig = runupBuySignature(r);
+      if (sig && !inPos.has(sig) && !tokenSigs.some((s) => s.signature === sig)) tokenSigs.push({ signature: sig });
     }
     session.sigs = { memberSigs, tokenSigs: [...new Map(tokenSigs.map((s) => [s.signature, s])).values()], complete, t0, t1 };
   }

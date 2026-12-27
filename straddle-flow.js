@@ -153,6 +153,7 @@ export function mergeStraddleLeftover(prev, { tokens, solPerBase, source, at = n
     first_at: base?.first_at ?? at,
     last_at: at,
     source: prevSources && prevSources !== source ? "mixed" : source,
+    ...(base?.runup_entry ? { runup_entry: true } : {}), // part of it is a run-up entry's (runup-entry-books.js)
   };
 }
 

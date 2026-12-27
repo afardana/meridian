@@ -10,7 +10,8 @@
 //                  `total_gas_sol` (that is the position's transactions up to the close).
 //                  ◎0.0015 over the 85.
 //   entry premium  `entry_cost_sol` when `entry_cost_source` is "measured" (a Meteora-UI zap or
-//                  re-range, read from chain) or "straddle" (the bot's own stage-B buy): SOL paid
+//                  re-range, read from chain), "straddle" (the bot's own stage-B buy) or "runup_entry"
+//                  (its purchase before a two-sided entry, 2026-12-28; leftover booked alike): SOL paid
 //                  for the base side − the tokens × the active-bin price the deposit is booked at.
 //                  SIGNED (a buy below the bin price is a gain). Meteora's closed pnl values the
 //                  deposit at the pool price and the straddle's own-flow basis (noteFlow) uses that
@@ -32,7 +33,7 @@ const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null 
 const r6 = (v) => Math.round(v * 1e6) / 1e6;
 
 /** Entry-cost sources whose figure is a measurement of what was paid (not "none" / "unavailable"). */
-export const ENTRY_PREMIUM_SOURCES = new Set(["measured", "straddle"]);
+export const ENTRY_PREMIUM_SOURCES = new Set(["measured", "straddle", "runup_entry"]);
 
 /**
  * The parts of the modelled net. Pure. null when the record has no gross SOL result.

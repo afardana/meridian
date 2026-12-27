@@ -36,6 +36,7 @@ import {
   updateClosedPositionPnL,
   ensureStateInitialized,
   adoptOrphanPosition,
+  stampRunupEntry,
   recordReconciledClose,
   pendingFlowFor,
 } from "../state.js";
@@ -82,9 +83,10 @@ import { expectedCloseBaseTokens } from "../exit-swap-wait.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
+import { runupLandedAmounts, runupTrackedFields } from "../runup-entry-books.js"; // two-sided run-up entry (2026-12-28)
 import { straddleStageFlow, stageCLeftover } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
-import { deploySlippagePctFrom, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
+import { deploySlippagePctFrom, slippageToleranceBins, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
 
 // HTTP deadlines (2026-12-01, efficiency review T1). Reads on the close path and the position
 // read (pool name, exit market row, closed record, portfolio fallback) — 4–5 s; the LLM's pool
@@ -1084,6 +1086,31 @@ async function fallbackDeployAmountY({ amount_y, amount_sol }, { loadWallet = ()
 }
 export { fallbackDeployAmountY as _fallbackDeployAmountYForTest };
 
+/**
+ * Read-only checks before a run-up entry buys its token side (runup-entry-deploy.js): everything that
+ * would make the two-sided deposit fail for a reason already known, plus the price to buy against.
+ * → { ok:true, base_mint, active_bin, bin_step, dec_x, fee_bps, sol_per_base } | { ok:false, reason }
+ */
+export async function runupPreflight({ pool_address, bins_below, bins_above }) {
+  pool_address = normalizeMint(pool_address);
+  await ensureStateInitialized();
+  if (isPoolOnCooldown(pool_address)) return { ok: false, reason: "pool on cooldown" };
+  const pool = await getPool(pool_address);
+  const base_mint = pool.lbPair.tokenXMint.toString();
+  if (pool.lbPair.tokenYMint.toString() !== config.tokens.SOL) return { ok: false, reason: "pool is not SOL-quoted" };
+  if (isBaseMintOnCooldown(base_mint)) return { ok: false, reason: "token on cooldown" };
+  const active_bin = await refreshedActiveBinId(pool);
+  const bin_step = Number(pool.lbPair.binStep);
+  await assertRangeDoesNotRequireBinArrayInitialization(pool, active_bin - bins_below, active_bin + bins_above);
+  const parsed = (await getConnection().getParsedAccountInfo(new PublicKey(base_mint))).value?.data?.parsed?.info;
+  const dec_x = parsed?.decimals;
+  if (!Number.isInteger(dec_x)) return { ok: false, reason: "token decimals could not be read" };
+  const { transferFeeBpsFromParsedMint } = await import("../harvest-straddle.js");
+  const sol_per_base = exitRefPriceSolPerBase({ activeId: active_bin, binStep: bin_step, decX: dec_x, decY: 9, quoteMint: config.tokens.SOL });
+  if (!(sol_per_base > 0)) return { ok: false, reason: "no active-bin price" };
+  return { ok: true, base_mint, active_bin, bin_step, dec_x, fee_bps: transferFeeBpsFromParsedMint(parsed), sol_per_base };
+}
+
 export async function deployPosition({
   pool_address,
   amount_sol, // legacy: will be used as amount_y if amount_y is not provided
@@ -1153,7 +1180,10 @@ export async function deployPosition({
   // plus the lane preset's bins floor so the in-function range guard matches the executor's.
   lane = null,
   lane_min_bins = null,
-}) {
+  // Second argument: from the executor only, never from tool arguments (2026-12-28, runup-entry.js).
+  //   runup      — the token side has been bought: { plan, buy, amount_x_raw, dec_x, ref_bin }
+  //   runupStamp — fields to store on the position of a normal deploy (shadow / fallback)
+}, { runup = null, runupStamp = null } = {}) {
   await ensureStateInitialized();
   pool_address = normalizeMint(pool_address);
   let activeStrategy = strategy || config.strategy.strategy;
@@ -1215,6 +1245,15 @@ export async function deployPosition({
   const activeBin = { binId: freshActiveBinId };
   const actualBinStep = pool.lbPair.binStep;
   const activePrice = Number(getPriceOfBinByBinId(activeBin.binId, actualBinStep).toString());
+  if (runup) {
+    // The token side was bought for the price at `ref_bin`: the deposit's own tolerance counts from there.
+    const pct = deploySlippagePctFrom(config.tx?.deploySlippagePct);
+    const bins = slippageToleranceBins(pct, actualBinStep);
+    const moved = Math.abs(activeBin.binId - Number(runup.ref_bin));
+    if (!(moved <= bins)) {
+      return { success: false, price_tolerance_refused: true, error: `Deploy refused by the price tolerance: the pool's active bin moved ${moved} bins (${runup.ref_bin} → ${activeBin.binId}) since the token side was bought, more than ${bins} (deploySlippagePct=${pct} at bin step ${actualBinStep})` };
+    }
+  }
 
   if (downside_pct != null || upside_pct != null) {
     const downsidePct = Math.max(0, Number(downside_pct ?? 0));
@@ -1271,7 +1310,7 @@ export async function deployPosition({
   if (finalAmountY <= 0) {
     throw new Error("Invalid deploy amount: provide a positive amount_y/amount_sol.");
   }
-  const isSingleSidedSol = finalAmountX <= 0 && finalAmountY > 0;
+  const isSingleSidedSol = !runup && finalAmountX <= 0 && finalAmountY > 0;
   if (isSingleSidedSol && (Number(bins_above ?? 0) > 0 || Number(upside_pct ?? 0) > 0)) {
     throw new Error(
       "Single-side SOL deploy cannot use bins_above or upside_pct. Use amount_y with bins_below only; the upper bin is the SDK active bin.",
@@ -1300,7 +1339,8 @@ export async function deployPosition({
   // 35-bin MIN_SAFE floor is never relaxed. (Without this, the executor relaxed the
   // floor but this guard re-derived 69 and rejected the lane's 60-bin deploy — STONK
   // 2026-08-22 19:05 local.)
-  const minBinsBelow = lane === "steady" && Number.isFinite(Number(lane_min_bins))
+  // A run-up entry's sides were validated against their own bounds (runup-entry.js RUNUP_BOUNDS).
+  const minBinsBelow = runup ? MIN_SAFE_BINS_BELOW : lane === "steady" && Number.isFinite(Number(lane_min_bins))
     ? Math.max(MIN_SAFE_BINS_BELOW, Math.round(Number(lane_min_bins)))
     : Math.max(MIN_SAFE_BINS_BELOW, Number(config.strategy.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
   let totalBins = activeBinsBelow + activeBinsAbove;
@@ -1401,13 +1441,16 @@ export async function deployPosition({
     const decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
     totalXLamports = new BN(Math.floor(finalAmountX * Math.pow(10, decimals)));
   }
+  if (runup) totalXLamports = new BN(runup.amount_x_raw);
+  // Capital of the position: for a run-up entry the purchase counts too.
+  const capitalSol = runup ? runup.plan.total_sol : finalAmountY;
 
   const wallet = getWallet();
   const newPosition = Keypair.generate();
 
   log("deploy", `Pool: ${pool_address}`);
   log("deploy", `Strategy: ${activeStrategy}, Bins: ${minBinId} to ${maxBinId} (${totalBins} bins)`);
-  log("deploy", `Amount: ${finalAmountX} X, ${finalAmountY} Y`);
+  log("deploy", `Amount: ${runup ? Number(runup.amount_x_raw) / 10 ** runup.dec_x : finalAmountX} X, ${finalAmountY} Y`);
   log("deploy", `Position: ${newPosition.publicKey.toString()}`);
 
   // Price tolerance of the deposit (percent → bins inside the SDK; deploy-slippage.js).
@@ -1419,6 +1462,17 @@ export async function deployPosition({
     return { success: false, error: `Deploy refused — the pool's active bin changed while the deploy was being built (${activeBin.binId} → ${pool.lbPair?.activeId}); nothing was sent.` };
   }
   log("deploy", toleranceLogLine({ pct: deploySlippagePct, binStep: actualBinStep, activeBin: activeBin.binId, what: "deploy" }));
+
+  // Run-up entry: what the deposit took, the entry cost and the leftover (runup-entry-books.js).
+  const runupBooks = (tx) => runupTrackedFields({
+    runup, amountYSol: finalAmountY,
+    landed: runupLandedAmounts({
+      tx, wallet: wallet.publicKey.toString(), baseMint, position: newPosition.publicKey.toString(),
+      boughtRaw: runup.buy.raw, sentRaw: runup.amount_x_raw, decX: runup.dec_x,
+      binStep: actualBinStep, buildBin: activeBin.binId,
+    }),
+  });
+  const runupResult = (f) => ({ entry_shape: f.entry_shape, runup_entry: f.runup_entry, amount_sol: capitalSol, amount_x: f.runup_entry.deposited_tokens });
 
   const deployTxHashes = [];
   try {
@@ -1435,7 +1489,8 @@ export async function deployPosition({
       strategy: { maxBinId, minBinId, strategyType },
       slippage: deploySlippagePct, // PERCENT of price (the SDK turns it into bins); activeId = the refreshed lbPair's
     });
-    const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "deploy:initAndAdd");
+    const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "deploy:initAndAdd", undefined, runup ? { keepTx: true } : undefined);
+    if (runup) totalGasLamports += Math.round(runup.buy.gas_sol * 1e9);
     txHashes.push(txHash);
     totalGasLamports += fee;
 
@@ -1457,7 +1512,8 @@ export async function deployPosition({
     // deploys are single-side SOL, so amount_sol × live SOL price is accurate.
     const solPriceNow = getSolPriceUsd();
     const initialValueUsdFinal =
-      solPriceNow > 0 ? finalAmountY * solPriceNow : (initial_value_usd ?? null);
+      solPriceNow > 0 ? capitalSol * solPriceNow : (initial_value_usd ?? null);
+    const runupFields = runup ? runupBooks(landedTx) : runupStamp;
     trackPosition({
       position: newPosition.publicKey.toString(),
       pool: pool_address,
@@ -1468,8 +1524,8 @@ export async function deployPosition({
       volatility: normalizedVolatility,
       fee_tvl_ratio,
       organic_score,
-      amount_sol: finalAmountY,
-      amount_x: finalAmountX,
+      amount_sol: capitalSol,
+      amount_x: runupFields?.runup_entry?.deposited_tokens ?? finalAmountX,
       active_bin: activeBin.binId,
       initial_value_usd: initialValueUsdFinal,
       signal_snapshot: signalSnapshot,
@@ -1505,6 +1561,7 @@ export async function deployPosition({
       entry_off_high_pct,
       entry_vs_first_open_pct,
       lane,
+      runup_fields: runupFields,
     });
     requestPositionDiscovery("local deploy");
 
@@ -1523,14 +1580,14 @@ export async function deployPosition({
       pool_name,
       position: newPosition.publicKey.toString(),
       intel_score,
-      summary: `Deployed ${finalAmountY} SOL with ${activeStrategy}`,
+      summary: `Deployed ${capitalSol} SOL with ${activeStrategy}${runup ? ` two-sided (−${activeBinsBelow}/+${activeBinsAbove}, ◎${runup.buy.sol} of it bought as the token)` : ""}`,
       reason: `Chosen range ${minBinId}→${maxBinId} around active bin ${activeBin.binId}`,
       risks: [
         normalizedVolatility != null ? `volatility ${normalizedVolatility}` : null,
         fee_tvl_ratio != null ? `fee/TVL ${fee_tvl_ratio}%` : null,
       ].filter(Boolean),
       metrics: {
-        amount_sol: finalAmountY,
+        amount_sol: capitalSol,
         strategy: activeStrategy,
         active_bin: activeBin.binId,
         min_bin: minBinId,
@@ -1559,6 +1616,7 @@ export async function deployPosition({
       strategy: activeStrategy,
       amount_x: finalAmountX,
       amount_y: finalAmountY,
+      ...(runup ? runupResult(runupFields) : {}),
       txs: txHashes,
       gas_cost_sol: deploy_gas_sol,
     };
@@ -1585,8 +1643,8 @@ export async function deployPosition({
         volatility: normalizedVolatility,
         fee_tvl_ratio,
         organic_score,
-        amount_sol: finalAmountY,
-        amount_x: finalAmountX,
+        amount_sol: capitalSol,
+        amount_x: runup ? Number(runup.amount_x_raw) / 10 ** runup.dec_x : finalAmountX,
         active_bin: activeBin.binId,
         entry_mcap,
         entry_tvl,
@@ -1596,6 +1654,8 @@ export async function deployPosition({
       },
     });
     if (recovered) {
+      const runupFields = runup ? runupBooks(null) : runupStamp;
+      if (runupFields) stampRunupEntry(recovered.position, runupFields);
       return {
         success: true,
         recovered_after_error: true,
@@ -1609,6 +1669,7 @@ export async function deployPosition({
         strategy: activeStrategy,
         amount_x: finalAmountX,
         amount_y: finalAmountY,
+        ...(runup ? runupResult(runupFields) : {}),
         note: "Deploy reported failure but the position landed on-chain — adopted into state.",
       };
     }

@@ -120,6 +120,7 @@ import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { poolChoiceLine, tokenBestScore } from "./same-token-pool.js";
+import { runupCandidateLine, runupEntryConfig, runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
 import { degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
@@ -1259,7 +1260,7 @@ async function runCloseAudits() {
       const notSolQuoted = nonSolQuotedReason(rec) != null;
       const flows = notSolQuoted ? null : await fetchCloseFlows({
         rpc: (fn) => callRpc(fn, { method: "closeAudit" }), PublicKey, wallet,
-        positionAddress: rec.position, baseMint: rec.base_mint,
+        positionAddress: rec.position, baseMint: rec.base_mint, buySignature: runupBuySignature(rec),
       });
       const verdict = notSolQuoted ? nonSolQuotedVerdict() : flows ? evaluateCloseAudit(rec, flows) : { status: "no_data" };
       const scope = walletScopeNote(verdict.net_sol_whole_life, verdict.pre_adoption_sol); // "" unless rebased
@@ -2761,11 +2762,12 @@ export async function runScreeningCycle({ silent = false } = {}) {
         degenLine,
         choiceLine ? `  ${choiceLine}` : null,
         pool.steady_envelope
-          ? `  steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the ${config.screening.timeframe} burst floor — fee/TVL 24h ${pool.fee_active_tvl_ratio_24h != null ? pool.fee_active_tvl_ratio_24h.toFixed(2) + "%" : "?"} (own hourly avg ${pool.fee_active_tvl_ratio_24h != null ? (pool.fee_active_tvl_ratio_24h / 24).toFixed(3) + "%/hr" : "?"}) vs this ${config.screening.timeframe} window ${pool.fee_active_tvl_ratio != null ? Number(pool.fee_active_tvl_ratio).toFixed(3) + "%" : "?"}. Steady ≠ calm: check the pool_price_change line below — a SOL-below ladder opened at the top of an up-move goes OOR-above on the first uptick and earns nothing (GTA6-SOL 2026-08-22: +18% window move → OOR in 7 min, 0 fees, low-yield close).`
+          ? `  steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the ${config.screening.timeframe} burst floor — fee/TVL 24h ${pool.fee_active_tvl_ratio_24h != null ? pool.fee_active_tvl_ratio_24h.toFixed(2) + "%" : "?"} (own hourly avg ${pool.fee_active_tvl_ratio_24h != null ? (pool.fee_active_tvl_ratio_24h / 24).toFixed(3) + "%/hr" : "?"}) vs this ${config.screening.timeframe} window ${pool.fee_active_tvl_ratio != null ? Number(pool.fee_active_tvl_ratio).toFixed(3) + "%" : "?"}.`
           : null,
         Number.isFinite(Number(pool.price_change_pct))
-          ? `  pool_price_change: ${config.screening.timeframe} ${Number(pool.price_change_pct) >= 0 ? "+" : ""}${Number(pool.price_change_pct).toFixed(1)}% (Meteora pool price over the screening window; persisted as entry_price_change_pct so the ANTI-LVR threshold can be backtested — weigh a large positive value against the ANTI-LVR rule: bins_above=0 means a continued move earns nothing)`
+          ? `  pool_price_change: ${config.screening.timeframe} ${Number(pool.price_change_pct) >= 0 ? "+" : ""}${Number(pool.price_change_pct).toFixed(1)}% (Meteora pool price over the screening window)`
           : null,
+        runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: config.screening.timeframe }, runupEntryConfig(config.screening, config.management)),
         `  smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map(w => w.name).join(", ")})` : ""}`,
         activeBin != null ? `  active_bin: ${activeBin}` : null,
         priceChange != null ? `  1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${netBuyers ?? "?"}` : null,
@@ -2893,6 +2895,7 @@ STEPS:
 IMPORTANT:
 - Keep the whole report compact and highly scannable for Telegram.
       `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+        defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
         // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
         ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
         onToolStart: async ({ name, input }) => {
@@ -7723,7 +7726,7 @@ async function deployLatestCandidate(index) {
     fee_tvl_ratio: candidate.fee_active_tvl_ratio ?? candidate.fee_tvl_ratio,
     organic_score: candidate.organic_score,
     initial_value_usd: candidate.tvl ?? candidate.active_tvl ?? null,
-  });
+  }, { defaultRange: true }); // the operator chose the pool; the bins above are the formula's (runup-entry.js)
   if (result?.success === false || result?.error) {
     throw new Error(result.error || "Deploy failed");
   }
@@ -9199,7 +9202,7 @@ Commands:
           `Deploy ${DEPLOY} SOL into pool ${pool.pool} (${pool.name}). Call get_active_bin first then deploy_position. Report result.`,
           config.llm.maxSteps,
           [],
-          "SCREENER"
+          "SCREENER", null, null, { defaultRangeDeploys: true }
         );
         console.log(`\n${reply}\n`);
         launchCron();
@@ -9215,7 +9218,7 @@ Commands:
           `get_top_candidates, decide whether any candidate is worth deploying, and call deploy_position with ${DEPLOY} SOL when you have real conviction. A single returned candidate is the normal state — judge it on its own merits (narrative, degen/pool-metric conviction, or ACCELERATING flow with a clean safety profile); smart wallets are a boost, not a requirement. If the best candidate is safety-clean but you are less sure, deploy it with conviction="low" (the executor sets the minimum size) instead of skipping. Report NO DEPLOY only on a safety flag or a hard skip rule. Execute now, don't ask.`,
           config.llm.maxSteps,
           [],
-          "SCREENER"
+          "SCREENER", null, null, { defaultRangeDeploys: true }
         );
         console.log(`\n${reply}\n`);
         launchCron();
