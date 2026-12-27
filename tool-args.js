@@ -1,0 +1,38 @@
+// Arguments of a MODEL-issued tool call (2026-12-27). A model may pass only what the tool's schema
+// (tools/definitions.js) declares: everything else is an internal option of the bot's own callers
+// (`_operator_override`, `hold_override`, `straddle`, `urgent`, `mintOverride`, …). agent.js runs every
+// call through sanitizeModelToolArgs before anything reads the arguments; callers inside the bot
+// (index.js, settings-menu.js, cli.js) call executeTool directly and are not touched.
+import { tools } from "./tools/definitions.js";
+
+// Undeclared arguments that are still read from a model on purpose. `tier: "probe"` is the retired
+// spelling of conviction="low" (deploy-sizing.js): dropping it would turn that call into a full-size deploy.
+const LEGACY_MODEL_ARGS = { deploy_position: ["tier"] };
+
+const ALLOWED = new Map(tools.map(({ function: f }) => [
+  f.name,
+  new Set([...Object.keys(f.parameters?.properties ?? {}), ...(LEGACY_MODEL_ARGS[f.name] ?? [])]),
+]));
+
+/**
+ * { args, dropped }: a new object with only the arguments a model may pass, and the names left out.
+ * A tool without a schema gets no arguments; anything but a plain object becomes {}. Pure.
+ */
+export function sanitizeModelToolArgs(tool, args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, dropped: [] };
+  const allowed = ALLOWED.get(tool);
+  const out = {};
+  const dropped = [];
+  for (const key of Object.keys(args)) {
+    if (allowed?.has(key)) out[key] = args[key];
+    else dropped.push(key);
+  }
+  return { args: out, dropped };
+}
+
+/** The log line for dropped arguments: names only (model-written, so cleaned and capped), never values. */
+export function droppedArgsLogLine(tool, dropped) {
+  const names = dropped.slice(0, 10).map((k) => k.replace(/[^\w.-]/g, "?").slice(0, 40));
+  const more = dropped.length > names.length ? ` (+${dropped.length - names.length} more)` : "";
+  return `[TOOL_ARGS] ${tool}: dropped non-schema argument(s) ${names.join(", ")}${more} from a model call`;
+}

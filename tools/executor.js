@@ -2053,6 +2053,14 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
     return { error };
   }
 
+  // Operator rights come only from the call context ({ operatorOverride: true }), never from the
+  // arguments: an `_operator_override` found there is dropped, whoever sent it (2026-12-27).
+  if (args && Object.hasOwn(args, "_operator_override")) {
+    const { _operator_override: _dropped, ...rest } = args;
+    args = rest;
+    log("executor_warn", `[TOOL_ARGS] ${name}: _operator_override in the arguments ignored — operator rights come from the call context`);
+  }
+
   // HOLD is a runtime safety boundary, not merely a prompt instruction. The
   // scheduled management cycle and fast poller already guard their action maps,
   // but direct LLM calls (including health checks) enter here without either
@@ -2084,7 +2092,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
   // ─── Pre-execution safety checks ──────────
   if (PROTECTED_TOOLS.has(name)) {
     // Operator provenance is visible to the safety cases (rebalance_position uses it).
-    const safetyCheck = await runSafetyChecks(name, operatorOverride ? { ...args, _operator_override: true } : args);
+    const safetyCheck = await runSafetyChecks(name, args, { operatorOverride });
     if (!safetyCheck.pass) {
       log("safety_block", `${name} blocked: ${safetyCheck.reason}`);
       return {
@@ -2405,7 +2413,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
 /**
  * Run safety checks before executing write operations.
  */
-async function runSafetyChecks(name, args) {
+async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
   switch (name) {
     case "deploy_position": {
       // existing_position is set only by the rebalance check below — never taken from tool args.
@@ -2643,7 +2651,7 @@ async function runSafetyChecks(name, args) {
       // would, and hard-cap the chain depth (rebalance_count 3–4 existed in prod
       // against rebalanceMaxCount 2). Operator override (/rebalance) skips only
       // the depth cap, never the pool validation.
-      if (args?._operator_override === true) {
+      if (operatorOverride === true) {
         // Explicit operator /rebalance: same trust as a manual /deploy — the
         // autonomous gates below are for the engine, not the operator.
         log("executor", `[REBALANCE_GATE] operator override for ${args?.position_address} — autonomous pool re-validation and depth cap skipped`);

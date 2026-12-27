@@ -3,6 +3,7 @@ import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
 import { executeTool, TX_TOOLS } from "./tools/executor.js";
 import { tools } from "./tools/definitions.js";
+import { sanitizeModelToolArgs, droppedArgsLogLine } from "./tool-args.js";
 
 // Cache unsupported model capabilities to avoid repeating API failures across cycles
 const _unsupportedRequiredModels = new Set();
@@ -608,6 +609,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             functionArgs = {};
           }
         }
+        // The one place a model's arguments enter execution, whatever provider answered: only what
+        // the tool's schema declares goes on (tool-args.js).
+        const sanitized = sanitizeModelToolArgs(functionName, functionArgs);
+        functionArgs = sanitized.args;
+        if (sanitized.dropped.length) log("agent", droppedArgsLogLine(functionName, sanitized.dropped));
 
         // Block once-per-session tools from firing a second time
         if (ONCE_PER_SESSION.has(functionName) && firedOnce.has(functionName)) {

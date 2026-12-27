@@ -1,0 +1,144 @@
+// A model cannot give itself internal arguments (2026-12-27): agentLoop passes on only what the
+// tool's schema declares, and executeTool takes operator rights only from its call context.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "toolargs-"));
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+process.env.MERIDIAN_DATA_DIR = dir;
+process.env.PERSIST_BACKEND = "json";
+process.env.DRY_RUN = "true";
+
+const POS = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+const POOL = "7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5";
+const MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const SOL = "So11111111111111111111111111111111111111112";
+const stateWith = (extra) => ({ positions: { [POS]: {
+  position: POS, pool: POOL, pool_name: "TEST-SOL", amount_sol: 1, closed: false, notes: [],
+  deployed_at: new Date().toISOString(), rebalance_count: 50, ...extra,
+} }, recentEvents: [] });
+fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(stateWith()));
+
+const { sanitizeModelToolArgs, droppedArgsLogLine } = await import("../tool-args.js");
+const { tools } = await import("../tools/definitions.js");
+const { executeTool } = await import("../tools/executor.js");
+const { setPositionHold } = await import("../state.js");
+
+const drive = (scenario) => new Promise((resolve, reject) => {
+  execFile(process.execPath, [path.join(WT, "test/llm-fallback-driver.js"), WT, JSON.stringify(scenario)], { maxBuffer: 1 << 26 },
+    (err, stdout, stderr) => (err ? reject(new Error(`${err.message}\n${stderr}`)) : resolve(JSON.parse(stdout))));
+});
+const say = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
+const native = (name, args) => ({ body: { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null,
+  tool_calls: [{ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] } });
+
+// One model answer calling `name(args)`, through each way an answer reaches the loop.
+const PATHS = {
+  "Claude wrapper": (name, args, run) => ({ cli: [JSON.stringify({ action: "tool", name, arguments: args }), JSON.stringify({ action: "respond", content: "done" })], last: [say("never")], runs: [run] }),
+  "fallback gateway": (name, args, run) => ({ gateway: "on", config: { claudeCliFallbackModel: "gw-general" }, primary: [native(name, args), say("done")], last: [say("never")], runs: [run] }),
+  "native tool call": (name, args, run) => ({ last: [native(name, args), say("done")], runs: [{ ...run, model: "some/plain" }] }),
+};
+// What the tool was called with (the tool itself is faked).
+async function passedOn(via, name, args) {
+  const o = await drive(PATHS[via](name, args, { role: "MANAGER", goal: "MANAGE", tools: { [name]: { result: { success: true } } } }));
+  const c = o.callbacks.find((x) => x.at === "start");
+  assert.equal(c?.name, name, JSON.stringify(o.results));
+  return { args: c.args, logs: o.logs.filter((l) => l.includes("[TOOL_ARGS]")) };
+}
+
+for (const via of Object.keys(PATHS)) {
+  test(`${via}: _operator_override in a model's rebalance_position does not skip the depth cap`, async () => {
+    const o = await drive({ ...PATHS[via]("rebalance_position", { position_address: POS, _operator_override: true }, { role: "GENERAL", goal: "rebalance it" }), state: stateWith() });
+    const done = o.callbacks.find((c) => c.at === "finish");
+    assert.equal(done.result.blocked, true, JSON.stringify(done.result));
+    assert.match(done.result.reason, /chain depth 50 has reached rebalanceMaxCount/);
+    assert.equal(o.logs.filter((l) => l.includes("operator override for")).length, 0);
+  });
+
+  test(`${via}: internal arguments of every tool are dropped, declared ones stay, one log line without values`, async () => {
+    const internal = {
+      rebalance_position: [{ position_address: POS, target_strategy: "spot" }, { _operator_override: true, straddle: true, straddle_ratio: 0.8, straddle_max_impact_pct: 99, lane: "x", in_place: false }],
+      close_position: [{ position_address: POS, reason: "r", skip_swap: true }, { _operator_override: true, hold_override: "tvl_floor", urgent: true, skip_claim: true, exit_context: { a: "SECRETVALUE" }, onProgress: "x", on_close_landed: "x", pool_address: POOL }],
+      swap_token: [{ input_mint: MINT, output_mint: SOL, amount: 1 }, { amount_raw: "999", after_execute: "x", slippage_bps: 9999 }],
+      deploy_position: [{ pool_address: POOL, amount_y: 0.5, conviction: "low" }, { existing_position: true, lane_min_bins: 1, scout: true, first_entry: false, base_token_created_at: "2020-01-01" }],
+      get_wallet_balance: [{}, { mintOverride: { mint: MINT, balance: 1 }, freshPositions: false }],
+      get_my_positions: [{}, { wallet_address: POS, persist: false, discovery: true, maxAgeMs: 1e9 }],
+      get_top_candidates: [{ limit: 3 }, { onOccupancy: "x" }],
+    };
+    await Promise.all(Object.entries(internal).map(async ([name, [declared, extra]]) => {
+      const got = await passedOn(via, name, { ...declared, ...extra });
+      assert.deepEqual(got.args, declared, name);
+      assert.equal(got.logs.length, 1, name);
+      assert.ok(got.logs[0].includes(`[TOOL_ARGS] ${name}: dropped non-schema argument(s) ${Object.keys(extra).join(", ")} from a model call`), got.logs[0]);
+      assert.ok(!got.logs[0].includes("SECRETVALUE"));
+    }));
+  });
+
+  test(`${via}: normal calls are passed on unchanged and log nothing`, async () => {
+    const normal = {
+      deploy_position: { pool_address: POOL, amount_y: 0.5, strategy: "spot", bins_below: 60, bins_above: 0, pool_name: "A-SOL", base_mint: MINT, bin_step: 100, base_fee: 1, volatility: 2.5, fee_tvl_ratio: 0.4, organic_score: 80, initial_value_usd: 100, conviction: "full" },
+      close_position: { position_address: POS, reason: "yield gone", skip_swap: false },
+      swap_token: { input_mint: MINT, output_mint: SOL, amount: 12.5 },
+      update_config: { changes: { minTvl: 100000, notAKey: { x: 1 } }, reason: "test" },
+    };
+    await Promise.all(Object.entries(normal).map(async ([name, args]) => assert.deepEqual(await passedOn(via, name, args), { args, logs: [] }, name)));
+  });
+}
+
+test("sanitizeModelToolArgs: every declared argument passes; unknown tools and non-objects get none; the legacy tier stays", () => {
+  for (const { function: f } of tools) {
+    const args = Object.fromEntries(Object.keys(f.parameters?.properties ?? {}).map((k) => [k, { nested: k }]));
+    assert.deepEqual(sanitizeModelToolArgs(f.name, args), { args, dropped: [] }, f.name);
+  }
+  assert.deepEqual(sanitizeModelToolArgs("deploy_position", { tier: "probe" }).args, { tier: "probe" }, "tier=probe must keep meaning the minimum size");
+  assert.deepEqual(sanitizeModelToolArgs("no_such_tool", { a: 1 }), { args: {}, dropped: ["a"] });
+  for (const bad of [null, undefined, "x", 3, [1]]) assert.deepEqual(sanitizeModelToolArgs("close_position", bad), { args: {}, dropped: [] });
+  const proto = JSON.parse('{"__proto__":{"_operator_override":true},"constructor":1,"toString":1,"reason":"r"}');
+  const s = sanitizeModelToolArgs("close_position", proto);
+  assert.deepEqual(Object.keys(s.args), ["reason"]);
+  assert.equal(s.args._operator_override, undefined);
+  assert.deepEqual(s.dropped, ["__proto__", "constructor", "toString"]);
+  const line = droppedArgsLogLine("t", ["a\nb", "k".repeat(500), ...Array(20).fill("z")]);
+  assert.ok(!line.includes("\n") && line.length < 300 && line.includes("(+12 more)"), line);
+});
+
+test("executeTool: operator rights only from the call context", async () => {
+  const args = { position_address: POS, target_strategy: "not-a-shape" }; // refused inside the tool, after the safety checks
+  const viaArgs = await executeTool("rebalance_position", { ...args, _operator_override: true });
+  assert.equal(viaArgs.blocked, true);
+  assert.match(viaArgs.reason, /chain depth 50/);
+  const operator = await executeTool("rebalance_position", args, { operatorOverride: true });
+  assert.equal(operator.blocked, undefined, "the operator's /rebalance passes the gate");
+  assert.match(operator.error, /target_strategy/);
+});
+
+test("HOLD: neither _operator_override nor hold_override in the arguments opens a held position; the operator's /close does", async () => {
+  setPositionHold(POS, true);
+  try {
+    for (const extra of [{ _operator_override: true }, { hold_override: "tvl_floor" }, { hold_override: "hold_limit" }, { hold_override: "flow_guard" }, { hold_override: "take_profit", _operator_override: true }]) {
+      const r = await executeTool("close_position", { position_address: POS, ...extra });
+      assert.equal(r.blocked, true, JSON.stringify(extra));
+      assert.match(r.reason, /On Hold/);
+    }
+    const r = await executeTool("close_position", { position_address: POS }, { operatorOverride: true });
+    assert.equal(r.dry_run, true);
+  } finally { setPositionHold(POS, false); }
+});
+
+test("wiring: the operator paths use the call context, and nothing passes the flag as an argument", () => {
+  const index = fs.readFileSync(path.join(WT, "index.js"), "utf8");
+  assert.ok(!index.includes("_operator_override"));
+  for (const reason of ["manual rebalance (button menu)", "manual rebalance (/rebalance)"]) {
+    const i = index.indexOf(`reason: "${reason}"`);
+    assert.ok(i > 0 && /^[^}]*\}, \{ operatorOverride: true \}\)/.test(index.slice(i)), reason);
+  }
+  const agent = fs.readFileSync(path.join(WT, "agent.js"), "utf8");
+  const calls = [...agent.matchAll(/executeTool\(([^)]*)\)/g)].map((m) => m[1]);
+  assert.deepEqual(calls, ["functionName, functionArgs", "functionName, functionArgs"], "the loop never passes a call context");
+});
