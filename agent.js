@@ -321,7 +321,9 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
         max_tokens: viaFallback ? fallbackOutputTokens(maxTokens) : maxTokens,
       }, { timeout: left(), maxRetries: 0 });
     } catch (error) {
-      recordProviderFailure({ role, model: usedModel, error });
+      // Cut off by this caller's own short budget: says nothing about the provider, raises no alert.
+      const ownDeadline = left() <= 250 && (error instanceof OpenAI.APIConnectionTimeoutError || error?.name === "AbortError");
+      if (!ownDeadline) recordProviderFailure({ role, model: usedModel, error });
       throw error;
     }
     const text = textOf(response?.choices?.[0]?.message);

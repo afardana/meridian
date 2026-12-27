@@ -16,7 +16,7 @@
  * I/O is injected (index.js wires it). Nothing here throws into a caller.
  */
 import { modeFor } from "./rule-mode.js";
-import { evaluateHarvestStraddle } from "./harvest-straddle.js";
+import { evaluateHarvestStraddle, evaluateTrendCeiling } from "./harvest-straddle.js";
 import { clampStraddleRange, straddleRangeLimits, STRADDLE_RANGE_HARD } from "./straddle-range.js";
 
 export const STRADDLE_DECISION_MODES = Object.freeze(["rule", "shadow", "llm"]);
@@ -26,6 +26,7 @@ export const STRADDLE_EXEC_WAIT_MS = 60_000;      // for the poller tick / manag
 export const STRADDLE_EXEC_STEP_MS = 200;
 export const STRADDLE_QUESTIONS_PER_HOUR = 6;     // per position; beyond it the rule decides
 export const STRADDLE_RANGE_FAIL_COOLDOWN_MS = 30 * 60_000; // rule decides after a chosen range did not land
+export const STRADDLE_CASH_GAP_MS = 10 * 60_000;  // a kept cash-out ends when the harvest was silent this long
 const REASON_MAX = 200;
 
 export const straddleDecisionMode = (mgmt = {}) => modeFor("harvestStraddleDecisionMode", mgmt.harvestStraddleDecisionMode);
@@ -165,7 +166,7 @@ const actionText = (e) => (e.action === "straddle" ? (e.bins_below != null ? `re
 
 /** Telegram line; `pairHtml` is ready HTML, everything model-written goes through `esc`. */
 export function straddleDecisionHtml(e, pairHtml, esc) {
-  const by = e.source === "llm" ? `model: ${esc(e.reason || "no reason given")}` : `trend rule — no usable model answer: ${esc(e.why || e.source)}`;
+  const by = e.source === "llm" ? `model: ${esc(e.reason || "no reason given")}` : e.source === "ceiling" ? `model not asked: ${esc(e.why || "trend ceiling")}` : `trend rule — no usable model answer: ${esc(e.why || e.source)}`;
   return `🧭 Straddle decision — ${pairHtml}: ${actionText(e)} (${by})`;
 }
 
@@ -185,7 +186,9 @@ function within(promise, ms) {
  *   running()                   the poller's exclusive runner exists (cron jobs started)
  *   isDraining()
  *   getTracked(addr)            read-only tracked row
- *   ruleDecide({p, tracked, log})   the trend rule's decision (decideHarvestStraddle)
+ *   ruleDecide({p, tracked, log})   the trend rule's decision (decideHarvestStraddle), with
+ *                               `trend_net_pct`, the net move over its candles (for the ceiling)
+ *   closing(addr)               why a close of this position is under way or backing off, or null
  *   gather({p, tracked, quote}) context parts (see buildStraddleContext `m`), never rejects
  *   ask({system, user, timeoutMs}) → { text, model }
  *   stateBlocker(addr, asked, row|null)  why the harvest no longer holds, or null
@@ -201,6 +204,7 @@ export function createStraddleDecider(deps) {
   const shadowPending = new Set();
   const asked = new Map();       // position → question times in the last hour
   const ruleUntil = new Map();   // position → a chosen range did not land: the rule decides until then
+  const cash = new Map();        // position → a cash-out already decided for this harvest, not closed yet
   const line = (text) => { try { log("straddle", `[STRADDLE_LLM] ${text}`); } catch { /* log only */ } };
   const note = (addr, entry) => { try { deps.note(addr, { ...entry }); } catch { /* record only */ } };
 
@@ -214,6 +218,32 @@ export function createStraddleDecider(deps) {
     if (width > STRADDLE_RANGE_HARD.maxOwnWidth) return { ok: false, why: `the account is ${width} bins wide (over ${STRADDLE_RANGE_HARD.maxOwnWidth})` };
     if (!(Number(p.bin_step ?? tracked?.bin_step) > 0)) return { ok: false, why: "bin step unknown" };
     return { ok: true, pre };
+  }
+
+  /** Why the operator's switches no longer let this module decide, or null. */
+  function switchedOff() {
+    const m = deps.mgmt();
+    if (straddleDecisionMode(m) !== "llm") return `harvestStraddleDecisionMode is ${straddleDecisionMode(m)} now`;
+    return modeFor("harvestStraddleMode", m.harvestStraddleMode) === "enforce" ? null : "harvestStraddleMode is no longer enforce";
+  }
+
+  const askedOf = (p, tracked) => ({ lower: Number(p.lower_bin), upper: Number(p.upper_bin), pnl: Number(p.pnl_pct), amountSol: Number(tracked?.amount_sol) });
+  const closeAction = (exit, extra) => ({ action: "CLOSE", rule: exit.rule, family: exit.family, reason: exit.reason, urgent: exit.urgent === true, oor_direction: exit.oor_direction ?? null, hold_override: null, ...extra });
+  const announce = (entry, row) => { try { deps.notify(entry, row); } catch { /* message only */ } };
+
+  /**
+   * The cash-out already decided for the harvest `p` shows, or null. Same harvest = same range and
+   * capital, PnL still frozen from one signal to the next, no long silence in between.
+   */
+  function keptCashOut(p, tracked, mgmt) {
+    const k = cash.get(p.position);
+    if (!k) return null;
+    const a = askedOf(p, tracked);
+    const eps = Number.isFinite(mgmt.roundTripFrozenEpsilonPct) ? mgmt.roundTripFrozenEpsilonPct : 0.05;
+    const same = a.lower === k.asked.lower && a.upper === k.asked.upper && a.amountSol === k.asked.amountSol && Math.abs(a.pnl - k.asked.pnl) <= eps && now() - k.seen <= STRADDLE_CASH_GAP_MS;
+    if (!same) { cash.delete(p.position); return null; }
+    k.asked = a; k.seen = now();
+    return k;
   }
 
   /** Whether another question may be asked for this position now (and count it). */
@@ -247,6 +277,9 @@ export function createStraddleDecider(deps) {
         Promise.resolve().then(() => deps.gather({ p, tracked, quote, proceeds })).catch(() => ({})),
       ]);
       out.rule = r;
+      // The ceiling in enforce forbids the straddle to the model as well: nothing is left to ask.
+      const ceiling = r?.ceiling ?? evaluateTrendCeiling({ netGainPct: r?.trend_net_pct ?? undefined }, mgmt);
+      if (ceiling.mode === "enforce" && ceiling.wouldSkip) throw Object.assign(new Error(`trend ceiling, ${ceiling.reason}`), { ceiling: true });
       const context = buildStraddleContext({ p, tracked, cfg: mgmt, m: { ...(parts || {}), rule: r, proceeds_sol: proceeds }, now: now() });
       const res = await deps.ask({ system: STRADDLE_SYSTEM_PROMPT, user: `DATA:\n${JSON.stringify(context)}`, timeoutMs: Math.max(1000, timeoutMs - (now() - t0)) });
       return res;
@@ -257,8 +290,9 @@ export function createStraddleDecider(deps) {
       const r = resolveStraddleAnswer(res?.text, { binStep: Number(p.bin_step ?? tracked?.bin_step), proceedsSol: proceeds, limits: straddleRangeLimits(mgmt) });
       if (r.ok) { out.decision = r.decision; out.source = "llm"; } else out.why = r.why;
     } catch (e) {
-      // `rule` = no provider answered; `timeout` = nothing in time; `invalid` = an answer that is unusable.
-      out.source = e?.late ? "timeout" : "rule";
+      // `rule` = no provider answered; `timeout` = nothing in time; `invalid` = an answer that is
+      // unusable; `ceiling` = not asked, the trend ceiling (enforce) forbids the straddle.
+      out.source = e?.ceiling ? "ceiling" : e?.late ? "timeout" : "rule";
       out.why = plainText(e?.message || e, 160);
     }
     out.latency_ms = now() - t0;
@@ -276,11 +310,11 @@ export function createStraddleDecider(deps) {
     const pair = plainText(p.pair, 40);
     const mgmt = deps.mgmt();
     const at = isoOf(now());
-    const askedOn = { lower: Number(p.lower_bin), upper: Number(p.upper_bin), pnl: Number(p.pnl_pct), amountSol: Number(tracked?.amount_sol) };
+    const askedOn = askedOf(p, tracked);
     const q = await question({ p, tracked, mgmt });
     if (deps.isDraining()) return;
     if (q.source !== "llm") {
-      line(`${pair}: no usable answer (${q.why}) — the trend rule decides`);
+      line(q.source === "ceiling" ? `${pair}: not asked — ${q.why}; the trend rule decides` : `${pair}: no usable answer (${q.why}) — the trend rule decides`);
       // The rule's own decision, taken when the question started; taken now when that never finished.
       if (q.rule) for (const [c, t] of q.ruleLines) log(c, t);
       else q.rule = await deps.ruleDecide({ p, tracked, log });
@@ -288,13 +322,16 @@ export function createStraddleDecider(deps) {
     const straddle = q.source === "llm" ? q.decision.action === "straddle" : q.rule.enforce === true;
     const action = q.source === "llm" ? q.decision : { action: straddle ? "straddle" : "cash_out" };
     let entry = entryOf({ at, mode: "llm", p, q, action });
-    const drop = (why) => { entry = { ...entry, executed: false, not_executed_why: plainText(why, 200) }; note(addr, entry); line(`${pair}: ${actionText(entry)} not executed — ${why}; the normal rules continue`); };
+    // A cash-out stays decided until the position is closed: a failed or postponed close is retried by
+    // the call sites (intercept hands them the CLOSE), never asked or decided the other way again.
+    if (!straddle) cash.set(addr, { asked: askedOn, seen: now(), entry, announced: false });
+    const drop = (why, { ended = true } = {}) => { if (ended) cash.delete(addr); entry = { ...entry, executed: false, not_executed_why: plainText(why, 200) }; note(addr, entry); line(`${pair}: ${actionText(entry)} not executed — ${why}; the normal rules continue`); };
 
     // Wait for a free moment (poller tick, management cycle, …), bounded; the harvest must hold all the way.
     const t0 = now();
     for (;;) {
       if (deps.isDraining()) return drop("the process is shutting down");
-      const gone = deps.stateBlocker(addr, askedOn, null);
+      const gone = switchedOff() || deps.stateBlocker(addr, askedOn, null);
       if (gone) return drop(gone);
       const busy = deps.processBlocker(addr);
       if (!busy) {
@@ -304,23 +341,25 @@ export function createStraddleDecider(deps) {
         );
         if (res?.ran) return;
       }
-      if (now() - t0 >= execWaitMs) return drop(`nothing free for ${Math.round(execWaitMs / 1000)} s (${busy || "the flags were taken"})`);
+      if (now() - t0 >= execWaitMs) return drop(`nothing free for ${Math.round(execWaitMs / 1000)} s (${busy || "the flags were taken"})`, { ended: false });
       await sleep(execStepMs);
     }
 
     async function perform() {
       const row = await deps.readRow(addr).catch(() => null);
-      const why = !row ? "no fresh position read"
-        : deps.stateBlocker(addr, askedOn, row) || deps.processBlocker(addr, { owned: true })
+      if (!row) return drop("no fresh position read", { ended: false });
+      const why = switchedOff() || deps.stateBlocker(addr, askedOn, row) || deps.processBlocker(addr, { owned: true })
         || (straddle && !eligible(row, deps.getTracked(addr), deps.mgmt()).ok ? "no longer eligible for a straddle" : null);
       if (why) return drop(why);
       const spec = straddle
         ? { action: "STRADDLE", rule: exit.rule, family: exit.family, reason: exit.reason, straddle: q.source === "llm" ? { ...eligible(row, deps.getTracked(addr), deps.mgmt()).pre.params, shape: "spot", ratio: action.base_share, binsBelow: action.bins_below, binsAbove: action.bins_above } : q.rule.params, ...extra }
-        : { action: "CLOSE", rule: exit.rule, family: exit.family, reason: exit.reason, urgent: exit.urgent === true, oor_direction: exit.oor_direction ?? null, hold_override: null, ...extra };
+        : closeAction(exit, extra);
       entry = { ...entry, executed: true, not_executed_why: null };
       note(addr, entry); // before the action: a close builds its perf record from this row
       line(`${pair}: ${actionText(entry)} — ${entry.source === "llm" ? `model (${entry.model}, ${(entry.latency_ms / 1000).toFixed(1)} s): ${entry.reason || "no reason given"}` : `trend rule (${entry.source})`}${entry.base_share != null ? `; ${Math.round(entry.base_share * 100)}% of the SOL to base` : ""}${entry.clamped ? `; ${entry.clamped}` : ""} (rule would ${entry.rule_would === "straddle" ? "straddle" : "cash out"}, harvestStraddleDecisionMode=llm)`);
-      try { deps.notify(entry, row); } catch { /* message only */ }
+      announce(entry, row);
+      if (cash.has(addr)) cash.get(addr).announced = true;
+      let refused = false; // the straddle was refused or stopped and the same action goes on to close
       const failed = (text) => { entry = { ...entry, executed: false, not_executed_why: plainText(text, 200) }; note(addr, entry); };
       const report = await deps.execute(row, spec, {
         // Called right after rebalance_position answered, before a refused straddle is closed to cash.
@@ -331,11 +370,15 @@ export function createStraddleDecider(deps) {
           }
           const stage = res?.stage ? ` at stage ${res.stage}` : "";
           failed(`straddle ${res?.pre_check ? "refused before anything was sent" : `failed${stage}`}: ${res?.error || res?.reason || "unknown"}`);
+          refused = !(res?.in_place && res?.position_intact) || res?.pre_check === true || res?.changed === true;
           // Nothing landed and the position is kept: do not send the same kind of range again at once.
           if (q.source === "llm" && !res?.pre_check && res?.changed !== true) ruleUntil.set(addr, now() + STRADDLE_RANGE_FAIL_COOLDOWN_MS);
         },
       });
-      if (!straddle && !deps.isClosed(addr)) failed(`the close did not complete: ${report || "no report"}`);
+      if (deps.isClosed(addr)) cash.delete(addr);
+      else if (!straddle) failed(`the close did not complete: ${report || "no report"}`);
+      else if (refused) cash.set(addr, { asked: askedOn, seen: now(), entry: null, announced: true }); // closing to cash was already the outcome
+      if (cash.has(addr)) { const k = cash.get(addr); k.seen = now(); if (k.entry) k.entry = entry; }
       line(`${pair}: ${report || "done"}`);
     }
   }
@@ -343,7 +386,9 @@ export function createStraddleDecider(deps) {
   return {
     /**
      * A confirmed harvest is about to be acted on. true = this module has it (just asked, or already
-     * asking) and the caller does nothing with it; false = the trend rule decides, as in mode rule.
+     * asking) and the caller does nothing with it; an action object = this harvest was already decided
+     * as a cash-out whose close is still open, the caller runs that; false = the trend rule decides,
+     * as in mode rule.
      */
     intercept(p, exit, extra = {}) {
       try {
@@ -351,13 +396,26 @@ export function createStraddleDecider(deps) {
         if (exit?.action !== "ROUND_TRIP_HARVEST" || straddleDecisionMode(mgmt) !== "llm") return false;
         const addr = p.position;
         if (pending.has(addr)) return true;
+        for (const k of cash.keys()) if (deps.isClosed(k)) cash.delete(k);
         if (!deps.running() || deps.isDraining()) return false;
         const tracked = deps.getTracked(addr);
+        const kept = switchedOff() ? null : keptCashOut(p, tracked, mgmt);
+        if (kept) {
+          if (kept.entry && kept.entry.executed !== true) {
+            kept.entry = { ...kept.entry, executed: true, not_executed_why: null };
+            note(addr, kept.entry); // before the close, which builds its perf record from this row
+          }
+          if (!kept.announced) { kept.announced = true; announce(kept.entry, p); }
+          return closeAction(exit, extra);
+        }
         const el = eligible(p, tracked, mgmt);
         if (!el.ok) {
           if (!el.silent) line(`${plainText(p.pair, 40)}: not asked — ${el.why}; the trend rule decides`);
           return false;
         }
+        // What already forbids the execution forbids the question: the caller acts at once, as in mode rule.
+        const known = deps.closing(addr) || deps.stateBlocker(addr, askedOf(p, tracked), p);
+        if (known) { line(`${plainText(p.pair, 40)}: not asked — ${known}; the trend rule decides`); return false; }
         const refused = takeQuestion(addr);
         if (refused) { line(`${plainText(p.pair, 40)}: not asked — ${refused}; the trend rule decides`); return false; }
         const token = { at: now() };
@@ -394,7 +452,7 @@ export function createStraddleDecider(deps) {
             note(addr, entryOf({ at, mode: "shadow", p, q, action, why: "shadow: the trend rule decided" }));
             line(q.source === "llm"
               ? `${pair}: model would ${actionText(action)} (${q.model}, ${(q.latency_ms / 1000).toFixed(1)} s: ${action.reason || "no reason given"})${action.clamped ? `; ${action.clamped}` : ""}; the trend rule did: ${ruleText} (harvestStraddleDecisionMode=shadow)`
-              : `${pair}: no usable answer (${q.why}); the trend rule did: ${ruleText} (harvestStraddleDecisionMode=shadow)`);
+              : `${pair}: ${q.source === "ceiling" ? "not asked" : "no usable answer"} (${q.why}); the trend rule did: ${ruleText} (harvestStraddleDecisionMode=shadow)`);
           })
           .catch(() => {})
           .finally(() => shadowPending.delete(addr));
