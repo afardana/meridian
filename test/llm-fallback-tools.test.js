@@ -70,13 +70,13 @@ test("transaction tools of one answer run one at a time in order; read-only tool
   const slow = { ms: 40, result: { success: false, error: "x" } };
   const o = await drive({ ...ON, last: [say("never")], primary: [calls(
     call("claim_fees", { position_address: "1" }), call("get_wallet_balance"), call("claim_fees", { position_address: "2" }),
-    call("get_my_positions"), call("close_position", { position_address: "1" }), call("swap_token", { input_mint: "m" }), call("close_position", { position_address: "3" })), say("ok")],
-  runs: [{ role: "MANAGER", tools: { claim_fees: slow, close_position: slow, swap_token: slow, get_wallet_balance: { ms: 100 }, get_my_positions: { ms: 100 } } }] });
+    call("get_my_positions"), call("close_position", { position_address: "1" }), call("swap_token", { input_mint: "m" }), call("rebalance_position", { position_address: "3" })), say("ok")],
+  runs: [{ role: "GENERAL", tools: { claim_fees: slow, close_position: slow, swap_token: slow, rebalance_position: slow, get_wallet_balance: { ms: 100 }, get_my_positions: { ms: 100 } } }] });
   const tx = o.tools.filter((e) => !e.name.startsWith("get_"));
-  assert.deepEqual(tx.map((e) => `${e.at}:${e.name}`), ["claim_fees", "claim_fees", "close_position", "swap_token", "close_position"].flatMap((n) => [`start:${n}`, `end:${n}`]));
+  assert.deepEqual(tx.map((e) => `${e.at}:${e.name}`), ["claim_fees", "claim_fees", "close_position", "swap_token", "rebalance_position"].flatMap((n) => [`start:${n}`, `end:${n}`]));
   assert.deepEqual(starts(o).slice(0, 3).sort(), ["claim_fees", "get_my_positions", "get_wallet_balance"], "reads do not wait for the transactions");
   assert.deepEqual(o.requests.at(-1).body.messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id.split("_{")[0]),
-    ["claim_fees", "get_wallet_balance", "claim_fees", "get_my_positions", "close_position", "swap_token", "close_position"], "results in the order of the calls");
+    ["claim_fees", "get_wallet_balance", "claim_fees", "get_my_positions", "close_position", "swap_token", "rebalance_position"], "results in the order of the calls");
 });
 
 test("close / swap in one answer follow the rule across steps: a second one only after a failed first", async () => {
@@ -259,7 +259,7 @@ test("with Claude answering, everything equals the base commit: CLI input, tools
     empty: { cli: [respond("")], runs: [{ ...SCREEN, maxSteps: 6 }] },
     not_json: { cli: ["plain words"], runs: [{ ...SCREEN, maxSteps: 6 }] },
     manager: { cli: [tool("close_position", { position_address: "1" }), tool("close_position", { position_address: "2" }), tool("swap_token"), tool("swap_token"), respond("ok")], runs: [{ role: "MANAGER", goal: "close or HOLD", maxSteps: 8, maxOutputTokens: 2048, tools: gated }] },
-    real_executor: { cli: [tool("get_pool_memory", { pool_address: "x" }), tool("get_pool_memory"), respond("done")], runs: [SCREEN] },
+    real_executor: { cli: [tool("get_pool_memory", { pool_address: "x" }), tool("swap_token", { input_mint: "m", output_mint: "SOL", amount: 1 }), respond("done")], runs: [{ ...SCREEN, role: "GENERAL" }] },
   };
   const norm = (o) => JSON.parse(JSON.stringify({ ...o, walls: null })
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM")
