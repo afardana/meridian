@@ -47,7 +47,9 @@ report says so. Operator positions, scouts, rebalance legs and lanes derived fro
 shown in the lanes block and not counted here.
 
 The schedule's count and the review use the same records: stamped degen, `owner` bot (a bot deploy
-recovered through adoption included), no scouts, no rebalance legs.
+recovered through adoption included), a finite `entry_tvl`, no scouts, no rebalance legs. The
+`entry_tvl` condition (added 2026-12-27, before any record) leaves out the child of a `/rebalance`: a
+row with owner bot that only inherited its parent's stamp, possibly from an operator position.
 
 ## Before enforce
 - Rolling back (`degenLaneMode` shadow or off) is safe for running positions: a degen grace that has

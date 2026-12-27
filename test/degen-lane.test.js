@@ -476,7 +476,7 @@ test("grader: lanes block, count spec, review rule", async () => {
   const { EXPERIMENTS } = await import("../scripts/experiments/definitions.js");
   const now = Date.parse("2027-01-10T00:00:00Z");
   const at = (d) => new Date(now - d * 86_400_000).toISOString();
-  const rec = (d, over) => ({ position: `r${d}${Math.random()}`, recorded_at: at(d), minutes_held: 60, amount_sol: 1, pnl_pct: 1, pnl_sol_net: 0.01, ...over });
+  const rec = (d, over) => ({ position: `r${d}${Math.random()}`, recorded_at: at(d), minutes_held: 60, amount_sol: 1, pnl_pct: 1, pnl_sol_net: 0.01, ...(over.tvl_lane ? { entry_tvl: over.tvl_lane === "degen" ? 50_000 : 200_000 } : {}), ...over });
   const recs = [
     rec(1, { tvl_lane: "degen" }), rec(2, { tvl_lane: "degen", pnl_pct: -12, pnl_sol_net: -0.12 }),
     rec(3, { tvl_lane: "degen", adopted: true }), rec(3, { tvl_lane: "degen", scout: true }),
@@ -499,6 +499,14 @@ test("grader: lanes block, count spec, review rule", async () => {
   assert.equal(G.countRecords({ population: "bot", tvl_lane: "degen" }, recovered, now), 3);
   assert.equal(G.gradeAll([EXPERIMENTS.find((e) => e.id === "degen-lane")], recovered, { cfg: {}, now }).experiments[0].metrics.n, 3);
   assert.equal(G.countRecords({ population: "bot_and_operator", tvl_lane: "degen" }, recs, now), 3);
+  // The child of a /rebalance: owner bot, the parent's stamp, no entry TVL — an operator position's
+  // child must neither be counted nor start the lane's clock.
+  const child = rec(6, { tvl_lane: "degen", entry_tvl: null });
+  const withChild = [...recs, child];
+  assert.equal(G.countRecords({ population: "bot", tvl_lane: "degen" }, withChild, now), 2);
+  assert.equal(G.laneLiveSince(withChild), G.laneLiveSince(recs));
+  assert.equal(G.laneLiveSince([child]), null);
+  assert.equal(G.gradeAll([EXPERIMENTS.find((e) => e.id === "degen-lane")], withChild, { cfg: {}, now }).experiments[0].metrics.n, 2);
   assert.match(G.countSpecError({ population: "bot", tvl_lane: "x" }), /tvl_lane/);
   const def = EXPERIMENTS.find((e) => e.id === "degen-lane");
   const g = (r, cfg = { degenLaneMode: "enforce" }) => G.gradeAll([def], r, { cfg, now });
