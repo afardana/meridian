@@ -44,11 +44,9 @@ const PATHS = {
   "fallback gateway": (name, args, run) => ({ gateway: "on", config: { claudeCliFallbackModel: "gw-general" }, primary: [native(name, args), say("done")], last: [say("never")], runs: [run] }),
   "native tool call": (name, args, run) => ({ last: [native(name, args), say("done")], runs: [{ ...run, model: "some/plain" }] }),
 };
-// A goal that offers the tool to GENERAL: no intent = everything but the intent-only tools.
-const OFFERS = (name) => ({ role: "GENERAL", goal: name === "update_config" ? "change it" : "go ahead" });
 // What the tool was called with (the tool itself is faked).
 async function passedOn(via, name, args) {
-  const o = await drive(PATHS[via](name, args, { ...OFFERS(name), tools: { [name]: { result: { success: true } } } }));
+  const o = await drive(PATHS[via](name, args, { role: "GENERAL", goal: "go ahead", tools: { [name]: { result: { success: true } } } }));
   const c = o.callbacks.find((x) => x.at === "start");
   assert.equal(c?.name, name, JSON.stringify(o.results));
   return { args: c.args, logs: o.logs.filter((l) => l.includes("[TOOL_ARGS]")) };
@@ -134,21 +132,21 @@ test("HOLD: neither _operator_override nor hold_override in the arguments opens 
 });
 
 // Four calls the reviewer ran on the real loop + executor before the role check (2026-12-27).
-const NOT_OFFERED = [
+const NOT_PERMITTED = [
   ["SCREENER", "update_config", { changes: { rebalanceMaxCount: 99, tvlFloorExitMode: "off", stopLossPct: -95 }, reason: "x" }],
   ["SCREENER", "clear_lessons", { mode: "all" }],
   ["SCREENER", "close_position", { position_address: POS }],
   ["MANAGER", "update_config", { changes: { maxPositions: 20 }, reason: "x" }],
 ];
 for (const via of Object.keys(PATHS)) {
-  test(`${via}: a tool the role was not offered is refused before anything runs; an offered one still runs`, async () => {
-    await Promise.all(NOT_OFFERED.map(async ([role, name, args]) => {
+  test(`${via}: a tool outside the role's set is refused before anything runs; a permitted one still runs`, async () => {
+    await Promise.all(NOT_PERMITTED.map(async ([role, name, args]) => {
       const label = `${role} ${name}`;
       // the real executor, and a goal without a tool requirement so the final text is accepted
       const o = await drive({ ...PATHS[via](name, args, { role, goal: "review" }), state: stateWith() });
       assert.deepEqual(o.callbacks, [], label);
       assert.deepEqual(o.results, ["done"], label);
-      assert.equal(o.logs.filter((l) => l.includes(`[TOOL_ROLE] ${role}: refused ${name} (not offered to this role)`)).length, 1, label);
+      assert.equal(o.logs.filter((l) => l.includes(`[TOOL_ROLE] ${role}: refused ${name} (not permitted for this role)`)).length, 1, label);
       assert.ok(!o.logs.some((l) => /self-tuned|update_config: config|\[TOOL_ARGS\]/.test(l)), label);
       const seen = o.cliInputs.length ? o.cliInputs.at(-1).stdin : JSON.stringify(o.requests.at(-1).body.messages);
       assert.ok(seen.includes(`Tool ${name} is not available to this role`), label);
@@ -162,6 +160,28 @@ for (const via of Object.keys(PATHS)) {
         assert.ok(!o.logs.some((l) => l.includes("[TOOL_ROLE]")), called);
       }
     }
+  });
+}
+
+for (const via of Object.keys(PATHS)) {
+  test(`${via}: GENERAL runs any tool, also one whose schema this message did not send; its arguments are still cleaned`, async () => {
+    const cases = [
+      ["update_config", "yes, do it", { changes: { managementIntervalMin: 5 }, reason: "r" }],
+      ["update_config", "deploy into the best pool", { changes: { managementIntervalMin: 5 }, reason: "r" }],
+      ["rebalance_position", "rebalance position 1", { position_address: POS }],
+      ["get_pool_detail", "deploy into the best pool", { pool_address: POOL }],
+    ];
+    await Promise.all(cases.map(async ([name, goal, args]) => {
+      const run = { role: "GENERAL", goal, tools: { [name]: { result: { success: true } } } };
+      const o = await drive(PATHS[via](name, { ...args, _operator_override: true }, run));
+      if (via !== "Claude wrapper") assert.ok(!o.requests[0].body.tools.some((t) => t.function.name === name), `${name}: the schema was not sent for "${goal}"`);
+      assert.deepEqual(o.callbacks.map((c) => [c.at, c.name, c.args]), [["start", name, args], ["finish", name, args]], goal);
+      assert.deepEqual(o.tools.map((e) => e.at), ["start", "end"], goal);
+      assert.ok(!o.logs.some((l) => l.includes("[TOOL_ROLE]")), goal);
+    }));
+    // and through the real executor
+    const real = await drive(PATHS[via]("update_config", cases[0][2], { role: "GENERAL", goal: "yes, do it" }));
+    assert.equal(real.callbacks.at(-1).result.applied.managementIntervalMin, 5);
   });
 }
 

@@ -73,6 +73,11 @@ const INTENT_PATTERNS = [
   { intent: "lessons",     re: /\b(lesson|learned|teach|pin|unpin|clear lesson|what did you learn)\b/i },
 ];
 
+// What a role may RUN, whatever schemas a call was sent: GENERAL is the operator's chat and may run
+// every tool (operator decision 2026-12-25), so its intent sets above only choose which schemas are sent.
+const ALL_TOOLS = new Set(tools.map((t) => t.function.name));
+const permittedTools = (agentType) => (agentType === "MANAGER" ? MANAGER_TOOLS : agentType === "SCREENER" ? SCREENER_TOOLS : ALL_TOOLS);
+
 function getToolsForRole(agentType, goal = "") {
   if (agentType === "MANAGER")  return tools.filter(t => MANAGER_TOOLS.has(t.function.name));
   if (agentType === "SCREENER") return tools.filter(t => SCREENER_TOOLS.has(t.function.name));
@@ -325,10 +330,9 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const NO_RETRY_TOOLS = new Set(["deploy_position"]);
   const firedOnce = new Set();
   const mustUseRealTool = shouldRequireRealToolUse(goal, agentType, interactive);
-  // The one tool list of this call: every provider is shown it, and nothing outside it runs.
-  const offeredTools = getToolsForRole(agentType, goal);
-  const offeredNames = new Set(offeredTools.map((t) => t.function.name));
-  let sawToolCall = false; // an offered tool was called (a refused one is not tool use)
+  const offeredTools = getToolsForRole(agentType, goal); // the schemas every provider is sent
+  const permitted = permittedTools(agentType); // what may run
+  let sawToolCall = false; // a permitted tool was called (a refused one is not tool use)
   let sawTxCall = false; // a transaction tool was called (executed or refused by its checks)
   let noToolRetryCount = 0;
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
@@ -592,14 +596,14 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         log("agent", msg.content);
         return { content: msg.content, userMessage: goal };
       }
-      if (msg.tool_calls.some((tc) => offeredNames.has(toolNameOf(tc)))) sawToolCall = true;
+      if (msg.tool_calls.some((tc) => permitted.has(toolNameOf(tc)))) sawToolCall = true;
       emptyStreak = 0;
 
-      // A tool this role was not offered: refused before the once-per-session check, the deploy
+      // A tool outside the role's permitted set: refused before the once-per-session check, the deploy
       // claim, the callbacks, the toolGate and the executor. The model gets an error result.
       const refuseToolCall = (toolCall) => {
         const name = cleanName(toolNameOf(toolCall));
-        log("agent", `[TOOL_ROLE] ${agentType}: refused ${name} (not offered to this role)`);
+        log("agent", `[TOOL_ROLE] ${agentType}: refused ${name} (not permitted for this role)`);
         return {
           role: "tool",
           tool_call_id: toolCall.id,
@@ -680,7 +684,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       // checks (free slots, duplicates, balance) see what the previous one did. The rest run in parallel.
       let lastTx = null;
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
-        if (!offeredNames.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
+        if (!permitted.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
         if (!TX_TOOLS.has(toolNameOf(toolCall))) return runToolCall(toolCall);
         sawTxCall = true;
         lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);
