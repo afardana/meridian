@@ -81,6 +81,7 @@ export function settingValue(key, cfg = config) {
     degenMinTvlUsd: cfg.screening?.degenMinTvlUsd,
     degenMaxPoolSharePct: cfg.screening?.degenMaxPoolSharePct,
     degenGraceMinutes: m.degenGraceMinutes,
+    sameTokenPoolPreference: cfg.screening?.sameTokenPoolPreference,
     minVolumeTvlRatio: cfg.screening?.minVolumeTvlRatio,
     toxicConversionEnabled: m.toxicConversionEnabled,
     toxicConversionThresholdPct: m.toxicConversionThresholdPct,
@@ -246,6 +247,7 @@ function pageRows(page, cfg) {
         choiceRow("degenLaneMode", cfg),
         [inputButton("degenMinTvlUsd", cfg), inputButton("degenMaxPoolSharePct", cfg)],
         i("degenGraceMinutes"),
+        choiceRow("sameTokenPoolPreference", cfg),
         i("managementIntervalMin"),
         i("screeningIntervalMin"),
       ];

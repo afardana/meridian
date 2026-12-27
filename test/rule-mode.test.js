@@ -42,6 +42,7 @@ const KEYS = {
   holdLimitBounceMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   trailRereadShadowMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   graceBackstopStopMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
+  sameTokenPoolPreference:         [["fee_pct", "fee_rate"],             "fee_pct",   "fee_pct",  false],
   degenLaneMode:                   [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   harvestStraddleDecisionMode:     [["rule", "shadow", "llm"],           "rule",      "rule",     false],
   freshLaneMode:                   [["off", "shadow"],                   "shadow",    "shadow",   false],
@@ -114,6 +115,8 @@ const LEGACY = {
   graceBackstopStopMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-12-27 (tvl-lane.js): no earlier parse; absent and unknown → shadow
   harvestStraddleDecisionMode: (x) => (["rule", "shadow", "llm"].includes(x) ? x : "rule"),
+  // added 2026-12-28 (same-token-pool.js): no earlier parse; absent and unknown → fee_pct
+  sameTokenPoolPreference: (x) => (x === "fee_rate" ? x : "fee_pct"),
   degenLaneMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-11-27 (fresh-lane.js): no earlier parse; the spec IS the definition
   freshLaneMode: (x) => (x === "off" ? "off" : "shadow"),

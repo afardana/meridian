@@ -33,6 +33,7 @@
 import { tvlDistressRangeText } from "./tvl-floor-distress.js";
 import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
 import { DEGEN_LANE_MODES, degenRangeText } from "./tvl-lane.js";
+import { SAME_TOKEN_POOL_PREFERENCES } from "./same-token-pool.js";
 
 const distressAccepts = (key, unit) => {
   const range = tvlDistressRangeText(key); // the validator's own wording, e.g. "−95 … −1"
@@ -222,6 +223,11 @@ export const SETTINGS_HELP = Object.freeze({
     label: "Degen grace", page: "screen", kind: "number", unit: "min", digits: 0,
     help: "Profit grace (minutes) of a degen-lane position, after adoption or a straddle, instead of the normal one. Stops and profit rules start sooner when it is shorter. Used only when shorter than the grace it replaces and while Degen lane is enforce; it also changes graces already running after an adoption.",
     accepts: `a number of minutes ${degenRangeText("degenGraceMinutes")}`,
+  },
+  sameTokenPoolPreference: {
+    label: "Same-token pool", page: "screen", kind: "choice", choices: [...SAME_TOKEN_POOL_PREFERENCES], button: "Pool",
+    help: "Which pool is taken when one token has several eligible pools. fee_pct (default): the one with the highest base fee tier (3 % before 1 %), even if that pool is in the degen lane and the other is a normal one; its own TVL then sets size and grace. fee_rate: normal lane first, then the highest fees per TVL, as before 28 Dec 2026.",
+    accepts: "fee_pct or fee_rate",
   },
   minTxPerMin: {
     label: "Min Tx/min", page: "screen", kind: "number", unit: "swaps/min", digits: 1,

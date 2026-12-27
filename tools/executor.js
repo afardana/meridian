@@ -63,6 +63,7 @@ import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
+import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, sameTokenPreference } from "../same-token-pool.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
@@ -566,7 +567,7 @@ async function validateDeployPoolThresholds(args) {
   // fresh pool detail we already fetched, so it costs nothing extra. Read by the
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
-  return { pass: true, entryMarketData, baseMint, scoutTier, ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
+  return { pass: true, entryMarketData, baseMint, scoutTier, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
 /**
@@ -1043,6 +1044,7 @@ const toolMap = {
       degenMinTvlUsd: ["screening", "degenMinTvlUsd"],
       degenMaxPoolSharePct: ["screening", "degenMaxPoolSharePct"],
       degenGraceMinutes: ["management", "degenGraceMinutes"],
+      sameTokenPoolPreference: ["screening", "sameTokenPoolPreference"],
       // Plan #12 (2026-08-22): steady-pool envelope. (The probe tier keys were removed
       // 2026-10-10 — lower-conviction deploys use deployAmountSol.)
       rankSteadyEnvelopeEnabled: ["screening", "rankSteadyEnvelopeEnabled"],
@@ -1249,6 +1251,7 @@ const toolMap = {
         normalizedVal = shape;
       }
       if (match[0] === "harvestStraddleDecisionMode" && !STRADDLE_DECISION_MODES.includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "sameTokenPoolPreference" && !SAME_TOKEN_POOL_PREFERENCES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
       if (match[0] === "degenMinTvlUsd" || match[0] === "degenMaxPoolSharePct" || match[0] === "degenGraceMinutes") {
         // Ranges: degenRangeText (tvl-lane.js); the band must stay under the normal minimum.
@@ -2611,6 +2614,13 @@ async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
         log("executor_warn", `[DUP_TOKEN] ${args.pool_name || args.pool_address}: base mint unknown (pool detail has no token X mint, no base_mint argument) — duplicate-token check skipped`);
       }
       if (dupToken.refuse) return { pass: false, reason: dupToken.reason };
+
+      // Same-token pool preference (same-token-pool.js): a caller may name any pool, so this only
+      // logs, from the last admission's eligible pools (in memory, ≤ 15 min old; no request).
+      if (sameTokenPreference(config.screening) === "fee_pct") {
+        const note = higherFeePoolNote({ name: args.pool_name || String(args.pool_address).slice(0, 8), mint: poolThresholds.baseMint, pool: args.pool_address, feePct: poolThresholds.feePct });
+        if (note) log("executor", note);
+      }
 
       // ── Scout tier: hard size clamp + concurrency cap ──────────────────
       // validateDeployPoolThresholds marked this deploy as a scout (sub-TVL-floor,

@@ -1,0 +1,233 @@
+// Same-token pool preference (same-token-pool.js, 2026-12-28): among one token's eligible pools the
+// highest base fee tier is admitted; fee_rate equals the commit before it.
+import { Keypair } from "@solana/web3.js";
+import bs58 from "bs58";
+process.env.OPENAI_API_KEY = "mock-key";
+process.env.DRY_RUN = "true";
+process.env.PERSIST_BACKEND = "json";
+process.env.WALLET_PRIVATE_KEY = bs58.encode(Keypair.generate().secretKey);
+process.env.RPC_URL = "http://127.0.0.1:9";
+delete process.env.TELEGRAM_BOT_TOKEN;
+
+import { test, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BASE = "a6c280e"; // origin/experimental before the preference
+const SOL = "So11111111111111111111111111111111111111112";
+const P = await import("../same-token-pool.js");
+const { config, reloadScreeningThresholds } = await import("../config.js");
+const scr = await import("../tools/screening.js");
+const { executeTool, _setToolForTests } = await import("../tools/executor.js");
+const { setSolPriceUsd } = await import("../sol-price.js");
+const { buildSystemPrompt } = await import("../prompt.js");
+const { createCandidateShare } = await import("../candidate-share.js");
+const fixture = JSON.parse(fs.readFileSync(path.join(ROOT, "test/fixtures/fresh-lane-winston.json"), "utf8"));
+
+const SC = { timeframe: "1h", minTvl: 100_000, minBinStep: 80, maxBinStep: 125, minVolumeTvlRatio: 0.05, minTxPerMin: 2, scoutTierEnabled: false, rankAdmitCount: 5, degenLaneMode: "enforce", degenMinTvlUsd: 15_000 };
+const pool = (name, mint, fee_pct, tvl, rate, over = {}) => ({ name, pool: `${name}pool`, fee_pct, tvl, holders: 1000, mcap: 1e6, bin_step: 100, volume_tvl_ratio: 1, tx_per_min: 10, fee_active_tvl_ratio: rate, base: { mint, symbol: "T" }, quote: { mint: SOL, symbol: "SOL" }, ...over });
+const admit = (pools, over = {}) => scr.admitByFeeRate(pools, { screening: { ...SC, ...over } });
+const names = (r) => r.admitted.map((x) => x.name);
+
+test("real discovery rows: fee_pct is the base tier in percent, dynamic_fee_pct is separate", () => {
+  const nio = fixture.rows.filter((r) => r.name === "NIO-SOL").map(scr.condensePool);
+  assert.deepEqual(nio.map((p) => p.fee_pct), [0.8, 2]);
+  assert.equal(new Set(nio.map((p) => p.base.mint)).size, 1);
+  assert.ok(nio[0].fee_active_tvl_ratio > nio[1].fee_active_tvl_ratio, "the lower tier has the better fee rate");
+  assert.ok(nio.every((p) => p.dynamic_fee_pct !== p.fee_pct));
+  const over = { timeframe: "5m", minTvl: 20_000, minTxPerMin: 0 };
+  assert.deepEqual(admit(nio, over).admitted.map((a) => a.pool.fee_pct), [2]);
+  assert.deepEqual(admit(nio, { ...over, sameTokenPoolPreference: "fee_rate" }).admitted.map((a) => a.pool.fee_pct), [0.8]);
+});
+
+test("the highest tier wins across lanes and the lane follows the chosen pool", () => {
+  const u = [pool("N1", "M", 1, 300_000, 5), pool("D3", "M", 3, 40_000, 1), pool("N2", "M", 2, 200_000, 9), pool("Z", "Z", 1, 150_000, 0.1)];
+  const r = admit(u);
+  assert.deepEqual(names(r), ["Z", "D3"], "D3 is a degen pool now, ordered behind the normal token");
+  assert.equal(r.admitted[1].degen, true);
+  assert.deepEqual(r.admitted[1].alternates.map((a) => a.name), ["N2", "N1"]);
+  assert.match(r.rejected.find((x) => x.name === "N1").reason, /same base token as a higher-fee pool \(3 % over 1 %\)/);
+  assert.deepEqual(names(admit(u, { sameTokenPoolPreference: "fee_rate" })), ["N2", "Z"]);
+  // shadow: the band is not eligible, so the best normal pool wins, and the line says what enforce would do
+  const sh = admit(u, { degenLaneMode: "shadow" });
+  assert.deepEqual(names(sh), ["N2", "Z"]);
+  assert.deepEqual(sh.degenWouldAdmit.map((w) => w.name), ["D3"]);
+  // a top performer and a steady-envelope row go through the same cut
+  assert.deepEqual(names(admit([pool("TP", "M", 1, 300_000, 99, { top_performer: true }), pool("ST", "M", 5, 120_000, 0.01, { steady_envelope: true, fee_active_tvl_ratio_24h: 2 })])), ["ST"]);
+});
+
+test("ties keep the older order; unknown tiers are lowest; symbol is not identity", () => {
+  const u = (a, b) => [pool("A", "M", a, 150_000, 1), pool("B", "M", b, 150_000, 2)];
+  assert.deepEqual(names(admit(u(2, 2))), ["B"]);
+  assert.deepEqual(names(admit([pool("D", "M", 2, 40_000, 9), pool("N", "M", 2, 150_000, 1)])), ["N"], "tie: normal lane first");
+  for (const bad of [undefined, null, NaN, "", "x", {}, [], true, -1, Infinity]) {
+    assert.equal(P.feeTierPct({ fee_pct: bad }), null, String(bad));
+    assert.deepEqual(names(admit(u(0.1, bad))), ["A"]);
+    assert.deepEqual(names(admit(u(bad, bad))), ["B"]);
+  }
+  assert.deepEqual(names(admit(u("3", 2))), ["A"]);
+  assert.deepEqual(names(admit([pool("A", "M1", 1, 150_000, 1), pool("B", "M2", 3, 150_000, 2)])), ["B", "A"]);
+  assert.equal(admit([pool("A", undefined, 1, 150_000, 1), pool("B", undefined, 3, 150_000, 2)]).admitted.length, 2, "no mint: never merged");
+});
+
+test("a higher tier that fails a gate does not cost the token its other pool", () => {
+  for (const over of [{ tx_per_min: 0.1 }, { bin_step: 20 }, { tvl: 9_000 }, { quote: { mint: "USDC", symbol: "USDC" } }, { price_change_pct: -40 }]) {
+    assert.deepEqual(names(admit([pool("HI", "M", 5, 150_000, 9, over), pool("LO", "M", 1, 150_000, 1)])), ["LO"], JSON.stringify(over));
+  }
+});
+
+test("a pool dropped by a pool gate hands over to the next one; a token-level drop does not", async () => {
+  const run = async (bad, { pvp = false } = {}) => {
+    const u = [pool("HI", "M", 5, 150_000, 9), pool("MID", "M", 3, 150_000, 1), pool("LO", "M", 1, 150_000, 4), pool("Z", "Z", 1, 150_000, 2)];
+    const ranked = admit(u);
+    const filteredOut = ranked.rejected.map((x) => ({ name: x.name, reason: x.reason, pool_address: x.pool }));
+    const prepare = (sv) => { sv.pool._poolChoice = { others: sv.alternates.map((o) => ({ fee_pct: o.pool.fee_pct })) }; return sv.pool; };
+    let admitted = ranked.admitted.map((s) => s.pool);
+    const gate = async (l) => { const k = l.filter((p) => { if (!bad.includes(p.name)) return true; filteredOut.push({ name: p.name, reason: "pump gate: x", pool_address: p.pool }); return false; }); l.splice(0, l.length, ...k); };
+    if (pvp) admitted = admitted.filter((p) => p.name !== "HI");
+    const beforeGates = [...admitted];
+    await gate(admitted);
+    const rep = await scr.replaceDroppedPools({ admitted, beforeGates, ranked, prepare, gate, filteredOut });
+    return { out: admitted.map((p) => p.name), rep, filteredOut };
+  };
+  assert.deepEqual((await run([])).out, ["HI", "Z"]);
+  const one = await run(["HI"]);
+  assert.deepEqual(one.out, ["Z", "MID"], "ordered by the pool now in use");
+  assert.equal(P.poolChoiceLine(one.rep[0]), "pool choice: 3 % fee tier chosen over 1 other pool(s) of this token (fee tiers 1 %); the 5 % pool was dropped (pump gate: x)");
+  assert.equal(one.filteredOut.some((f) => f.name === "MID"), false);
+  assert.deepEqual((await run(["HI", "MID"])).out, ["LO", "Z"]);
+  assert.deepEqual((await run(["HI", "MID", "LO"])).out, ["Z"]);
+  assert.deepEqual((await run([], { pvp: true })).out, ["Z"]);
+});
+
+test("candidate line and token score", () => {
+  const p = { fee_pct: 3, s: 10, _poolChoice: { others: [{ fee_pct: 1, degen_score: 60 }, { fee_pct: null, degen_score: 5 }] } };
+  assert.equal(P.poolChoiceLine(p), "pool choice: 3 % fee tier chosen over 2 other pool(s) of this token (fee tiers 1 %, ? %)");
+  assert.equal(P.poolChoiceLine({ fee_pct: 3 }), null);
+  assert.equal(P.tokenBestScore(p, (x) => x.s), 60);
+  assert.equal(P.tokenBestScore({ s: 10 }, (x) => x.s), 10);
+  const idx = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
+  assert.match(idx, /choiceLine \? `  \$\{choiceLine\}` : null/);
+  assert.equal((idx.match(/tokenBestScore\(/g) || []).length, 2);
+});
+
+test("fee_rate equals the base commit on random universes; fee_pct admits the same tokens when nothing is cut", async (t) => {
+  let tar;
+  try { tar = execFileSync("git", ["archive", BASE], { cwd: ROOT, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] }); } catch { t.skip(`base commit ${BASE} not available`); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pool-pref-base-"));
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  execFileSync("tar", ["-x", "-C", dir], { input: tar });
+  let nm = ROOT; while (!fs.existsSync(path.join(nm, "node_modules"))) nm = path.dirname(nm);
+  fs.symlinkSync(fs.realpathSync(path.join(nm, "node_modules")), path.join(dir, "node_modules"));
+  const base = await import(path.join(dir, "tools/screening.js"));
+  let seed = 11; const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const pick = (a) => a[Math.floor(rnd() * a.length)];
+  let changed = 0;
+  for (let i = 0; i < 1500; i++) {
+    const u = Array.from({ length: 1 + Math.floor(rnd() * 14) }, (_, k) => pool(`P${k}`, rnd() < 0.05 ? undefined : `m${Math.floor(rnd() * 5)}`, pick([0.8, 1, 2, 3, 5, undefined, NaN]), Math.round(5_000 + rnd() * 200_000), rnd() < 0.05 ? undefined : Math.round(rnd() * 8) / 4, {
+      tx_per_min: rnd() * 8, bin_step: rnd() < 0.1 ? 20 : 100, price_change_pct: rnd() * 60 - 35, top_performer: rnd() < 0.2, steady_envelope: rnd() < 0.2, fee_active_tvl_ratio_24h: rnd() < 0.2 ? rnd() * 10 : null,
+    }));
+    const cfg = { ...SC, scoutTierEnabled: rnd() < 0.5, rankAdmitCount: 1 + Math.floor(rnd() * 6), degenLaneMode: pick(["off", "shadow", "enforce"]) };
+    const b = base.admitByFeeRate(structuredClone(u), { screening: cfg });
+    assert.deepEqual(scr.admitByFeeRate(structuredClone(u), { screening: { ...cfg, sameTokenPoolPreference: "fee_rate" } }), b);
+    const all = { ...cfg, rankAdmitCount: 99 };
+    const f = scr.admitByFeeRate(structuredClone(u), { screening: all }), b2 = base.admitByFeeRate(structuredClone(u), { screening: all });
+    const tokens = (r) => r.admitted.map((a) => a.pool.base.mint ?? a.name).sort();
+    assert.deepEqual(tokens(f), tokens(b2));
+    assert.equal(f.admitted.length + f.rejected.length, u.length);
+    for (const a of f.admitted) for (const o of a.alternates || []) assert.ok((P.feeTierPct(a.pool) ?? -1) >= (P.feeTierPct(o.pool) ?? -1));
+    if (JSON.stringify(names(f)) !== JSON.stringify(names(b2))) changed++;
+  }
+  assert.ok(changed > 200, `the preference matters in this sample (${changed})`);
+});
+
+// ── the real fetch, the share and the deploy check ───────────────────────────────────────────
+const POOLS = { hi: "ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd", lo: "3Ey68w4bi12Ko3Aq71TE4B6GuxLmeTjwgUCQrcXCGaeh" };
+const MINT = "XMint1111111111111111111111111111111111111";
+const row = (address, fee_pct, tvl, ratio) => ({
+  pool_address: address, name: "X-SOL", pool_type: "dlmm", fee_pct, token_x: { symbol: "X", address: MINT, market_cap: 1e6 }, token_y: { symbol: "SOL", address: SOL },
+  tvl, active_tvl: tvl, volume: tvl * 2, fee_active_tvl_ratio: ratio, swap_count: 6000, base_token_holders: 1500, volatility: 2.1, dlmm_params: { bin_step: 100 },
+});
+let requests = 0;
+const universe = [row(POOLS.lo, 1, 300_000, 0.9), row(POOLS.hi, 3, 150_000, 0.4)];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  const u = decodeURIComponent(String(url));
+  if (!u.includes("pool-discovery-api")) throw new Error("no network in tests");
+  requests++;
+  const one = Object.values(POOLS).find((a) => u.includes(a));
+  const data = one ? universe.filter((r) => r.pool_address === one) : universe;
+  return { ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => ({ data: structuredClone(data), total: data.length }) };
+};
+const logs = [];
+const orig = { log: console.log, error: console.error };
+console.log = (...a) => logs.push(a.join(" "));
+console.error = (...a) => logs.push(a.join(" "));
+const restore = _setToolForTests("deploy_position", async () => ({ success: true, dry_run: true }));
+after(() => { restore?.(); globalThis.fetch = realFetch; Object.assign(console, orig); });
+beforeEach(() => {
+  Object.assign(config.screening, { ...SC, maxTvl: 800_000, topPerformersEnabled: false, avoidPvpSymbols: false, pumpGateMode: "off", sameTokenPoolPreference: "fee_pct" });
+  Object.assign(config.management, { deployAmountSol: 0.4 });
+  setSolPriceUsd(100); logs.length = 0;
+});
+
+test("getTopCandidates picks the 3 % pool; the share key follows the setting", async () => {
+  const r = await scr.getTopCandidates({ limit: 5 });
+  assert.deepEqual(r.candidates.map((c) => c.pool), [POOLS.hi]);
+  assert.deepEqual(r.candidates[0]._poolChoice.others.map((o) => [o.pool, o.fee_pct]), [[POOLS.lo, 1]]);
+  const share = createCandidateShare({ fetch: scr.getTopCandidates, keyOf: () => JSON.stringify(config.screening), recheck: async () => ({ ok: true }) });
+  await share.fetchAndStore({ limit: 5 });
+  config.screening.sameTokenPoolPreference = "fee_rate";
+  const again = await share.fetchOrReuse({ limit: 5, positions: [] });
+  assert.deepEqual(again.candidates.map((c) => c.pool), [POOLS.lo]);
+  assert.equal("_poolChoice" in again.candidates[0], false);
+  assert.equal(share.stats.reused, 0);
+});
+
+test("pump gate in enforce on the 3 % pool: the real fetch hands over to the 1 % pool", async () => {
+  const { getPoolChange24h } = await import("../pump-gate.js");
+  const now = Math.floor(Date.now() / 1000);
+  const candles = (from, to) => Array.from({ length: 48 }, (_, i) => { const p = i < 30 ? from : to; return { timestamp: now - (47 - i) * 3600, open: p, high: p, low: p, close: p, volume: 1 }; });
+  assert.ok(await getPoolChange24h(POOLS.hi, { fetchCandles: async () => candles(1, 6) }) >= 100); // fills the gate's 10-min cache
+  await getPoolChange24h(POOLS.lo, { fetchCandles: async () => candles(1, 1) });
+  Object.assign(config.screening, { pumpGateMode: "enforce", pumpGateMax24hPct: 100 });
+  const r = await scr.getTopCandidates({ limit: 5 });
+  assert.deepEqual(r.candidates.map((c) => c.pool), [POOLS.lo]);
+  assert.match(P.poolChoiceLine(r.candidates[0]), /^pool choice: 1 % fee tier; the 3 % pool was dropped \(pump gate: /);
+  assert.deepEqual(r.all_filtered.map((x) => x.pool_address), [POOLS.hi]);
+  config.screening.sameTokenPoolPreference = "fee_rate"; // the older order never hands over
+  config.screening.pumpGateMax24hPct = -50;
+  assert.equal((await scr.getTopCandidates({ limit: 5 })).candidates.length, 0);
+});
+
+test("a deploy into the lower tier is allowed and logged, without a request more", async () => {
+  await scr.getTopCandidates({ limit: 5 });
+  const deploy = async (addr) => { logs.length = 0; requests = 0; const res = await executeTool("deploy_position", { pool_address: addr, pool_name: "X-SOL", amount_y: 0.5, bins_below: 62, bins_above: 0 }); return { res, n: requests, note: logs.filter((l) => l.includes("[POOL_FEE_PREF]")) }; };
+  const lo = await deploy(POOLS.lo);
+  assert.equal(lo.res.success, true, JSON.stringify(lo.res));
+  assert.equal(lo.note.length, 1);
+  assert.match(lo.note[0], /X-SOL: deploying into the 1 % pool while an eligible 3 % pool of the same token exists/);
+  assert.equal((await deploy(POOLS.hi)).note.length, 0);
+  config.screening.sameTokenPoolPreference = "fee_rate";
+  const old = await deploy(POOLS.lo);
+  assert.equal(old.note.length, 0); assert.equal(old.n, lo.n);
+  assert.equal(P.higherFeePoolNote({ name: "X", mint: MINT, pool: POOLS.lo, feePct: 1 }, Date.now() + P.ELIGIBLE_POOLS_TTL_MS + 1), null, "stale");
+});
+
+test("setting: default, unknown value, reload, update_config, prompts", async () => {
+  assert.equal(P.sameTokenPreference({}), "fee_pct");
+  assert.equal(P.sameTokenPreference({ sameTokenPoolPreference: "FEE_RATE" }), "fee_pct");
+  reloadScreeningThresholds({ sameTokenPoolPreference: "fee_rate" });
+  assert.equal(config.screening.sameTokenPoolPreference, "fee_rate");
+  reloadScreeningThresholds({ minHolders: 500 });
+  assert.equal(config.screening.sameTokenPoolPreference, "fee_rate", "an unrelated override leaves it");
+  assert.equal((await executeTool("update_config", { changes: { sameTokenPoolPreference: "highest" } })).success, false);
+  assert.equal((await executeTool("update_config", { changes: { sameTokenPoolPreference: "fee_pct" } })).success, true);
+  assert.equal(config.screening.sameTokenPoolPreference, "fee_pct");
+  for (const role of ["SCREENER", "MANAGER", "GENERAL"]) assert.ok(!buildSystemPrompt(role, {}, []).includes("sameTokenPoolPreference"));
+});

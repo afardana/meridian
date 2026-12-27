@@ -119,6 +119,7 @@ import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
+import { poolChoiceLine, tokenBestScore } from "./same-token-pool.js";
 import { degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
@@ -2711,6 +2712,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         ? `  scout_tier: TVL below the $${config.screening.minTvl} floor — admitted as a HISTORY-BUILDING scout. The executor will cap the deploy at ${config.screening.scoutSizeSol ?? 0.12} SOL regardless of the amount you pass. Judge it on token quality and momentum; the small size already prices in the thin-pool risk.`
         : null;
       const degenLine = pool._degenLane ? degenCandidateLine(pool.tvl ?? pool.active_tvl, degenLaneConfig(config.screening).sharePct) : null;
+      const choiceLine = poolChoiceLine(pool);
       const simLine = formatPoolSimLine(pool, {
         deposit_usd: deployUsd,
         minBinsBelow: config.strategy.minBinsBelow,
@@ -2757,6 +2759,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         pvpLine,
         scoutLine,
         degenLine,
+        choiceLine ? `  ${choiceLine}` : null,
         pool.steady_envelope
           ? `  steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the ${config.screening.timeframe} burst floor — fee/TVL 24h ${pool.fee_active_tvl_ratio_24h != null ? pool.fee_active_tvl_ratio_24h.toFixed(2) + "%" : "?"} (own hourly avg ${pool.fee_active_tvl_ratio_24h != null ? (pool.fee_active_tvl_ratio_24h / 24).toFixed(3) + "%/hr" : "?"}) vs this ${config.screening.timeframe} window ${pool.fee_active_tvl_ratio != null ? Number(pool.fee_active_tvl_ratio).toFixed(3) + "%" : "?"}. Steady ≠ calm: check the pool_price_change line below — a SOL-below ladder opened at the top of an up-move goes OOR-above on the first uptick and earns nothing (GTA6-SOL 2026-08-22: +18% window move → OOR in 7 min, 0 fees, low-yield close).`
           : null,
@@ -4055,8 +4058,9 @@ export function startCronJobs() {
             return v.mode === "enforce" && v.wouldSkip;
           } catch { return false; }
         };
+        const oppScore = (c) => tokenBestScore(c, (p) => degenScore(p, config.opportunity));
         const candidates = (top?.candidates || []).filter((c) => !quoteTokenRejectReason(c) && !postStopBlocks(c))
-          .sort((a, b) => degenScore(b, config.opportunity) - degenScore(a, config.opportunity));
+          .sort((a, b) => oppScore(b) - oppScore(a));
         if (!candidates.length) return;
 
         const minScore = config.opportunity.minScore;
@@ -4070,7 +4074,7 @@ export function startCronJobs() {
         const poolCooldownMs = Math.max(0, Number(config.opportunity.retriggerCooldownMin ?? 30)) * 60 * 1000;
         let trigger = null;
         for (const c of candidates) {
-          const s = degenScore(c, config.opportunity);
+          const s = oppScore(c);
           if (s < floor) break; // sorted desc — nothing below can qualify either
           const lastTs = _oppPoolLastTriggered.get(c.pool);
           if (lastTs && Date.now() - lastTs < poolCooldownMs) continue; // recently triggered (likely declined) — let the cron re-evaluate
@@ -5656,7 +5660,8 @@ function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
   const hasNarrative = !!n?.narrative;
   // Degen Score is the conviction signal for a solo deploy. Smart wallet is NO LONGER a
   // gate here — it's a confidence boost surfaced to the LLM, not a requirement.
-  const degen = degenScore(pool, config.opportunity);
+  // tokenBestScore: the token's best eligible pool, so the same-token choice cannot lose a token.
+  const degen = tokenBestScore(pool, (p) => degenScore(p, config.opportunity));
   const degenStrong = degen >= (config.screening.loneCandidateMinDegen ?? 50);
   const globalFeesSol = Number(tokenInfo.global_fees_sol);
   // gmgn_top10_holder_pct / gmgn_bot_degen_pct are the safety-enrichment field names (enforce mode).

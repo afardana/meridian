@@ -204,7 +204,7 @@ test("bot admission under the lane minimum: identical to the base commit in ever
   const pools = [5_000, 9_999, 10_000, 14_999, 15_000, 99_999, 100_000].map((tvl, i) => ({ name: `P${i}`, pool: `P${i}pool`, tvl, holders: 1000, mcap: 1e6, bin_step: 100, volume_tvl_ratio: 1, tx_per_min: 10, fee_active_tvl_ratio: 9 - i, base: { mint: `m${i}` }, quote: { mint: SOL, symbol: "SOL" } }));
   const base = baseDir ? await import(path.join(baseDir, "tools/screening.js")) : null;
   for (const degenLaneMode of ["off", "shadow", "enforce"]) for (const scoutTierEnabled of [false, true]) {
-    const cfg = { screening: { ...config.screening, timeframe: "1h", minBinStep: 80, maxBinStep: 125, minVolumeTvlRatio: 0.05, minTxPerMin: 2, rankAdmitCount: 9, degenLaneMode, scoutTierEnabled } };
+    const cfg = { screening: { ...config.screening, timeframe: "1h", minBinStep: 80, maxBinStep: 125, minVolumeTvlRatio: 0.05, minTxPerMin: 2, rankAdmitCount: 9, sameTokenPoolPreference: "fee_rate", degenLaneMode, scoutTierEnabled } };
     const r = scr.admitByFeeRate(pools, cfg);
     assert.ok(r.admitted.filter((x) => x.degen).every((x) => ["P4", "P5"].includes(x.name)));
     assert.equal(r.admitted.some((x) => ["P2", "P3"].includes(x.name)), scoutTierEnabled, "scouts as before");

@@ -132,6 +132,9 @@ export const RULE_MODE_SPECS = Object.freeze({
   // tvl-lane.js degenLaneConfig() + config.js load (2026-12-27; no earlier parse). The degen entry
   // lane: absent and any unknown value → shadow (log only — a typo never admits a pool).
   degenLaneMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
+  // same-token-pool.js sameTokenPreference() + config.js load (2026-12-28; no earlier parse).
+  // Which eligible pool of a token is admitted: absent and any unknown value → fee_pct.
+  sameTokenPoolPreference: spec({ allowed: Object.freeze(["fee_pct", "fee_rate"]), fallback: "fee_pct", normalize: "strict" }),
   // fee-edge.js evaluateFeeEdgeGate() + tools/executor.js (String(x ?? "shadow"), enforce not
   // built → shadow); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   feeEdgeGateMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
