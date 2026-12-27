@@ -87,8 +87,10 @@ export function degenLaneConfig(cfg = {}, { warn = _defaultWarn } = {}) {
 /** update_config validation of one key; `minTvl` = the normal minimum the band must stay under. */
 export function isValidDegenValue(key, raw, { minTvl } = {}) {
   if (key === "degenLaneMode") return DEGEN_LANE_MODES.includes(raw);
+  if (key === "degenMaxBotHoldersPct" && raw === null) return true; // cleared: maxBotHoldersPct applies
   const n = strictNumber(raw);
   if (n == null) return false;
+  if (key === "degenMaxBotHoldersPct") return n >= 1 && n <= 100;
   if (key === "degenMinTvlUsd") return n >= RUG_FLOOR_TVL_USD && (minTvl === undefined || n < Number(minTvl));
   if (key === "degenMaxPoolSharePct") return n >= DEGEN_MIN_SHARE_PCT && n <= DEGEN_MAX_SHARE_PCT;
   if (key === "degenGraceMinutes") return n > 0;
@@ -100,7 +102,37 @@ export function degenRangeText(key) {
   if (key === "degenMinTvlUsd") return `${RUG_FLOOR_TVL_USD.toLocaleString("en-US")} or more and under minTvl`;
   if (key === "degenMaxPoolSharePct") return `${DEGEN_MIN_SHARE_PCT} … ${DEGEN_MAX_SHARE_PCT}`;
   if (key === "degenGraceMinutes") return "above 0";
+  if (key === "degenMaxBotHoldersPct") return "1 … 100";
   return DEGEN_LANE_MODES.join(", ");
+}
+
+/** degenMaxBotHoldersPct as stored in config: a number 1–100, else null (absent, null or invalid). */
+export function readDegenBotHolders(raw, { warn = _defaultWarn } = {}) {
+  if (raw === undefined || raw === null) return null;
+  if (isValidDegenValue("degenMaxBotHoldersPct", raw)) return strictNumber(raw);
+  warnOnce(warn, `[DEGEN_LANE] degenMaxBotHoldersPct ${JSON.stringify(raw)} is invalid (${degenRangeText("degenMaxBotHoldersPct")} expected) — maxBotHoldersPct applies`);
+  return null;
+}
+
+/** The degen lane's own bot-holder limit while it is in force (lane in enforce, key set), else null. */
+export function degenBotHolderLimit(cfg = {}) {
+  return degenLaneConfig(cfg, { warn: null }).mode === "enforce" ? readDegenBotHolders(cfg?.degenMaxBotHoldersPct, { warn: null }) : null;
+}
+
+/**
+ * The bot-holder limit (%) of one screening candidate — the ONE reader for the filter and the
+ * lone-candidate check: the degen limit for a candidate admitted on that lane, else
+ * maxBotHoldersPct as it is. `note` marks the degen limit in log lines and reasons.
+ */
+export function botHolderLimitFor(pool, cfg = {}) {
+  const degen = pool?._degenLane === true ? degenBotHolderLimit(cfg) : null;
+  return degen != null ? { limit: degen, note: " (degen lane)" } : { limit: cfg?.maxBotHoldersPct, note: "" };
+}
+
+/** "a% > b%[ (degen lane)]" when the candidate is over its limit, else null (unknown % passes). */
+export function botHolderExcess(pool, botPct, cfg = {}) {
+  const { limit, note } = botHolderLimitFor(pool, cfg);
+  return botPct != null && limit != null && botPct > limit ? `${botPct}% > ${limit}%${note}` : null;
 }
 
 /**

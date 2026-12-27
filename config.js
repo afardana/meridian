@@ -16,7 +16,7 @@ import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
-import { degenLaneConfig, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
+import { degenLaneConfig, readDegenBotHolders, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
 import { setRunupEntryWarn, runupEntryConfig, RUNUP_DEFAULTS } from "./runup-entry.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
@@ -205,6 +205,8 @@ export const config = {
     degenLaneMode:        degenLaneConfig(u, { warn: null }).configuredMode,
     degenMinTvlUsd:       u.degenMinTvlUsd ?? DEGEN_DEFAULT_MIN_TVL_USD,
     degenMaxPoolSharePct: degenLaneConfig(u).sharePct,
+    // Bot-holder limit (%) for degen-lane candidates only (enforce); null = maxBotHoldersPct.
+    degenMaxBotHoldersPct: readDegenBotHolders(u.degenMaxBotHoldersPct),
     // Which eligible pool of ONE token is admitted (same-token-pool.js, 2026-12-28, operator):
     // fee_pct = the highest base fee tier, whatever the lane; fee_rate = the older order.
     sameTokenPoolPreference: modeFor("sameTokenPoolPreference", u.sameTokenPoolPreference),
@@ -1211,6 +1213,7 @@ export function reloadScreeningThresholds(overrides = null) {
     runupEntryConfig(s, config.management); // warns once about an unusable value
     if (fresh.degenMinTvlUsd != null) s.degenMinTvlUsd = fresh.degenMinTvlUsd;
     if (fresh.degenMaxPoolSharePct != null) s.degenMaxPoolSharePct = degenLaneConfig({ ...s, degenMaxPoolSharePct: fresh.degenMaxPoolSharePct }).sharePct;
+    if (overrides == null || fresh.degenMaxBotHoldersPct !== undefined) s.degenMaxBotHoldersPct = readDegenBotHolders(fresh.degenMaxBotHoldersPct);
     if (fresh.degenGraceMinutes != null) config.management.degenGraceMinutes = fresh.degenGraceMinutes;
     degenLaneConfig(s); // warns once when the band became unusable
     if (fresh.maxTvl         !== undefined) s.maxTvl   = fresh.maxTvl;

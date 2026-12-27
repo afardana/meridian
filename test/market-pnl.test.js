@@ -562,7 +562,7 @@ describe("(f) the model never sees the market fields", () => {
         // 2026-12-28: the "do not chase a pump" sentences were removed from the screener's text.
         const b = withoutChaseRule(b0).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health")
           // The parent serialises today's config: the five degen-lane entries and the five of the harvest straddle decision (2026-12-27) are left out of the prompt now.
-          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|sameTokenPoolPreference|runupEntry(?:Mode|MinChangePct|BinsBelow|BinsAbove|MaxImpactPct)|degenGraceMinutes|harvestStraddleDecisionMode|harvestStraddleDecisionTimeoutSec|harvestStraddleLlmM(?:inSide|in|ax)Bins)":\s*(?:"[a-z_]+"|[\d.]+|null),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
+          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|degenMaxBotHoldersPct|sameTokenPoolPreference|runupEntry(?:Mode|MinChangePct|BinsBelow|BinsAbove|MaxImpactPct)|degenGraceMinutes|harvestStraddleDecisionMode|harvestStraddleDecisionTimeoutSec|harvestStraddleLlmM(?:inSide|in|ax)Bins)":\s*(?:"[a-z_]+"|[\d.]+|null),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
         assert.equal(a, b, String(role));
         for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
       }
