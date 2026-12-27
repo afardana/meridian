@@ -34,6 +34,7 @@ import { tvlDistressRangeText } from "./tvl-floor-distress.js";
 import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
 import { DEGEN_LANE_MODES, degenRangeText } from "./tvl-lane.js";
 import { SAME_TOKEN_POOL_PREFERENCES } from "./same-token-pool.js";
+import { RUNUP_ENTRY_MODES, runupRangeText } from "./runup-entry.js";
 
 const distressAccepts = (key, unit) => {
   const range = tvlDistressRangeText(key); // the validator's own wording, e.g. "−95 … −1"
@@ -281,6 +282,31 @@ export const SETTINGS_HELP = Object.freeze({
     label: "Straddle decision", page: "strategy", kind: "choice", choices: ["rule", "shadow", "llm"], button: "Straddle",
     help: "Who decides when a position has completed a round trip above its range: rule (default) re-centres it when the last 5m candles still rise, else cashes out. llm: the management model decides and picks the bins below and above; without a usable answer in 45 s the rule decides. shadow: the model is asked and logged only. Needs harvestStraddleMode enforce.",
     accepts: "rule, shadow or llm",
+  },
+  runupEntryMode: {
+    label: "Run-up entry", page: "strategy", kind: "choice", choices: [...RUNUP_ENTRY_MODES], button: "Run-up",
+    help: "How a new deploy opens in a pool whose price just rose by Run-up min or more. enforce: the token side is bought first and the position reaches a few bins above the price. shadow (default): the usual SOL-only ladder, only logged. off: nothing. The research found no gain over the ladder (about 0.28 % of capital worse per entry); under $100k TVL it looked worse still. Deploys under about 0.62 SOL stay SOL-only: the purchase would be too small.",
+    accepts: "off, shadow or enforce",
+  },
+  runupEntryMinChangePct: {
+    label: "Run-up min", page: "strategy", kind: "number", unit: "%", digits: 1,
+    help: "Price rise over the screening window (1h by default) from which a new deploy counts as a run-up entry. Lower = more deploys get the two-sided shape. No effect while Run-up entry is off.",
+    accepts: `a % ${runupRangeText("runupEntryMinChangePct")}`,
+  },
+  runupEntryBinsBelow: {
+    label: "Run-up bins below", page: "strategy", kind: "number", unit: "bins", digits: 0,
+    help: "SOL bins under the price of a run-up entry. More bins = more room for a pullback and a smaller share bought as the token.",
+    accepts: `a whole number, ${runupRangeText("runupEntryBinsBelow")}`,
+  },
+  runupEntryBinsAbove: {
+    label: "Run-up bins above", page: "strategy", kind: "number", unit: "bins", digits: 0,
+    help: "Token bins above the price of a run-up entry. 5 means about 8 % of the deploy is bought as the token. More bins did worse in the research, because the price fell within two hours in about half the cases.",
+    accepts: `a whole number, ${runupRangeText("runupEntryBinsAbove")}`,
+  },
+  runupEntryMaxImpactPct: {
+    label: "Run-up max impact", page: "strategy", kind: "number", unit: "%", digits: 1, nullable: true,
+    help: "Largest quoted cost of buying the token side, against the pool's own price. Above it nothing is bought and the deploy stays the SOL-only ladder. Not set, it follows the straddle's cap (harvestStraddleMaxImpactPct).",
+    accepts: `a % in the range ${runupRangeText("runupEntryMaxImpactPct")}, or off to follow the straddle's cap`,
   },
   rebalanceMaxCount: {
     label: "Rebal max count", page: "strategy", kind: "number", unit: "", digits: 0,

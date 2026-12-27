@@ -108,7 +108,7 @@ and the Meteora **Top Performers** tab (10, 24h-ranked, *not* re-fetched). Then,
 7. **LLM suppressors** — identical-set fingerprint (30 min), per-pool verdict cache (reads fields the
    condensed candidate does not carry → effectively never skips).
 8. **SCREENER prompt** — pick ≤1 pool, `bins_below = round(45 + vol/5·24)` clamped [45,69], `bins_above=0`,
-   SOL only, optional `conviction=low` (minimum size), lane width line wins when present, ANTI-LVR judgment on
+   SOL only, optional `conviction=low` (minimum size), lane width line wins when present, ANTI-LVR judgment (removed 2026-12-28, see runup-entry) on
    `pool_price_change`. The model calls `deploy_position`; the executor re-validates everything.
 
 Measured funnel (1,506 cycles, Sep 18–25): universe 24.9 → safety 20.8 → prescore pool 10 →
@@ -769,7 +769,7 @@ System prompt `buildSystemPrompt("SCREENER", …)` (prompt.js:41-185). Contents 
   - NARRATIVE QUALITY (120-123).
   - ENTRY TVL evidence block (125-130): 280 closes 2026-07-27 — `<30k` 11.8% disasters / −0.60 avg; `30–60k` 8.9% / −0.83; `60–100k` 14.8% / −2.13 (worst −59.7); `100–200k` 0% / +1.02; `>=200k` 0% / +1.78; exemption-pool caveat.
   - FEE EFFICIENCY (132), SIM (134), edge (136), MOMENTUM (138), SIMILAR PAST (140), FLOW LINE (141; ACCELERATING ≥1.5× makes a prior low-yield close stale; FADING ≤0.5× do not deploy), POOL MEMORY (143).
-  - LP PLAYBOOK (145-155): 1 consolidation/early-trend SOL-below spot ("token already up ~+50% in the last hour is a CHASE — skip"); 2 SPOT-ON-DUMP (price −10% to −35%, organic ≥80, positive net buyers); 3 ANTI-LVR (OOR-above pools on cooldown; don't chase pumps).
+  - LP PLAYBOOK (145-155): 1 consolidation/early-trend SOL-below spot ("token already up ~+50% in the last hour is a CHASE — skip", removed 2026-12-28); 2 SPOT-ON-DUMP (price −10% to −35%, organic ≥80, positive net buyers); 3 ANTI-LVR (OOR-above pools on cooldown; don't chase pumps).
   - INTEL SCORE (157-161): "Candidates below `minIntelScore` are auto-rejected" (text uses the gate-mode key even in rank mode), grade bands A80/B65/C50/D35, prefer B+.
   - DEPLOY RULES (163-175): amount from goal EXACTLY; `strategy = config.strategy.strategy` ("bid_ask" default) — never change; `shape` optional spot|curve|bidask (166-168); **bins**: if `targetDownsidePct` set → omit `bins_below` (executor computes), else `playstyle = X → range [min,max]` and **`bins_below = round(min + (candidate volatility/5)*(max−min)) clamped to [min,max]. bins_above = 0.`** (171); "Maximum 70 total bins (bins_below <= 69)" (173); bin steps in `[minBinStep-maxBinStep]` (174); "Pick ONE pool only if it qualifies" (175).
   - STRUCTURED CONFIDENCE (177-182): `CONFIDENCE: NN` + `THESIS: …` lines before `deploy_position` (parsed by llm-verdicts.js; non-blocking).

@@ -35,6 +35,8 @@ const EVT_ADD_LIQUIDITY = [31, 94, 125, 90, 227, 52, 61, 186];  // lb_pair, from
 const STRADDLE_DEDUPE_BEFORE_SEC = 600;
 const ENTRY_COST_MAX_ATTEMPTS = 3;
 const ENTRY_COST_LOG_MAX = 8;
+/** Purchases the bot made itself and measured at once. */
+const BOT_PURCHASE_KINDS = new Set(["straddle", "runup_entry"]);
 
 const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 const r6 = (v) => (v == null ? null : Math.round(v * 1e6) / 1e6);
@@ -160,7 +162,8 @@ export function straddleEntryCost({ swapSol, boughtTokens, solPerBase } = {}) {
 
 /**
  * Fold one measurement into the position's stored entry cost. Pure: returns the patch for
- * state.recordNetCostTracking. `kind`: "measured" (UI zap read from chain) | "straddle".
+ * state.recordNetCostTracking. `kind`: "measured" (UI zap read from chain) | "straddle" |
+ * "runup_entry" (the bot's own purchase before a two-sided entry, runup-entry-books.js).
  * Source: "straddle" while every counted purchase was the bot's own straddle, else "measured";
  * "none" when a scan found no purchase at all; an earlier measurement is never lost.
  */
@@ -172,7 +175,8 @@ export function mergeEntryCost(pos, { kind, cost_sol = 0, events = 0, at = new D
   let source;
   if (total === 0) source = "none";
   else if (kind === "straddle") source = prevEvents > 0 && prevSource === "measured" ? "measured" : "straddle";
-  else source = events > 0 ? "measured" : (prevSource === "straddle" ? "straddle" : "measured");
+  else if (kind === "runup_entry") source = "runup_entry";
+  else source = events > 0 ? "measured" : (BOT_PURCHASE_KINDS.has(prevSource) ? prevSource : "measured");
   const patch = {
     entry_cost_sol: r6(prevCost + (events > 0 ? (num(cost_sol) ?? 0) : 0)),
     entry_cost_events: total,
@@ -186,10 +190,10 @@ export function mergeEntryCost(pos, { kind, cost_sol = 0, events = 0, at = new D
   return patch;
 }
 
-/** Epoch seconds of the straddles already counted (their stage-B buys must not be re-read from chain). */
+/** Epoch seconds of the bot's own purchases already counted (straddles, run-up entries): not to be re-read from chain. */
 export function straddleTimes(pos) {
   return (Array.isArray(pos?.entry_cost_log) ? pos.entry_cost_log : [])
-    .filter((e) => e?.kind === "straddle")
+    .filter((e) => BOT_PURCHASE_KINDS.has(e?.kind))
     .map((e) => new Date(e.at).getTime() / 1000)
     .filter(Number.isFinite);
 }
@@ -376,7 +380,7 @@ export function netCostCardFields(pos, row = {}, mgmt = {}) {
   const pct = (sol) => (sol != null && capital > 0 ? (sol / capital) * 100 : null);
 
   const source = pos.entry_cost_source ?? null;
-  const entrySol = source === "measured" || source === "straddle" || source === "none"
+  const entrySol = source === "measured" || BOT_PURCHASE_KINDS.has(source) || source === "none"
     ? (num(pos.entry_cost_sol) ?? 0)
     : ((num(pos.entry_cost_events) ?? 0) > 0 ? num(pos.entry_cost_sol) : null); // "unavailable" after an earlier measurement keeps it
   const entryPct = pct(entrySol);

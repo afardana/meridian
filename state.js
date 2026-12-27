@@ -1472,6 +1472,9 @@ function newTrackedRow({
   // adoption time. Close paths subtract it so an adopted operator account's
   // recorded PnL covers the bot-managed span only (see applyAdoptionBasis).
   adoption_basis = null,
+  // Run-up entry (runup-entry.js, 2026-12-28): entry_shape + runup_entry + its entry cost and
+  // leftover, or runup_entry_shadow; absent on every other deploy.
+  runup_fields = null,
 }) {
   const deployedAtIso = deployed_at || new Date().toISOString();
   const storedStrategy = normalizePositionStrategy(strategy) || strategy || null;
@@ -1609,6 +1612,7 @@ function newTrackedRow({
     valuation_valid_ticks: 0,
     management_armed: !adopted,
     management_armed_at: adopted ? null : new Date().toISOString(),
+    ...(runup_fields || {}),
   };
 }
 
@@ -1636,6 +1640,17 @@ export function trackPosition({ event_action = "deploy", ...fields }) {
   });
   save(state);
   log("state", `${adopted ? "Adopted" : "Tracked new"} position: ${position} in pool ${pool}`);
+}
+
+const RUNUP_ROW_FIELDS = ["entry_shape", "runup_entry", "runup_entry_shadow", "expected_net_deposit_sol", "straddle_leftover"];
+/** Run-up entry fields on a deploy that was recovered after its send reported a failure. */
+export function stampRunupEntry(position_address, fields) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos || !fields) return false;
+  for (const k of [...RUNUP_ROW_FIELDS, ...NET_COST_FIELDS]) if (fields[k] !== undefined) pos[k] = fields[k];
+  save(state);
+  return true;
 }
 
 /**

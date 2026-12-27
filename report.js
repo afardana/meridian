@@ -197,6 +197,7 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...(p.hold_take_profit_pct != null ? { hold_take_profit_pct: p.hold_take_profit_pct } : {}), // take profit on HOLD: the level for a held position in enforce; absent otherwise (hold-take-profit.js)
         // Degen lane (tvl-lane.js): the scan row's fields; absent while degenLaneMode is off.
         ...(p.tvl_lane !== undefined ? { tvl_lane: p.tvl_lane ?? null, profit_grace_minutes: p.profit_grace_minutes ?? null } : {}),
+        ...(peekTrackedPosition(p.position)?.entry_shape ? { entry_shape: peekTrackedPosition(p.position).entry_shape } : {}), // "runup_two_sided" (runup-entry.js); absent otherwise
         ...straddleDecisionReportField(peekTrackedPosition(p.position)), // straddle_decision_last (straddle-decision.js); absent without one
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol

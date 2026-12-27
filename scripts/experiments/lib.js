@@ -1402,7 +1402,38 @@ function reportStraddleLlm(def, records, { now = Date.now() } = {}) {
   };
 }
 
+/**
+ * Two-sided entries after a price rise (docs/experiments/runup-entry.md, registered 2026-12-28). The
+ * records give the result, the count at −10 % or worse and the entry cost; the comparison with the
+ * SOL-only ladder is MODELLED and run by hand at the review, so `keep` stays null here unless the
+ * recorded net alone already fails. Report only.
+ */
+function reportRunupEntry(def, records, { now = Date.now() } = {}) {
+  const mine = records.filter((r) => !isRebalanceLeg(r) && recordOwner(r) === "bot");
+  const two = mine.filter((r) => r.entry_shape === "runup_two_sided");
+  const ladders = mine.filter((r) => r.runup_entry?.fallback);
+  const shadow = mine.filter((r) => r.runup_entry_shadow && typeof r.runup_entry_shadow === "object");
+  const net = (rows) => rows.reduce((s, r) => s + (netSol(r) ?? 0), 0);
+  const opened = [...two, ...ladders].map((r) => Date.parse(r.deployed_at ?? "") || tsOf(r) - (Number(r.minutes_held) || 0) * 60_000).filter(Number.isFinite);
+  const since = opened.length ? Math.min(...opened) : null;
+  const days = since == null ? null : (now - since) / DAY_MS;
+  const due = two.length >= 20 || (days != null && days >= 21);
+  const positive = two.length ? net(two) > 0 : null;
+  return {
+    n: two.length, days: days == null ? null : r4(days), review_due: due,
+    net_sol: r6(net(two)), disasters: two.filter(isDisaster).length, entry_cost_sol: r6(two.reduce((s, r) => s + (num(r.entry_cost_sol) ?? 0), 0)),
+    under_100k: two.filter((r) => num(r.entry_tvl) != null && Number(r.entry_tvl) < 100_000).length,
+    entries: two.map((r) => ({ ...recordRef(r), change_pct: num(r.runup_entry?.change_pct), entry_tvl: num(r.entry_tvl), capital_sol: num(r.amount_sol), net_sol: r6(netSol(r)), pnl_pct: num(r.pnl_pct), entry_cost_sol: num(r.entry_cost_sol) })),
+    sol_only: { n: ladders.length, net_sol: r6(net(ladders)), reasons: ladders.reduce((o, r) => { const k = String(r.runup_entry.fallback).replace(/◎?[\d.]+%?/g, "N"); o[k] = (o[k] || 0) + 1; return o; }, {}) },
+    shadow: { n: shadow.length, net_sol: r6(net(shadow)), disasters: shadow.filter(isDisaster).length, too_small: shadow.filter((r) => r.runup_entry_shadow.fallback).length },
+    net_positive: positive, vs_modelled_ladder: null,
+    keep: due && positive !== true ? false : null,
+    note: "report at 20 two-sided entries or 21 days; the SOL-only ladder on the same entries is modelled (docs/experiments/runup-entry.md, Counterfactual) and has to be run by hand — the operator decides, never automatic",
+  };
+}
+
 const REPORTERS = {
+  report_runup_entry: reportRunupEntry,
   report_straddle_llm: reportStraddleLlm,
   report_degen_lane: reportDegenLane,
   report_grace_shadow: reportGraceShadow,
@@ -1647,6 +1678,7 @@ function keyNumbers(e) {
   if (e.id === "hold-downside") return `n ${m.n_carrying}`;
   if (e.id === "straddle-trend-ceiling") return `flagged ${m.ceiling_would_skip?.n}, straddled ${m.ceiling_would_skip_straddled?.n} Σ ${fmtSol(m.ceiling_would_skip_straddled?.net_sol)}`;
   if (e.id === "degen-lane") return `degen bot closes ${m.n}/20, Σ ${fmtSol(m.net_sol)}, keep ${m.keep ?? "not due"}`;
+  if (e.id === "runup-entry") return `two-sided ${m.n}/20, Σ ${fmtSol(m.net_sol)}, ≤ −10 % ${m.disasters}, SOL-only ${m.sol_only.n}, shadow ${m.shadow.n}`;
   if (e.id === "straddle-llm-decision") return `decisions ${m.n}/20, differ ${m.differ}, graded ${m.differ_graded} Σ ${fmtSol(m.sum_delta_sol)}`;
   if (e.id === "post-stop-cooldown") return `would-skips ${m.would_skips}/${m.bot_carrying}, Σ ${fmtSol(m.would_skip_net_sol)}`;
   return "";

@@ -23,6 +23,7 @@ import { escapeHTML } from "./telegram.js";
 import { tvlFloorExitConfig } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
+import { runupEntryConfig } from "./runup-entry.js";
 import { SETTINGS_HELP, SETTINGS_PAGES, settingHelp } from "./settings-help.js";
 
 export const MENU_OUTDATED = "Menu outdated — reopen /settings";
@@ -59,6 +60,8 @@ export function settingValue(key, cfg = config) {
     case "tvlFloorExitLiquidityLeftPct": return tvlFloorLiquidityConfig(m, { warn: null }).leftPct;
     default: break;
   }
+  // The cap in force: its own value, else the straddle's (runup-entry.js).
+  if (key === "runupEntryMaxImpactPct") return runupEntryConfig(cfg.screening, m, { warn: null }).maxImpactPct;
   const values = {
     solMode: m.solMode,
     trailingTakeProfit: m.trailingTakeProfit,
@@ -82,6 +85,10 @@ export function settingValue(key, cfg = config) {
     degenMaxPoolSharePct: cfg.screening?.degenMaxPoolSharePct,
     degenGraceMinutes: m.degenGraceMinutes,
     sameTokenPoolPreference: cfg.screening?.sameTokenPoolPreference,
+    runupEntryMode: cfg.screening?.runupEntryMode,
+    runupEntryMinChangePct: cfg.screening?.runupEntryMinChangePct,
+    runupEntryBinsBelow: cfg.screening?.runupEntryBinsBelow,
+    runupEntryBinsAbove: cfg.screening?.runupEntryBinsAbove,
     minVolumeTvlRatio: cfg.screening?.minVolumeTvlRatio,
     toxicConversionEnabled: m.toxicConversionEnabled,
     toxicConversionThresholdPct: m.toxicConversionThresholdPct,
@@ -165,6 +172,7 @@ export function fmtValueWithUnit(key, value) {
  */
 export function storedSettingValue(key, cfg = config) {
   if (String(key).startsWith("tvlFloorExit")) return cfg.management?.[key];
+  if (key === "runupEntryMaxImpactPct") return cfg.screening?.[key];
   return settingValue(key, cfg);
 }
 
@@ -257,6 +265,9 @@ function pageRows(page, cfg) {
         choiceRow("harvestStraddleDecisionMode", cfg),
         i("minBinsBelow"),
         i("maxBinsBelow"),
+        choiceRow("runupEntryMode", cfg),
+        [inputButton("runupEntryMinChangePct", cfg), inputButton("runupEntryMaxImpactPct", cfg)],
+        [inputButton("runupEntryBinsBelow", cfg), inputButton("runupEntryBinsAbove", cfg)],
         i("rebalanceMaxCount"),
         [inputButton("rebalanceBinsBelow", cfg), inputButton("rebalanceBinsAbove", cfg)],
       ];

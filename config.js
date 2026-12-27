@@ -17,6 +17,7 @@ import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
 import { degenLaneConfig, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
+import { setRunupEntryWarn, runupEntryConfig, RUNUP_DEFAULTS } from "./runup-entry.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
@@ -42,6 +43,7 @@ function shapeSetting(key, raw, fallback = "spot") {
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 setDegenLaneWarn(warnConfig); // degen lane reader: an unusable band or share warns once (load + reload)
+setRunupEntryWarn(warnConfig); // run-up entry reader: invalid stored values warn once (load + reload)
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
 setDeploySlippageWarn(warnConfig); // deploy price tolerance reader: invalid / clamped values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
@@ -206,6 +208,16 @@ export const config = {
     // Which eligible pool of ONE token is admitted (same-token-pool.js, 2026-12-28, operator):
     // fee_pct = the highest base fee tier, whatever the lane; fee_rate = the older order.
     sameTokenPoolPreference: modeFor("sameTokenPoolPreference", u.sameTokenPoolPreference),
+    // Run-up entry (runup-entry.js, 2026-12-28, operator): a new deploy into a pool whose price rose
+    // ≥ runupEntryMinChangePct % over the screening window opens …BinsBelow under / …BinsAbove above the
+    // price, the token side bought first. off | shadow (default: logs only) | enforce. The research
+    // found no gain over the SOL-only ladder. runupEntryMaxImpactPct null = harvestStraddleMaxImpactPct.
+    // Stored as given; every reader goes through runupEntryConfig (invalid → default, one warning).
+    runupEntryMode:         modeFor("runupEntryMode", u.runupEntryMode),
+    runupEntryMinChangePct: u.runupEntryMinChangePct ?? RUNUP_DEFAULTS.minChangePct,
+    runupEntryBinsBelow:    u.runupEntryBinsBelow    ?? RUNUP_DEFAULTS.binsBelow,
+    runupEntryBinsAbove:    u.runupEntryBinsAbove    ?? RUNUP_DEFAULTS.binsAbove,
+    runupEntryMaxImpactPct: u.runupEntryMaxImpactPct ?? null,
     // ── Probe tier (plan #12, 2026-08-22) — removed 2026-10-10 (operator). A
     //    lower-conviction pick is deployed at management.deployAmountSol instead
     //    (deploy_position conviction:"low", deploy-sizing.js), with no slot cap.
@@ -1191,6 +1203,12 @@ export function reloadScreeningThresholds(overrides = null) {
     // Degen lane (tvl-lane.js): same reader as the startup load (absent / unknown mode → shadow).
     if (overrides == null || fresh.degenLaneMode !== undefined) s.degenLaneMode = degenLaneConfig(fresh, { warn: null }).configuredMode;
     if (overrides == null || fresh.sameTokenPoolPreference !== undefined) s.sameTokenPoolPreference = modeFor("sameTokenPoolPreference", fresh.sameTokenPoolPreference);
+    if (overrides == null || fresh.runupEntryMode !== undefined) s.runupEntryMode = modeFor("runupEntryMode", fresh.runupEntryMode);
+    if (fresh.runupEntryMinChangePct != null) s.runupEntryMinChangePct = fresh.runupEntryMinChangePct;
+    if (fresh.runupEntryBinsBelow != null) s.runupEntryBinsBelow = fresh.runupEntryBinsBelow;
+    if (fresh.runupEntryBinsAbove != null) s.runupEntryBinsAbove = fresh.runupEntryBinsAbove;
+    if (fresh.runupEntryMaxImpactPct !== undefined) s.runupEntryMaxImpactPct = fresh.runupEntryMaxImpactPct;
+    runupEntryConfig(s, config.management); // warns once about an unusable value
     if (fresh.degenMinTvlUsd != null) s.degenMinTvlUsd = fresh.degenMinTvlUsd;
     if (fresh.degenMaxPoolSharePct != null) s.degenMaxPoolSharePct = degenLaneConfig({ ...s, degenMaxPoolSharePct: fresh.degenMaxPoolSharePct }).sharePct;
     if (fresh.degenGraceMinutes != null) config.management.degenGraceMinutes = fresh.degenGraceMinutes;

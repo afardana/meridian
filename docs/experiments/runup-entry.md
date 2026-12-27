@@ -1,0 +1,66 @@
+---
+id: runup-entry
+config_key: runupEntryMode
+status: registered (operator instruction; forward records only)
+mode: shadow (code default)
+registered_at: 2026-12-28
+enforce_built: true
+---
+
+# Run-up entry: 54 bins below / 5 above after a price rise
+
+## Claim
+Operator instruction of 2026-12-28: the rule that told the screener to skip a pool because its price
+just rose is removed, and a deploy into such a pool gets bins on both sides of the price. In enforce
+a new bot deploy into a pool whose price rose `runupEntryMinChangePct` (20 %) or more over the
+screening window opens `runupEntryBinsBelow` (54) SOL bins under and `runupEntryBinsAbove` (5) token
+bins above the active bin, spot. About 8 % of the deploy is bought as the token first. When the
+purchase is refused the deploy is the usual SOL-only ladder.
+
+## Evidence before the start
+None in favour. Research of 2026-12-28 (rule registered before the outcomes; bin model, 1 SOL per
+entry, up to 6 h on 5-minute candles, the live exit rules, no grace):
+
+- 128 entries after a rise of 20 % or more in the hour before (61 bot deploys, 67 candidates the
+  model had declined). No two-sided range beat the SOL-only ladder after costs.
+- 54 / 5 was the least harmful pair: ◎1.19 against ◎1.55 for the ladder, −0.28 % of capital per entry
+  (90 % CI −0.75 … +0.09); 4 results at −10 % or worse against 2.
+- More bins above did worse. The price was down 5 % or more two hours later in 68 of the 128 cases.
+- **Pools under $100k TVL:** the only evidence is 101 operator entries, and it is worse: −1.06 % of
+  capital per entry (Σ −◎1.07, CI −2.02 … −0.17), the whole interval under zero. With the degen lane
+  in enforce, run-up entries can land in such pools.
+
+The operator saw these figures and chose 54 / 5.
+
+## Capture
+Position and perf record: `entry_shape: "runup_two_sided"`, `runup_entry` (price change, bins, share,
+tokens and SOL of the purchase, its quoted impact, entry cost, or `fallback` = why the deploy stayed
+SOL-only); in shadow `runup_entry_shadow` (what enforce would have opened, before any quote).
+
+A purchase under ◎0.05 is not made. At 54 / 5 that is every deploy under about ◎0.62 (bin step 100),
+including the lower-conviction size, so those stay SOL-only.
+
+## Review rule
+Written before any data. Report to the operator at 20 closed two-sided run-up entries, or 21 days
+after the first one, whichever comes first. The report lists per entry the recorded net result and
+the modelled SOL-only ladder, the count at −10 % or worse, and the summed entry cost.
+
+"Keep" needs both:
+
+1. Σ `pnl_sol_net` of the entries > 0
+2. their mean net result per entry is not more than 0.75 % of capital under the modelled ladder's (the
+   lower bound of the research's interval)
+
+Otherwise: a proposal to switch `runupEntryMode` to shadow. The operator decides; nothing is switched
+automatically. Entries under $100k TVL are listed separately. SOL-only fallbacks and shadow records
+are context, not counted.
+
+## Counterfactual
+The SOL-only ladder on the same entry is **modelled, not observed**: the bin model of the research
+(`docs/research/data/2026-12-28-entry-range/`, local: `sim.mjs`, `main.mjs`) over the position's own
+`price_ticks`, with the ladder width the call asked for. Two differences to state in the report:
+the model's fees are calibrated, not measured; and the model did not apply the unfilled-ladder cap to
+two-sided ranges, the bot does (more than 25 bins above the top with PnL under 1 %).
+
+## Grading log
+- 2026-12-28: registered, no records yet (0 / 20).

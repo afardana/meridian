@@ -1,0 +1,531 @@
+// Run-up entry (runup-entry.js, 2026-12-28): a new deploy into a pool whose price just rose opens on
+// both sides of the price. End to end through the real executor and deployPosition with fakes for the
+// chain, the wallet and Jupiter (test/runup-entry-driver.js), against the base commit in shadow / off.
+import { loadTree, scenario, MINT, SOL, DEC, POOL } from "./runup-entry-driver.js"; // sets the env first
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { REMOVED, withoutChaseRule } from "./removed-chase-rule.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BASE_COMMIT = "2efd498"; // the commit this change was built on
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "runup-"));
+after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+const T = await loadTree(ROOT);
+const { config, state, executor } = T;
+const R = await import("../runup-entry.js");
+const D = await import("../runup-entry-deploy.js");
+const { straddleBaseShare } = await import("../straddle-range.js");
+const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
+const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b} (±${tol})`);
+const DEFAULTS = { runupEntryMode: "enforce", runupEntryMinChangePct: 20, runupEntryBinsBelow: 54, runupEntryBinsAbove: 5, runupEntryMaxImpactPct: null };
+
+let notices = [], sleeps = 0;
+executor._setRunupDepsForTests({ sleep: async () => { sleeps++; }, notify: (kind, info) => notices.push([kind, D.runupNoticeHtml(kind, info)]) });
+/** One deploy in enforce → { res, row, log, builds, s, kinds, notices }. */
+async function go(o = {}, args = {}, opts = undefined) {
+  Object.assign(config.screening, DEFAULTS);
+  notices = []; sleeps = 0;
+  const r = await T.run(scenario(o), args, opts);
+  return { ...r, kinds: r.log.map((x) => x[0]), notices, sleeps };
+}
+const isLadder = (r, why) => {
+  assert.equal(r.res.success, true, r.res.error || r.res.reason);
+  assert.deepEqual([r.builds.length, r.builds[0].min, r.builds[0].max, r.builds[0].x, r.builds[0].y], [1, r.s.active - 62, r.s.active, "0", "1000000000"], "the caller's own ladder at full size");
+  assert.equal(r.row.amount_sol, 1);
+  assert.equal(r.row.entry_shape, undefined);
+  assert.equal(r.row.entry_cost_source, undefined);
+  assert.match(r.row.runup_entry.fallback, why);
+  assert.equal(r.row.runup_entry.buy_sol, 0);
+  assert.equal(r.notices.length, 0);
+};
+const nothingTracked = (r) => { assert.equal(r.res.success, false); assert.equal(r.res.position, undefined); assert.equal(state.getTrackedPositions(true).length, 0); };
+const closeAll = () => { for (const p of state.getTrackedPositions(true)) state.recordClose(p.position, "test"); };
+const t = (name, fn) => test(name, async () => { closeAll(); await fn(); });
+
+// ── Pure parts ───────────────────────────────────────────────────────────────
+test("config: defaults, bounds, one 70-bin account, the straddle's impact cap unless its own", () => {
+  const warned = [];
+  const cfg = (s, m = { harvestStraddleMaxImpactPct: 2 }) => R.runupEntryConfig(s, m, { warn: (x) => warned.push(x) });
+  assert.deepEqual(cfg({}), { mode: "shadow", minChangePct: 20, below: 54, above: 5, maxImpactPct: 2 });
+  assert.equal(cfg({}, {}).maxImpactPct, 3);
+  assert.equal(cfg({ runupEntryMaxImpactPct: 1.5 }).maxImpactPct, 1.5);
+  for (const m of ["ENFORCE", "on", "", null, 1]) assert.equal(cfg({ runupEntryMode: m }).mode, "shadow");
+  assert.equal(warned.length, 0);
+  assert.deepEqual(cfg({ runupEntryBinsBelow: 64, runupEntryBinsAbove: 5 }), { mode: "shadow", minChangePct: 20, below: 64, above: 5, maxImpactPct: 2 });
+  const wide = cfg({ runupEntryBinsBelow: 64, runupEntryBinsAbove: 6 });
+  assert.deepEqual([wide.below, wide.above], [54, 5], "71 bins do not fit");
+  const junk = cfg({ runupEntryMinChangePct: 0, runupEntryBinsBelow: 34, runupEntryBinsAbove: 21, runupEntryMaxImpactPct: 11 });
+  assert.deepEqual([junk.minChangePct, junk.below, junk.above, junk.maxImpactPct], [20, 54, 5, 2]);
+  assert.equal(warned.length, 5);
+  cfg({ runupEntryBinsBelow: 34 }); assert.equal(warned.length, 5, "each cause once");
+  for (const [k, ok, bad] of [["runupEntryBinsBelow", [35, 64, "54"], [34, 65, 54.5, "x", null, true]], ["runupEntryBinsAbove", [1, 20], [0, 21, 2.5]], ["runupEntryMinChangePct", [0.1, 1000], [0, -5, 1001, NaN]], ["runupEntryMaxImpactPct", [0.1, 10, null], [0, 10.1]]]) {
+    for (const v of ok) assert.equal(R.isValidRunupValue(k, v), true, `${k} ${v}`);
+    for (const v of bad) assert.equal(R.isValidRunupValue(k, v), false, `${k} ${v}`);
+  }
+});
+
+test("plan: threshold on the window change, share from the SDK-checked formula, purchase + deposit = the size", () => {
+  const cfg = R.runupEntryConfig(DEFAULTS, {});
+  const plan = (o) => R.runupEntryPlan({ changePct: 31, binStep: 100, amountSol: 1, timeframe: "1h", cfg, ...o });
+  assert.equal(plan({ changePct: 19.99 }), null); assert.ok(plan({ changePct: 20 }));
+  for (const c of [null, undefined, NaN, "x", -40]) assert.equal(plan({ changePct: c }), null);
+  assert.equal(plan({ cfg: { ...cfg, mode: "off" } }), null);
+  assert.equal(plan({ binStep: null }), null);
+  near(plan().base_share, 0.0811, 1e-4, "≈ 8 %");
+  for (const bs of [80, 100, 125]) assert.equal(plan({ binStep: bs }).base_share, straddleBaseShare(54, 5, bs));
+  assert.equal(R.buyTooSmall(plan().buy_sol), null);
+  assert.match(R.buyTooSmall(plan({ amountSol: 0.4 }).buy_sol), /◎0\.0324, under the ◎0\.05 minimum/);
+  assert.equal(R.buyTooSmall(plan({ amountSol: 0.62 }).buy_sol), null);
+  assert.ok(R.buyTooSmall(plan({ amountSol: 0.61 }).buy_sol));
+});
+
+test("the SDK's split of that deposit: no token in the active bin, every bin the same liquidity", async () => {
+  const sdk = await import("@meteora-ag/dlmm");
+  const { default: BN } = await import("bn.js");
+  for (const bs of [80, 100, 125]) {
+    const share = straddleBaseShare(54, 5, bs), active = -420, s = 1 + bs / 1e4;
+    const x = Math.floor((5e9 * share) / s ** active), y = Math.floor(5e9 * (1 - share));
+    const mint = { owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", tlvData: Buffer.alloc(0) };
+    const bins = sdk.toAmountsBothSideByStrategy(active, bs, active - 54, active + 5, new BN(String(x)), new BN(y), new BN(0), new BN(0), 0, mint, mint, { epoch: new BN(1) });
+    assert.equal(bins.length, 60); assert.equal(Number(bins.find((b) => b.binId === active).amountX), 0);
+    const L = bins.map((b) => Number(b.amountX) * s ** b.binId + Number(b.amountY));
+    near(Math.min(...L) / Math.max(...L), 1, 1e-3, `bin step ${bs}`);
+  }
+});
+
+test("whose range is it: the bot's in a cycle or without range arguments; a request for bins above is never taken over", () => {
+  assert.equal(R.rangeIsBotsChoice({ bins_below: 60, bins_above: 0, strategy: "spot" }, true), true);
+  assert.equal(R.rangeIsBotsChoice({ pool_address: "P", amount_y: 1 }), true);
+  for (const a of [{ bins_below: 60 }, { bins_above: 0 }, { shape: "curve" }, { strategy: "spot" }, { downside_pct: 30 }]) assert.equal(R.rangeIsBotsChoice(a), false);
+  for (const a of [{ bins_above: 5 }, { upside_pct: 5 }]) assert.equal(R.rangeIsBotsChoice(a, true), false);
+});
+
+// ── Enforce: the way through ─────────────────────────────────────────────────
+t("enforce: buys the share, one deposit of both sides, the size is the total", async () => {
+  const r = await go();
+  assert.equal(r.res.success, true, r.res.error);
+  assert.deepEqual(r.kinds, ["quote", "buy", "send"]);
+  assert.deepEqual(r.log[0], ["quote", 0.081088, true]);
+  assert.deepEqual(r.log[1], ["buy", 0.081088, 300]);
+  const [b] = r.builds;
+  assert.deepEqual([r.builds.length, b.min, b.max, b.type, b.slippage], [1, -474, -415, 0, 5]);
+  assert.equal(Number(b.y) + 81088000, 1e9, "purchase + SOL side = the deploy amount");
+  assert.equal(BigInt(b.x), (r.s.bought * 9900n) / 10000n, "1 % headroom kept out");
+  assert.equal(r.row.amount_sol, 1);
+  assert.deepEqual([r.row.bin_range.min, r.row.bin_range.max, r.row.bin_range.bins_below, r.row.bin_range.bins_above, r.row.active_bin_at_deploy], [-474, -415, 54, 5, -420]);
+  assert.equal(r.row.entry_shape, "runup_two_sided");
+  assert.equal(r.row.adopted, false); assert.equal(r.row.profit_grace_until, undefined, "no grace: a plain bot deploy");
+  assert.equal(r.notices.length, 0); assert.equal(r.sleeps, 0);
+  assert.equal(R.isMintReserved(MINT), false);
+});
+
+t("enforce: tokens already in the wallet are neither deposited nor counted; the transfer fee stays out too", async () => {
+  const r = await go({ base: 7_000_000_000n, feeBps: 200 });
+  assert.equal(BigInt(r.builds[0].x), (r.s.bought * 9700n) / 10000n);
+  near(r.row.runup_entry.bought_tokens, Number(r.s.bought) / 10 ** DEC, 1e-6, "bought");
+});
+
+t("enforce: the sizing rules bound the total (degen cap, conviction), not the SOL side", async () => {
+  Object.assign(config.screening, { degenLaneMode: "enforce", degenMinTvlUsd: 15_000, degenMaxPoolSharePct: 2 });
+  config.management.degenLaneMode = "enforce";
+  const { setSolPriceUsd } = await import("../sol-price.js"); setSolPriceUsd(100);
+  try {
+    const r = await go({ tvl: 40_000 }, { amount_y: 20 }, undefined); // 2 % of $40k = ◎8
+    assert.equal(r.row.amount_sol, 8);
+    near(Number(r.builds[0].y) / 1e9 + r.row.runup_entry.buy_sol, 8, 1e-9, "total");
+    assert.equal(r.row.tvl_lane, "degen");
+    closeAll();
+    const low = await go({}, { conviction: "low" });
+    assert.equal(low.row.amount_sol, 0.4); assert.match(low.row.runup_entry.fallback, /under the ◎0\.05 minimum/);
+    assert.deepEqual(low.kinds, ["send"], "nothing quoted for a purchase that cannot be made");
+  } finally { config.screening.degenLaneMode = "off"; config.management.degenLaneMode = "off"; }
+});
+
+t("a stale wallet read after the buy does not hide the tokens", async () => {
+  // reads: 0 = before; 1 = a node behind; 2 = an old state; then current
+  const seen = [];
+  const r = await go({ read: (n, o) => { seen.push(o); return n === 1 ? { balance: null, behind: true } : n === 2 ? { balance: 0, behind: false, slot: 1000 } : undefined; } });
+  assert.equal(r.res.success, true); assert.equal(r.res.entry_shape, "runup_two_sided"); assert.equal(r.sleeps, 2);
+  assert.equal(seen[1].afterSignature, "BUYSIG");
+  closeAll();
+  // the wallet never becomes readable: the confirmed transaction's own figure is enough
+  const u = await go({ read: (n) => (n === 0 ? undefined : new Error("rpc down")) });
+  assert.equal(u.res.entry_shape, "runup_two_sided");
+  assert.equal(BigInt(u.builds[0].x), (u.s.bought * 9900n) / 10000n);
+});
+
+// ── Refusals: the SOL-only ladder ────────────────────────────────────────────
+t("pre-check refusals deploy the caller's ladder and buy nothing", async () => {
+  const cases = [
+    [{ impact: 2.5 }, /buy impact 2\.50% vs cap 2%/],
+    [{ quote: () => { throw new Error("429"); } }, /buy impact unknown \(429\)/],
+    [{ quote: () => ({ out_amount: null }) }, /no quote/],
+    [{ read: () => new Error("rpc") }, /balance could not be read/],
+    [{ read: () => ({ balance: null, behind: true }) }, /balance could not be read/],
+    [{ read: () => ({ balance: 5, behind: false }) }, /balance could not be read/], // no raw amount
+  ];
+  for (const [o, why] of cases) {
+    const r = await go(o);
+    isLadder(r, why);
+    assert.ok(!r.kinds.includes("buy") && !r.kinds.includes("sell"));
+    closeAll();
+  }
+  config.management.harvestStraddleMaxImpactPct = 3; // follows the straddle's cap in force
+  try { assert.equal((await go({ impact: 2.5 })).res.entry_shape, "runup_two_sided"); } finally { config.management.harvestStraddleMaxImpactPct = 2; }
+  closeAll();
+  // the bin array above does not exist: found before the buy (the two-sided range spans −474 … −415)
+  let asked = 0; // the pre-check asks first, the ladder afterwards
+  const r = await go({ missingArray: () => asked++ === 0 });
+  isLadder(r, /bin-array initialization/); assert.ok(!r.kinds.includes("buy"));
+});
+
+t("a purchase that provably did not happen: the ladder", async () => {
+  const never = await go({ buy: () => ({ success: false, error: "Swap V2 order failed: 429 slow down" }) });
+  isLadder(never, /buy failed: Swap V2 order failed: 429/); assert.equal(never.sleeps, 0);
+  closeAll();
+  // sent, answered negatively, and the wallet still shows nothing after the blockhash has expired
+  const failed = await go({ buy: () => ({ success: false, error: "Swap failed on-chain: code=-1000" }) });
+  isLadder(failed, /code=-1000/); assert.equal(failed.sleeps, 15);
+});
+
+t("a purchase whose answer was lost: found in the wallet → deposited; wallet unreadable → nothing opened, said so", async () => {
+  const o = {};
+  o.buy = () => { o.s.landBuy(0.081088); return { success: false, error: "fetch failed" }; };
+  Object.assign(config.screening, DEFAULTS); notices = [];
+  o.s = scenario({ buy: o.buy });
+  const r = await T.run(o.s);
+  assert.equal(r.res.entry_shape, "runup_two_sided"); assert.equal(r.builds.length, 1);
+  assert.equal(r.row.runup_entry.buy_tx, null);
+  closeAll();
+  const u = await go({ buy: () => ({ success: false, error: "fetch failed" }), read: (n) => (n === 0 ? undefined : new Error("rpc")) });
+  nothingTracked(u); assert.equal(u.builds.length, 0);
+  assert.deepEqual(u.notices.map((x) => x[0]), ["unknown"]);
+});
+
+// ── The deposit fails after the buy ──────────────────────────────────────────
+t("deposit refused → the bought tokens are sold back, nothing tracked, one notice", async () => {
+  const errors = [new Error("Simulation failed: custom program error: 0x1774"), new Error("Simulation failed: insufficient funds"), new Error("block height exceeded")];
+  for (const sendError of errors) {
+    const r = await go({ sendError, base: 5n });
+    nothingTracked(r);
+    assert.deepEqual(r.kinds, ["quote", "buy", "send", "recover", "sell"]);
+    assert.equal(r.log.at(-1)[1], String(r.s.bought), "exactly what was bought, not what was there before");
+    assert.equal(r.s.base, 5n);
+    assert.match(r.res.error, /sold back for ◎0\.0\d+\. Nothing was opened\./);
+    assert.equal(r.res.runup_unwind.sold, true);
+    assert.deepEqual(r.notices.map((x) => x[0]), ["undone"]);
+    assert.match(r.notices[0][1], /Run-up entry undone.*cost ◎0\.00/s);
+    assert.equal(R.isMintReserved(MINT), false);
+  }
+});
+
+t("price moved past deploySlippagePct between buy and deposit → refused before the send, sold back", async () => {
+  // refreshes: pre-check, then deployPosition
+  const r = await go({ moves: [0, 6] });
+  nothingTracked(r);
+  assert.deepEqual(r.kinds, ["quote", "buy", "sell"]); assert.equal(r.builds.length, 0);
+  assert.match(r.res.error, /moved 6 bins \(-420 → -414\) since the token side was bought, more than 5/);
+  assert.equal(r.res.price_tolerance_refused, true);
+  const ok = await go({ moves: [0, 5] });
+  assert.equal(ok.res.success, true); assert.deepEqual([ok.builds[0].min, ok.builds[0].max], [-469, -410], "re-centred on the fresh bin");
+});
+
+t("selling back: retried, never twice; a failure is said aloud with the tokens left", async () => {
+  let n = 0;
+  const twice = await go({ sendError: new Error("boom"), sell: () => (n++ === 0 ? { success: false, error: "Swap V2 order failed: 429" } : null) });
+  assert.equal(twice.kinds.filter((k) => k === "sell").length, 2); assert.equal(twice.res.runup_unwind.sold, true); assert.equal(twice.s.base, 0n);
+  // the first sale landed although it answered a failure: the wallet read shows it, no second sale
+  Object.assign(config.screening, DEFAULTS); notices = [];
+  const s = scenario({ sendError: new Error("boom") });
+  s.sell = (a) => { s.landSell(BigInt(a.amount_raw)); return { success: false, error: "fetch failed" }; };
+  const lost = await T.run(s);
+  assert.equal(lost.log.filter((x) => x[0] === "sell").length, 1); assert.equal(lost.res.runup_unwind.sold, true);
+  const stuck = await go({ sendError: new Error("boom"), sell: () => ({ success: false, error: "Swap V2 order failed: 500 <no route>" }) });
+  nothingTracked(stuck);
+  assert.equal(stuck.kinds.filter((k) => k === "sell").length, 3);
+  assert.match(stuck.res.error, /could NOT be sold back .* tokens are left in the wallet/);
+  assert.deepEqual(stuck.notices.map((x) => x[0]), ["stranded"]); assert.match(stuck.notices[0][1], /tokens left in the wallet/);
+  assert.match(D.runupNoticeHtml("stranded", { pair: "A<B", buy_sol: 0.1, error: "<x>", sell_error: "<y>" }, (v) => v.replaceAll("<", "&lt;")), /A&lt;B.*&lt;x>.*&lt;y>/s);
+});
+
+t("deposit reported failed but landed: recovered into the state with its entry fields; unseen → not sold, positions re-read", async () => {
+  Object.assign(config.screening, DEFAULTS); notices = [];
+  const s = scenario({ sendError: Object.assign(new Error("timeout"), { confirmedSignature: "SIG" }) });
+  s.recover = (a) => {
+    const row = { position: a.positionPubkey, pool: POOL, pair: "X-SOL", base_mint: MINT, lower_bin: a.minBinId, upper_bin: a.maxBinId, active_bin: -420, bin_step: 100, age_minutes: 0 };
+    assert.ok(state.adoptOrphanPosition(row, { reason: "post-failure deploy verification", extra: a.extra }));
+    return row;
+  };
+  const r = await T.run(s);
+  assert.equal(r.res.recovered_after_error, true); assert.ok(!r.log.some((x) => x[0] === "sell"));
+  assert.deepEqual([r.row.entry_shape, r.row.amount_sol, r.row.entry_cost_source, r.row.runup_entry.amounts_source], ["runup_two_sided", 1, "runup_entry", "sent"]);
+  assert.equal(notices.length, 0);
+  closeAll();
+  // the send threw, the landed position was not seen, but the tokens are gone from the wallet
+  const g = scenario({ sendError: new Error("timeout") });
+  g.recover = () => { g.base = 0n; return null; };
+  const u = await T.run(g);
+  assert.ok(!u.log.some((x) => x[0] === "sell")); assert.match(u.res.error, /may have landed after all/);
+  assert.deepEqual(notices.map((x) => x[0]), ["gone"]);
+});
+
+// ── The deploy checks still hold ─────────────────────────────────────────────
+t("nothing is bought when a deploy check refuses; the model cannot ask for the shape itself", async () => {
+  const cases = [
+    [{ positions: { positions: [], error: "rpc" } }, {}, /Position read unavailable/],
+    [{ positions: { positions: [{ pool: "O", base_mint: MINT }] } }, {}, /Already holding base token/],
+    [{ positions: { positions: [{ pool: POOL }] } }, {}, /Already have an open position/],
+    [{ sol: 1.1 }, {}, /Insufficient SOL: have 1\.1 SOL, need 1\.2/],
+    [{ tvl: 50_000 }, {}, /below configured minTvl/],
+    [{}, { bins_above: 5 }, /must use bins_above=0/],
+    [{}, { amount_x: 10 }, /only supports single-side SOL/],
+    [{}, { upside_pct: 5, bins_below: undefined, bins_above: undefined }, /upside_pct|bins_above/],
+  ];
+  for (const [o, a, why] of cases) {
+    const r = await go(o, a);
+    assert.match(String(r.res.reason || r.res.error), why); assert.ok(!r.kinds.includes("buy"));
+  }
+  const inj = await go({ change: 0 }, { runup: { plan: {}, amount_x_raw: "1" }, runupStamp: { entry_shape: "x" }, runup_entry: { x: 1 }, entry_shape: "runup_two_sided" });
+  assert.equal(inj.res.success, true); assert.equal(inj.row.entry_shape, undefined); assert.equal(inj.row.runup_entry, undefined);
+  closeAll();
+  const { startDraining, _resetTxActivityForTests } = await import("../tx-activity.js");
+  startDraining();
+  try { const d = await go(); assert.match(d.res.error, /shutting down/); assert.deepEqual(d.kinds, []); } finally { _resetTxActivityForTests(); }
+});
+
+t("caller-chosen ranges are left alone; a /deploy without one is not", async () => {
+  const own = await go({}, {}, {}); // bins_below + strategy given, no call context
+  assert.equal(own.builds[0].min, -482); assert.equal(own.row.runup_entry, undefined); assert.deepEqual(own.kinds, ["send"]);
+  closeAll();
+  const free = await go({}, { bins_below: undefined, bins_above: undefined, strategy: undefined }, {});
+  assert.equal(free.res.entry_shape, "runup_two_sided");
+  closeAll();
+  const shaped = await go({}, { shape: "bidask" }); // a screening cycle: the shape is the bot's too
+  assert.equal(shaped.builds[0].type, 0);
+  const idx = read("index.js");
+  assert.match(idx, /initial_value_usd: candidate\.tvl \?\? candidate\.active_tvl \?\? null,\n\s+\}, \{ defaultRange: true \}\);/); // /deploy <n>
+  assert.equal((idx.match(/defaultRangeDeploys: true/g) || []).length, 3); // the screening cycle and the two REPL goals
+});
+
+t("the mint is reserved while the entry is being built: the dust sweeper leaves it alone", async () => {
+  let during = null;
+  await go({ buy: () => { during = R.isMintReserved(MINT); return null; } });
+  assert.equal(during, true); assert.equal(R.isMintReserved(MINT), false);
+  const src = read("tools/executor.js");
+  assert.match(src.slice(src.indexOf("async function sweepWalletDustInner")), /if \(isMintReserved\(t\.mint\)\) continue;/);
+  const a = R.reserveMint("M"), b = R.reserveMint("M"); a(); a(); assert.equal(R.isMintReserved("M"), true); b(); assert.equal(R.isMintReserved("M"), false);
+});
+
+// ── Books ────────────────────────────────────────────────────────────────────
+t("accounting: gross − entry cost + leftover = the wallet, at any price", async () => {
+  const { modelledNetComponents } = await import("../modelled-net.js");
+  const { isTwoSided, straddleTimes, entryCostWork, mergeEntryCost } = await import("../net-cost.js");
+  const r = await go({ landedBin: -419, untaken: 0.01, impact: 1.5 }); // landed one bin higher, 1 % of the tokens not taken
+  const e = r.row.runup_entry, p = 1.01 ** -419 * 1e-3;
+  near(e.deposit_price_sol, p, 1e-15, "the bin the program reported");
+  assert.equal(e.amounts_source, "landed");
+  near(e.deposited_tokens, Number(r.s.deposited) / 1e6, 1e-6, "deposited"); near(e.leftover_tokens, Number(r.s.base) / 1e6, 1e-6, "leftover");
+  near(r.row.entry_cost_sol, e.buy_sol - e.bought_tokens * p, 1e-6, "entry cost over all bought tokens");
+  assert.equal(r.row.entry_cost_source, "runup_entry"); assert.equal(isTwoSided(r.row), true);
+  near(r.row.expected_net_deposit_sol, (1 - e.buy_sol) + e.deposited_tokens * p, 1e-9, "Meteora's net deposit");
+  near(r.row.total_gas_sol, 0.000017, 1e-12, "deposit + swap");
+  for (const end of [0.5, 1, 1.3]) { // close at end × p with the tokens still held
+    const pe = p * end, W = (1 - e.buy_sol) + e.deposited_tokens * pe;             // what the close returns
+    const gross = W - ((1 - e.buy_sol) + e.deposited_tokens * p);                   // Meteora's pnl
+    const m = modelledNetComponents({ pnl_sol: gross, total_gas_sol: 0, entry_cost_sol: r.row.entry_cost_sol, entry_cost_source: "runup_entry", straddle_leftover: r.row.straddle_leftover, exit_swap: { ref_price_sol: pe } });
+    near(m.net, W + e.leftover_tokens * pe - 1, 3e-6, `net at ${end}×`);
+  }
+  // not read from chain again, also after an operator re-range; a straddle later adds to it
+  assert.equal(entryCostWork(r.row), null);
+  assert.equal(straddleTimes(r.row).length, 1);
+  assert.equal(mergeEntryCost(r.row, { kind: "measured", events: 0 }).entry_cost_source, "runup_entry");
+  const s = mergeEntryCost(r.row, { kind: "straddle", cost_sol: 0.002, events: 1 });
+  assert.equal(s.entry_cost_source, "straddle"); near(s.entry_cost_sol, r.row.entry_cost_sol + 0.002, 1e-6, "summed");
+  closeAll();
+  const u = await go({ txUnread: true });
+  assert.equal(u.row.runup_entry.amounts_source, "sent"); near(u.row.runup_entry.leftover_tokens, Number(u.s.bought) / 1e8, 1e-4, "the headroom");
+});
+
+t("first readings: management-ready, near zero, no outside capital — before and after Meteora has the deposit", async () => {
+  const { calculateAssetAwareValue } = await import("../tools/pnl.js");
+  const r = await go();
+  const usd = 100, x = Number(r.s.deposited), y = Number(r.builds[0].y), p = 1.01 ** -420 * 1e-3;
+  const f = { xRaw: x, yRaw: y, feeXRaw: 0, feeYRaw: 0, active: -420, binStep: 100, decX: DEC, decY: 9, tokenXMint: MINT, tokenYMint: SOL };
+  const dep = y / 1e9 + (x / 1e6) * p;
+  const meteora = { allTimeDeposits: { total: { sol: dep, usd: dep * usd } }, allTimeWithdrawals: { total: { sol: 0, usd: 0 } }, allTimeFees: { total: { sol: 0, usd: 0 } }, pnlSolPctChange: 0 };
+  const before = calculateAssetAwareValue(f, { [SOL]: usd }, usd, null, true, r.row), after = calculateAssetAwareValue(f, { [SOL]: usd }, usd, meteora, true, r.row);
+  assert.equal(before.quality, "valid"); near(before.pctSol, -0.16, 0.02, "the entry cost and the leftover, on the full capital");
+  assert.equal(after.quality, "valid"); near(after.pctSol, 0, 1e-6, "Meteora's basis"); assert.equal(after.flowPending, false);
+  state.updatePnlAndCheckExits(r.res.position, { lower_bin: -474, upper_bin: -415, active_bin: -420, in_range: true, pnl_pct: 0, pnl_quality: "valid", net_deposit_sol: dep, net_deposit_usd: dep * usd, age_minutes: 5, fee_per_tvl_24h: 5 }, { stopLossPct: -15 });
+  assert.equal(state.getTrackedPosition(r.res.position).amount_sol, 1);
+  // an operator top-up of ◎0.5 afterwards is booked as that, not as the difference to the capital
+  state.updatePnlAndCheckExits(r.res.position, { lower_bin: -474, upper_bin: -415, active_bin: -420, in_range: true, pnl_pct: 0, pnl_quality: "valid", net_deposit_sol: dep + 0.5, net_deposit_usd: 1, age_minutes: 6, fee_per_tvl_24h: 5 }, { stopLossPct: -15 });
+  near(state.getTrackedPosition(r.res.position).amount_sol, 1.5, 1e-4, "capital");
+});
+
+t("above the range (5 bins over the entry price) the existing rules apply as written", async () => {
+  const r = await go();
+  const cfg = { trailingTakeProfit: false, stopLossPct: -15, takeProfitPct: null, twapGuardEnabled: false, outOfRangeBinsToClose: 50, outOfRangeBinsToCloseUnfilled: 25, unfilledMaxPnlPct: 1, outOfRangeWaitMinutesAbove: 720, outOfRangeWaitMinutesBelow: 60, roundTripHarvestEnabled: true, roundTripMinPnlPct: 1, roundTripFrozenTicks: 6, roundTripFrozenEpsilonPct: 0.05, roundTripMinBinsAbove: 5 };
+  const tick = (active_bin, pnl_pct) => state.updatePnlAndCheckExits(r.res.position, { lower_bin: -474, upper_bin: -415, active_bin, in_range: active_bin <= -415, pnl_pct, pnl_quality: "valid", fee_per_tvl_24h: 5, age_minutes: 10 }, cfg)?.action ?? null;
+  assert.equal(tick(-390, 0.3), null, "25 bins over the top");
+  assert.equal(tick(-389, 0.3), "UNFILLED_ABOVE", "26 over the top = 31 over the entry price, all SOL, pnl < 1 %");
+  assert.equal(tick(-364, 1.5), "PUMPED_ABOVE");
+  let last = null; for (let i = 0; i < 8; i++) last = tick(-409, 1.5);
+  assert.equal(last, "ROUND_TRIP_HARVEST", "sold through the top at ≥ 1 %: a harvest");
+});
+
+test("close audits read the purchase, which precedes the position's first transaction", async () => {
+  const { fetchCloseFlows, evaluateCloseAudit } = await import("../close-audit.js");
+  const { fetchGroupFlows } = await import("../close-audit-group.js");
+  const W = "WAL";
+  const tx = (time, sol, pre, post) => ({ blockTime: time, slot: time, transaction: { message: { accountKeys: [{ pubkey: W, signer: true }, { pubkey: "ATA" }] } },
+    meta: { err: null, fee: 0, preBalances: [10e9, 0], postBalances: [10e9 + sol * 1e9, 0], logMessages: [],
+      preTokenBalances: [{ accountIndex: 1, mint: MINT, owner: W, uiTokenAmount: { amount: String(pre), decimals: 0, uiAmountString: String(pre) } }],
+      postTokenBalances: [{ accountIndex: 1, mint: MINT, owner: W, uiTokenAmount: { amount: String(post), decimals: 0, uiAmountString: String(post) } }] } });
+  const txs = { buy: tx(90, -0.08, 0, 100), open: tx(100, -0.92, 100, 1), close: tx(400, 0.95, 1, 80), sell: tx(410, 0.06, 80, 0) };
+  const sigs = (l) => l.map((s) => ({ signature: s, blockTime: txs[s].blockTime, slot: txs[s].slot, err: null })).reverse();
+  const conn = { getSignaturesForAddress: async (pk, o) => (o.before ? [] : pk.toString() === "POS" ? sigs(["open", "close"]) : sigs(["buy", "open", "close", "sell"])), getParsedTransaction: async (s) => txs[s] };
+  class PK { constructor(k) { this.k = String(k); } toString() { return this.k; } toBase58() { return this.k; } toBuffer() { return Buffer.alloc(32); } static findProgramAddressSync() { return [new PK("ATA"), 255]; } }
+  const rec = { position: "POS", base_mint: MINT, pnl_sol_net: 0.01, amount_sol: 1, recorded_at: new Date(400_000).toISOString(), entry_shape: "runup_two_sided", runup_entry: { buy_tx: "buy" } };
+  assert.equal(R.runupBuySignature(rec), "buy"); assert.equal(R.runupBuySignature({ ...rec, entry_shape: undefined }), null);
+  const flows = await fetchCloseFlows({ rpc: (fn) => fn(conn), PublicKey: PK, wallet: W, positionAddress: "POS", baseMint: MINT, buySignature: R.runupBuySignature(rec) });
+  near(flows.net_sol, 0.01, 1e-9, "wallet net"); assert.equal(flows.net_tokens, 0);
+  assert.equal(evaluateCloseAudit(rec, flows).status, "ok");
+  const without = await fetchCloseFlows({ rpc: (fn) => fn(conn), PublicKey: PK, wallet: W, positionAddress: "POS", baseMint: MINT });
+  assert.notEqual(evaluateCloseAudit(rec, without).status, "ok", "the case the signature is for");
+  const g = await fetchGroupFlows({ rpc: (fn) => fn(conn), PublicKey: PK, wallet: W, group: { id: "g", mint: MINT, members: [rec] }, sleepMs: 0 });
+  near(g.net_sol ?? g.wallet_sol, 0.01, 1e-9, "group net");
+});
+
+t("records: the perf record, the report row, the Telegram lines", async () => {
+  const PR = await import("../perf-record.js");
+  const r = await go();
+  const pr = (tracked) => PR.closePositionPerfRecord({ tracked, position_address: "p", poolAddress: POOL, poolMeta: { name: "X-SOL" }, closeBaseMint: MINT, pnlSol: 0.01, pnlTrueUsd: 1, feesSolTrue: 0, feesUsdTrue: 0, depSolTrue: 1, depUsdTrue: 100, minutesHeld: 60, minutesOOR: 0, reason: "t", close_gas_sol: 0 });
+  const rec = pr(state.getTrackedPosition(r.res.position));
+  assert.equal(rec.entry_shape, "runup_two_sided"); assert.equal(rec.entry_cost_source, "runup_entry"); assert.ok(rec.straddle_leftover.tokens > 0);
+  assert.deepEqual(Object.keys(rec.runup_entry).sort(), ["amounts_source", "base_share", "bins_above", "bins_below", "bought_tokens", "buy_impact_pct", "buy_sol", "buy_tx", "change_pct", "deposit_price_sol", "deposited_tokens", "entry_cost_sol", "fallback", "leftover_tokens", "mode", "timeframe"]);
+  for (const k of ["entry_shape", "runup_entry", "runup_entry_shadow"]) assert.ok(!(k in pr({ pool: POOL, amount_sol: 1, bin_range: {} })), k);
+  assert.match(read("report.js"), /\?\.entry_shape \? \{ entry_shape: /);
+  assert.equal(R.runupEntryText(r.row.runup_entry), "two-sided after a run-up (pool +31.0 % in 1h): 54 bins below / 5 above, ◎0.0811 bought as the token");
+  assert.equal(R.runupEntryText({ change_pct: 31, timeframe: "1h", fallback: "buy impact 4% vs cap 2%" }), "SOL-only ladder after a run-up (pool +31.0 % in 1h): buy impact 4% vs cap 2%");
+  assert.equal(R.runupEntryText(null), null);
+  const { formatToolFinish } = await import("../telegram.js");
+  assert.match(formatToolFinish("deploy_position", r.res, true, { poolName: "X-SOL" }), /🚀 Deployed to <b>X-SOL<\/b>.* — two-sided after a run-up/);
+  assert.equal(formatToolFinish("deploy_position", { success: true }, true, { poolName: "X-SOL" }), "🚀 Deployed to <b>X-SOL</b>");
+});
+
+// ── Shadow and off against the base commit ───────────────────────────────────
+function baseTree() {
+  const git = (args) => execFileSync("git", ["-C", ROOT, ...args], { maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
+  assert.doesNotThrow(() => git(["cat-file", "-e", `${BASE_COMMIT}^{commit}`]), `commit ${BASE_COMMIT} is missing`);
+  const dir = path.join(TMP, "base");
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir);
+    execFileSync("tar", ["-x", "-C", dir], { input: git(["archive", "--format=tar", BASE_COMMIT]) });
+    fs.symlinkSync(fs.realpathSync(path.join(ROOT, "node_modules")), path.join(dir, "node_modules"));
+  }
+  return dir;
+}
+function drive(root, modes) {
+  const dir = fs.mkdtempSync(path.join(TMP, "data-")), out = path.join(dir, "out.json"), cfg = path.join(dir, "cfg.json");
+  fs.writeFileSync(cfg, JSON.stringify({ root, out, modes }));
+  execFileSync(process.execPath, [path.join(ROOT, "test/runup-entry-driver.js"), cfg], { env: { ...process.env, MERIDIAN_DATA_DIR: dir }, stdio: ["ignore", "ignore", "pipe"] });
+  const norm = fs.readFileSync(out, "utf8").replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\(\d+ms\)/g, "(Nms)");
+  const keys = new Map();
+  return JSON.parse(norm.replace(/\b[1-9A-HJ-NP-Za-km-z]{43,44}\b/g, (k) => ([MINT, SOL, POOL].includes(k) ? k : (keys.has(k) || keys.set(k, `KEY${keys.size}`), keys.get(k)))));
+}
+
+test("off = the base commit: results, transactions, tracked rows and logs; shadow only adds its line and stamp", () => {
+  const before = drive(baseTree(), ["off"]).off;
+  assert.deepEqual([before.filter((c) => c.runs[0].res.success).length, before.filter((c) => c.runs[0].res.blocked).length], [5, 6], "the cases deploy and refuse");
+  // each mode in its own process: the keys are numbered in the order they appear
+  assert.deepEqual(drive(ROOT, ["off"]).off, before);
+  const shadow = drive(ROOT, ["shadow"]).shadow;
+  let stamped = 0;
+  for (const [i, c] of shadow.entries()) {
+    for (const r of c.runs) if (r.row?.runup_entry_shadow) { stamped++; assert.deepEqual([r.row.runup_entry_shadow.mode, r.row.runup_entry_shadow.bins_below, r.row.runup_entry_shadow.bins_above], ["shadow", 54, 5]); delete r.row.runup_entry_shadow; }
+    const lines = c.lines.filter((l) => !l.includes("[RUNUP_ENTRY_SHADOW]"));
+    if (lines.length !== c.lines.length) assert.match(c.lines.find((l) => l.includes("[RUNUP_ENTRY_SHADOW]")), /would open 54 below \/ 5 above \(pool \+\d+\.0 % in 1h\) on X-SOL: ◎0\.0\d+ of ◎[\d.]+ bought as the token.*\(runupEntryMode=shadow\)/);
+    c.lines = lines;
+    assert.deepEqual(c, before[i], `case ${i}`);
+  }
+  assert.ok(stamped >= 3);
+});
+
+// ── What the model reads ─────────────────────────────────────────────────────
+test("the removed sentences are gone from every mode, and nothing else changed in shadow / off", async () => {
+  const { buildSystemPrompt } = await import("../prompt.js");
+  const src = { "prompt.js": read("prompt.js"), "index.js": read("index.js"), "tools/definitions.js": read("tools/definitions.js") };
+  for (const [f, s] of Object.entries(src)) {
+    for (const gone of [...REMOVED.prompt, ...REMOVED.candidate]) assert.ok(!s.includes(gone.trim()), `${f}: ${gone.slice(0, 50)}`);
+    assert.doesNotMatch(s, /ANTI-LVR|is a CHASE|chasing pumps|mid-pump|GTA6-SOL 2026-08-22/i, f);
+  }
+  assert.match(src["index.js"], /pool_price_change: \$\{config\.screening\.timeframe\}/, "the data line stays");
+  const text = (mode, role = "SCREENER") => { config.screening.runupEntryMode = mode; return buildSystemPrompt(role, {}, []).replace(/Timestamp: \S+/, ""); };
+  // the base commit's own builder, given this process's settings
+  const base = await import(path.join(fs.realpathSync(baseTree()), "prompt.js"));
+  const { config: baseConfig } = await import(path.join(fs.realpathSync(baseTree()), "config.js"));
+  for (const k of ["screening", "management", "strategy"]) Object.assign(baseConfig[k], config[k]);
+  const before = base.buildSystemPrompt("SCREENER", {}, []).replace(/Timestamp: \S+/, "");
+  for (const gone of REMOVED.prompt) assert.ok(before.includes(gone), `was there: ${gone.slice(0, 50)}`);
+  assert.equal(text("shadow"), withoutChaseRule(before));
+  assert.equal(text("off"), text("shadow"));
+  assert.doesNotMatch(text("shadow"), /RUN-UP|runup/i);
+  const sentence = R.runupPromptSentence(R.runupEntryConfig(DEFAULTS, {}));
+  assert.equal(text("enforce").replace(`3. ${sentence}\n`, ""), text("shadow"), "enforce adds exactly one item");
+  assert.match(sentence, /54 bins below \/ 5 above the price on its own \(you still pass bins_above=0\)/);
+  for (const role of ["MANAGER", "GENERAL"]) { assert.equal(text("enforce", role), text("off", role)); assert.doesNotMatch(text("enforce", role), /runupEntry/); }
+});
+
+test("the candidate line: enforce only, at or over the threshold", () => {
+  const cfg = R.runupEntryConfig(DEFAULTS, {});
+  const line = (changePct, c = cfg) => R.runupCandidateLine({ changePct, binStep: 100, timeframe: "1h" }, c);
+  assert.equal(line(31), "  runup_entry: pool +31.0 % in 1h — a deploy here opens 54 bins below / 5 above (≈ 8 % bought as the token)");
+  assert.equal(line(19.9), null); assert.equal(line(null), null);
+  for (const mode of ["shadow", "off"]) { assert.equal(line(31, { ...cfg, mode }), null); assert.equal(R.runupPromptSentence({ ...cfg, mode }), null); }
+  assert.match(read("index.js"), /runupCandidateLine\(\{ changePct: pool\.price_change_pct, binStep: pool\.bin_step, timeframe: config\.screening\.timeframe \}/);
+});
+
+// ── Settings ─────────────────────────────────────────────────────────────────
+test("update_config, reload and the menu", async () => {
+  const set = (changes) => executor.executeTool("update_config", { changes });
+  Object.assign(config.screening, { ...DEFAULTS, runupEntryMode: "shadow" });
+  for (const [k, v] of [["runupEntryMode", "on"], ["runupEntryMinChangePct", 0], ["runupEntryBinsBelow", 34], ["runupEntryBinsBelow", 65], ["runupEntryBinsAbove", 0], ["runupEntryBinsAbove", 16], ["runupEntryBinsAbove", "x"], ["runupEntryMaxImpactPct", 11]]) {
+    assert.equal((await set({ [k]: v })).success, false, `${k} ${v}`);
+  }
+  assert.equal((await set({ runupEntryBinsBelow: 45, runupEntryBinsAbove: 20 })).success, true, "both together: 66 bins");
+  assert.equal((await set({ runupEntryBinsBelow: 60 })).success, false, "81 bins with the 20 above");
+  assert.equal((await set({ runupEntryMode: "enforce", runupEntryMinChangePct: "30", runupEntryMaxImpactPct: 1.5 })).success, true);
+  assert.deepEqual([config.screening.runupEntryMode, config.screening.runupEntryMinChangePct, config.screening.runupEntryMaxImpactPct], ["enforce", 30, 1.5]);
+  const M = await import("../settings-menu.js");
+  assert.equal(M.settingValue("runupEntryMaxImpactPct"), 1.5);
+  assert.equal((await set({ runupEntryMaxImpactPct: null })).success, true);
+  assert.equal(M.settingValue("runupEntryMaxImpactPct"), 2, "shows the straddle's cap it follows"); assert.equal(M.storedSettingValue("runupEntryMaxImpactPct"), null);
+  assert.deepEqual(M.parseMenuInput("runupEntryMaxImpactPct", "off"), { ok: true, value: null });
+  const { reloadScreeningThresholds } = await import("../config.js");
+  reloadScreeningThresholds({ runupEntryMode: "junk", runupEntryBinsAbove: 5 });
+  assert.deepEqual([config.screening.runupEntryMode, config.screening.runupEntryBinsAbove], ["shadow", 5]);
+});
+
+// ── Grader ───────────────────────────────────────────────────────────────────
+test("grader: two-sided entries counted, fallbacks and shadow apart, keep never decided from the records alone", async () => {
+  const { EXPERIMENTS } = await import("../scripts/experiments/definitions.js");
+  const { gradeExperiment } = await import("../scripts/experiments/lib.js");
+  const def = EXPERIMENTS.find((e) => e.id === "runup-entry");
+  assert.equal(def.autoPromote, false);
+  const rec = (o) => ({ position: "P", owner: "bot", recorded_at: "2026-12-29T05:00:00Z", minutes_held: 60, amount_sol: 1, pnl_sol_net: 0.02, pnl_pct: 2, entry_tvl: 200_000, ...o });
+  const two = (o) => rec({ entry_shape: "runup_two_sided", runup_entry: { change_pct: 30 }, entry_cost_sol: 0.001, ...o });
+  const grade = (rows, now = "2026-12-30T00:00:00Z") => gradeExperiment(def, rows, { cfg: { runupEntryMode: "enforce" }, now: Date.parse(now) });
+  const g = grade([two(), two({ pnl_sol_net: -0.12, pnl_pct: -12, entry_tvl: 40_000 }), two({ owner: "operator" }), rec({ runup_entry: { fallback: "buy impact 4.10% vs cap 2%" } }), rec({ runup_entry_shadow: { fallback: null } }), rec()]);
+  const m = g.metrics;
+  assert.equal(g.verdict, "already_enforced"); 
+  assert.deepEqual([m.n, m.net_sol, m.disasters, m.entry_cost_sol, m.under_100k, m.sol_only.n, m.shadow.n, m.review_due, m.keep], [2, -0.1, 1, 0.002, 1, 1, 1, false, null]);
+  assert.deepEqual([grade([two()], "2027-01-25T00:00:00Z").metrics.review_due, grade([two()], "2027-01-25T00:00:00Z").metrics.keep], [true, null], "positive: the modelled ladder is still needed");
+  assert.equal(grade([two({ pnl_sol_net: -0.1 })], "2027-01-25T00:00:00Z").metrics.keep, false);
+});

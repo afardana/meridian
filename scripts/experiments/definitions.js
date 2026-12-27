@@ -415,6 +415,22 @@ export const EXPERIMENTS = Object.freeze([
     rule: "report at 20 decisions or 21 days after the first one: where the model and the trend rule differ, the result of the executed choice vs the rule's counterfactual; keep llm only if Σ (model − rule) > 0, also without the largest case; otherwise a proposal to go back to rule (operator decision, never automatic).",
     tagField: "straddle_decision",
   },
+  {
+    id: "runup-entry",
+    title: "Two-sided entry (54 bins below / 5 above) into a pool whose price just rose ≥ 20 %",
+    configKey: "runupEntryMode",
+    codeDefault: "shadow",
+    modeKind: "mode",
+    grader: "report_runup_entry",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's instruction, never the grader's decision
+    kind: "report",
+    shadowSince: "2026-12-28",
+    registeredAt: "2026-12-28",
+    ruleSource: "docs/experiments/runup-entry.md, Review rule (2026-12-28)",
+    rule: "report at 20 two-sided run-up entries or 21 days after the first: keep needs Σ net > 0 and a mean net per entry not more than 0.75 % of capital under the modelled SOL-only ladder on the same entries; otherwise a proposal to switch to shadow (operator decision, never automatic).",
+    tagField: "runup_entry",
+  },
 ]);
 
 // Shadows that write nothing gradable into the perf records (or nothing with an outcome).

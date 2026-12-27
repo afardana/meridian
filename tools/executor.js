@@ -12,6 +12,9 @@ import {
   closePosition,
   rebalancePosition,
   searchPools,
+  runupPreflight,
+  straddleBuyPreCheck,
+  requestPositionDiscovery,
 } from "./dlmm.js";
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
@@ -64,6 +67,8 @@ import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, sameTokenPreference } from "../same-token-pool.js";
+import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice, isMintReserved } from "../runup-entry.js";
+import { deployRunupEntry, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
@@ -567,7 +572,7 @@ async function validateDeployPoolThresholds(args) {
   // fresh pool detail we already fetched, so it costs nothing extra. Read by the
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
-  return { pass: true, entryMarketData, baseMint, scoutTier, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
+  return { pass: true, entryMarketData, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
 /**
@@ -1045,6 +1050,12 @@ const toolMap = {
       degenMaxPoolSharePct: ["screening", "degenMaxPoolSharePct"],
       degenGraceMinutes: ["management", "degenGraceMinutes"],
       sameTokenPoolPreference: ["screening", "sameTokenPoolPreference"],
+      // Run-up entry (runup-entry.js): two-sided entry after a price rise. off | shadow | enforce.
+      runupEntryMode: ["screening", "runupEntryMode"],
+      runupEntryMinChangePct: ["screening", "runupEntryMinChangePct"],
+      runupEntryBinsBelow: ["screening", "runupEntryBinsBelow"],
+      runupEntryBinsAbove: ["screening", "runupEntryBinsAbove"],
+      runupEntryMaxImpactPct: ["screening", "runupEntryMaxImpactPct"],
       // Plan #12 (2026-08-22): steady-pool envelope. (The probe tier keys were removed
       // 2026-10-10 — lower-conviction deploys use deployAmountSol.)
       rankSteadyEnvelopeEnabled: ["screening", "rankSteadyEnvelopeEnabled"],
@@ -1252,6 +1263,14 @@ const toolMap = {
       }
       if (match[0] === "harvestStraddleDecisionMode" && !STRADDLE_DECISION_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "sameTokenPoolPreference" && !SAME_TOKEN_POOL_PREFERENCES.includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "runupEntryMode" && !isValidRunupValue(match[0], val)) { unknown.push(key); continue; }
+      if (RUNUP_NUMERIC_KEYS.includes(match[0])) {
+        // The two sides must fit one position account together, also when both change in this call.
+        const otherKey = { runupEntryBinsBelow: "runupEntryBinsAbove", runupEntryBinsAbove: "runupEntryBinsBelow" }[match[0]];
+        const other = otherKey && (isValidRunupValue(otherKey, changes[otherKey]) ? changes[otherKey] : config.screening[otherKey]);
+        if (!isValidRunupValue(match[0], val, { other })) { unknown.push(key); continue; }
+        normalizedVal = val === null ? null : Number(val);
+      }
       if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
       if (match[0] === "degenMinTvlUsd" || match[0] === "degenMaxPoolSharePct" || match[0] === "degenGraceMinutes") {
         // Ranges: degenRangeText (tvl-lane.js); the band must stay under the normal minimum.
@@ -2003,6 +2022,7 @@ async function sweepWalletDustInner() {
     for (const t of balances.tokens) {
       if (!t.mint || t.mint === SOL_MINT || t.symbol === "SOL") continue;
       if (t.mint === config.tokens?.USDC) continue;
+      if (isMintReserved(t.mint)) continue; // bought for a run-up entry that is being deposited right now
       // Skip mints belonging to an OPEN position — a wallet balance there is normally
       // claimed-fee residue. EXCEPTION: balances the exit-swap guard explicitly
       // deferred. Those are remainders from an ALREADY-CLOSED position that the guard
@@ -2048,7 +2068,7 @@ async function sweepWalletDustInner() {
       const { listEmptyTokenAccounts, closeEmptyTokenAccount } = await import("./wallet.js");
       const empties = await listEmptyTokenAccounts();
       const candidates = empties.filter(
-        (e) => e.mint && e.mint !== SOL_MINT && e.mint !== config.tokens?.USDC && !openMints.has(e.mint)
+        (e) => e.mint && !isMintReserved(e.mint) && e.mint !== SOL_MINT && e.mint !== config.tokens?.USDC && !openMints.has(e.mint)
       );
       const batch = candidates.slice(0, 5);
       let reclaimedLamports = 0;
@@ -2088,14 +2108,15 @@ export async function executeTool(name, args = {}, opts = {}) {
   return withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts));
 }
 
-async function executeToolInner(name, args = {}, { operatorOverride = false } = {}) {
+// defaultRange (call context, never an argument): the caller left a deploy's range to the bot.
+async function executeToolInner(name, args = {}, { operatorOverride = false, defaultRange = false } = {}) {
   const startTime = Date.now();
 
   // Strip model artifacts like "<|channel|>commentary" appended to tool names
   name = name.replace(/<.*$/, "").trim();
 
   // ─── Validate tool exists ─────────────────
-  const fn = toolMap[name];
+  let fn = toolMap[name];
   if (!fn) {
     const error = `Unknown tool: ${name}`;
     log("error", error);
@@ -2141,13 +2162,17 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
   // ─── Pre-execution safety checks ──────────
   if (PROTECTED_TOOLS.has(name)) {
     // Operator provenance is visible to the safety cases (rebalance_position uses it).
-    const safetyCheck = await runSafetyChecks(name, args, { operatorOverride });
+    const safetyCheck = await runSafetyChecks(name, args, { operatorOverride, defaultRange });
     if (!safetyCheck.pass) {
       log("safety_block", `${name} blocked: ${safetyCheck.reason}`);
       return {
         blocked: true,
         reason: safetyCheck.reason,
       };
+    }
+    if (safetyCheck.runup) { // the pool just ran up (runup-entry.js)
+      const deploy = fn;
+      fn = (a) => deployWithRunup(deploy, a, safetyCheck.runup);
     }
   }
 
@@ -2216,7 +2241,10 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
           baseFee: result.base_fee,
           lazy: !!args.lazy,
           strategy: args.strategy || trackedNew?.strategy,
-          binCount: (Number(args.bins_below) || 0) + (Number(args.bins_above) || 0) + 1 || null,
+          binCount: result.runup_entry && !result.runup_entry.fallback
+            ? result.runup_entry.bins_below + result.runup_entry.bins_above + 1
+            : (Number(args.bins_below) || 0) + (Number(args.bins_above) || 0) + 1 || null,
+          entryShape: runupEntryText(result.runup_entry),
           entryMcap: trackedNew?.entry_mcap ?? null,
           feeTvl24h: trackedNew?.fee_tvl_ratio ?? null,
           volatility: trackedNew?.volatility ?? null,
@@ -2461,11 +2489,50 @@ async function executeToolInner(name, args = {}, { operatorOverride = false } = 
 }
 
 /**
+ * A deploy whose pool just ran up (runup-entry.js; every deploy check has passed). shadow: the usual
+ * deploy, logged and stamped. enforce: buy the token side, then deposit both (runup-entry-deploy.js).
+ */
+async function deployWithRunup(deploy, args, plan) {
+  const pair = args.pool_name || String(args.pool_address).slice(0, 8);
+  if (plan.mode !== "enforce") {
+    const small = buyTooSmall(plan.buy_sol);
+    log("deploy", `[RUNUP_ENTRY_SHADOW] would open ${runupShapeText(plan)} on ${pair}: ◎${plan.buy_sol} of ◎${plan.total_sol} bought as the token${small ? ` — but SOL-only: ${small}` : ""} (runupEntryMode=shadow)`);
+    return deploy(args, { runupStamp: { runup_entry_shadow: runupShadowStamp(plan) } });
+  }
+  if (process.env.DRY_RUN === "true") {
+    log("deploy", `[RUNUP_ENTRY] ${pair}: DRY RUN — would open ${runupShapeText(plan)}, buying ◎${plan.buy_sol} of the token`);
+    return deploy(args);
+  }
+  return deployRunupEntry({ args, plan, d: {
+    deploy, log, sleep,
+    solMint: config.tokens.SOL,
+    headroomBps: Math.min(500, Math.max(0, Number(config.management.harvestStraddleHeadroomBps ?? 100))),
+    preflight: runupPreflight,
+    preCheck: straddleBuyPreCheck,
+    // skip_taker: a price question only — the wallet's balance was checked above.
+    quote: (sol, mint) => getSwapQuote({ input_mint: config.tokens.SOL, output_mint: mint, amount: sol, skip_taker: true }),
+    swap: swapToken,
+    readBalance: readWalletMintBalance,
+    discover: requestPositionDiscovery,
+    notify: (kind, info) => { sendHTML(runupNoticeHtml(kind, info, escapeHTML)).catch((e) => log("telegram_error", `run-up entry notice failed: ${e.message}`)); },
+    ..._runupDepsForTests,
+  } });
+}
+let _runupDepsForTests = null;
+export function _setRunupDepsForTests(deps) {
+  assertTestHookAllowed("_setRunupDepsForTests");
+  _runupDepsForTests = deps;
+  return () => { _runupDepsForTests = null; };
+}
+
+/**
  * Run safety checks before executing write operations.
  */
-async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
+async function runSafetyChecks(name, args, { operatorOverride = false, defaultRange = false } = {}) {
   switch (name) {
     case "deploy_position": {
+      // Before anything below fills in defaults (runup-entry.js).
+      const botsRange = rangeIsBotsChoice(args, defaultRange);
       // existing_position is set only by the rebalance check below — never taken from tool args.
       const poolThresholds = await validateDeployPoolThresholds({ ...args, existing_position: false });
       if (!poolThresholds.pass) return poolThresholds;
@@ -2710,7 +2777,15 @@ async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
         }
       }
 
-      return { pass: true };
+      // Run-up entry (runup-entry.js): decided last, on the final size. The range is the executor's
+      // own; a caller asking for bins above the price was refused earlier.
+      const runup = botsRange
+        ? runupEntryPlan({
+          changePct: poolThresholds.entryMarketData?.entry_price_change_pct, binStep: poolThresholds.binStep, amountSol: amountY,
+          timeframe: config.screening.timeframe || "1h", cfg: runupEntryConfig(config.screening, config.management),
+        })
+        : null;
+      return { pass: true, ...(runup ? { runup } : {}) };
     }
 
     case "rebalance_position": {
