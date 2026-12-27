@@ -209,6 +209,12 @@ test("a SCREENER that runs out of steps on refusals alone is a model failure, no
   assert.match(refused.finals[0].content, /^Max steps reached/);
   assert.equal(refused.finals[0].noToolFallback, true);
   assert.deepEqual(book(refused.finals[0], false), { declined: "keep", clearVerdictCache: false, verdictEntries: [], decision: null });
+  // the flag is the SCREENER's: other roles at max steps without a permitted call keep the plain result
+  for (const role of ["MANAGER", "GENERAL"]) {
+    const o = await drive({ last: [native("no_such_tool", {}), native("no_such_tool", {})], runs: [run(role)] });
+    assert.match(o.finals[0].content, /^Max steps reached/, role);
+    assert.equal("noToolFallback" in o.finals[0], false, role);
+  }
   // a permitted call anywhere in the run: the old result, bookkeeping as before
   const used = await drive({ last: [native("close_position", {}), native("deploy_position", { pool_address: "A" })], runs: [run("SCREENER")] });
   assert.match(used.finals[0].content, /^Max steps reached/);

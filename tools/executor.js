@@ -27,7 +27,7 @@ import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor
 import { canonicalShape } from "../bin-shape.js";
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
-import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES } from "../state.js";
+import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES, stampOpenTvlLanes } from "../state.js";
 import { simulatePnlCurve } from "../pnl-curve.js";
 import { simulatePool } from "../pool-simulator.js";
 import { predictRangeSurvival, binsToRangePct } from "../range-survival.js";
@@ -1406,6 +1406,11 @@ const toolMap = {
       } catch (error) {
         return { success: false, error: `Invalid user-config.json: ${error.message}`, reason };
       }
+    }
+
+    // Degen lane: latch the graces that ended under the settings still in force (tvl-lane.js).
+    if (["degenLaneMode", "degenGraceMinutes", "degenMinTvlUsd", "minTvl"].some((k) => k in applied)) {
+      try { stampOpenTvlLanes(); } catch (e) { log("config_warn", `[DEGEN_LANE] grace latch before the change failed: ${e.message}`); }
     }
 
     // Apply to live config immediately
