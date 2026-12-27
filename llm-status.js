@@ -80,6 +80,22 @@ const _router = freshRouter();
 const _standby = freshStandby();
 const STANDBY_ALERT_WINDOW_MS = 60 * 60_000;
 
+let _noCacheRefused = false;
+const NO_CACHE_LINE = "• ⚠️ The gateway refused the no-cache field: an identical question may get a stored answer";
+
+/** The gateway does not accept `cache: {"no-cache": true}`: said once per process, then shown by /llm. */
+export function recordNoCacheRefused() {
+  try {
+    if (_noCacheRefused) return;
+    _noCacheRefused = true;
+    log("llm_status", "[LLM_FALLBACK] gateway refused the no-cache field — sending without it; identical requests may return a stored answer");
+    send("⚠️ <b>Gateway refused the no-cache field</b> — requests go without it now. If it stores answers, a repeated question about a position can get an old one.\n" +
+      "• Check with <code>scripts/research/gateway-preflight.mjs</code>, or put the roles back on Claude in /settings → LLM models");
+  } catch (e) {
+    log("llm_status", `recordNoCacheRefused failed (ignored): ${e.message}`);
+  }
+}
+
 // A flapping gateway sends at most one unavailable / back pair per window; further outages are
 // counted and named in the next alert. Log lines are not limited.
 const GATEWAY_ALERT_WINDOW_MS = 60 * 60_000;
@@ -98,9 +114,10 @@ function suppressedNote(a) {
  * an outage whose alert was suppressed: it is announced once the window is over.
  * `reason` is describeGatewayError() text.
  */
-export function recordGatewayDown({ model, lastResortModel, reason, retryAt, probe = false, primary = false }) {
+export function recordGatewayDown({ model, lastResortModel, reason, retryAt, probe = false, primary = false, kind = null }) {
   try {
-    log("llm_status", primary ? `[LLM_STATUS] gateway model ${probe ? "still " : ""}unavailable (${reason}) — using Claude`
+    const refusing = primary && kind === "refusing"; // it answers, but every request with an HTTP 4xx
+    log("llm_status", primary ? `[LLM_STATUS] gateway model ${probe ? "still " : ""}${refusing ? "refusing requests" : "unavailable"} (${reason}) — using Claude`
       : `[LLM_STATUS] fallback gateway ${probe ? "still " : ""}unavailable (${model}: ${reason}) — using ${lastResortModel}`);
     const a = primary ? _primaryAlerts : _gatewayAlerts;
     if (probe && a.announced) return;
@@ -111,9 +128,10 @@ export function recordGatewayDown({ model, lastResortModel, reason, retryAt, pro
     if (probe && a.suppressed) a.suppressed -= 1; // this outage was counted when it opened
     a.lastDownAt = Date.now();
     a.announced = true;
-    send((primary ? "⚠️ <b>Gateway model unavailable</b> — using Claude · "
-      : `⚠️ <b>Fallback gateway unavailable</b> — using <code>${escapeHTML(shortModelName(lastResortModel))}</code> · `) +
-      `${escapeHTML(reason || "?")} · skipped until <code>${hhmm(retryAt)}</code>${suppressedNote(a)}`);
+    send((refusing ? `⚠️ <b>Gateway model keeps refusing requests</b> (${escapeHTML(reason || "?")}) — using Claude`
+      : (primary ? "⚠️ <b>Gateway model unavailable</b> — using Claude · "
+        : `⚠️ <b>Fallback gateway unavailable</b> — using <code>${escapeHTML(shortModelName(lastResortModel))}</code> · `) + escapeHTML(reason || "?")) +
+      ` · skipped until <code>${hhmm(retryAt)}</code>${suppressedNote(a)}`);
   } catch (e) {
     log("llm_status", `recordGatewayDown failed (ignored): ${e.message}`);
   }
@@ -161,6 +179,7 @@ export function resetLlmStatus() {
   Object.assign(_primaryAlerts, freshAlerts());
   Object.assign(_router, freshRouter());
   Object.assign(_standby, freshStandby());
+  _noCacheRefused = false;
 }
 
 export function getLlmStatus() {
@@ -450,6 +469,7 @@ export function formatLlmStatusReport(llmConfig = {}) {
     ...fallbackLines,
     "",
     `• State since <code>${hhmm(s.since)}</code>${s.reason ? ` (${escapeHTML(s.reason)})` : ""}`,
+    ...(_noCacheRefused ? [NO_CACHE_LINE] : []),
   ];
   if (s.retryAt && s.retryAt > Date.now()) lines.push(`• Claude retried at <code>${hhmm(s.retryAt)}</code>`);
   if (s.detail) lines.push(`• Last error: <code>${escapeHTML(trim(s.detail, 200))}</code>`);
@@ -487,6 +507,7 @@ function routerReport(llmConfig) {
     src.problem ? `• Gateway model: not used — ${escapeHTML(src.problem)}`
       : `• Gateway model: ${src.open ? `unavailable since <code>${hhmm(src.since)}</code> (${escapeHTML(src.reason || "?")}), ${src.retryAt > Date.now() ? `retried at <code>${hhmm(src.retryAt)}</code>` : "tried on the next step"}`
         : src.lastFailure ? `last attempt failed: ${escapeHTML(src.lastFailure)}` : "no failure recorded"}`,
+    ...(_noCacheRefused ? [NO_CACHE_LINE] : []),
     `• Claude: ${_standby.broken ? `failed when last needed (${escapeHTML(_standby.kind)})` : s.state === "degraded" ? `unavailable (${escapeHTML(s.reason || "?")})` : "no failure recorded"}`,
     `• Steps since restart: gateway ${_router.gateway} · Claude ${_router.claude} · last resort ${_router.lastResort}`,
   ];

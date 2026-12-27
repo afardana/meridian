@@ -13,24 +13,29 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REAL = "example-model-sentinel-77";
 const KEY = "gw-secret-key";
 
-function fakeGateway({ ignoresNoCache = false } = {}) {
+function fakeGateway({ ignoresNoCache = false, stores = true, calls = 2, refusesCache = false } = {}) {
+  let open = 0;
+  let maxOpen = 0;
   const store = new Map();
   const seen = [];
   let n = 0;
   const server = http.createServer((req, res) => {
     let raw = "";
+    maxOpen = Math.max(maxOpen, ++open);
+    res.on("close", () => { open -= 1; });
     req.on("data", (d) => { raw += d; });
     req.on("end", () => {
-      const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+      const send = (status, body) => setTimeout(() => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); }, 15); // so that requests can overlap
       const b = JSON.parse(raw);
       seen.push({ auth: req.headers.authorization, body: b });
       const host = `http://127.0.0.1:${server.address().port}`;
       if (req.headers.authorization !== `Bearer ${KEY}`) return send(401, { error: { message: `bad key at ${host}`, type: "auth_error" } });
       if (b.model !== REAL) return send(400, { error: { message: `unknown model, did you mean ${REAL}?` } });
       if (b.max_tokens > 1e6) return send(400, { error: { message: "max_tokens too large" } });
+      if (refusesCache && b.cache) return send(400, { error: { message: "Unrecognized request argument supplied: cache" } });
       const { cache, ...rest } = b;
       const k = JSON.stringify(rest);
-      if (store.has(k) && (ignoresNoCache || !cache?.["no-cache"])) return send(200, store.get(k));
+      if (stores && store.has(k) && (ignoresNoCache || !cache?.["no-cache"])) return send(200, store.get(k));
       const goal = b.messages.filter((m) => m.role === "user").map((m) => m.content).join("\n");
       const c = (name, args) => ({ id: `c${n}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
       let finish = "stop";
@@ -38,7 +43,8 @@ function fakeGateway({ ignoresNoCache = false } = {}) {
       if (b.max_tokens < 100 && b.tools) { finish = "length"; message = { content: null, tool_calls: [{ id: "x", type: "function", function: { name: "deploy_position", arguments: '{"pool_address":"Syn' } }] }; }
       else if (b.messages.some((m) => m.role === "tool")) message = { content: `It is ${JSON.parse(b.messages.find((m) => m.role === "tool").content).positions[0].age_minutes} minutes old.` };
       else if (/SCREENING CYCLE/.test(goal)) message = /GROWING/.test(goal) ? { content: null, tool_calls: [c("deploy_position", { pool_address: "SyntheticPool2" })] } : { content: "NO DEPLOY: all three are fading." };
-      else if (/In one answer call/.test(goal)) message = { content: null, tool_calls: [c("get_wallet_balance", {}), c("get_my_positions", {}), c("get_token_info", { query: "AAA" })] };
+      else if (/both in this one answer/.test(goal)) message = calls ? { content: null, tool_calls: [c("get_wallet_balance", {}), c("get_my_positions", {})].slice(0, calls) } : { content: "I would call both." };
+      else if (/^DATA:/.test(goal)) message = { content: '{"action":"straddle","bins_below":30,"bins_above":15,"reason":"steady volume"}' };
       else if (b.tool_choice === "required") message = { content: null, tool_calls: [c("get_my_positions", {})] };
       const body = { id: `r${n}`, choices: [{ finish_reason: finish, message: { role: "assistant", ...message } }],
         usage: { prompt_tokens: Math.round(raw.length / 4), completion_tokens: 20, completion_tokens_details: { reasoning_tokens: b.reasoning_effort === "none" ? 0 : 9 } } };
@@ -47,19 +53,19 @@ function fakeGateway({ ignoresNoCache = false } = {}) {
       send(200, body);
     });
   });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, url: `http://127.0.0.1:${server.address().port}/v1` })));
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, maxOpen: () => maxOpen, url: `http://127.0.0.1:${server.address().port}/v1` })));
 }
 
-async function run(opts, env = {}) {
+async function run(opts, env = {}, config = { gatewayModel: REAL }) {
   const gw = await fakeGateway(opts);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "preflight-"));
-  fs.writeFileSync(path.join(dir, "user-config.json"), JSON.stringify({ gatewayModel: REAL }));
+  fs.writeFileSync(path.join(dir, "user-config.json"), JSON.stringify(config));
   const before = fs.readdirSync(dir);
   try {
     return await new Promise((resolve) => {
       execFile(process.execPath, [path.join(ROOT, "scripts/research/gateway-preflight.mjs")], { maxBuffer: 1 << 24,
         env: { ...process.env, MERIDIAN_DATA_DIR: dir, PERSIST_BACKEND: "json", DRY_RUN: "true", LLM_FALLBACK_BASE_URL: gw.url, LLM_FALLBACK_API_KEY: KEY, GATEWAY_PREFLIGHT_MODEL: "", ...env } },
-      (err, stdout, stderr) => resolve({ code: err?.code ?? 0, json: JSON.parse(stdout), stdout, stderr, seen: gw.seen, untouched: assert.deepEqual(fs.readdirSync(dir), before) === undefined }));
+      (err, stdout, stderr) => resolve({ code: err?.code ?? 0, json: JSON.parse(stdout), stdout, stderr, seen: gw.seen, maxOpen: gw.maxOpen(), untouched: assert.deepEqual(fs.readdirSync(dir), before) === undefined }));
     });
   } finally {
     gw.server.close();
@@ -77,11 +83,44 @@ test("a sound gateway passes; the summary is JSON without the id, host or key", 
   assert.equal(r.json.totals.requests, r.seen.length);
   assert.ok(r.seen.length <= 40, `${r.seen.length} requests`);
   assert.equal(r.seen.filter((s) => s.auth !== `Bearer ${KEY}`).length, 1, "the wrong key is tried once");
-  for (const id of ["a", "a2", "b1", "b2", "c1", "c2", "d", "e", "f12", "f40", "g1", "g2", "h_none", "i", "j1", "j3", "k", "l"]) assert.ok(r.json.checks.some((c) => c.id === id && c.ok), id);
+  for (const id of ["a", "a2", "b1", "b2", "c1", "c2", "d", "e", "f12", "f40", "g1", "g2", "h_none", "i", "j1", "j3", "k", "l", "m", "n"]) assert.ok(r.json.checks.some((c) => c.id === id && c.ok), id);
   assert.equal(r.json.checks.find((c) => c.id === "f12").dropped, true);
   assert.ok(r.json.checks.find((c) => c.id === "i").prompt_tokens > 25_000);
+  assert.equal(r.json.checks.find((c) => c.id === "g2").bypass_proven, true);
+  assert.equal(r.maxOpen, 3, "three requests at once, never more");
+  const q = r.seen.find((s) => /^DATA:/.test(s.body.messages.at(-1).content));
+  const asked = JSON.parse(q.body.messages[1].content.replace(/^DATA:\n/, ""));
+  assert.doesNotMatch(JSON.stringify(asked), /null/, `the straddle question with every part filled: ${JSON.stringify(asked)}`);
+  assert.equal(asked.past_closes_this_pool.length, 5);
+  assert.equal(r.json.checks.find((c) => c.id === "m").share_ms, 18500);
+  assert.match(r.stderr, /NOTE not checked here: the Claude fallback/);
+  assert.doesNotMatch(r.stderr, /bypass not proven|gatewayModel is not set/);
   assert.ok(r.untouched);
   noLeak(r);
+});
+
+test("one call per answer is INFO, no call at all fails; nothing stored: asked a third time, bypass not proven", async () => {
+  const one = await run({ calls: 1, stores: false });
+  assert.equal(one.code, 0, one.stderr);
+  assert.match(one.stderr, /INFO e\) .*the model returns one call per answer/);
+  assert.match(one.stderr, /INFO g1\) .*different, also after 5 s/);
+  assert.match(one.stderr, /NOTE g\) bypass not proven/);
+  const g = (id) => one.json.checks.find((c) => c.id === id);
+  assert.deepEqual([g("g1").ms.length, g("g2").ok, g("g2").bypass_proven], [3, true, false]);
+  const none = await run({ calls: 0 });
+  assert.deepEqual([none.code, none.json.failed], [1, ["e"]]);
+});
+
+test("a gateway that refuses the no-cache field fails; claudeCliFallbackModel does not name the primary", async () => {
+  const r = await run({ refusesCache: true });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.json.failed, ["a"]);
+  const other = await run({}, {}, { claudeCliFallbackModel: REAL });
+  assert.deepEqual([other.code, other.seen.length], [2, 0]);
+  const env = await run({}, { GATEWAY_PREFLIGHT_MODEL: REAL }, {});
+  assert.equal(env.code, 0);
+  assert.match(env.stderr, /NOTE gatewayModel is not set/);
+  noLeak(env);
 });
 
 test("stored answers despite the no-cache field fail the run", async () => {

@@ -42,11 +42,12 @@ import {
   setRouterSource,
   recordGatewayAnswer,
   recordStandbyFailure,
+  recordNoCacheRefused,
 } from "./llm-status.js";
-import { createBreaker, createFallbackGateway, fallbackOutputTokens, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel, toolCallProblem, toolNameOf } from "./llm-fallback.js";
+import { createBreaker, createFallbackGateway, fallbackOutputTokens, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel, maskModelIds, toolCallProblem, toolNameOf } from "./llm-fallback.js";
 import {
   createLimiter, gatewayMessages, gatewayRoleConfigured, gatewayRoleProblem, GATEWAY_ROLE_ID, isGatewayRoleModel, normalizePrimaryResponse,
-  PRIMARY_BREAKER_COOLDOWN_MS, PRIMARY_MAX_PARALLEL_READS, primaryOptionalFields, primaryOutputTokens, resolveRoute, ROUTER_ROLES, withoutSystemRole,
+  PRIMARY_BREAKER_COOLDOWN_MS, PRIMARY_MAX_PARALLEL_READS, primaryOptionalFields, primaryOutputTokens, resolveRoute, ROUTER_LAST_RESORT_TIMEOUT_MS, ROUTER_ROLES, withoutSystemRole,
 } from "./llm-router.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
@@ -75,10 +76,38 @@ const GATEWAY_ENV = gatewayEnv();
 let _gatewayRoleSeen = false;
 const hideGatewayId = () => _gatewayRoleSeen || gatewayRoleConfigured(config.llm);
 const gwName = (id) => (id && hideGatewayId() ? GATEWAY_ROLE_ID : id);
-const gatewayNoCache = () => config.llm.gatewayNoCache !== false;
+// The same for the existing client: without the env pair claudeCliFallbackModel goes there, and it may
+// still hold the gateway's id.
+const CUSTOM_FALLBACK = "custom-fallback";
+const sameId = (a, b) => typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
+const isPrivateId = (id) => id !== FALLBACK_LLM_MODEL && !isClaudeCliModel(id) && (sameId(id, config.llm.gatewayModel) || sameId(id, config.llm.claudeCliFallbackModel));
+const publicModel = (id) => (hideGatewayId() && isPrivateId(id) ? CUSTOM_FALLBACK : id);
+const publicText = (text) => (hideGatewayId() ? maskModelIds(text, [config.llm.gatewayModel, config.llm.claudeCliFallbackModel].filter(isPrivateId)) : text);
+/** The error itself, with those ids cut from its message: it is logged, alerted and thrown on. */
+function publicError(error) {
+  if (!hideGatewayId() || typeof error?.message !== "string") return error;
+  const message = publicText(error.message);
+  if (message !== error.message) {
+    try { error.message = message; error.stack = publicText(error.stack); } catch { return new Error(message); }
+  }
+  return error;
+}
+/** The model of the existing client when Claude failed; the gateway's own model is never sent there. */
+function lastResortFor(cfgFb) {
+  if (fallbackGateway || !cfgFb || isClaudeCliModel(cfgFb) || sameId(cfgFb, config.llm.gatewayModel)) return FALLBACK_LLM_MODEL;
+  return cfgFb;
+}
+let _noCacheRefused = false; // shared by both uses of the gateway below
+const gatewayNoCache = () => config.llm.gatewayNoCache !== false && !_noCacheRefused;
+const onNoCacheRefused = () => {
+  if (_noCacheRefused) return;
+  _noCacheRefused = true;
+  recordNoCacheRefused();
+};
 const fallbackGateway = GATEWAY_ENV && createFallbackGateway({
   ...GATEWAY_ENV,
   noCache: gatewayNoCache,
+  onNoCacheRefused,
   maskModel: hideGatewayId,
   timeoutMs: config.llm.fallbackTimeoutMs,
   txTools: TX_TOOLS,
@@ -115,6 +144,7 @@ const primaryGateway = GATEWAY_ENV && createFallbackGateway({
   timeoutMs: config.llm.gatewayTimeoutMs,
   txTools: TX_TOOLS,
   noCache: gatewayNoCache,
+  onNoCacheRefused,
   maskModel: () => true,
   normalize: normalizePrimaryResponse,
   strictRefusals: true,
@@ -129,7 +159,7 @@ const primaryGateway = GATEWAY_ENV && createFallbackGateway({
   breaker: createBreaker({
     cooldownMs: PRIMARY_BREAKER_COOLDOWN_MS,
     probeMaxMs: config.llm.gatewayTimeoutMs + FALLBACK_PROBE_GRACE_MS,
-    onDown: ({ reason, retryAt, probe }) => recordGatewayDown({ reason, retryAt, probe, primary: true }),
+    onDown: ({ reason, retryAt, probe, kind }) => recordGatewayDown({ reason, retryAt, probe, kind, primary: true }),
     onBack: ({ since }) => recordGatewayBack({ since, primary: true }),
   }),
 });
@@ -243,7 +273,7 @@ function messagesChars(messages) {
  * See llm-cli.js. Throws on CLI failure/rate-limit so the caller can degrade to the
  * fallback (the gateway when configured, else the existing client).
  */
-async function createClaudeCliMessage(messages, model, agentType, roleTools, cliId) {
+async function createClaudeCliMessage(messages, model, agentType, roleTools, cliId, timeoutMs = config.llm?.claudeCliTimeoutMs ?? 240000) {
   const toolSummaries = roleTools.map((t) => ({
     name: t.function.name,
     description: t.function.description,
@@ -252,7 +282,6 @@ async function createClaudeCliMessage(messages, model, agentType, roleTools, cli
   const systemPrompt = buildClaudeSystemPrompt(agentType, toolSummaries);
   const transcript = buildTranscript(messages);
   const effort = CLAUDE_EFFORT_BY_ROLE[agentType] || "medium";
-  const timeoutMs = config.llm?.claudeCliTimeoutMs ?? 240000;
   const userPrompt = `CONVERSATION TRANSCRIPT:\n${transcript}\n\nRespond now with a single raw JSON action object.`;
   const { text: raw, usage } = await runClaudeCliDetailed(model, userPrompt, { systemPrompt, effort, timeoutMs });
   if (!raw) throw new Error("Empty response from Claude CLI");
@@ -283,6 +312,21 @@ export function promptReadsPortfolio(agentType) {
 export async function loadPromptPortfolio(agentType, readers = { getWalletBalances, getMyPositions }) {
   if (!promptReadsPortfolio(agentType)) return [null, null];
   return Promise.all([readers.getWalletBalances(), readers.getMyPositions()]);
+}
+
+/** Claude's time for a step the gateway did not answer; a claude-cli/ role keeps claudeCliTimeoutMs. */
+const claudeFallbackTimeoutMs = () => Math.min(config.llm.gatewayClaudeFallbackTimeoutMs, config.llm.claudeCliTimeoutMs ?? 240000);
+
+/** run(signal), body included, or a timeout error after `ms`. */
+async function withinDeadline(ms, label, run) {
+  const late = () => new Error(`timeout (${label / 1000} s)`);
+  if (ms <= 0) throw late();
+  const ac = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => { reject(late()); ac.abort(); }, ms); });
+  const work = run(ac.signal);
+  work.catch(() => {}); // it may still reject after the deadline won
+  try { return await Promise.race([work, deadline]); } finally { clearTimeout(timer); }
 }
 
 /** Whether a request failed only because the caller's budget ran out: a timeout, with nothing left. Any other error counts. */
@@ -323,13 +367,14 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
       }, { timeout: left(), maxRetries: 0 });
     } catch (error) {
       // Cut off by this caller's own short budget: says nothing about the provider, raises no alert.
-      if (!cutOffByOwnBudget(error, left())) recordProviderFailure({ role, model: usedModel, error });
+      publicError(error);
+      if (!cutOffByOwnBudget(error, left())) recordProviderFailure({ role, model: publicModel(usedModel), error });
       throw error;
     }
     const text = textOf(response?.choices?.[0]?.message);
-    recordProviderSuccess({ role, model: usedModel, viaFallback, router: viaRouter });
-    recordLlmUsage({ role, step: label, provider, model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
-    return { text, model: usedModel };
+    recordProviderSuccess({ role, model: publicModel(usedModel), viaFallback, router: viaRouter });
+    recordLlmUsage({ role, step: label, provider, model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
+    return { text, model: publicModel(usedModel) };
   };
 
   if (viaRouter) {
@@ -345,7 +390,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
       try { return { text: textOf(gw.message), model: GATEWAY_ROLE_ID }; } catch (e) { why = e.message; }
     }
     if (!gw.skipped) log("agent", `[LLM_ROUTER] ${label}: gateway model failed ${why}; using ${route.claudeModel}`);
-    const cliMs = Math.round((left() * 2) / 3);
+    const cliMs = Math.min(Math.round((left() * 2) / 3), claudeFallbackTimeoutMs());
     const t1 = Date.now();
     try {
       const { text, usage } = await runClaudeCliDetailed(route.claudeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
@@ -365,7 +410,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
 
   const cfgFb = config.llm?.claudeCliFallbackModel;
   const gwModel = fallbackGateway ? gatewayModel(cfgFb, FALLBACK_LLM_MODEL) : null;
-  const lastResort = fallbackGateway ? FALLBACK_LLM_MODEL : (cfgFb && !isClaudeCliModel(cfgFb)) ? cfgFb : FALLBACK_LLM_MODEL;
+  const lastResort = lastResortFor(cfgFb);
   const cliMs = Math.round((timeoutMs * 2) / 3);
   const t0 = Date.now();
   let claudeText = null;
@@ -378,7 +423,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
   } catch (cliErr) {
     // Our own short deadline is not evidence that Claude is down: it raises no alert.
     const ownDeadline = /timed out after/i.test(String(cliErr?.message)) && cliMs < (config.llm?.claudeCliTimeoutMs ?? 240000);
-    const fb = gwModel && fallbackGateway.available() ? gwName(gwModel) : lastResort;
+    const fb = gwModel && fallbackGateway.available() ? gwName(gwModel) : publicModel(lastResort);
     log("agent", `[CLAUDE_CLI] ${label}: falling back to ${fb}: ${cliErr?.message || cliErr}`);
     if (!ownDeadline) recordClaudeFailure({ role, model: activeModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
   }
@@ -490,6 +535,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       if (toolChoice === "required" && _unsupportedRequiredModels.has(usedModel)) {
         toolChoice = "auto";
       }
+      let lastResortBy = null; // gateway first: when the last resort's one attempt ends
 
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -511,7 +557,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             usedModel = route.claudeModel;
             const t1 = Date.now();
             try {
-              const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter);
+              const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter, claudeFallbackTimeoutMs());
               response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel, router: true });
               recordLlmUsage({ role: agentType, step, provider: "claude-fallback", model: usedModel, usage: cli.usage, wallMs: Date.now() - t1, promptChars: () => cli.promptChars });
@@ -520,6 +566,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               log("agent", `[CLAUDE_CLI] falling back to ${FALLBACK_MODEL}: ${cliErr?.message || cliErr}`);
               recordStandbyFailure({ role: agentType, model: usedModel, error: cliErr, lastResortModel: FALLBACK_MODEL, cooldown: getClaudeCliCooldown() });
               usedModel = FALLBACK_MODEL;
+              lastResortBy = Date.now() + ROUTER_LAST_RESORT_TIMEOUT_MS;
               continue; // this step on the last resort
             }
           }
@@ -544,9 +591,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               const gwModel = fallbackGateway ? gatewayModel(cfgFb, FALLBACK_MODEL) : null;
               const useGateway = !!gwModel && fallbackGateway.available();
               // With a gateway configured, cfgFb is ITS model and never goes to `client`.
-              const lastResort = fallbackGateway ? FALLBACK_MODEL
-                : (cfgFb && !isClaudeCliModel(cfgFb)) ? cfgFb : FALLBACK_MODEL;
-              const fb = useGateway ? gwName(gwModel) : lastResort;
+              const lastResort = lastResortFor(cfgFb);
+              const fb = useGateway ? gwName(gwModel) : publicModel(lastResort);
               log("agent", `[CLAUDE_CLI] falling back to ${fb}: ${cliErr?.message || cliErr}`);
               recordClaudeFailure({ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
               response = undefined;
@@ -578,13 +624,15 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           };
           if (!omitToolChoice) reqParams.tool_choice = toolChoice;
           const t0 = Date.now();
-          response = await client.chat.completions.create(reqParams);
+          response = lastResortBy == null ? await client.chat.completions.create(reqParams)
+            : await withinDeadline(lastResortBy - Date.now(), ROUTER_LAST_RESORT_TIMEOUT_MS, (signal) => client.chat.completions.create(reqParams, { signal, maxRetries: 0 }));
           if (response?.choices?.length) {
-            recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: usedModel !== activeModel, router: viaRouter });
-            recordLlmUsage({ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel ? "fallback-last" : "openai-compatible", model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
+            recordProviderSuccess({ role: agentType, model: publicModel(usedModel), viaFallback: usedModel !== activeModel, router: viaRouter });
+            recordLlmUsage({ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel ? "fallback-last" : "openai-compatible", model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
           }
           }
-        } catch (error) {
+        } catch (caught) {
+          const error = publicError(caught);
           if (providerMode === "system" && isSystemRoleError(error)) {
             providerMode = "user_embedded";
             // Mid-loop (gateway or Claude answered earlier steps) the history must survive the switch.
@@ -596,14 +644,14 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           if (toolChoice === "required" && isToolChoiceRequiredError(error)) {
             toolChoice = "auto";
             _unsupportedRequiredModels.add(usedModel);
-            log("agent", `Provider rejected tool_choice=required — retrying with tool_choice=auto (cached for ${usedModel})`);
+            log("agent", `Provider rejected tool_choice=required — retrying with tool_choice=auto (cached for ${publicModel(usedModel)})`);
             attempt -= 1;
             continue;
           }
           if (!omitToolChoice && isThinkingModeToolChoiceError(error)) {
             omitToolChoice = true;
             _unsupportedToolChoiceModels.add(usedModel);
-            log("agent", `Provider thinking mode does not support tool_choice — retrying without it (cached for ${usedModel})`);
+            log("agent", `Provider thinking mode does not support tool_choice — retrying without it (cached for ${publicModel(usedModel)})`);
             attempt -= 1;
             continue;
           }
@@ -616,7 +664,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               (error.status === 404 || (error.status === 400 && /model/i.test(errMsg)))) {
             if (!_refusedFallbackModels.has(usedModel)) {
               _refusedFallbackModels.add(usedModel);
-              log("agent", `Fallback model ${usedModel} was refused (HTTP ${error.status}) — using ${FALLBACK_MODEL}; set claudeCliFallbackModel to a model this endpoint has (logged once)`);
+              log("agent", `Fallback model ${publicModel(usedModel)} was refused (HTTP ${error.status}) — using ${FALLBACK_MODEL}; set claudeCliFallbackModel to a model this endpoint has (logged once)`);
             }
             usedModel = FALLBACK_MODEL;
             attempt -= 1;
@@ -632,16 +680,20 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
                               error.status === 502 ||
                               error.status === 503 ||
                               error.status === 504;
-          if (isTransient && attempt < 2) {
+          if (isTransient && attempt < 2 && lastResortBy == null) {
             const wait = (attempt + 1) * 3000;
             log("agent", `Transient LLM error (${errMsg}), retrying in ${wait / 1000}s (attempt ${attempt + 1}/3)`);
             await new Promise((r) => setTimeout(r, wait));
             continue;
           }
-          recordProviderFailure({ role: agentType, model: usedModel, error });
+          recordProviderFailure({ role: agentType, model: publicModel(usedModel), error });
           throw error;
         }
         if (response.choices?.length) break;
+        if (lastResortBy != null) { // one attempt, and nothing is left behind it
+          recordProviderFailure({ role: agentType, model: publicModel(usedModel), error: new Error(`no choices in the answer${response.error?.code ? ` (error ${response.error.code})` : ""}`) });
+          break;
+        }
         const errCode = response.error?.code;
         if (errCode === 502 || errCode === 503 || errCode === 529) {
           const wait = (attempt + 1) * 5000;
@@ -658,8 +710,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       }
 
       if (!response.choices?.length) {
-        log("error", `Bad API response: ${JSON.stringify(response).slice(0, 200)}`);
-        throw new Error(`API returned no choices: ${response.error?.message || JSON.stringify(response)}`);
+        log("error", `Bad API response: ${publicText(JSON.stringify(response)).slice(0, 200)}`);
+        throw new Error(`API returned no choices: ${publicText(response.error?.message || JSON.stringify(response))}`);
       }
       const msg = response.choices[0].message;
       const fromClaude = isClaudeCliModel(usedModel);
@@ -667,7 +719,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       // (actionToMessage), so they are always valid there; a gateway answer was checked already.
       const callProblem = fromClaude ? null : toolCallProblem(response.choices[0], TX_TOOLS);
       if (callProblem) {
-        log("agent", `Answer from ${usedModel} dropped, no tool executed: ${callProblem}`);
+        log("agent", `Answer from ${publicModel(usedModel)} dropped, no tool executed: ${callProblem}`);
         msg.content = null;
         msg.tool_calls = undefined;
       }
@@ -720,7 +772,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         const isNoDeployFinal = mustUseRealTool && !sawToolCall &&
           agentType === "SCREENER" && isNoDeployAnswer(msg.content);
         if (isNoDeployFinal) {
-          log("agent", `Accepted structured NO DEPLOY final (${fromClaude ? "claude-cli" : usedModel}, no retry)`);
+          log("agent", `Accepted structured NO DEPLOY final (${fromClaude ? "claude-cli" : publicModel(usedModel)}, no retry)`);
         } else if (mustUseRealTool && !sawToolCall) {
           noToolRetryCount += 1;
           messages.pop();
@@ -850,8 +902,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
     } catch (error) {
       log("error", `Agent loop error at step ${step}: ${error.message}`);
 
-      // If it's a rate limit, wait and retry
-      if (error.status === 429) {
+      // If it's a rate limit, wait and retry (not behind the gateway: the whole chain has failed then)
+      if (error.status === 429 && !viaRouter) {
         log("agent", "Rate limited, waiting 30s...");
         await sleep(30000);
         continue;

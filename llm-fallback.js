@@ -38,11 +38,11 @@ export function fallbackOutputTokens(requested) {
   return Math.max(Number(requested) || 0, FALLBACK_MIN_OUTPUT_TOKENS);
 }
 
-/** llm.fallbackTimeoutMs: a finite number > 0 clamped to 10 s … 5 min, anything else → 45 s. */
-export function fallbackTimeoutFrom(value) {
+/** llm.fallbackTimeoutMs: a finite number > 0 clamped to 10 s … 5 min, anything else → `fallback` (45 s). */
+export function fallbackTimeoutFrom(value, fallback = FALLBACK_TIMEOUT_DEFAULT_MS) {
   const n = typeof value === "number" ? value
     : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  if (!Number.isFinite(n) || n <= 0) return FALLBACK_TIMEOUT_DEFAULT_MS;
+  if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.min(FALLBACK_TIMEOUT_MAX_MS, Math.max(FALLBACK_TIMEOUT_MIN_MS, Math.round(n)));
 }
 
@@ -118,10 +118,31 @@ function reasonError(gatewayReason, extra = {}) {
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Log detail without URLs, the gateway's domain, IP addresses or anything shaped like a key. */
+/** `text` without the given model ids, in any letter case, nor their last path segment (vendor/NAME). */
+export function maskModelIds(text, ids) {
+  let s = String(text ?? "");
+  for (const id of ids) {
+    if (typeof id !== "string" || !id.trim()) continue;
+    const tail = id.trim().split("/").at(-1);
+    for (const part of [id.trim(), ...(tail.length >= 5 ? [tail] : [])]) s = s.replace(new RegExp(escapeRe(part), "gi"), "<model>");
+  }
+  return s;
+}
+
+// "model 'x'", "model=x", "model_group: x", "model vendor/x": whatever name a provider echoes.
+const MODEL_ECHO_RE = /(\bmodel(?:[ _-]?(?:name|id|group))?\b["']?\s*)(?:["'`“][^"'`”\s]+["'`”]|[=:]\s*["'`]?[^\s"'`,;)}\]]+["'`]?|(?=\S*[-/.:\d])(?!<model>)[^\s"'`,;)}\]]+)/gi;
+// A word joined by - or / that carries a digit ("name-chat-4", "vendor/name-2") still looks like a model name.
+const NAME_LIKE_RE = /(?<![\w<])[a-z][\w.]*(?:[-/][\w.]+)+/gi;
+const WITHHELD = "provider text withheld";
+
+/**
+ * Log detail without URLs, the gateway's domain, IP addresses or anything shaped like a key. With
+ * `modelId` also without that id and any model name the provider echoes; a text that still holds
+ * something shaped like a model name is withheld as a whole.
+ */
 export function maskGatewayText(text, { baseUrl = "", apiKey = "", modelId = "" } = {}) {
   let s = String(text ?? "");
-  if (modelId) s = s.split(modelId).join("<model>");
+  if (modelId) s = maskModelIds(s, [modelId]);
   if (apiKey) s = s.split(apiKey).join("***");
   if (baseUrl) s = s.split(baseUrl).join("<url>");
   s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>)\]}]+/gi, "<url>");
@@ -132,24 +153,42 @@ export function maskGatewayText(text, { baseUrl = "", apiKey = "", modelId = "" 
     const domain = labels.length > 2 && !net.isIP(host) ? labels.slice(-2).join(".") : host;
     s = s.replace(new RegExp(`(?:[\\w-]+\\.)*${escapeRe(domain)}(?::\\d+)?`, "gi"), "<host>");
   }
-  return s
+  s = s
     .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, "<ip>")
     .replace(/\bBearer\s+\S+/gi, "Bearer ***")
     .replace(/\bsk-[\w.*-]+/gi, "***")
     .replace(/\b[0-9a-f]{24,}\b/gi, "***")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200);
+    .trim();
+  if (modelId) {
+    s = s.replace(MODEL_ECHO_RE, "$1<model>");
+    if ((s.match(NAME_LIKE_RE) ?? []).some((w) => /\d/.test(w))) return WITHHELD;
+  }
+  return s.slice(0, 200);
 }
 
 export const GATEWAY_REFUSED_COOLDOWN_MS = 30 * 60_000;
-const BUDGET_RE = /budget.{0,60}exceed|exceed.{0,60}budget|spend(?:ing)? (?:cap|limit)|insufficient_quota|quota exceeded/i;
+/** So many refused requests in a row (HTTP 4xx that is no outage) and the primary is skipped for a while. */
+export const GATEWAY_REFUSAL_STREAK = 5;
+export const GATEWAY_REFUSAL_STREAK_COOLDOWN_MS = 2 * 60_000;
+// Says that money ran out. "quota" alone is a rate limit on many providers ("quota metric 'requests per
+// minute'"), and a rate-limit text may link to a billing page, so links are cut before the test.
+const BUDGET_RE = new RegExp([
+  "budget[^.]{0,60}(?:exceed|exhaust|reached|used up)", "(?:exceed|exhaust|over )[^.]{0,60}budget",
+  "insufficient[ _](?:credit|fund|balance|quota)", "out of credit", "credits?\\b[^.]{0,40}(?:exhaust|exceed|deplet|used up|too low|required)",
+  "spend(?:ing)?[ _-]?(?:cap|limit)", "billing[ _](?:hard[ _])?limit", "plan and billing",
+].join("|"), "i");
+const TOKEN_BUDGET_RE = /(?:thinking|reasoning|token)[ _]budget|budget[ _]tokens/i; // a request parameter, not money
 
-/** A rejected key or a used-up budget: { reason } when no retry can help for a while, else null. */
+/**
+ * A rejected key or a used-up budget: { reason } when no retry can help for a while, else null.
+ * 402 is always the budget; any other 4xx only when its text says so (a 429 is a rate limit otherwise).
+ */
 export function gatewayRefusal(error) {
   const status = Number(error?.status);
   if (!(status >= 400 && status < 500)) return null;
-  if (BUDGET_RE.test(`${error?.code ?? ""} ${error?.type ?? ""} ${errText(error)}`)) return { reason: `spend cap reached (HTTP ${status})` };
+  const text = `${error?.code ?? ""} ${error?.type ?? ""} ${errText(error)}`.replace(/\bhttps?:\/\/\S+|\b[\w-]+(?:\.[\w-]+)+\/\S*/gi, " ");
+  if (status === 402 || (BUDGET_RE.test(text) && !TOKEN_BUDGET_RE.test(text))) return { reason: `spend cap reached (HTTP ${status})` };
   return status === 401 || status === 403 ? { reason: `${describeGatewayError(error)} — key refused` } : null;
 }
 
@@ -175,11 +214,11 @@ export function createBreaker({
   let probe = null;
   const call = (fn, arg) => { try { fn?.(arg); } catch { /* an alert never breaks a step */ } };
   const toWall = (t) => (t == null ? null : Math.round(wall() + (t - now())));
-  const probeFailed = (why, waitMs = cooldownMs) => {
+  const probeFailed = (why, waitMs = cooldownMs, kind = null) => {
     probe = null;
     retryAt = now() + waitMs;
     reason = why;
-    call(onDown, { reason, retryAt: toWall(retryAt), probe: true });
+    call(onDown, { reason, retryAt: toWall(retryAt), probe: true, kind });
   };
   return {
     /** Whether acquire() would hand out a ticket now (no state change). */
@@ -199,17 +238,17 @@ export function createBreaker({
       open = false; since = null; retryAt = null; reason = null;
       call(onBack, { since: downSince });
     },
-    /** `immediate`: open at once, for `waitMs` (a refused key does not get better by asking again). */
-    failure(ticket, why, { immediate = false, waitMs = cooldownMs } = {}) {
+    /** `immediate`: open at once, for `waitMs` (a refused key does not get better by asking again). `kind` goes to onDown. */
+    failure(ticket, why, { immediate = false, waitMs = cooldownMs, kind = null } = {}) {
       consecutive += 1;
       if (open) {
         // A step that started before the opening says nothing new; a failed probe restarts the wait.
-        if (probe !== null && ticket === probe) probeFailed(why, waitMs);
+        if (probe !== null && ticket === probe) probeFailed(why, waitMs, kind);
         return;
       }
       if (consecutive < failures && !immediate) return;
       open = true; since = now(); retryAt = since + waitMs; reason = why;
-      call(onDown, { reason, retryAt: toWall(retryAt), probe: false });
+      call(onDown, { reason, retryAt: toWall(retryAt), probe: false, kind });
     },
     state: () => ({ open, since: toWall(since), retryAt: toWall(retryAt), reason, consecutive }),
   };
@@ -303,6 +342,15 @@ export function usableMessage(response, txTools) {
 
 const errText = (e) => String(e?.message || e?.error?.message || e || "");
 
+const UNKNOWN_FIELD_RE = /unrecogni[sz]ed (?:request )?(?:argument|field|parameter)|unknown (?:request )?(?:argument|field|parameter)|extra (?:fields|inputs)/i;
+
+/** Whether a 400 / 422 is about the no-cache field: it names `cache`, or an unknown field that is none of the others sent. */
+function refusesCacheField(error, params) {
+  const text = errText(error);
+  if (/\bcache\b|\bno-cache\b/i.test(text)) return true;
+  return UNKNOWN_FIELD_RE.test(text) && !Object.keys(params).some((k) => k !== "cache" && new RegExp(`\\b${k}\\b`).test(text));
+}
+
 /**
  * @param client       { chat: { completions: { create(params, { signal, timeout }) } } }
  * @param connectCheck (baseUrl) => Promise
@@ -311,32 +359,39 @@ const errText = (e) => String(e?.message || e?.error?.message || e || "");
  * { ok: true, message, usage } | { ok: false, reason, detail, outage } (`skipped` = breaker open).
  * request.optional: extra body fields; one the gateway refuses by name is dropped and remembered.
  * noCache ()=>bool: the gateway stores whole answers and would serve an identical question an old
- * one, so every request asks for a fresh one.
+ * one, so every request asks for a fresh one. A gateway that refuses the field gets the same request
+ * without it; once that was answered the field stays off and onNoCacheRefused() is called (once).
  * As PRIMARY (llm-router.js): `normalize` runs on the raw answer, `maskModel` keeps the model id out
- * of the log detail, `strictRefusals` opens the breaker at once on a refused key / used-up budget.
+ * of the log detail, `strictRefusals` opens the breaker at once on a refused key / used-up budget and
+ * for a short while after GATEWAY_REFUSAL_STREAK refused requests in a row (onDown kind "refusing").
  */
 export function createFallbackGateway({
   baseUrl, apiKey, client, timeoutMs = FALLBACK_TIMEOUT_DEFAULT_MS,
   connectCheck = tcpConnectCheck, breaker = createBreaker(), txTools = new Set(),
-  noCache = () => false, normalize = (r) => r, maskModel = () => false, strictRefusals = false, onFieldRefused = null,
+  noCache = () => false, normalize = (r) => r, maskModel = () => false, strictRefusals = false, onFieldRefused = null, onNoCacheRefused = null,
 }) {
   const noRequired = new Set(); // models that refused tool_choice=required
   const noToolChoice = new Set(); // models that refused tool_choice at all
   const refusedFields = new Set(); // optional fields the gateway refused
+  let cacheRefused = false;
+  let refusals = 0; // refused requests in a row
   let lastFailure = null; // reason of the last attempt when it failed (shown by /llm)
 
   async function complete({ model, messages, tools, temperature, maxTokens, toolChoice, optional = {} }, signal) {
     await connectCheck(baseUrl);
     let choice = noToolChoice.has(model) ? null : toolChoice;
     if (choice === "required" && noRequired.has(model)) choice = "auto";
+    let dropCache = false;
     for (;;) {
       signal.throwIfAborted();
       const params = { model, messages: portableMessages(messages), tools, temperature, max_tokens: maxTokens };
       if (choice) params.tool_choice = choice;
-      if (noCache()) params.cache = { "no-cache": true };
+      if (noCache() && !cacheRefused && !dropCache) params.cache = { "no-cache": true };
       for (const [k, v] of Object.entries(optional)) if (!refusedFields.has(k)) params[k] = v;
       try {
         const response = await client.chat.completions.create(params, { signal, timeout: timeoutMs });
+        // Learned only now: a refusal for another reason would have come again without the field.
+        if (dropCache && !cacheRefused) { cacheRefused = true; onNoCacheRefused?.(); }
         const message = usableMessage(normalize(response), txTools);
         if (toolChoice === "required" && choice === "auto") noRequired.add(model);
         if (toolChoice && !choice) noToolChoice.add(model);
@@ -346,6 +401,7 @@ export function createFallbackGateway({
         const refused = error?.status === 400 || error?.status === 422;
         const field = refused && Object.keys(optional).find((k) => k in params && errText(error).includes(k));
         if (field) { refusedFields.add(field); onFieldRefused?.(field); continue; }
+        if (refused && params.cache && refusesCacheField(error, params)) { dropCache = true; continue; }
         if (refused && choice === "required") { choice = "auto"; continue; }
         if (refused && choice && /tool_choice/i.test(errText(error))) { choice = null; continue; }
         throw error;
@@ -375,16 +431,20 @@ export function createFallbackGateway({
         const result = await Promise.race([work, deadline]);
         settled = true;
         breaker.success(ticket);
+        refusals = 0;
         lastFailure = null;
         return { ok: true, ...result };
       } catch (error) {
         const refusal = strictRefusals ? gatewayRefusal(error) : null;
         const reason = refusal?.reason ?? describeGatewayError(error);
         const outage = !!refusal || isGatewayOutage(error);
+        const status = Number(error?.status);
+        refusals = strictRefusals && !outage && status >= 400 && status < 500 ? refusals + 1 : 0;
         lastFailure = reason;
         settled = true;
         // An answer that only refuses this request still shows the gateway is reachable.
-        if (outage) breaker.failure(ticket, reason, refusal ? { immediate: true, waitMs: GATEWAY_REFUSED_COOLDOWN_MS } : {}); else breaker.success(ticket);
+        if (refusals >= GATEWAY_REFUSAL_STREAK) breaker.failure(ticket, reason, { immediate: true, waitMs: GATEWAY_REFUSAL_STREAK_COOLDOWN_MS, kind: "refusing" });
+        else if (outage) breaker.failure(ticket, reason, refusal ? { immediate: true, waitMs: GATEWAY_REFUSED_COOLDOWN_MS } : {}); else breaker.success(ticket);
         return { ok: false, reason, outage, detail: error?.gatewayReason ? "" : maskGatewayText(errText(error), { baseUrl, apiKey, modelId: maskModel() ? request?.model : "" }) };
       } finally {
         clearTimeout(timer);

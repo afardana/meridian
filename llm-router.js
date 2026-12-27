@@ -6,8 +6,8 @@
  *   <plain id>        the OpenAI-compatible client only              (unchanged, agent.js)
  *
  * `gateway/default` is a placeholder on purpose: the repo is public, so the gateway's real model id
- * lives only in the gitignored user-config.json (`gatewayModel`, else `claudeCliFallbackModel`) and
- * its URL / key only in .env (LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY). Whatever follows
+ * lives only in the gitignored user-config.json (`gatewayModel`, operator only: no update_config key,
+ * and never taken from `claudeCliFallbackModel`, which a model can change) and its URL / key only in .env (LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY). Whatever follows
  * `gateway/` in a role key is read as `default`, so a real id pasted there never reaches a log line,
  * Telegram or the served settings.
  *
@@ -24,6 +24,9 @@ export const GATEWAY_LABEL = "Gateway model";
 export const PRIMARY_BREAKER_COOLDOWN_MS = 2 * 60_000;
 /** Reads of one answer that run at the same time (Claude's wrapper gives one call per step). */
 export const PRIMARY_MAX_PARALLEL_READS = 6;
+/** Claude behind the gateway gets less than claudeCliTimeoutMs, the last resort one attempt: a step ends within ≈ 45 + 90 + 60 s. */
+export const CLAUDE_FALLBACK_TIMEOUT_DEFAULT_MS = 90_000;
+export const ROUTER_LAST_RESORT_TIMEOUT_MS = 60_000;
 const PRIMARY_MIN_OUTPUT_TOKENS = 16_384; // reasoning counts; 4,096 came back empty on hard questions
 const PRIMARY_MIN_OUTPUT_TOKENS_NO_REASONING = 2_048;
 
@@ -59,6 +62,7 @@ export function routerConfig(u = {}) {
   return {
     gatewayModel: id || null,
     gatewayTimeoutMs: fallbackTimeoutFrom(u.gatewayTimeoutMs),
+    gatewayClaudeFallbackTimeoutMs: fallbackTimeoutFrom(u.gatewayClaudeFallbackTimeoutMs, CLAUDE_FALLBACK_TIMEOUT_DEFAULT_MS),
     gatewayNoCache: u.gatewayNoCache !== false && u.gatewayNoCache !== "false",
     screeningClaudeFallbackModel: claudeStandbyFrom(u.screeningClaudeFallbackModel, "SCREENER"),
     managementClaudeFallbackModel: claudeStandbyFrom(u.managementClaudeFallbackModel, "MANAGER"),
@@ -69,19 +73,16 @@ export function routerConfig(u = {}) {
   };
 }
 
-/** The gateway's real model id, or null when none is usable. */
+/** The gateway's real model id as primary (`gatewayModel` only), or null when none is usable. */
 export function primaryGatewayModel(llm, lastResortModel) {
-  for (const m of [llm?.gatewayModel, llm?.claudeCliFallbackModel]) {
-    const id = gatewayModel(m, lastResortModel);
-    if (id && id !== GATEWAY_ROLE_ID) return id;
-  }
-  return null;
+  const id = gatewayModel(llm?.gatewayModel, lastResortModel);
+  return id && !isGatewayRoleModel(id) ? id : null;
 }
 
 /** Why a gateway/… role cannot use the gateway, or null. `hasEnv` = both LLM_FALLBACK_* values are set. */
 export function gatewayRoleProblem({ llm, hasEnv, lastResortModel }) {
   if (!hasEnv) return "LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY are not both set";
-  if (!primaryGatewayModel(llm, lastResortModel)) return "no gateway model id is configured (gatewayModel or claudeCliFallbackModel)";
+  if (!primaryGatewayModel(llm, lastResortModel)) return "gatewayModel is not set to a model of the gateway in user-config.json (by hand, then restart)";
   return null;
 }
 
