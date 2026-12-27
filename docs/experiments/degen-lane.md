@@ -2,7 +2,7 @@
 id: degen-lane
 config_key: degenLaneMode
 status: registered (operator instruction; forward records only)
-mode: shadow by default; the operator switches enforce on
+mode: enforce in production since 2026-12-27 22:48 WIB (operator); code default shadow
 registered_at: 2026-12-27
 enforce_built: true
 ---
@@ -16,6 +16,10 @@ $100k one, with a shorter profit grace. In enforce the bot may deploy into pools
 unchanged, at the normal size capped at `degenMaxPoolSharePct` (2 %) of the pool's TVL. Every
 position whose pool TVL at entry was in the band, the operator's own included, carries
 `tvl_lane: "degen"` and has `degenGraceMinutes` instead of the 60-minute grace.
+
+Extended the same evening (operator instruction): a position the operator opened is degen at any
+known entry TVL under `minTvl`; the $15,000 minimum bounds only what the bot may enter. The review
+rule below is unchanged: it counts the bot's degen closes only.
 
 ## Evidence before the start
 Against the band: 280 closes to 2026-07-27, entry TVL $30–60k: mean -0.83 %, 8.9 % at -10 % or
@@ -59,3 +63,6 @@ recovered through adoption included), no scouts, no rebalance legs.
 
 ## Grading log
 - 2026-12-27: registered, no records yet (0 / 20).
+- 2026-12-27 22:48 WIB: `degenLaneMode` set to enforce in production by the operator. Operator
+  positions under $15,000 entry TVL are tagged degen from this change on; in the lanes block,
+  unstamped operator records under $15,000 now derive to degen instead of "unknown". Still 0 / 20.

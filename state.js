@@ -32,7 +32,8 @@ import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guar
 import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
-import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, noteAdoptionGraceEnded, tvlLaneOf } from "./tvl-lane.js";
+import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, laneOfRecord, noteAdoptionGraceEnded, tvlLaneOf } from "./tvl-lane.js";
+import { isManualOwner } from "./owner-tag.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
@@ -1436,7 +1437,7 @@ function newTrackedRow({
   const deployedAtIso = deployed_at || new Date().toISOString();
   const storedStrategy = normalizePositionStrategy(strategy) || strategy || null;
   const storedStrategySource = strategy_source || (adopted ? "manual_adoption" : "bot_deploy");
-  const tvlLane = degenLaneConfig(config.screening).mode === "off" ? null : (tvl_lane || tvlLaneOf(entry_tvl, config.screening));
+  const tvlLane = degenLaneConfig(config.screening).mode === "off" ? null : (tvl_lane || tvlLaneOf(entry_tvl, config.screening, { adopted, strategy_source: storedStrategySource }));
   return {
     position,
     pool,
@@ -2297,7 +2298,14 @@ export function repairPositionStrategy(positionAddress, strategy, { source = "bo
   if (!pos || (pos.strategy === nextStrategy && pos.strategy_source === source)) return false;
   const previousStrategy = pos.strategy || null;
   pos.strategy = nextStrategy;
+  const wasOperator = isManualOwner(pos);
   pos.strategy_source = source;
+  // Degen lane: an adopted row found to be the bot's own deploy keeps the bot rule, so a stamp it
+  // got only as an operator position (entry TVL under the lane minimum) is taken back.
+  if (wasOperator && !isManualOwner(pos) && !pos.closed && pos.tvl_lane === "degen" && laneOfRecord({ entry_tvl: pos.entry_tvl, owner: "bot" }, config.screening).lane === null) {
+    delete pos.tvl_lane;
+    log("state", `[DEGEN_LANE] ${pos.pool_name || positionAddress}: tvl_lane removed — the bot's own deploy, pool TVL at entry under the lane minimum`);
+  }
   pos.notes = Array.isArray(pos.notes) ? pos.notes : [];
   pos.notes.push(`Strategy corrected ${previousStrategy || "unknown"} → ${nextStrategy}: ${reason}`);
   pushEvent(state, {
@@ -2341,12 +2349,13 @@ export function setAdoptionEnricher(fn) {
 
 /**
  * Degen lane (tvl-lane.js, 2026-12-27): stamp `tvl_lane` on an open row from its entry TVL — once,
- * never changed afterwards. Nothing without an entry TVL, under the degen minimum, or while the
- * lane is off. Mutates `pos`; returns true when it stamped (the caller saves).
+ * never changed afterwards. Nothing without an entry TVL, for a bot position under the degen
+ * minimum (an operator position has none: degen at any TVL under minTvl), or while the lane is off.
+ * Mutates `pos`; returns true when it stamped (the caller saves).
  */
 function stampTvlLane(pos) {
   if (!pos || pos.closed || pos.tvl_lane) return false;
-  const lane = tvlLaneOf(pos.entry_tvl, config.screening);
+  const lane = tvlLaneOf(pos.entry_tvl, config.screening, pos);
   if (!lane) return false;
   const mgmt = config.management;
   const before = graceMinutesFor(pos, mgmt, "adoption");
@@ -2354,7 +2363,9 @@ function stampTvlLane(pos) {
   if (lane === "degen") {
     const after = graceMinutesFor(pos, mgmt, "adoption");
     const grace = pos.adopted && after < before && !adoptionGraceClosed(pos) ? ` — adoption grace ${after} min instead of ${before}` : "";
-    log("state", `[DEGEN_LANE] ${pos.pool_name || pos.position}: tvl_lane=degen (pool TVL at entry $${Math.round(Number(pos.entry_tvl)).toLocaleString("en-US")})${grace}`);
+    const under = tvlLaneOf(pos.entry_tvl, config.screening) === null
+      ? `, operator position under the $${degenLaneConfig(config.screening).minTvlUsd.toLocaleString("en-US")} lane minimum` : "";
+    log("state", `[DEGEN_LANE] ${pos.pool_name || pos.position}: tvl_lane=degen (pool TVL at entry $${Math.round(Number(pos.entry_tvl)).toLocaleString("en-US")}${under})${grace}`);
   }
   return true;
 }

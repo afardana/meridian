@@ -72,7 +72,7 @@ export function ownerSplitLine(records) {
 /**
  * The 24h result split by TVL lane (tvl-lane.js), null when no degen-lane record closed. A record
  * without a stamp (closed before the lane existed) is placed by its entry TVL and the current
- * thresholds; unknown TVL or under the band → "Other", shown only when there is one. Pure.
+ * thresholds, by its owner's rule (tvl-lane.js); unknown TVL or a bot record under the band → "Other", shown only when there is one. Pure.
  */
 export function laneSplitLine(records, screening = config.screening) {
   if (degenLaneConfig(screening, { warn: null }).mode === "off") return null;
