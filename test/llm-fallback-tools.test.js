@@ -267,6 +267,13 @@ test("with Claude answering, everything equals the base commit: CLI input, tools
   for (const [name, sc] of Object.entries(scenarios)) {
     const full = { ...ON, primary: [say("never")], last: [say("never")], ...sc };
     const [base, cur] = await Promise.all([drive(full, dir), drive(full)]);
+    if (name === "empty") {
+      // The one intended difference (2026-12-27): a SCREENER that reaches max steps without a tool
+      // call is flagged as a model failure, from Claude too.
+      assert.equal(cur.finals[0].noToolFallback, true);
+      assert.equal("noToolFallback" in base.finals[0], false);
+      delete cur.finals[0].noToolFallback;
+    }
     assert.deepEqual(norm(cur), norm(base), name);
     assert.ok(base.cliInputs.length > 0, name);
     assert.deepEqual(base.requests, [], name);

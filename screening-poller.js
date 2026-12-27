@@ -128,7 +128,8 @@ export const DEPLOY_DEFERRED_REASON = "poller close in flight for > 60 s";
  *                      written, so the next cycle shows the same candidates to a model again;
  *   decision log     → "⛔ NO DEPLOY" in the text → no_deploy "LLM chose no deploy"; else when no
  *                      deploy succeeded → no_deploy "Deploy attempt did not succeed" / "No
- *                      successful deploy in screening cycle".
+ *                      successful deploy in screening cycle"; a model failure (noToolFallback, no
+ *                      deploy attempted) logs none (2026-12-27).
  * With `gateRefused` (screeningPollerMode=enforce, the section refused the deploy — the model
  * WANTED a pool and the system deferred it): the declined fingerprint is left as it is (not
  * written), no verdict entry is written, and the decision is `deploy_deferred` with
@@ -163,6 +164,7 @@ export function screeningOutcomeBookkeeping({ deploySucceeded, deployAttempted, 
   let decision = null;
   if (deferred) decision = { type: "deploy_deferred", summary: "Deploy deferred by the system (screeningPollerMode=enforce)", reason: DEPLOY_DEFERRED_REASON, useContent: false };
   else if (/⛔\s*NO DEPLOY/i.test(content)) decision = { type: "no_deploy", summary: "LLM chose no deploy", reason: null, useContent: true };
+  else if (noToolFallback && !deploySucceeded && !deployAttempted) decision = null; // a model failure is not a decision
   else if (!deploySucceeded) decision = { type: "no_deploy", summary: deployAttempted ? "Deploy attempt did not succeed" : "No successful deploy in screening cycle", reason: null, useContent: true };
   return { declined, clearVerdictCache, verdictEntries, decision };
 }

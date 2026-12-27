@@ -598,7 +598,8 @@ test("poll gap: mode off lines and counts are exactly as before; the deploy sect
 // The parent's inline bookkeeping (index.js before this fix, verbatim apart from the variables
 // becoming fields), to prove the extracted function is identical without a gate refusal — with one
 // deliberate difference since 2026-12-25: a model failure (noToolFallback) leaves the declined
-// fingerprint alone, so the same candidate set is shown to a model again on the next cycle.
+// fingerprint alone, so the same candidate set is shown to a model again on the next cycle — and
+// since 2026-12-27 a second one: with no deploy attempted it writes no no_deploy decision either.
 function parentBookkeeping({ deploySucceeded, deployAttempted, noToolFallback, candidateFp, verdictCacheEnabled, passing, content, now }) {
   const out = { declined: null, cleared: false, verdict: [], decisions: [] };
   if (deploySucceeded) {
@@ -613,7 +614,7 @@ function parentBookkeeping({ deploySucceeded, deployAttempted, noToolFallback, c
     }
   }
   if (/⛔\s*NO DEPLOY/i.test(content)) out.decisions.push({ type: "no_deploy", summary: "LLM chose no deploy" });
-  else if (!deploySucceeded) out.decisions.push({ type: "no_deploy", summary: deployAttempted ? "Deploy attempt did not succeed" : "No successful deploy in screening cycle" });
+  else if (!deploySucceeded && !(noToolFallback && !deployAttempted)) out.decisions.push({ type: "no_deploy", summary: deployAttempted ? "Deploy attempt did not succeed" : "No successful deploy in screening cycle" });
   return out;
 }
 const PASSING = [
@@ -622,7 +623,7 @@ const PASSING = [
 ];
 const counterClock = () => { let n = 1_000; return () => n++; };
 
-test("fix 1: without a gate refusal the bookkeeping is the parent's on every combination, except that a model failure writes no fingerprint (behavioural, brute force)", () => {
+test("fix 1: without a gate refusal the bookkeeping is the parent's on every combination, except that a model failure writes no fingerprint and no decision (behavioural, brute force)", () => {
   let n = 0;
   for (const deploySucceeded of [false, true]) for (const deployAttempted of [false, true]) for (const noToolFallback of [false, true])
   for (const candidateFp of [null, "PoolA111,PoolB222"]) for (const verdictCacheEnabled of [undefined, true, false])

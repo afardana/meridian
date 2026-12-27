@@ -192,8 +192,28 @@ test("a refused call uses up nothing and is not tool use", async () => {
   assert.deepEqual(o.callbacks.map((c) => `${c.at}:${c.name}`), ["start:deploy_position", "finish:deploy_position"]);
   const replies = o.requests.at(-1).body.messages.filter((m) => m.role === "tool");
   assert.deepEqual(replies.map((m) => m.tool_call_id), ["c0", "c1"], "every call gets a result");
+  assert.equal(o.finals[0].content, "done", "one permitted call in the answer is tool use: the final text is accepted");
+  assert.equal("noToolFallback" in o.finals[0], false);
   const claimed = await drive({ last: [native("close_position", {}), say("🚀 DEPLOYED")], runs: [run] });
   assert.equal(claimed.finals[0].noToolFallback, true, "a claimed deploy after only a refused call is not accepted");
+});
+
+test("a SCREENER that runs out of steps on refusals alone is a model failure, not a decline", async () => {
+  const { screeningOutcomeBookkeeping } = await import("../screening-poller.js");
+  const run = (role) => ({ role, goal: "deploy the best candidate", model: "some/plain", maxSteps: 2, tools: { deploy_position: { result: { success: false } } } });
+  const book = (final, deployAttempted) => screeningOutcomeBookkeeping({
+    deploySucceeded: false, deployAttempted, noToolFallback: final.noToolFallback, candidateFp: "A", verdictCacheEnabled: true,
+    passing: [{ pool: { pool: "A", mcap: 1, holders: 1 } }], content: final.content, now: () => 1,
+  });
+  const refused = await drive({ last: [native("close_position", {}), native("close_position", {})], runs: [run("SCREENER")] });
+  assert.match(refused.finals[0].content, /^Max steps reached/);
+  assert.equal(refused.finals[0].noToolFallback, true);
+  assert.deepEqual(book(refused.finals[0], false), { declined: "keep", clearVerdictCache: false, verdictEntries: [], decision: null });
+  // a permitted call anywhere in the run: the old result, bookkeeping as before
+  const used = await drive({ last: [native("close_position", {}), native("deploy_position", { pool_address: "A" })], runs: [run("SCREENER")] });
+  assert.match(used.finals[0].content, /^Max steps reached/);
+  assert.equal("noToolFallback" in used.finals[0], false);
+  assert.equal(book(used.finals[0], true).decision.summary, "Deploy attempt did not succeed");
 });
 
 test("the Claude wrapper and the native tools parameter show the same list, for every role", async () => {
