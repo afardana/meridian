@@ -66,7 +66,7 @@ import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
-import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, sameTokenPreference } from "../same-token-pool.js";
+import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice, isMintReserved } from "../runup-entry.js";
 import { deployRunupEntry, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
@@ -314,6 +314,13 @@ export function applyDegenSize(args, { tvlUsd, sharePct }, { solPriceUsd, minDep
   return cap;
 }
 
+/** The per-token choice skips this pool for 30 min while the token has another (fee_pct only). */
+function rememberPoolRefusal(args, { mint, feePct }, reason) {
+  if (sameTokenPreference(config.screening) !== "fee_pct") return;
+  const note = noteDeployRefusal({ name: args.pool_name || String(args.pool_address).slice(0, 8), pool: args.pool_address, mint, feePct, reason });
+  if (note) log("executor", note);
+}
+
 async function validateDeployPoolThresholds(args) {
   let detail;
   try {
@@ -362,6 +369,9 @@ async function validateDeployPoolThresholds(args) {
     }
   }
 
+  // Marks a refusal on a threshold of THIS pool: the token's other pools may still pass
+  // (same-token-pool.js noteDeployRefusal; read by the deploy block only).
+  const poolRefusal = { mint: detail?.token_x?.address ?? null, feePct: feeTierPct(detail) };
   const tvl = poolDetailTvl(detail);
   const minTvl = numberOrNull(config.screening.minTvl);
   const maxTvl = numberOrNull(config.screening.maxTvl);
@@ -390,6 +400,7 @@ async function validateDeployPoolThresholds(args) {
   if (tvlAboveCap(tvl, maxTvl, { existingPosition })) {
     return {
       pass: false,
+      poolRefusal,
       reason: `Pool TVL $${tvl} is above configured maxTvl $${maxTvl}.`,
     };
   }
@@ -420,6 +431,7 @@ async function validateDeployPoolThresholds(args) {
     if (!dailyOk) {
       return {
         pass: false,
+        poolRefusal,
         reason: `Pool fee/active-TVL ${feeActiveTvlRatio ?? "unknown"}% is below configured minFeeActiveTvlRatio ${minFeeActiveTvlRatio}%.`,
       };
     }
@@ -431,6 +443,7 @@ async function validateDeployPoolThresholds(args) {
   if (minVolumeTvlRatio != null && minVolumeTvlRatio > 0 && (volTvl == null || volTvl < minVolumeTvlRatio)) {
     return {
       pass: false,
+      poolRefusal,
       reason: `Pool volume/TVL ratio ${volTvl != null ? volTvl.toFixed(4) : "unknown"} is below configured minVolumeTvlRatio ${minVolumeTvlRatio}.`,
     };
   }
@@ -438,7 +451,7 @@ async function validateDeployPoolThresholds(args) {
   const effectiveMinTx = getMinTxPerMinForTimeframe(config.screening.timeframe || "1h", config.screening.minTxPerMin);
   const txPerMin = poolDetailTxPerMin(detail, config.screening.timeframe || "1h");
   const txFloor = txFloorDecision(txPerMin, effectiveMinTx, { existingPosition });
-  if (!txFloor.pass) return { pass: false, reason: txFloor.reason };
+  if (!txFloor.pass) return { pass: false, reason: txFloor.reason, poolRefusal };
   if (txFloor.exempt) {
     log("executor", `[TX_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} is below minTxPerMin ${effectiveMinTx} — entry rule only, not applied to a position already held`);
   }
@@ -469,7 +482,7 @@ async function validateDeployPoolThresholds(args) {
   const minStep = numberOrNull(config.screening.minBinStep);
   const maxStep = numberOrNull(config.screening.maxBinStep);
   const binStepCheck = binStepDecision({ binStep: actualBinStep, minBinStep: minStep, maxBinStep: maxStep, existingPosition });
-  if (binStepCheck.refuse) return { pass: false, reason: binStepCheck.reason };
+  if (binStepCheck.refuse) return { pass: false, reason: binStepCheck.reason, poolRefusal };
   if (binStepCheck.entryRuleOnly) {
     log("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
   }
@@ -2535,7 +2548,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       const botsRange = rangeIsBotsChoice(args, defaultRange);
       // existing_position is set only by the rebalance check below — never taken from tool args.
       const poolThresholds = await validateDeployPoolThresholds({ ...args, existing_position: false });
-      if (!poolThresholds.pass) return poolThresholds;
+      if (!poolThresholds.pass) {
+        if (poolThresholds.poolRefusal) rememberPoolRefusal(args, poolThresholds.poolRefusal, poolThresholds.reason);
+        return poolThresholds;
+      }
       if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
       // scout/probe/low_conviction are executor-derived only — never trust them from
       // the caller (an LLM passing scout:true on a normal pool would falsely tag the
@@ -2736,7 +2752,11 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         let solPriceUsd = Number((await getJupiterPrices([config.tokens.SOL], { timeoutMs: 2500 }))[config.tokens.SOL]) || 0;
         if (!(solPriceUsd > 0) && !isSolPriceStale()) solPriceUsd = getSolPriceUsd();
         const cap = applyDegenSize(args, poolThresholds.degenLane, { solPriceUsd, minDeploySol });
-        if (!cap.ok) return { pass: false, reason: cap.reason };
+        if (!cap.ok) {
+          // capSol null = no SOL price, which says nothing about the pool.
+          if (cap.capSol != null) rememberPoolRefusal(args, { mint: poolThresholds.baseMint, feePct: poolThresholds.feePct }, cap.reason);
+          return { pass: false, reason: cap.reason };
+        }
       }
 
       // Check amount limits
