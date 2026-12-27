@@ -32,6 +32,7 @@
  */
 import { createHash } from "node:crypto";
 import { normalizeLlmModel } from "./config.js"; // (settings-menu.js already loads it)
+import { isGatewayRoleModel } from "./llm-router.js";
 import { SETTINGS_PAGES, settingHelp } from "./settings-help.js";
 import { allMenuKeys, settingValue, storedSettingValue, parseMenuInput } from "./settings-menu.js";
 
@@ -97,6 +98,7 @@ const MODEL_ID = /^[a-z0-9][a-z0-9._-]*(\/[a-z0-9][a-z0-9._:-]*){1,2}$/;
 export function servedValueForEntry(entry, v) {
   if (entry?.kind === "choice" && entry.allowCustom === true && typeof v === "string") {
     if (Array.isArray(entry.choices) && entry.choices.includes(v)) return v;
+    if (isGatewayRoleModel(v)) return undefined; // gateway/<anything but default> could name the real model
     return v.length <= 80 && MODEL_ID.test(v) ? v : undefined;
   }
   return valueForKind(entry, v);

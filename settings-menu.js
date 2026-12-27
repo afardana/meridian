@@ -18,7 +18,8 @@
  */
 
 import { config, FALLBACK_LLM_MODEL } from "./config.js";
-import { fallbackChainModels } from "./llm-fallback.js";
+import { fallbackChainModels, gatewayEnv } from "./llm-fallback.js";
+import { GATEWAY_LABEL, GATEWAY_ROLE_ID, gatewayRoleConfigured, gatewayRoleProblem, isGatewayRoleModel, ROUTER_ROLES } from "./llm-router.js";
 import { escapeHTML } from "./telegram.js";
 import { tvlFloorExitConfig } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
@@ -380,6 +381,16 @@ function summaryLines(cfg) {
 
 const LLM_PAGE_KEYS = ["screeningModel", "managementModel", "generalModel"];
 
+/** The provider order of every gateway/default role. HTML. */
+function gatewayChainLines(cfg) {
+  const problem = gatewayRoleProblem({ llm: cfg.llm, hasEnv: !!gatewayEnv(), lastResortModel: FALLBACK_LLM_MODEL });
+  const lines = Object.values(ROUTER_ROLES).filter((r) => isGatewayRoleModel(cfg.llm?.[r.modelKey])).map((r) => {
+    const names = [...(problem ? [] : [GATEWAY_LABEL]), String(cfg.llm[r.claudeKey] ?? r.claude), FALLBACK_LLM_MODEL];
+    return `Chain, ${r.name}: ${names.map((n) => `<code>${escapeHTML(n)}</code>`).join(" → ")}`;
+  });
+  return problem ? [`⚠️ Gateway model not in use: ${escapeHTML(problem)}`, ...lines] : lines;
+}
+
 /** The LLM page's block: each role's model with its full id, and the fallback. HTML. */
 function llmPageLines(cfg) {
   const lines = LLM_PAGE_KEYS.map((key) => {
@@ -391,8 +402,11 @@ function llmPageLines(cfg) {
       : `custom · <code>${escapeHTML(v == null || v === "" ? "not set" : String(v))}</code>`;
     return `${escapeHTML(e.label)}: ${shown}`;
   });
-  const fb = cfg.llm?.claudeCliFallbackModel;
-  const chain = fallbackChainModels({ configuredModel: fb, lastResortModel: FALLBACK_LLM_MODEL });
+  const hideId = gatewayRoleConfigured(cfg.llm); // the gateway's real id is not shown once a role uses it
+  if (hideId) lines.push(...gatewayChainLines(cfg));
+  const chain = fallbackChainModels({ configuredModel: cfg.llm?.claudeCliFallbackModel, lastResortModel: FALLBACK_LLM_MODEL });
+  if (hideId && chain?.primary) chain.primary = GATEWAY_ROLE_ID;
+  const fb = hideId && !chain && cfg.llm?.claudeCliFallbackModel !== FALLBACK_LLM_MODEL ? "a custom model" : cfg.llm?.claudeCliFallbackModel;
   const shown = !chain ? `<code>${escapeHTML(fb == null ? "none" : String(fb))}</code>`
     : chain.primary ? `<code>${escapeHTML(chain.primary)}</code>, then <code>${escapeHTML(chain.lastResort)}</code>`
       : `<code>${escapeHTML(chain.lastResort)}</code> — the fallback gateway has no model of its own set`;

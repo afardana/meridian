@@ -24,6 +24,7 @@ import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
 import { postCloseTrackConfig } from "./post-close-track-config.js";
 import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.js";
 import { fallbackTimeoutFrom } from "./llm-fallback.js";
+import { GATEWAY_ROLE_ID, isGatewayRoleModel, routerConfig } from "./llm-router.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -62,6 +63,7 @@ const LEGACY_LLM_MODELS = new Set([
 export function normalizeLlmModel(value) {
   if (typeof value !== "string" || !value.trim()) return null;
   const model = value.trim();
+  if (isGatewayRoleModel(model)) return GATEWAY_ROLE_ID; // the gateway's real id never lives in a role key
   return LEGACY_LLM_MODELS.has(model) ? DEFAULT_LLM_MODEL : model;
 }
 
@@ -954,6 +956,14 @@ export const config = {
     // last resort. Total time for one attempt there; 10 s … 5 min, read at startup. Operator
     // only: deliberately not an update_config key.
     fallbackTimeoutMs:      fallbackTimeoutFrom(u.fallbackTimeoutMs),
+    // Gateway as PRIMARY (llm-router.js): a role model "gateway/default" runs gateway → Claude CLI →
+    // last resort. Read at startup, operator only (none is an update_config key):
+    //   gatewayModel          the gateway's real model id; absent → claudeCliFallbackModel
+    //   gatewayTimeoutMs      one attempt incl. the body, 45000 (10 s … 5 min)
+    //   gatewayNoCache        true: ask for a fresh answer on every gateway request, fallback included
+    //   <role>ClaudeFallbackModel  claude-cli/ id behind the gateway (screening: Opus, others: Sonnet)
+    //   <role>GatewayEffort   none|minimal|low|medium|high; null or unknown → field not sent
+    ...routerConfig(u),
   },
 
   // ─── Darwinian Signal Weighting ───────

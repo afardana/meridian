@@ -26,6 +26,7 @@ const OPUS = "claude-cli/claude-opus-5-6";
 const SONNET = "claude-cli/claude-sonnet-5-6";
 const HAIKU = "claude-cli/claude-haiku-5-5";
 const FABLE = "claude-cli/claude-fable-5-2";
+const GATEWAY = "gateway/default";
 const MODEL_KEYS = ["screeningModel", "managementModel", "generalModel"];
 
 const original = { ...config.llm };
@@ -59,7 +60,7 @@ const readUserConfig = () => {
 };
 const flat = (kb) => kb.flat();
 
-test("the LLM page: four choices, friendly labels, ✓ on the current model, full ids in the text", () => {
+test("the LLM page: five choices, friendly labels, ✓ on the current model, full ids in the text", () => {
   setModels(OPUS, SONNET, SONNET);
   const { text, keyboard } = menu.renderSettingsMenu("llm");
   assert.match(text, /^<b>Settings: LLM models<\/b>/);
@@ -76,10 +77,10 @@ test("the LLM page: four choices, friendly labels, ✓ on the current model, ful
   assert.equal(label("managementModel"), "Management model: Sonnet 5.6");
   assert.equal(label("generalModel"), "Chat model: Sonnet 5.6");
   const row = (key) => keyboard.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith(`cfg:set:${key}:`));
-  assert.deepEqual(row("screeningModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6 ✓", "Sonnet 5.6", "Haiku 5.5"]);
+  assert.deepEqual(row("screeningModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6 ✓", "Sonnet 5.6", "Haiku 5.5", "Gateway model"]);
   assert.deepEqual(row("screeningModel").map((b) => b.callback_data), LLM_MODEL_CHOICES.map((id) => `cfg:set:screeningModel:${id}`));
-  assert.deepEqual(row("managementModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6 ✓", "Haiku 5.5"]);
-  assert.deepEqual(row("generalModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6 ✓", "Haiku 5.5"]);
+  assert.deepEqual(row("managementModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6 ✓", "Haiku 5.5", "Gateway model"]);
+  assert.deepEqual(row("generalModel").map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6 ✓", "Haiku 5.5", "Gateway model"]);
   // Reachable from Main and from the navigation rows of every page.
   assert.ok(flat(menu.renderSettingsMenu("main").keyboard).some((b) => b.callback_data === "cfg:page:llm" && b.text === "LLM models"));
   for (const page of Object.keys(SETTINGS_PAGES)) {
@@ -87,14 +88,14 @@ test("the LLM page: four choices, friendly labels, ✓ on the current model, ful
   }
 });
 
-test("only the three verified ids are offered; help entries name the role, the restart-free change, the fallback", () => {
-  assert.deepEqual([...LLM_MODEL_CHOICES], [FABLE, OPUS, SONNET, HAIKU]);
-  assert.deepEqual({ ...LLM_MODEL_LABELS }, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.6", [SONNET]: "Sonnet 5.6", [HAIKU]: "Haiku 5.5" });
+test("only the verified Claude ids and the gateway placeholder are offered; help entries name the role, the restart-free change, the fallback", () => {
+  assert.deepEqual([...LLM_MODEL_CHOICES], [FABLE, OPUS, SONNET, HAIKU, GATEWAY]);
+  assert.deepEqual({ ...LLM_MODEL_LABELS }, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.6", [SONNET]: "Sonnet 5.6", [HAIKU]: "Haiku 5.5", [GATEWAY]: "Gateway model" });
   for (const key of MODEL_KEYS) {
     const e = SETTINGS_HELP[key];
     assert.equal(e.page, "llm");
     assert.equal(e.kind, "choice");
-    assert.deepEqual([...e.choices], [FABLE, OPUS, SONNET, HAIKU]);
+    assert.deepEqual([...e.choices], [FABLE, OPUS, SONNET, HAIKU, GATEWAY]);
     assert.match(e.help, /next LLM call without a restart/);
     assert.match(e.help, /user-config\.json/);
     assert.match(e.help, /claudeCliFallbackModel/);
@@ -127,7 +128,7 @@ test("a button tap writes the full id through update_config, live and in user-co
   assert.match(edit.html, /^<b>Settings: LLM models<\/b>/, "returns to the LLM page");
   assert.ok(edit.html.includes(`ℹ️ <b>Screening model</b> is now <b>Opus 5.6 (${OPUS})</b>`), edit.html);
   const row = edit.kb.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
-  assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.6 ✓", "Sonnet 5.6", "Haiku 5.5"]);
+  assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.6 ✓", "Sonnet 5.6", "Haiku 5.5", "Gateway model"]);
 
   await menu.handleSettingsCallback(cb(`cfg:set:managementModel:${HAIKU}`), g.deps);
   assert.equal(config.llm.managementModel, HAIKU);
@@ -157,7 +158,7 @@ test("a stored id outside the three renders as custom (no ✓) and a tap replace
     assert.ok(text.includes(`Screening model: custom · <code>${custom}</code>`), text);
     assert.equal(flat(keyboard).find((b) => b.callback_data === "cfg:noop:screeningModel").text, `Screening model: custom: ${custom}`);
     const row = keyboard.find((r) => r.length === LLM_MODEL_CHOICES.length && r[0].callback_data.startsWith("cfg:set:screeningModel:"));
-    assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6", "Haiku 5.5"], "no ✓ on any button");
+    assert.deepEqual(row.map((b) => b.text), ["Fable 5.2", "Opus 5.6", "Sonnet 5.6", "Haiku 5.5", "Gateway model"], "no ✓ on any button");
     assert.match(menu.buildPageHelp("llm")[0], new RegExp(`now <b>custom: ${custom.replace(/[.\/]/g, "\\$&")}</b>`));
   }
   // A custom value carrying HTML is escaped, never rendered.
@@ -244,8 +245,8 @@ test("buildSettingsDoc: the three model items with labels and current values; cu
   for (const key of MODEL_KEYS) {
     const it = items[key];
     assert.equal(it.kind, "choice");
-    assert.deepEqual(it.choices, [FABLE, OPUS, SONNET, HAIKU]);
-    assert.deepEqual(it.choice_labels, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.6", [SONNET]: "Sonnet 5.6", [HAIKU]: "Haiku 5.5" });
+    assert.deepEqual(it.choices, [FABLE, OPUS, SONNET, HAIKU, GATEWAY]);
+    assert.deepEqual(it.choice_labels, { [FABLE]: "Fable 5.2", [OPUS]: "Opus 5.6", [SONNET]: "Sonnet 5.6", [HAIKU]: "Haiku 5.5", [GATEWAY]: "Gateway model" });
     assert.equal(it.allow_custom, true);
     assert.ok(!it.value_hidden && !it.stored_hidden, key);
   }
