@@ -1287,7 +1287,7 @@ export function laneLiveSince(records) {
 /**
  * Closes split by lane × owner over the last 7 / 30 days and since the lane went live (rebalance
  * legs left out). A record without a stamp is placed by entry_tvl and the current thresholds in
- * `cfg` and counted in the row's `derived`; "unknown" (no entry TVL, or under the band) is listed
+ * `cfg` and counted in the row's `derived`; "unknown" (no entry TVL, or a bot record under the band) is listed
  * only when it has closes. disaster_share = fraction (0–1) of closes at ≤ −10 %.
  */
 export function laneSplit(records, { cfg = {}, now = Date.now() } = {}) {

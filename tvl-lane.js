@@ -1,16 +1,17 @@
 // tvl-lane.js — the "degen lane" (2026-12-27, operator: a second entry path for pools with TVL
 // between $15k and the normal minimum, with a shorter profit grace and a size capped by pool TVL).
 //
-// Leaf module (rule-mode.js + the rug-floor constant of tvl-floor-exit.js). One place for:
+// Leaf module (rule-mode.js, owner-tag.js + the rug-floor constant of tvl-floor-exit.js). One place for:
 //   - which lane an entry TVL belongs to (tvlLaneOf) and the lane settings (degenLaneConfig);
 //   - the profit-grace length in force for a position (graceMinutesFor) — EVERY reader of
 //     adoptedProfitGraceMinutes / harvestStraddleGraceMinutes goes through it;
 //   - the size cap of a degen deploy (degenSizeCap);
-//   - the Telegram mark (laneTag) and the card fields (laneCardFields).
+//   - the card fields (laneCardFields); the Telegram mark laneTag lives in owner-tag.js.
 //
 // Position / perf-record field: `tvl_lane` = "degen" | "normal", stamped once from the pool's TVL
-// at entry and never changed (absent = unknown entry TVL, under the degen minimum, or mode off:
-// behaves as normal). NOT the older `lane` field ("straddle" / "steady" / "top_performer").
+// at entry and never changed (absent = unknown entry TVL, a BOT position under the degen minimum, or
+// mode off: behaves as normal). The degen minimum bounds what the bot may enter; a position the
+// OPERATOR opened (owner-tag.js) is degen at any entry TVL under minTvl (operator, 2026-12-27). NOT the older `lane` field ("straddle" / "steady" / "top_performer").
 //
 // Settings (flat user-config keys): degenLaneMode off | shadow | enforce, degenMinTvlUsd,
 // degenMaxPoolSharePct (config.screening) and degenGraceMinutes (config.management).
@@ -18,7 +19,10 @@
 // (config.js), so the functions that only receive the management section can read it.
 
 import { modeFor } from "./rule-mode.js";
+import { isManualOwner, laneTag } from "./owner-tag.js";
 import { RUG_FLOOR_TVL_USD } from "./tvl-floor-exit.js";
+
+export { laneTag };
 
 export const DEGEN_LANE_MODES = Object.freeze(["off", "shadow", "enforce"]);
 export const DEGEN_DEFAULT_MIN_TVL_USD = 15_000;
@@ -99,27 +103,37 @@ export function degenRangeText(key) {
   return DEGEN_LANE_MODES.join(", ");
 }
 
-/** The lane of a TVL by the thresholds alone, whatever the mode: "degen" | "normal" | null. */
-function laneByThresholds(tvlUsd, c) {
+/**
+ * The lane of a TVL by the thresholds alone, whatever the mode: "degen" | "normal" | null.
+ * `operator`: the operator opened the position — the degen minimum does not apply to it.
+ */
+function laneByThresholds(tvlUsd, c, operator = false) {
   const tvl = strictNumber(tvlUsd);
   if (tvl == null || c.inert) return null;
   if (tvl >= c.normalMinTvlUsd) return "normal";
-  return tvl >= c.minTvlUsd ? "degen" : null;
+  return tvl >= (operator ? 0 : c.minTvlUsd) ? "degen" : null;
 }
 
-/** "degen" | "normal" | null (unknown TVL, under the degen minimum, or mode off / inert). */
-export function tvlLaneOf(entryTvlUsd, cfg = {}) {
+/**
+ * "degen" | "normal" | null (unknown TVL, under the degen minimum, or mode off / inert). `owner` =
+ * the position the TVL belongs to: one the operator opened has no degen minimum. Without it (pool
+ * admission, the deploy checks) the bot's band applies.
+ */
+export function tvlLaneOf(entryTvlUsd, cfg = {}, owner = null) {
   const c = degenLaneConfig(cfg);
-  return c.mode === "off" ? null : laneByThresholds(entryTvlUsd, c);
+  return c.mode === "off" ? null : laneByThresholds(entryTvlUsd, c, isManualOwner(owner));
 }
 
 /**
  * The lane of a closed record for analysis: the stamp, else derived from entry_tvl with the current
- * thresholds (`derived: true`, also while the mode is off). lane null = unknown / under the band.
+ * thresholds and the record's owner (`derived: true`, also while the mode is off). lane null =
+ * unknown entry TVL, or a bot record under the band. Owner = the record's `owner` field ("bot" |
+ * "operator", perf-record.js), else owner-tag.js on the record.
  */
 export function laneOfRecord(rec, cfg = {}) {
   if (rec?.tvl_lane === "degen" || rec?.tvl_lane === "normal") return { lane: rec.tvl_lane, derived: false };
-  return { lane: laneByThresholds(rec?.entry_tvl, degenLaneConfig(cfg, { warn: null })), derived: true };
+  const operator = rec?.owner === "operator" || (rec?.owner !== "bot" && isManualOwner(rec));
+  return { lane: laneByThresholds(rec?.entry_tvl, degenLaneConfig(cfg, { warn: null }), operator), derived: true };
 }
 
 /**
@@ -184,11 +198,6 @@ export function degenSizeCap({ requestedSol, tvlUsd, sharePct, solPriceUsd, minD
   }
   const capped = requested > capSol;
   return { ok: true, amount: capped ? capSol : requested, capSol, capped, reason: null };
-}
-
-/** Telegram mark of a position / perf record: "🎲 degen", or "" for anything else. */
-export function laneTag(posOrRecord) {
-  return posOrRecord?.tvl_lane === "degen" ? "🎲 degen" : "";
 }
 
 /**

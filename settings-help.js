@@ -210,7 +210,7 @@ export const SETTINGS_HELP = Object.freeze({
   },
   degenMinTvlUsd: {
     label: "Degen min TVL ($)", page: "screen", kind: "number", unit: "$", digits: 0,
-    help: "Smallest pool TVL ($) the degen lane takes; the band ends at minTvl. Lower admits thinner pools. A position keeps the lane it was tagged with at entry. No effect while Degen lane is off.",
+    help: "Smallest pool TVL ($) the bot takes in the degen lane; the band ends at minTvl. Lower admits thinner pools. Positions you open yourself are degen at any pool TVL under minTvl. A position keeps the lane it was tagged with at entry. No effect while Degen lane is off.",
     accepts: `a $ amount, ${degenRangeText("degenMinTvlUsd")}`,
   },
   degenMaxPoolSharePct: {

@@ -2,7 +2,8 @@
 //
 // One mapping for every Telegram output, from the existing `adopted` flag on the tracked
 // position / perf record: true = the operator opened it and the bot adopted it ("Manual"),
-// anything else = the bot deployed it ("Bot"). No rule reads this.
+// anything else = the bot deployed it ("Bot"). One rule reads it: the TVL lane of a position
+// (tvl-lane.js — an operator position under the lane minimum is degen too). Leaf module.
 //
 // A record WITHOUT the field is the bot's: the perf record is written with
 // `adopted: tracked.adopted || undefined`, so a bot deploy never carries the key (323 of the
@@ -11,8 +12,6 @@
 // cannot be told apart — they read as the bot's too.
 // A bot deploy that landed despite a reported failure is recovered through the adoption path
 // (adopted = true, strategy_source "bot_recovery" / "bot_deploy_recovered"): still the bot's.
-
-import { laneTag } from "./tvl-lane.js";
 
 const BOT = Object.freeze({ owner: "bot", emoji: "🤖", label: "Bot" });
 const MANUAL = Object.freeze({ owner: "manual", emoji: "🧑", label: "Manual" });
@@ -26,6 +25,11 @@ export function ownerTag(posOrRecord) {
 }
 
 export const isManualOwner = (x) => ownerTag(x).owner === "manual";
+
+/** Telegram mark of a position / perf record in the degen lane (tvl-lane.js): "🎲 degen", else "". */
+export function laneTag(posOrRecord) {
+  return posOrRecord?.tvl_lane === "degen" ? "🎲 degen" : "";
+}
 
 /**
  * "🤖 QI-SOL" / "🧑 CRAWL-SOL". `owner` is a position or record; `null`/`undefined` means the
