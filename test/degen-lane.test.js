@@ -360,6 +360,42 @@ for (const [name, change] of ROLLBACKS) for (const restart of [false, true]) {
   });
 }
 
+test("shadow / off write no latch: raising adoptedProfitGraceMinutes reopens an ended grace exactly as base", () => {
+  for (const mode of ["shadow", "off"]) {
+    config.screening.degenLaneMode = "shadow"; config.management.adoptedProfitGraceMinutes = 60;
+    const P = adopted({ entry_tvl: 42_000 }); const pos = S.getTrackedPosition(P);
+    config.screening.degenLaneMode = mode;
+    pos.adopted_at = ago(30);
+    S.updatePnlAndCheckExits(P, row(1), MG());
+    pos.adopted_at = ago(70);
+    S.updatePnlAndCheckExits(P, row(1), MG()); S.stampOpenTvlLanes();
+    assert.equal("profit_grace_ended_at" in pos, false, mode);
+    config.management.adoptedProfitGraceMinutes = 120;
+    assert.equal(Math.round(S.profitGraceRemainingMin(pos, MG())), 50);
+    assert.equal(S.updatePnlAndCheckExits(P, row(-16), MG()), null, "the reopened grace pauses the stop, as before the lane");
+  }
+});
+
+test("a lane setting change latches first: update_config and a config reload", async () => {
+  const ended = () => {
+    config.screening.degenLaneMode = "enforce"; config.management.degenGraceMinutes = 5; config.screening.minTvl = 100_000; config.screening.degenMinTvlUsd = 15_000;
+    const pos = S.getTrackedPosition(adopted({ entry_tvl: 42_000 }));
+    pos.adopted_at = ago(10); // ended, no evaluation or cycle has seen it yet
+    return pos;
+  };
+  for (const changes of [{ degenLaneMode: "shadow" }, { degenGraceMinutes: 20 }, { degenMinTvlUsd: 20_000 }, { minTvl: 15_000 }]) {
+    const pos = ended();
+    assert.equal((await ex.executeTool("update_config", { changes })).success, true);
+    assert.equal(pos.profit_grace_ended_min, 5, JSON.stringify(changes));
+    assert.equal(S.profitGraceRemainingMin(pos, MG()), 0);
+  }
+  const pos = ended();
+  reloadScreeningThresholds({ degenLaneMode: "off" });
+  assert.equal(config.screening.degenLaneMode, "off");
+  assert.equal(pos.profit_grace_ended_min, 5);
+  assert.equal(S.profitGraceRemainingMin(pos, MG()), 0);
+});
+
 test("latch: a held position through the management sweep, a new straddle and a re-adoption open a new grace, normal lane as before", () => {
   config.screening.degenLaneMode = "enforce"; config.management.degenGraceMinutes = 5;
   const P = adopted({ entry_tvl: 42_000 }); const pos = S.getTrackedPosition(P);

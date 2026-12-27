@@ -9,7 +9,7 @@
  */
 
 import fs from "fs";
-import { config } from "./config.js";
+import { config, setBeforeConfigReload } from "./config.js";
 import { log } from "./logger.js";
 import { dataPath } from "./repo-root.js";
 import { recordError } from "./error-telemetry.js";
@@ -2360,9 +2360,10 @@ function stampTvlLane(pos) {
 }
 
 /**
- * Management cycle: latch finished degen graces (held positions never reach the evaluator; runs in
- * every mode, a stamped position keeps its latch after a rollback), then lazily stamp every open
- * position that has an entry TVL and no lane yet. Returns the number stamped.
+ * Management cycle, and right before a lane setting changes (update_config, config reload): latch
+ * finished degen graces (enforce only; held positions never reach the evaluator, and a latch written
+ * in enforce survives a rollback), then lazily stamp every open position that has an entry TVL and
+ * no lane yet. Returns the number stamped.
  */
 export function stampOpenTvlLanes() {
   const off = degenLaneConfig(config.screening).mode === "off";
@@ -2377,6 +2378,9 @@ export function stampOpenTvlLanes() {
   if (n || latched) save(state);
   return n;
 }
+
+// A reload can change the grace length: latch what has ended under the settings still in force.
+setBeforeConfigReload(() => { stampOpenTvlLanes(); });
 
 /**
  * Fill entry-market fields on a tracked position that are still null. Used by the

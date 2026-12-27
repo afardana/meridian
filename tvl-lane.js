@@ -151,10 +151,13 @@ export function adoptionGraceClosed(pos) {
 /**
  * Latch the end of the adoption grace of a degen-lane position; mutates `pos`, true when it wrote.
  * Positions never stamped degen are left alone (their grace follows the settings as it always
- * has). A straddle's window is an absolute time (`profit_grace_until`) and needs no latch.
+ * has). A straddle's window is an absolute time (`profit_grace_until`) and needs no latch. WRITTEN in
+ * enforce only: in shadow / off the grace has its normal length and must follow the settings exactly
+ * as before the lane. A latch written in enforce is honoured in every mode (adoptionGraceClosed).
  */
 export function noteAdoptionGraceEnded(pos, mgmt = {}, nowMs = Date.now()) {
   if (pos?.tvl_lane !== "degen" || !pos.adopted || !pos.adopted_at || pos.closed || adoptionGraceClosed(pos)) return false;
+  if (modeFor("degenLaneMode", mgmt?.degenLaneMode) !== "enforce") return false;
   const min = graceMinutesFor(pos, mgmt, "adoption");
   const elapsed = (nowMs - new Date(pos.adopted_at).getTime()) / 60_000;
   if (!(min > 0) || !Number.isFinite(elapsed) || elapsed < min) return false;

@@ -1151,12 +1151,17 @@ let _skimOffLatch = false;
 export function setSkimOffLatch(on) { _skimOffLatch = on === true; }
 export function skimOffLatched() { return _skimOffLatch; }
 
+// state.js registers its degen-grace latch here (it imports this module, not the other way round).
+let _beforeReload = null;
+export function setBeforeConfigReload(fn) { _beforeReload = typeof fn === "function" ? fn : null; }
+
 /**
  * Reload user-config.json and apply updated screening thresholds to the
  * in-memory config object. Called after threshold evolution so the next
  * agent cycle uses the evolved values without a restart.
  */
 export function reloadScreeningThresholds(overrides = null) {
+  try { _beforeReload?.(); } catch { /* state not ready — the reload goes on */ }
   try {
     const fresh = overrides || readJsonIfExists(USER_CONFIG_PATH);
     const s = config.screening;
