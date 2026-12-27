@@ -60,7 +60,7 @@ import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
-import { configKeySaves, executeTool, registerCronRestarter, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { configKeySaves, executeTool, registerCronRestarter, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -1798,6 +1798,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       });
       rememberRollingMessage("management", liveMessage?.getMessageId?.());
     }
+    // Run-up purchases an earlier entry left open (runup-entry-deploy.js); nothing to do = no read.
+    await settlePendingRunupEntries();
     // Degen lane (tvl-lane.js): stamp open positions that have an entry TVL but no lane yet.
     try { stampOpenTvlLanes(); } catch (e) { log("cron_warn", `[DEGEN_LANE] lane stamp failed: ${e.message}`); }
     const livePositions = await getMyPositions({ force: true }).catch(() => null);
@@ -9474,6 +9476,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
     log("startup_warn", `start notice skipped: ${e?.message || e}`);
   }
   startCronJobs();
+  void settlePendingRunupEntries(); // a purchase a killed process left open; never throws
   maybeRunMissedBriefing().catch(() => { });
   startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();

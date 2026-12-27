@@ -342,7 +342,8 @@ test("capture: trackPosition, bot-deploy derivation, adopted rows never derived,
   assert.match(idx, /attachBaseTokenCreatedAt\(positionAddress, detail, "meteora_adoption"\)/);
   assert.match(idx, /tvlFloorReading = readPoolTvlUsd\(detail, p\.pool\);[\s\S]{0,600}attachBaseTokenCreatedAt\(p\.position, detail, "meteora_cycle"\)/);
   const dl = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
-  assert.match(dl, /token_age_hours: signalSnapshot\?\.token_age_hours \?\? null,\s*base_token_created_at,\s*base_token_created_source,/);
+  assert.match(dl, /const trackFields = \{[^}]*\}[^}]*base_token_created_at,\s*base_token_created_source,/); // the row's fields known before the send
+  assert.match(dl, /trackPosition\(\{\s*\.\.\.trackFields,[^}]*token_age_hours: signalSnapshot\?\.token_age_hours \?\? null,/);
 });
 
 test("card fields, report doc, perf record", async () => {

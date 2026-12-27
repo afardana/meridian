@@ -13,10 +13,11 @@ import {
   rebalancePosition,
   searchPools,
   runupPreflight,
+  trackLandedRunup,
   straddleBuyPreCheck,
   requestPositionDiscovery,
 } from "./dlmm.js";
-import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote } from "./wallet.js";
+import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, findPurchaseSignature } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens, STRICT_EXIT_SWAP_LABELS, resolveExitSwapToken } from "../exit-swap-wait.js";
 import { getSolPriceUsd, isSolPriceStale } from "../sol-price.js";
@@ -30,7 +31,7 @@ import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor
 import { canonicalShape } from "../bin-shape.js";
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
-import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, PROFIT_GRACE_STOP_LOSS_MODES, stampOpenTvlLanes } from "../state.js";
+import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, flushState, PROFIT_GRACE_STOP_LOSS_MODES, stampOpenTvlLanes } from "../state.js";
 import { simulatePnlCurve } from "../pnl-curve.js";
 import { simulatePool } from "../pool-simulator.js";
 import { predictRangeSurvival, binsToRangePct } from "../range-survival.js";
@@ -69,8 +70,12 @@ import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
-import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice, isMintReserved } from "../runup-entry.js";
-import { deployRunupEntry, runupNoticeHtml } from "../runup-entry-deploy.js";
+import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
+import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
+import { hasPendingMint, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
+import { beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
+import { settleTx } from "../tx-settle.js";
+import { PublicKey } from "@solana/web3.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
@@ -1638,6 +1643,19 @@ export async function swapBaseToSolWithRetry(baseMint, label, {
   // /execute accepted the swap starts one read-only /build quote. null (every other caller) = nothing.
   buildShadow = null,
 } = {}) {
+  // A run-up entry may be holding bought tokens of this mint: they are its deposit, not a remainder
+  // (mint-reservation.js). Wait for it, then sell what is there. No wait and no await otherwise.
+  if (isMintReserved(baseMint)) {
+    const waited = await waitForMint(baseMint, { sleep: deps?.sleep || sleep });
+    log("executor", `[EXIT_SWAP] ${pair || label}: waited ${Math.round(waited / 1000)} s for a run-up entry in the same token${isMintReserved(baseMint) ? " — still running, selling anyway" : ""}`);
+  }
+  const endSale = beginMintSale(baseMint);
+  try {
+    return await sellBaseToSol(baseMint, label, { urgent, expectedTokens, expectedSource, minContextSlot, refPriceSol, checkRemainder, pair, symbol, deps, buildShadow });
+  } finally { endSale(); }
+}
+
+async function sellBaseToSol(baseMint, label, { urgent, expectedTokens, expectedSource, minContextSlot, refPriceSol, checkRemainder, pair, symbol, deps, buildShadow }) {
   // The mint to sell IS SOL (2026-11-26): an operator position in a pool whose token X is SOL
   // (SOL-HYPE Hm6oyHv3 2026-11-25) has base_mint = wSOL, and the "after close" call tried to swap
   // the wallet's whole free SOL balance (◎2.5756) SOL → SOL three times — it failed only because
@@ -2052,7 +2070,7 @@ async function sweepWalletDustInner() {
     for (const t of balances.tokens) {
       if (!t.mint || t.mint === SOL_MINT || t.symbol === "SOL") continue;
       if (t.mint === config.tokens?.USDC) continue;
-      if (isMintReserved(t.mint)) continue; // bought for a run-up entry that is being deposited right now
+      if (isMintReserved(t.mint) || hasPendingMint(t.mint)) continue; // bought for a run-up entry that is being deposited right now
       // Skip mints belonging to an OPEN position — a wallet balance there is normally
       // claimed-fee residue. EXCEPTION: balances the exit-swap guard explicitly
       // deferred. Those are remainders from an ALREADY-CLOSED position that the guard
@@ -2098,7 +2116,7 @@ async function sweepWalletDustInner() {
       const { listEmptyTokenAccounts, closeEmptyTokenAccount } = await import("./wallet.js");
       const empties = await listEmptyTokenAccounts();
       const candidates = empties.filter(
-        (e) => e.mint && !isMintReserved(e.mint) && e.mint !== SOL_MINT && e.mint !== config.tokens?.USDC && !openMints.has(e.mint)
+        (e) => e.mint && !isMintReserved(e.mint) && !hasPendingMint(e.mint) && e.mint !== SOL_MINT && e.mint !== config.tokens?.USDC && !openMints.has(e.mint)
       );
       const batch = candidates.slice(0, 5);
       let reclaimedLamports = 0;
@@ -2533,8 +2551,12 @@ async function deployWithRunup(deploy, args, plan) {
     log("deploy", `[RUNUP_ENTRY] ${pair}: DRY RUN — would open ${runupShapeText(plan)}, buying ◎${plan.buy_sol} of the token`);
     return deploy(args);
   }
-  return deployRunupEntry({ args, plan, d: {
-    deploy, log, sleep,
+  return deployRunupEntry({ args, plan, d: runupDeps(deploy) });
+}
+/** Everything the run-up entry does to the outside (runup-entry-deploy.js), for the entry and the resolver. */
+function runupDeps(deploy = null) {
+  const deps = {
+    deploy, log, sleep, now: Date.now, stopping: isDraining,
     solMint: config.tokens.SOL,
     headroomBps: Math.min(500, Math.max(0, Number(config.management.harvestStraddleHeadroomBps ?? 100))),
     preflight: runupPreflight,
@@ -2543,10 +2565,42 @@ async function deployWithRunup(deploy, args, plan) {
     quote: (sol, mint) => getSwapQuote({ input_mint: config.tokens.SOL, output_mint: mint, amount: sol, skip_taker: true }),
     swap: swapToken,
     readBalance: readWalletMintBalance,
+    // The primary RPC, where the bot's own transactions are sent.
+    settle: ({ account, ...o }) => settleTx({ conn: getConnection(), ...o, account: account ? new PublicKey(account) : null, sleep: deps.sleep, stopping: deps.stopping }),
+    buyOutcome: (signature, mint) => fetchSwapTxOutcome(getConnection(), signature, { wallet: getWallet().publicKey.toString(), outputMint: mint }),
+    findPurchase: findPurchaseSignature,
+    mintBusy: runupMintBusy,
+    isTracked: (position) => !!getTrackedPosition(position),
+    trackLanded: trackLandedRunup,
     discover: requestPositionDiscovery,
+    // The tracked row must be stored before its pending record goes; bounded, never throws.
+    flush: () => Promise.race([Promise.resolve().then(flushState).catch(() => {}), new Promise((r) => { setTimeout(r, 3000).unref?.(); })]),
     notify: (kind, info) => { sendHTML(runupNoticeHtml(kind, info, escapeHTML)).catch((e) => log("telegram_error", `run-up entry notice failed: ${e.message}`)); },
     ..._runupDepsForTests,
-  } });
+  };
+  return deps;
+}
+/** Why the wallet's balance of a mint is not free for a run-up entry, or null. */
+function runupMintBusy(mint, pool) {
+  if (pendingProblem()) return `unsettled purchases cannot be read: ${pendingProblem()}`;
+  if (isMintReserved(mint)) return "another entry in this token is running";
+  if (isMintBeingSold(mint)) return "a sale of this token is running";
+  if (getDeferredExitSwaps()[mint]) return "a deferred exit swap of this token is waiting";
+  // A close that just landed: its own exit swap may not have started yet.
+  const recent = getTrackedPositions(false).some((p) => p.closed && (p.pool === pool || (p.base_mint ?? p.asset_profile?.token_x_mint) === mint) && Date.now() - Date.parse(p.closed_at) < 60_000);
+  return recent ? "a position in this token closed less than a minute ago" : null;
+}
+/**
+ * Settle run-up purchases an earlier entry (or a killed process) left open: at start-up and at the top
+ * of every management cycle (index.js). Nothing is read when there is none. Never throws.
+ */
+export async function settlePendingRunupEntries() {
+  try {
+    if (pendingProblem()) { log("executor_warn", `[RUNUP_ENTRY] ${pendingProblem()} — purchases left open cannot be settled; no new run-up entry starts`); return []; }
+    const open = pendingEntries({ orphans: true });
+    if (!open.length || process.env.DRY_RUN === "true") return [];
+    return await withActivity("runup_settle", () => resolvePending({ handles: open.map(pendingHandle), d: runupDeps() }));
+  } catch (e) { log("executor_warn", `[RUNUP_ENTRY] settling failed: ${e.message}`); return []; }
 }
 let _runupDepsForTests = null;
 export function _setRunupDepsForTests(deps) {
@@ -2562,7 +2616,7 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
   switch (name) {
     case "deploy_position": {
       // Before anything below fills in defaults (runup-entry.js).
-      const botsRange = rangeIsBotsChoice(args, defaultRange);
+      const botsRange = rangeIsBotsChoice(args, defaultRange, config.strategy.strategy);
       // existing_position is set only by the rebalance check below — never taken from tool args.
       const poolThresholds = await validateDeployPoolThresholds({ ...args, existing_position: false });
       if (!poolThresholds.pass) {
@@ -2815,6 +2869,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         }
       }
 
+      // An earlier run-up deposit whose outcome is still open may have opened a position nobody tracks yet.
+      const openDeposit = pendingEntries().find((e) => e.deposit && !e.deposit.not_landed && (e.pool === args.pool_address || e.mint === poolThresholds.baseMint));
+      if (openDeposit) return { pass: false, reason: `An earlier run-up entry in this token (${openDeposit.at}) is not settled yet: its position may exist. Try again after the next management cycle.` };
+
       // Run-up entry (runup-entry.js): decided last, on the final size. The range is the executor's
       // own; a caller asking for bins above the price was refused earlier.
       const runup = botsRange
@@ -2855,6 +2913,7 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
     }
 
     case "swap_token": {
+      if (isMintReserved(args.input_mint)) return { pass: false, reason: "These tokens were just bought for a run-up entry that is being deposited. Try again in a minute." };
       // Basic check — prevent swapping when DRY_RUN is true
       // (handled inside swapToken itself, but belt-and-suspenders)
       return { pass: true };

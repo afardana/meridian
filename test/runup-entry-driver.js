@@ -28,13 +28,14 @@ const rec = () => S.log;
 
 function hook(root) {
   const stub = (src, head) => {
+    if (!src.includes(head) && head.includes("fetchSwapTxOutcome")) return src;
     if (!src.includes(head)) throw new Error(`driver: ${head} not found`);
     const name = /function (\w+)/.exec(head)[1];
     return src.replace(head, `${head.slice(0, head.indexOf("("))}(...__a) { return globalThis.__RUNUP.${name}(...__a); }\n${head.replace(/^export /, "").replace(/function (\w+)/, "function __orig_$1")}`);
   };
   const edits = {
     "tools/dlmm.js": ["async function getPool(", "async function sendAndConfirmWithRetry(", "function getConnection(", "function getWallet(", "async function recoverLandedDeploy(", "export async function getMyPositions("],
-    "tools/wallet.js": ["export async function getWalletBalances(", "export async function getSwapQuote(", "export async function swapToken(", "export async function readWalletMintBalance("],
+    "tools/wallet.js": ["export function getConnection(", "export async function fetchSwapTxOutcome(", "export async function getWalletBalances(", "export async function getSwapQuote(", "export async function swapToken(", "export async function readWalletMintBalance("],
   };
   const byUrl = Object.fromEntries(Object.entries(edits).map(([f, heads]) => [pathToFileURL(path.join(root, f)).href, heads]));
   registerHooks({ load(url, context, next) {
@@ -48,30 +49,42 @@ const W = wallet.publicKey.toBase58();
 
 globalThis.__RUNUP = {
   getWallet: () => wallet,
-  getConnection: () => ({
-    getMultipleAccountsInfo: async (keys) => keys.map((_, i) => (S.missingArray?.(i) ? null : { data: Buffer.alloc(0) })),
-    getParsedAccountInfo: async () => ({ value: { data: { parsed: { info: { decimals: DEC, extensions: S.feeBps ? [{ extension: "transferFeeConfig", state: { newerTransferFee: { transferFeeBasisPoints: S.feeBps } } }] : [] } } } } }),
-  }),
+  getConnection: () => S.conn,
   getPool: async () => S.pool,
   getMyPositions: async () => S.positions ?? { positions: [], total_positions: 0 },
   getWalletBalances: async () => ({ sol: S.sol, sol_price: 100, tokens: [] }),
   getSwapQuote: async (a) => { rec().push(["quote", a.amount, a.skip_taker === true]); return S.quote ? S.quote(a) : { out_amount: Math.floor((a.amount / S.price()) * (1 - S.impact / 100) * 10 ** DEC) }; },
+  // As the real one: minContextSlot, raised to the slot of `afterSignature` when that can be read.
   readWalletMintBalance: async (mint, o = {}) => {
     const n = S.reads++;
     const r = S.read?.(n, o);
     if (r !== undefined) { if (r instanceof Error) throw r; return r; }
-    return S.reading();
+    let min = o.minContextSlot || 0;
+    if (o.afterSignature) try { min = Math.max(min, (await S.conn.getSignatureStatuses([o.afterSignature])).value[0]?.slot ?? 0); } catch { /* as the real one */ }
+    const at = S.node();
+    if (at < min) return { balance: null, behind: true, slot: at };
+    return S.reading(at);
   },
+  fetchSwapTxOutcome: async (_c, sig) => { const t = S.node() && S.txs.get(sig); return t && !t.err ? { fee_lamports: 10000, landed: t.out == null ? null : { amount_raw: Number(t.out) } } : { fee_lamports: null, landed: null }; },
+  // As the real one: the order is checked, signed, sent. `S.buy` / `S.sell` replace what happens then.
   swapToken: async (a) => {
     const buy = a.input_mint === SOL;
-    rec().push([buy ? "buy" : "sell", buy ? a.amount : String(a.amount_raw), a.slippage_bps ?? null]);
+    const out = buy ? S.outFor(a.amount, S.orderImpact ?? S.impact) : 1n;
+    const no = a.before_sign?.({ out_amount: S.noOut ? null : out.toString() });
+    if (no) return { success: false, error: `Swap V2 order refused before signing: ${no}` };
     const over = (buy ? S.buy : S.sell)?.(a);
-    if (over) return over;
-    return buy ? S.landBuy(a.amount) : S.landSell(BigInt(a.amount_raw));
+    if (over !== undefined && over !== null) { rec().push([buy ? "buy" : "sell", buy ? a.amount : String(a.amount_raw), a.slippage_bps ?? null]); return over; }
+    a.on_signed?.(buy ? "BUYSIG" : `SELLSIG${S.txs.size}`);
+    rec().push([buy ? "buy" : "sell", buy ? a.amount : String(a.amount_raw), a.slippage_bps ?? null]);
+    return buy ? S.landBuy(a.amount) : S.landSell(BigInt(a.amount_raw), `SELLSIG${S.txs.size}`);
   },
   sendAndConfirmWithRetry: async (_conn, tx, _signers, label, _retries, opts) => {
     rec().push(["send", label]);
-    if (S.sendError) throw S.sendError;
+    tx.lastValidBlockHeight = S.slot + 150;
+    if (S.sendError) { // default: signed and sent once, never lands
+      S.beforeSendError?.(tx);
+      throw Object.assign(S.sendError, { attemptSignatures: S.sendSigs ?? ["DEPOSITSIG"], attemptSignaturesComplete: S.sendSigsComplete ?? true });
+    }
     return S.landDeposit(tx, opts?.keepTx === true);
   },
   recoverLandedDeploy: async (a) => { rec().push(["recover"]); return S.recover ? S.recover(a) : null; },
@@ -80,25 +93,50 @@ globalThis.__RUNUP = {
 /** o: active, binStep, change, tvl, sol, impact, pre (raw base held), feeBps + the overrides used above. */
 export function scenario(o = {}) {
   const s = {
-    active: -420, binStep: 100, change: 31, tvl: 250_000, sol: 10, impact: 1, base: 0n, feeBps: 0, moves: [], log: [], reads: 0, builds: [], slot: 1000, ...o,
+    active: -420, binStep: 100, change: 31, tvl: 250_000, sol: 10, impact: 1, base: 0n, feeBps: 0, moves: [], log: [], reads: 0, builds: [], slot: 1000,
+    txs: new Map(), accounts: new Map(), later: [], hist: [], lag: () => 0, fail: () => false, ...o,
+  };
+  s.hist.push([0, s.base]);
+  /** One RPC answer: the slot the answering node is at (it may lag), or a failure. */
+  s.node = () => { if (s.fail()) throw new Error("rpc down"); return s.slot - s.lag(); };
+  s.baseAt = (at) => s.hist.filter(([sl]) => sl <= at).at(-1)[1];
+  s.mark = () => s.hist.push([s.slot, s.base]);
+  /** Time passes (200 ms a slot); what was sent earlier lands on its slot. */
+  s.advance = (slots) => {
+    const end = s.slot + slots;
+    for (const e of s.later.filter((x) => x.slot <= end).sort((a, b) => a.slot - b.slot)) { s.slot = Math.max(s.slot, e.slot); s.later.splice(s.later.indexOf(e), 1); e.run(); }
+    s.slot = Math.max(s.slot, end);
+  };
+  s.conn = {
+    getMultipleAccountsInfo: async (keys) => keys.map((_, i) => (s.missingArray?.(i) ? null : { data: Buffer.alloc(0) })),
+    getParsedAccountInfo: async () => ({ value: { data: { parsed: { info: { decimals: DEC, extensions: s.feeBps ? [{ extension: "transferFeeConfig", state: { newerTransferFee: { transferFeeBasisPoints: s.feeBps } } }] : [] } } } } }),
+    getAccountInfoAndContext: async (k, c) => { const at = s.node(); if (at < (c?.minContextSlot ?? 0)) throw new Error("Minimum context slot has not been reached"); const b = s.accounts.get(k.toString()); return { context: { slot: at }, value: b != null && b <= at ? { data: Buffer.alloc(1) } : null }; },
+    getSignatureStatuses: async (sigs) => { const at = s.node(); return { context: { slot: at }, value: sigs.map((x) => { const t = s.txs.get(x); return t && t.slot <= at ? { slot: t.slot, err: t.err ?? null, confirmationStatus: "confirmed" } : null; }) }; },
+    getEpochInfo: async () => { const at = s.node(); return { blockHeight: at, absoluteSlot: at }; },
+    getTransaction: async () => ({ meta: { err: null, fee: 7000 }, transaction: {} }),
+    getParsedTokenAccountsByOwner: async () => { s.node(); return { value: [{ pubkey: "ATA" }] }; },
+    getSignaturesForAddress: async () => { const at = s.node(); return [...s.txs].filter(([, t]) => t.slot <= at).map(([signature, t]) => ({ signature, slot: t.slot, err: t.err ?? null })); },
   };
   s.price = () => Math.pow(1 + s.binStep / 1e4, s.active) * 10 ** (DEC - 9);
-  s.reading = () => (s.base > 0n
-    ? { balance: Number(s.base) / 10 ** DEC, amount_raw: s.base.toString(), decimals: DEC, behind: false, slot: s.slot }
-    : { balance: 0, behind: false, slot: s.slot });
+  s.reading = (at = s.slot) => { const b = s.baseAt(at); return b > 0n
+    ? { balance: Number(b) / 10 ** DEC, amount_raw: b.toString(), decimals: DEC, behind: false, slot: at }
+    : { balance: 0, behind: false, slot: at }; };
+  s.outFor = (sol, impact) => BigInt(Math.floor((sol / s.price()) * (1 - impact / 100) * 10 ** DEC));
   s.landBuy = (sol, extra = {}) => {
-    const got = BigInt(Math.floor((sol / s.price()) * (1 - s.impact / 100) * 10 ** DEC));
-    s.base += got; s.sol -= sol; s.slot += 10; s.bought = got;
+    const got = s.outFor(sol, s.fillImpact ?? s.impact);
+    s.base += got; s.sol -= sol; s.slot += 10; s.bought = got; s.mark();
+    s.txs.set(extra.tx ?? "BUYSIG", { slot: s.slot, out: got });
     return { success: true, tx: "BUYSIG", amount_out: String(got), amount_out_landed: Number(got), amount_out_source: "tx_meta", gas_cost_sol: 0.00001, ...extra };
   };
-  s.landSell = (raw) => {
+  s.landSell = (raw, sig = "SELLSIG") => {
+    if (raw > s.base) { s.slot += 10; s.txs.set(sig, { slot: s.slot, err: "insufficient" }); return { success: false, error: "Swap failed on-chain: code=1" }; }
     const out = Math.floor((Number(raw) / 10 ** DEC) * s.price() * 0.99 * 1e9);
-    s.base -= raw; s.sol += out / 1e9; s.slot += 10;
-    return { success: true, tx: "SELLSIG", amount_out: String(out), amount_out_landed: out, amount_out_source: "tx_meta", gas_cost_sol: 0.00001 };
+    s.base -= raw; s.sol += out / 1e9; s.slot += 10; s.sold = (s.sold ?? 0n) + raw; s.mark(); s.txs.set(sig, { slot: s.slot, out });
+    return { success: true, tx: sig, amount_out: String(out), amount_out_landed: out, amount_out_source: "tx_meta", gas_cost_sol: 0.00001 };
   };
   s.landDeposit = (tx, keepTx) => {
     const pre = s.base, x = BigInt(tx.x) - BigInt(Math.floor(Number(tx.x) * (s.untaken ?? 0)));
-    s.base -= x; s.sol -= Number(tx.y) / 1e9; s.slot += 10; s.deposited = x;
+    s.base -= x; s.sol -= Number(tx.y) / 1e9; s.slot += 10; s.deposited = x; s.mark(); s.txs.set("DEPOSITSIG", { slot: s.slot }); if (BigInt(tx.x) > 0n) s.accounts.set(tx.position, s.slot);
     const ev = Buffer.alloc(132); EVENT.copy(ev, 0); new PublicKey(tx.position).toBuffer().copy(ev, 80); ev.writeInt32LE(s.landedBin ?? s.active, 128);
     const tok = (amount) => [{ accountIndex: 1, mint: MINT, owner: W, uiTokenAmount: { amount: amount.toString() } }];
     const landed = { meta: { err: null, fee: 7000, preTokenBalances: tok(pre), postTokenBalances: tok(s.base), innerInstructions: [{ index: 0, instructions: [{ programIdIndex: 2, data: bs58.encode(ev) }] }] },
@@ -147,6 +185,7 @@ export async function loadTree(dir) {
   const ARGS = { pool_address: POOL, pool_name: "X-SOL", amount_y: 1, bins_below: 62, bins_above: 0, strategy: "spot", bin_step: 100, volatility: 2.1, fee_tvl_ratio: 0.9 };
   return {
     config, state, executor, imp,
+    bind(s) { S = s; },
     async run(s, args = {}, opts = { defaultRange: true }) {
       S = s;
       const res = await executor.executeTool("deploy_position", { ...ARGS, ...args }, opts);
@@ -162,6 +201,33 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const lines = [];
   console.error = (...a) => { lines.push(a.join(" ")); }; // logger.js writes there
   const T = await loadTree(cfg.root);
+  if (cfg.repro) {
+    // The review's reproductions of 0697b9f: what is left at the end of one deploy.
+    const res = [], notices = [];
+    let s;
+    T.executor._setRunupDepsForTests({ sleep: async (ms) => { s.advance(ms / 200); }, notify: (kind) => notices.push(kind) });
+    Object.assign(T.config.screening, { runupEntryMode: "enforce" });
+    const one = async (name, o) => {
+      notices.length = 0; s = scenario(o);
+      const pre = s.base, r = await T.run(s);
+      const pos = [...s.accounts.keys()][0], row = T.state.getTrackedPositions(true)[0];
+      res.push({ name, pre: String(pre), bought: String(s.bought ?? 0n), held: String(s.base), sold: String(s.sold ?? 0n), position: !!pos, tracked: row ? row.entry_shape ?? "ladder" : null,
+        impact: row?.runup_entry?.buy_impact_pct, fallback: row?.runup_entry?.fallback, error: r.res.error, notices: [...notices], kinds: r.log.map((x) => x[0]) });
+      for (const p of T.state.getTrackedPositions(true)) { T.state.recordClose(p.position, "test"); T.state.getTrackedPosition(p.position).closed_at = "2026-01-01T00:00:00Z"; }
+      const D = await T.imp("runup-entry-deploy.js"); D._clearUndoneForTests?.();
+    };
+    let sent = false, once = true;
+    // 1: the purchase confirms, every wallet read until the deposit fails, then one node is behind the purchase
+    await one("behind", { sendError: new Error("Simulation failed: x"), beforeSendError: () => { sent = true; }, read: (n) => (n > 0 && !sent ? new Error("rpc") : undefined), lag: () => (sent && once ? (once = false, s.slot - 1001) : 0) });
+    // 2: the deposit lands, its send fails; the wallet is read from a node behind it / cannot be read
+    const lands = { sendError: new Error("timeout"), beforeSendError: (tx) => { sent = true; s.landDeposit(tx); } };
+    sent = false; await one("landed_behind", { ...lands, base: 900_000_000_000n, lag: () => (sent ? 8 : 0) });
+    sent = false; await one("landed_unreadable", { ...lands, read: () => (sent ? new Error("rpc") : undefined) });
+    // 3: the quote says 1 %, the order that is signed 25 %
+    await one("bad_order", { impact: 1, orderImpact: 25, fillImpact: 25 });
+    fs.writeFileSync(cfg.out, JSON.stringify(res));
+    process.exit(0);
+  }
   const cases = [
     [{}, {}], [{ change: 5 }, {}], [{ change: null }, {}], [{ change: 80 }, { conviction: "low" }], [{ change: 40 }, { shape: "bidask" }],
     [{ change: 40 }, { bins_above: 5 }], [{ change: 40 }, { amount_x: 3 }], [{ change: 40, sol: 0.5 }, {}], [{ change: 40, tvl: 50_000 }, {}],

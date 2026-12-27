@@ -40,6 +40,7 @@ import {
   ensureStateInitialized,
   adoptOrphanPosition,
   stampRunupEntry,
+  claimRunupPosition,
   recordReconciledClose,
   pendingFlowFor,
   noteCloseProgress,
@@ -1186,6 +1187,53 @@ export async function runupPreflight({ pool_address, bins_below, bins_above }) {
   return { ok: true, base_mint, active_bin, bin_step, dec_x, fee_bps: transferFeeBpsFromParsedMint(parsed), sol_per_base };
 }
 
+/**
+ * Did the deposit of a run-up entry land although its send failed? The position account by its key and
+ * every signature, on the primary RPC, by the proof of tx-settle.js. → { outcome: "landed" |
+ * "not_landed" | "unknown", slot, signature, signatures, why }
+ */
+async function settleRunupDeposit({ position, error, tx, runup }) {
+  const signatures = Array.isArray(error?.attemptSignatures) ? error.attemptSignatures : [];
+  const complete = error?.attemptSignaturesComplete === true;
+  const facts = {
+    signatures, complete,
+    last_valid_block_height: Number(tx?.lastValidBlockHeight) || null, // the newest attempt's
+    // web3.js "simulate" error on the only attempt: the node refused it, nothing was broadcast
+    never_sent: complete && signatures.length === 1 && /^Simulation failed/.test(String(error?.message || "")) && !/already.{0,8}processed/i.test(String(error?.message || "")),
+  };
+  try { runup.onDepositFailed?.(facts); } catch (e) { log("deploy_warn", `[RUNUP_ENTRY] pending record not updated: ${e.message}`); }
+  const r = await runup.settle({
+    signatures, complete, neverSent: facts.never_sent, lastValidBlockHeight: facts.last_valid_block_height,
+    account: position.toString(), minSlot: runup.min_slot ?? null,
+  });
+  return { ...facts, outcome: r.outcome === "landed" ? "landed" : r.outcome === "unknown" ? "unknown" : "not_landed", slot: r.slot, signature: r.signature, why: r.why, height_bound: r.height_bound };
+}
+
+/**
+ * Track the position of a run-up entry whose deposit turned out to have landed later (runup-pending.js
+ * record). A row the wallet discovery adopted meanwhile keeps its history and becomes the bot's.
+ */
+export async function trackLandedRunup(rec, signature = null) {
+  await ensureStateInitialized();
+  const { deposit, buy, plan } = rec, t = deposit.track;
+  const existing = getTrackedPosition(deposit.position);
+  if (existing?.closed) return { position: deposit.position, already_closed: true };
+  const got = signature ? await fetchTxFeeAndTx(getConnection(), signature) : { fee: 5000, tx: null };
+  const fields = runupTrackedFields({
+    runup: { plan, buy }, amountYSol: deposit.amount_y,
+    landed: runupLandedAmounts({
+      tx: got.tx, wallet: getWallet().publicKey.toString(), baseMint: rec.mint, position: deposit.position,
+      boughtRaw: buy.raw, sentRaw: deposit.amount_x_raw, decX: rec.dec_x, binStep: rec.bin_step, buildBin: t.active_bin,
+    }),
+  });
+  if (existing) claimRunupPosition(deposit.position, fields, { amount_sol: t.amount_sol, strategy: t.strategy });
+  else trackPosition({ ...t, amount_x: fields.runup_entry.deposited_tokens, gas_cost_sol: got.fee / 1e9 + (buy.gas_sol || 0), deployed_at: deposit.at, runup_fields: fields });
+  markPositionsMutated();
+  invalidatePositionPnlCache(deposit.position, { poolAddress: rec.pool, signatures: signature ? [signature] : [] });
+  requestPositionDiscovery("run-up entry settled");
+  return { position: deposit.position, runup_entry: fields.runup_entry };
+}
+
 export async function deployPosition({
   pool_address,
   amount_sol, // legacy: will be used as amount_y if amount_y is not provided
@@ -1256,7 +1304,8 @@ export async function deployPosition({
   lane = null,
   lane_min_bins = null,
   // Second argument: from the executor only, never from tool arguments (2026-12-28, runup-entry.js).
-  //   runup      — the token side has been bought: { plan, buy, amount_x_raw, dec_x, ref_bin }
+  //   runup      — the token side has been bought: { plan, buy, amount_x_raw, dec_x, ref_bin, min_slot,
+  //                settle, onDeposit, onDepositFailed }
   //   runupStamp — fields to store on the position of a normal deploy (shadow / fallback)
 }, { runup = null, runupStamp = null } = {}) {
   await ensureStateInitialized();
@@ -1571,7 +1620,54 @@ export async function deployPosition({
   });
   const runupResult = (f) => ({ entry_shape: f.entry_shape, runup_entry: f.runup_entry, amount_sol: capitalSol, amount_x: f.runup_entry.deposited_tokens });
 
+  // Everything the tracked row takes from this deploy that is known before the send. A run-up entry
+  // stores it with its pending record, so a deposit found landed later is tracked the same way.
+  const trackFields = {
+    position: newPosition.publicKey.toString(),
+    pool: pool_address,
+    pool_name,
+    strategy: activeStrategy,
+    bin_range: { min: minBinId, max: maxBinId, bins_below: activeBinsBelow, bins_above: activeBinsAbove },
+    bin_step,
+    volatility: normalizedVolatility,
+    fee_tvl_ratio,
+    organic_score,
+    amount_sol: capitalSol,
+    active_bin: activeBin.binId,
+    entry_mcap,
+    entry_tvl,
+    entry_volume,
+    entry_holders,
+    fee_efficiency: getFeeEfficiencyForPool(pool_address),
+    organic_momentum: getOrganicMomentumForPool(pool_address),
+    base_token_created_at,
+    base_token_created_source,
+    lazy,
+    scout: scout || undefined,
+    probe: probe || undefined,
+    low_conviction: low_conviction || undefined,
+    entry_price_change_pct,
+    entry_price_change_24h_pct,
+    pump_gate_would_skip,
+    entry_fee_edge,
+    fee_edge_gate_would_skip,
+    prev_close_pct,
+    prev_close_gap_min,
+    reentry_gate_would_skip,
+    post_stop_block_until,
+    post_stop_gate_would_skip,
+    first_entry,
+    first_entry_strict,
+    organic_score_exact_75,
+    entry_pool_age_h,
+    entry_runup_from_low_pct,
+    entry_off_high_pct,
+    entry_vs_first_open_pct,
+    lane,
+  };
+
   const deployTxHashes = [];
+  let runupDeposit = runup ? { outcome: "not_sent" } : null; // what is known about the deposit when this fails
   try {
     const txHashes = deployTxHashes;
     let totalGasLamports = 0;
@@ -1593,9 +1689,26 @@ export async function deployPosition({
       strategy: { maxBinId, minBinId, strategyType },
       slippage: deploySlippagePct, // PERCENT of price (the SDK turns it into bins); activeId = the refreshed lbPair's
     });
-    const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "deploy:initAndAdd", undefined, runup ? { keepTx: true } : undefined);
+    // Written down before anything can land (runup-pending.js); a record that cannot be written stops here.
+    if (runup) runup.onDeposit({ position: newPosition.publicKey.toString(), amount_y: finalAmountY, base_mint: baseMint, track: trackFields });
+    if (runup) runupDeposit = { outcome: "unknown", why: "the deposit was being sent" }; // until proven otherwise
+    let sent;
+    try {
+      sent = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "deploy:initAndAdd", undefined, runup ? { keepTx: true } : undefined);
+    } catch (sendError) {
+      if (!runup) throw sendError;
+      // A reported failure is not a failure: the position account and the signatures decide.
+      runupDeposit = await settleRunupDeposit({ position: newPosition.publicKey, error: sendError, tx, runup });
+      if (runupDeposit.outcome !== "landed") throw sendError;
+      log("deploy", `[RUNUP_ENTRY] the deposit landed although its send failed (${sendError.message}) — tracked as usual`);
+      const signature = runupDeposit.signature ?? runupDeposit.signatures.at(-1) ?? null;
+      sent = { txHash: signature, fee: 5000, tx: null, late: true };
+      if (signature) sent = { ...sent, ...(await fetchTxFeeAndTx(getConnection(), signature)) };
+    }
+    if (runup) runupDeposit = { outcome: "landed", signature: sent.txHash, position: newPosition.publicKey.toString() };
+    const { txHash, fee, tx: landedTx } = sent;
     if (runup) totalGasLamports += Math.round(runup.buy.gas_sol * 1e9);
-    txHashes.push(txHash);
+    if (txHash) txHashes.push(txHash);
     totalGasLamports += fee;
 
     const deploy_gas_sol = totalGasLamports / 1e9;
@@ -1619,52 +1732,12 @@ export async function deployPosition({
       solPriceNow > 0 ? capitalSol * solPriceNow : (initial_value_usd ?? null);
     const runupFields = runup ? runupBooks(landedTx) : runupStamp;
     trackPosition({
-      position: newPosition.publicKey.toString(),
-      pool: pool_address,
-      pool_name,
-      strategy: activeStrategy,
-      bin_range: { min: minBinId, max: maxBinId, bins_below: activeBinsBelow, bins_above: activeBinsAbove },
-      bin_step,
-      volatility: normalizedVolatility,
-      fee_tvl_ratio,
-      organic_score,
-      amount_sol: capitalSol,
+      ...trackFields,
       amount_x: runupFields?.runup_entry?.deposited_tokens ?? finalAmountX,
-      active_bin: activeBin.binId,
       initial_value_usd: initialValueUsdFinal,
       signal_snapshot: signalSnapshot,
-      entry_mcap,
-      entry_tvl,
-      entry_volume,
-      entry_holders,
-      fee_efficiency: getFeeEfficiencyForPool(pool_address),
-      organic_momentum: getOrganicMomentumForPool(pool_address),
       token_age_hours: signalSnapshot?.token_age_hours ?? null,
-      base_token_created_at,
-      base_token_created_source,
-      lazy,
       gas_cost_sol: deploy_gas_sol,
-      scout: scout || undefined,
-      probe: probe || undefined,
-      low_conviction: low_conviction || undefined,
-      entry_price_change_pct,
-      entry_price_change_24h_pct,
-      pump_gate_would_skip,
-      entry_fee_edge,
-      fee_edge_gate_would_skip,
-      prev_close_pct,
-      prev_close_gap_min,
-      reentry_gate_would_skip,
-      post_stop_block_until,
-      post_stop_gate_would_skip,
-      first_entry,
-      first_entry_strict,
-      organic_score_exact_75,
-      entry_pool_age_h,
-      entry_runup_from_low_pct,
-      entry_off_high_pct,
-      entry_vs_first_open_pct,
-      lane,
       runup_fields: runupFields,
     });
     requestPositionDiscovery("local deploy");
@@ -1721,12 +1794,21 @@ export async function deployPosition({
       amount_x: finalAmountX,
       amount_y: finalAmountY,
       ...(runup ? runupResult(runupFields) : {}),
+      ...(sent.late ? { recovered_after_error: true } : {}),
       txs: txHashes,
       gas_cost_sol: deploy_gas_sol,
       ...(rangeClipped ? { range_clipped: rangeClipped } : {}),
     };
   } catch (error) {
     log("deploy_error", error.message);
+    // Run-up entry: the outcome was proven above (the read below sees only tracked positions).
+    if (runup) {
+      const refused = isBinSlippageToleranceError(error);
+      return {
+        success: false, runup_deposit: runupDeposit, ...(refused ? { price_tolerance_refused: true } : {}),
+        error: refused ? binSlippageRefusalText({ pct: deploySlippagePct, binStep: actualBinStep, what: "Deploy" }) : error.message,
+      };
+    }
     // The position keypair is known here, so a "failed" deploy that actually
     // minted the position (e.g. confirm timeout after landing, or a partial
     // multi-tx wide-range deploy) can be verified precisely by pubkey and
@@ -1749,7 +1831,7 @@ export async function deployPosition({
         fee_tvl_ratio,
         organic_score,
         amount_sol: capitalSol,
-        amount_x: runup ? Number(runup.amount_x_raw) / 10 ** runup.dec_x : finalAmountX,
+        amount_x: finalAmountX,
         active_bin: activeBin.binId,
         entry_mcap,
         entry_tvl,
@@ -1759,8 +1841,7 @@ export async function deployPosition({
       },
     });
     if (recovered) {
-      const runupFields = runup ? runupBooks(null) : runupStamp;
-      if (runupFields) stampRunupEntry(recovered.position, runupFields);
+      if (runupStamp) stampRunupEntry(recovered.position, runupStamp);
       return {
         success: true,
         recovered_after_error: true,
@@ -1774,7 +1855,6 @@ export async function deployPosition({
         strategy: activeStrategy,
         amount_x: finalAmountX,
         amount_y: finalAmountY,
-        ...(runup ? runupResult(runupFields) : {}),
         note: "Deploy reported failure but the position landed on-chain — adopted into state.",
       };
     }
