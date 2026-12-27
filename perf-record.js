@@ -39,6 +39,7 @@ import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { ownerTag } from "./owner-tag.js";
 import { straddleLeftoverRecordField } from "./straddle-flow.js";
+import { straddleDecisionRecordFields } from "./straddle-decision.js";
 import { config } from "./config.js";
 import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
 import { graceBackstopRecordField, graceBackstopConfig } from "./grace-backstop.js";
@@ -213,6 +214,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     // tx_unindexed (tx-unindexed.js): unexplained "not yet in Meteora's record" episodes; key absent without one
     ...(tracked?.tx_unindexed && typeof tracked.tx_unindexed === "object" ? { tx_unindexed: tracked.tx_unindexed } : {}),
     ...redepositRecordFields(tracked), // redeposit_basis (redeposit-basis.js): same-range re-deposits counted, null; absent in mode off with none
+    ...straddleDecisionRecordFields(tracked), // straddle_decision: the model's harvest decisions (straddle-decision.js); absent without one
     straddle_gate_events: Array.isArray(tracked.straddle_gate_events) ? tracked.straddle_gate_events : null,
     parent_position: tracked.parent_position ?? null,
     // Price-path features tracked per poller tick (state.js updatePnlAndCheckExits)

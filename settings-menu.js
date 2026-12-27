@@ -72,6 +72,7 @@ export function settingValue(key, cfg = config) {
     strategy: cfg.strategy?.strategy,
     minBinsBelow: cfg.strategy?.minBinsBelow,
     maxBinsBelow: cfg.strategy?.maxBinsBelow,
+    harvestStraddleDecisionMode: m.harvestStraddleDecisionMode,
     rebalanceMaxCount: m.rebalanceMaxCount,
     rebalanceBinsBelow: m.rebalanceBinsBelow,
     rebalanceBinsAbove: m.rebalanceBinsAbove,
@@ -251,6 +252,7 @@ function pageRows(page, cfg) {
     case "strategy":
       return [
         choiceRow("strategy", cfg),
+        choiceRow("harvestStraddleDecisionMode", cfg),
         i("minBinsBelow"),
         i("maxBinsBelow"),
         i("rebalanceMaxCount"),

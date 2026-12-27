@@ -3706,6 +3706,10 @@ export async function rebalancePosition({
   straddle_max_impact_pct = 3,
   lane = null,
   in_place = true,
+  // In-place straddle over a chosen range (straddle-decision.js, 2026-12-27): SOL bins under and
+  // token bins over the active bin. Absent = the account's own width, split in half.
+  straddle_bins_below = null,
+  straddle_bins_above = null,
 }) {
   position_address = normalizeMint(position_address);
   // One shape normaliser (bin-shape.js, 2026-12-18): an unknown word used to become curve here.
@@ -3714,7 +3718,7 @@ export async function rebalancePosition({
   target_strategy = shapeArg.shape;
   const tracked = getTrackedPosition(position_address);
   if (straddle && in_place !== false) {
-    return straddlePositionInPlace({ position_address, target_strategy, straddle_ratio, straddle_max_impact_pct, reason, _operator_override });
+    return straddlePositionInPlace({ position_address, target_strategy, straddle_ratio, straddle_max_impact_pct, straddle_bins_below, straddle_bins_above, reason, _operator_override });
   }
   if (tracked?.hold_mode === true && _operator_override !== true) {
     const blockReason = "Position is On Hold; automatic rebalances are disabled. Use /unhold or /rebalance to override.";
@@ -4266,6 +4270,10 @@ export async function straddlePositionInPlace({
   target_strategy = "spot",
   straddle_ratio = 0.5,
   straddle_max_impact_pct = 3,
+  // A chosen range (straddle-range.js, 2026-12-27): both given → spot over [active − below,
+  // active + above], with the SOL share derived from it (straddle_ratio is then not used).
+  straddle_bins_below = null,
+  straddle_bins_above = null,
   reason = "harvest straddle",
   _operator_override = false,
 }) {
@@ -4278,9 +4286,13 @@ export async function straddlePositionInPlace({
   if (tracked?.hold_mode === true && _operator_override !== true) {
     return { success: false, blocked: true, reason: "Position is On Hold; automatic straddles are disabled.", position: position_address };
   }
-  const ratio = Math.min(0.8, Math.max(0.2, Number(straddle_ratio) || 0.5));
+  let ratio = Math.min(0.8, Math.max(0.2, Number(straddle_ratio) || 0.5));
+  const chosen = straddle_bins_below != null && straddle_bins_above != null;
+  let range = chosen ? { below: Number(straddle_bins_below), above: Number(straddle_bins_above) } : null;
+  let rangeClipped = null; // set when bin arrays that do not exist narrowed the chosen range
+  if (chosen) target_strategy = "spot"; // the base share below holds for an even distribution only
   if (process.env.DRY_RUN === "true") {
-    return { dry_run: true, rebalanced: false, in_place: true, would_straddle: { position_address, target_strategy, ratio, reason }, message: "DRY RUN — no transaction sent" };
+    return { dry_run: true, rebalanced: false, in_place: true, would_straddle: { position_address, target_strategy, ...(chosen ? { range } : { ratio }), reason }, message: "DRY RUN — no transaction sent" };
   }
   const txHashes = [];
   let gasLamports = 0;
@@ -4413,9 +4425,46 @@ export async function straddlePositionInPlace({
     const hs = await import("../harvest-straddle.js");
     const feeBpsX = hs.transferFeeBpsFromParsedMint(mintInfoX.value?.data?.parsed?.info);
     let headroomA = Math.min(500, Math.max(0, Number(config.management.harvestStraddleHeadroomBps ?? 100)));
-    const simulateA = () => pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(0), new BN(0), new BN(hs.stageAXWithdrawBps(headroomA, feeBpsX)), new BN(Math.round(ratio * 10000)));
+    // A chosen range goes through the same SDK simulation with its own two sides (straddle-range.js).
+    const sr = chosen ? await import("../straddle-range.js") : null;
+    const sdk = chosen ? await import("@meteora-ag/dlmm") : null;
+    const simulateChosen = (o) => sr.simulateExplicitRange({ sdk, BN, pool, positionAddress: posPk, positionData: pd, range, strategyType, ...o });
+    const preRefusal = (why) => {
+      log("rebalance", `[STRADDLE] ${label}: refused before stage A — ${why}; position untouched`);
+      return { success: false, rebalanced: false, in_place: true, position_intact: true, changed: false, pre_check: true, stage: "pre", aborted: true, error: why, txs: [] };
+    };
+    const simulateA = () => (chosen
+      ? simulateChosen({ xWithdrawBps: hs.stageAXWithdrawBps(headroomA, feeBpsX), yWithdrawBps: Math.round(ratio * 10000) })
+      : pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(0), new BN(0), new BN(hs.stageAXWithdrawBps(headroomA, feeBpsX)), new BN(Math.round(ratio * 10000))));
+    // The bounds again, on the live account (the caller applied them to its own reading).
+    const fitRange = () => {
+      const fit = sr.clampStraddleRange({ below: range.below, above: range.above, binStep: Number(pool.lbPair.binStep), proceedsSol: n(pd.totalYAmount) / 1e9, limits: sr.straddleRangeLimits(config.management) });
+      if (fit.ok) { range = { below: fit.below, above: fit.above }; ratio = fit.share; }
+      return fit.ok ? null : fit.reason;
+    };
+    if (chosen) {
+      if (widthBefore > sr.STRADDLE_RANGE_HARD.maxOwnWidth) return preRefusal(`the account is ${widthBefore} bins wide; a chosen range is only used up to ${sr.STRADDLE_RANGE_HARD.maxOwnWidth}`);
+      const unfit = fitRange();
+      if (unfit) return preRefusal(`range not usable: ${unfit}`);
+    }
     let respA = await simulateA();
-    log("rebalance", `[STRADDLE] ${label}: A — re-centre ${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL and ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base (headroom); bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);
+    // Opening a bin array costs ◎0.07 that never comes back: stay inside the ones that exist.
+    if (chosen && respA.binArrayCount > 0) {
+      const asked = `−${range.below}/+${range.above}`;
+      const clip = sr.clipToBinArrays({ activeId: respA.rebalancePosition.lbPair.activeId, ...range, exists: sr.binArrayExists({ sdk, BN, pool, resp: respA }) });
+      const lim = sr.straddleRangeLimits(config.management);
+      if (!clip || clip.below < lim.minSide || clip.above < lim.minSide || clip.below + clip.above + 1 < lim.minTotal) {
+        return preRefusal(`the range ${asked} needs ${respA.binArrayCount} new bin array(s) (◎${Number(respA.binArrayCost).toFixed(3)}, not refunded)`);
+      }
+      range = { below: clip.below, above: clip.above };
+      const unfit = fitRange();
+      if (unfit) return preRefusal(`range not usable: ${unfit}`);
+      rangeClipped = `${asked} narrowed to −${range.below}/+${range.above} (no bin array beyond)`;
+      log("rebalance", `[STRADDLE] ${label}: ${rangeClipped}`);
+      respA = await simulateA();
+      if (respA.binArrayCount > 0) return preRefusal(`the range −${range.below}/+${range.above} still needs a new bin array`);
+    }
+    log("rebalance", `[STRADDLE] ${label}: A — re-centre ${chosen ? `(chosen −${range.below}/+${range.above} bins) ` : ""}${rangeBefore} → ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId} (width ${widthBefore}, active ${pool.lbPair.activeId}), withdrawing ${Math.round(ratio * 100)}% of the SOL and ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base (headroom); bin arrays to init ${respA.binArrayCount}, rent Δ ${respA.simulationResult.rentalCostLamports?.toString?.() ?? "?"} lamports`);
     // Check the buy BEFORE anything is sent. The quote used to come after stage A, so a
     // refusal left a re-centred SOL-only half ladder with the other half idle in the wallet
     // (5 of the straddle attempts on 2026-10-04: buy impact 3.1–5.5 % vs the 3 % cap).
@@ -4531,7 +4580,8 @@ export async function straddlePositionInPlace({
             beforeA = snapA(pd);
             stageAOutcome = null;
             log("rebalance", `[STRADDLE] ${label}: A funding refused (${String(sendErr?.message || "").slice(0, 120)}; ${gate.reason}) — retrying with ${hs.stageAXWithdrawBps(headroomA, feeBpsX)} bps of the base kept out (re-simulated at active bin ${abRetry?.binId ?? "?"}, target ${respA.rebalancePosition.lowerBinId}..${respA.rebalancePosition.upperBinId})`);
-            continue;
+            // Not when the price moved a chosen range onto a bin array that does not exist.
+            if (!(chosen && respA.binArrayCount > 0)) continue;
           }
         }
       }
@@ -4542,7 +4592,12 @@ export async function straddlePositionInPlace({
     await sleep(3000);
     markPositionsMutated();
     const mid = await wm.getWalletBalances({});
-    const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol);
+    // Less the rent a shrinking account handed back (only a chosen range can shrink one): not
+    // proceeds, so stage B does not spend it. The flows are booked from the pool's reserves and
+    // never contain it.
+    const rentBackSol = chosen ? sr.shrinkRentRefundSol(respA) : 0;
+    const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol - rentBackSol);
+    if (rentBackSol > 0) log("rebalance", `[STRADDLE] ${label}: the account shrank from ${widthBefore} bins — ◎${rentBackSol.toFixed(4)} of rent back in the wallet, not counted as proceeds`);
     // Base stage A handed back (its X headroom), read before the buy so it is not booked as bought.
     const midX = rebalanceSnapshotProblem(mid) ? null : Number(mid.tokens?.find((t) => t.mint === baseMint)?.balance ?? 0);
 
@@ -4584,7 +4639,21 @@ export async function straddlePositionInPlace({
       pos = await pool.getPosition(posPk);
       pd = pos.positionData;
       const topUpRaw = straddleTopUpRaw(straddleX, decX, headroomBps, feeBpsX);
-      respC = await pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(topUpRaw), new BN(0), new BN(headroomBps), new BN(headroomBps));
+      const simulateC = () => (chosen
+        ? simulateChosen({ topUpX: topUpRaw, xWithdrawBps: headroomBps, yWithdrawBps: headroomBps })
+        : pool.simulateRebalancePositionWithBalancedStrategy(posPk, pd, strategyType, new BN(topUpRaw), new BN(0), new BN(headroomBps), new BN(headroomBps)));
+      respC = await simulateC();
+      if (chosen && respC.binArrayCount > 0) {
+        // The price moved since stage A. The base is bought, so a range that cannot be narrowed enough
+        // is deposited as it is and pays for the array, as the account's own width always has.
+        const clip = sr.clipToBinArrays({ activeId: respC.rebalancePosition.lbPair.activeId, ...range, exists: sr.binArrayExists({ sdk, BN, pool, resp: respC }) });
+        if (clip && clip.below >= sr.STRADDLE_RANGE_HARD.minSide && clip.above >= sr.STRADDLE_RANGE_HARD.minSide) {
+          rangeClipped = `${rangeClipped ? `${rangeClipped}; ` : ""}stage C −${range.below}/+${range.above} narrowed to −${clip.below}/+${clip.above} (no bin array beyond)`;
+          log("rebalance", `[STRADDLE] ${label}: ${rangeClipped}`);
+          range = { below: clip.below, above: clip.above };
+          respC = await simulateC();
+        }
+      }
       try {
         noteClaimableFees(pd, solPerBase);
         await sendRebalance(respC, "straddle:deposit");
@@ -4638,6 +4707,7 @@ export async function straddlePositionInPlace({
       success: true, rebalanced: true, in_place: true, position: position_address, old_position: position_address, pool: poolAddress, pool_name: label,
       bin_range: { min: pd.lowerBinId, max: pd.upperBinId, active: activeNow }, strategy: target_strategy,
       straddle_count: rec?.straddle_count ?? 1, amount_sol: tracked?.amount_sol ?? null, amount_x: boughtX, swapped_sol: swapSol, txs: txHashes, gas_cost_sol, reason,
+      ...(chosen ? { chosen_range: range, base_share: ratio, range_clipped: rangeClipped } : {}),
     };
   } catch (error) {
     const aborted = error instanceof StraddleAbort;

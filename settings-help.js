@@ -271,6 +271,11 @@ export const SETTINGS_HELP = Object.freeze({
     help: "Widest range the screener picks, in bins below the price, used for the most volatile pools (volatility 5 and up). Never above 69 (one position account) and never below Min bins.",
     accepts: "a whole number (values outside 35–69 are clamped to it)",
   },
+  harvestStraddleDecisionMode: {
+    label: "Straddle decision", page: "strategy", kind: "choice", choices: ["rule", "shadow", "llm"], button: "Straddle",
+    help: "Who decides when a position has completed a round trip above its range: rule (default) re-centres it when the last 5m candles still rise, else cashes out. llm: the management model decides and picks the bins below and above; without a usable answer in 45 s the rule decides. shadow: the model is asked and logged only. Needs harvestStraddleMode enforce.",
+    accepts: "rule, shadow or llm",
+  },
   rebalanceMaxCount: {
     label: "Rebal max count", page: "strategy", kind: "number", unit: "", digits: 0,
     check: { min: 0, integer: true },

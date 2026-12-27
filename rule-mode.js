@@ -137,6 +137,8 @@ export const RULE_MODE_SPECS = Object.freeze({
   feeEdgeGateMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),
   // harvest-straddle.js: String(x ?? "shadow").toLowerCase() — case-insensitive ("ENFORCE" enforces).
   harvestStraddleMode: spec({ allowed: OSE, fallback: "shadow", normalize: "lower", missing: "nullish" }),
+  // straddle-decision.js: who decides a harvest. Anything unknown = rule (the trend rule, as before 2026-12-27).
+  harvestStraddleDecisionMode: spec({ allowed: Object.freeze(["rule", "shadow", "llm"]), fallback: "rule", normalize: "strict" }),
   harvestStraddleTrendCeilingMode: spec({ allowed: OSE, fallback: "shadow", normalize: "lower", missing: "nullish" }),
   // state.js evaluateHoldDownside() / evaluateAdoptionPnlShadow(): String(x ?? "shadow") === "off"
   // (enforce not built); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".

@@ -1364,7 +1364,46 @@ function reportDegenLane(def, records, { cfg = {}, now = Date.now() } = {}) {
   };
 }
 
+/**
+ * Harvest decisions by the model vs the trend rule (docs/experiments/straddle-llm-decision.md).
+ * `delta_sol` > 0 = the model's choice was better. Known from the record itself only where a
+ * straddle happened (final result − the PnL locked at the harvest); a cash-out the other side would
+ * have straddled needs the post-close path and is listed with its +60 min pool move. Report only.
+ */
+function reportStraddleLlm(def, records, { now = Date.now() } = {}) {
+  const all = [], differ = [];
+  for (const r of records) {
+    const list = Array.isArray(r.straddle_decision) ? r.straddle_decision : [];
+    list.forEach((e, i) => {
+      if (!e?.at) return;
+      all.push(e);
+      if (e.source !== "llm" || !e.rule_would || e.action === e.rule_would) return;
+      const straddled = e.mode === "llm" ? e.executed === true && e.action === "straddle" : e.rule_would === "straddle" && Number(r.straddle_count) > 0;
+      const cap = Number(r.amount_sol), locked = Number(e.pnl_pct_at_decision), net = netSol(r);
+      // Later decisions on the same position carry its result; an earlier one has none of its own.
+      const graded = straddled && i === list.length - 1 && cap > 0 && fin(e.pnl_pct_at_decision) && net != null;
+      const gain = graded ? net - (locked / 100) * cap : null;
+      differ.push({ ...recordRef(r), at: e.at, mode: e.mode, model: e.action, rule: e.rule_would, executed: e.executed === true, delta_sol: gain == null ? null : r6(e.action === "straddle" ? gain : -gain), m60_pct: num(r.post_close?.m60?.pct) });
+    });
+  }
+  const count = (key) => all.reduce((o, e) => { const k = `${e.mode}/${e[key] ?? "none"}`; o[k] = (o[k] || 0) + 1; return o; }, {});
+  const graded = differ.filter((d) => d.delta_sol != null);
+  const first = all.map((e) => Date.parse(e.at)).filter(Number.isFinite).sort((a, b) => a - b)[0];
+  const days = first == null ? null : (now - first) / DAY_MS;
+  const usable = all.filter((e) => e.source === "llm").length;
+  return {
+    n: all.length, usable_answers: usable, days: days == null ? null : r4(days), review_due: all.length >= 20 || (days != null && days >= 21),
+    by_source: count("source"), by_action: count("action"),
+    not_executed: all.filter((e) => e.mode === "llm" && e.executed !== true).length,
+    differ: differ.length, differ_graded: graded.length, sum_delta_sol: r6(graded.reduce((s, d) => s + d.delta_sol, 0)),
+    model_better: graded.filter((d) => d.delta_sol > 0).length, rule_better: graded.filter((d) => d.delta_sol < 0).length,
+    differ_records: differ,
+    note: "report at 20 decisions or 21 days; cash-outs that the other side would have straddled need the post-close path (scripts/replay/post_close_path.js) — the operator decides, never automatic",
+  };
+}
+
 const REPORTERS = {
+  report_straddle_llm: reportStraddleLlm,
   report_degen_lane: reportDegenLane,
   report_grace_shadow: reportGraceShadow,
   report_grace_release: reportGraceRelease,
@@ -1608,6 +1647,7 @@ function keyNumbers(e) {
   if (e.id === "hold-downside") return `n ${m.n_carrying}`;
   if (e.id === "straddle-trend-ceiling") return `flagged ${m.ceiling_would_skip?.n}, straddled ${m.ceiling_would_skip_straddled?.n} Σ ${fmtSol(m.ceiling_would_skip_straddled?.net_sol)}`;
   if (e.id === "degen-lane") return `degen bot closes ${m.n}/20, Σ ${fmtSol(m.net_sol)}, keep ${m.keep ?? "not due"}`;
+  if (e.id === "straddle-llm-decision") return `decisions ${m.n}/20, differ ${m.differ}, graded ${m.differ_graded} Σ ${fmtSol(m.sum_delta_sol)}`;
   if (e.id === "post-stop-cooldown") return `would-skips ${m.would_skips}/${m.bot_carrying}, Σ ${fmtSol(m.would_skip_net_sol)}`;
   return "";
 }
