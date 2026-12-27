@@ -5,6 +5,7 @@
 // cli as a list: the fake `claude` prints these result texts in order (the last one repeats) and its
 // stdin is recorded. run.tools = { name: { ms, result } }: the tools are not executed; a toolGate
 // answers for them (other names get {}) and out.tools records every start and end.
+// Without run.tools the real executor runs (DRY_RUN); sc.state = the state.json it reads.
 // An answer is { status?, body?, hang?, hangBody? }; the last one repeats. No live endpoint is used.
 import fs from "node:fs";
 import http from "node:http";
@@ -75,6 +76,7 @@ if (sc.gateway === "dead") await new Promise((r) => primary.close(r));
 process.env.MERIDIAN_DATA_DIR = path.join(dir, "data");
 fs.mkdirSync(process.env.MERIDIAN_DATA_DIR);
 fs.writeFileSync(path.join(process.env.MERIDIAN_DATA_DIR, "user-config.json"), JSON.stringify(sc.config ?? {}));
+if (sc.state) fs.writeFileSync(path.join(process.env.MERIDIAN_DATA_DIR, "state.json"), JSON.stringify(sc.state));
 Object.assign(process.env, {
   PERSIST_BACKEND: "json", DRY_RUN: "true", CLAUDE_CLI_PATH: claude,
   LLM_BASE_URL: `http://127.0.0.1:${last.address().port}/v1`, LLM_API_KEY: "last-key",
