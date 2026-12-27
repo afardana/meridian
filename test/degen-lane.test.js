@@ -312,7 +312,7 @@ test("shadow leaves every exit and every other field identical to off", () => {
         const g = S.registerExitSignal(P, e, {});
         out.push([k, i, e?.action ?? null, e?.reason?.replace(/\d+ min left/, "") ?? null, g?.fire ?? null, pos.peak_pnl_pct, pos.trailing_active, pos.profit_grace_active ?? null, "grace_backstop" in pos]);
       }
-      const { tvl_lane, degen_grace_shadow_logged, ...rest } = pos; // eslint-disable-line no-unused-vars
+      const { tvl_lane, degen_grace_shadow_logged, profit_grace_ended_at, profit_grace_ended_min, ...rest } = pos; // eslint-disable-line no-unused-vars
       out.push(Object.keys(rest).sort());
     }
     return out;
@@ -323,6 +323,65 @@ test("shadow leaves every exit and every other field identical to off", () => {
   const lines = logged(/\[DEGEN_LANE_SHADOW\] D\d+-SOL: grace would be 30 min instead of 60/);
   assert.ok(lines.length > 5);
   assert.equal(new Set(lines.map((l) => /D\d+-SOL/.exec(l)[0])).size, lines.length, "once per position");
+});
+
+// ── a finished degen grace never reopens (review M1) ─────────────────────────────────────────
+const ROLLBACKS = [
+  ["degenLaneMode=shadow", () => { config.screening.degenLaneMode = "shadow"; }],
+  ["degenLaneMode=off", () => { config.screening.degenLaneMode = "off"; }],
+  ["minTvl=15000 (inert)", () => { config.screening.minTvl = 15_000; }],
+  ["degenGraceMinutes=20", () => { config.management.degenGraceMinutes = 20; }],
+];
+for (const [name, change] of ROLLBACKS) for (const restart of [false, true]) {
+  test(`ended grace stays ended after ${name}${restart ? " and a restart in between" : ""}`, () => {
+    config.screening.degenLaneMode = "enforce"; config.management.degenGraceMinutes = 5;
+    const P = adopted({ entry_tvl: 42_000 });
+    let pos = S.getTrackedPosition(P);
+    pos.adopted_at = ago(4);
+    assert.equal(S.updatePnlAndCheckExits(P, row(-16), MG()), null, "inside the grace");
+    pos.adopted_at = ago(10);
+    assert.equal(S.updatePnlAndCheckExits(P, row(-16), MG())?.action, "STOP_LOSS");
+    if (restart) {
+      // What a restart reads back: the row as persisted.
+      const saved = JSON.parse(fs.readFileSync(path.join(process.env.MERIDIAN_DATA_DIR || ROOT, "state.json"), "utf8")).positions[P];
+      assert.ok(saved.profit_grace_ended_at, "the latch is persisted");
+      for (const k of Object.keys(pos)) delete pos[k];
+      Object.assign(pos, saved);
+    }
+    change();
+    pos = S.getTrackedPosition(P);
+    assert.equal(S.profitGraceRemainingMin(pos, MG()), 0);
+    assert.equal(graceWindow(pos, MG()), null); assert.equal(profitGraceActive(pos, MG()), false);
+    assert.equal(profitGraceMinutes(pos, MG()), 5, "the card keeps the length it had");
+    assert.equal(S.updatePnlAndCheckExits(P, row(-16), MG())?.action, "STOP_LOSS");
+    assert.equal(logged(/\[GRACE_END\]/).length, 1);
+    config.management.adoptedProfitGraceMinutes = 180;
+    assert.equal(S.profitGraceRemainingMin(pos, MG()), 0);
+  });
+}
+
+test("latch: a held position through the management sweep, a new straddle and a re-adoption open a new grace, normal lane as before", () => {
+  config.screening.degenLaneMode = "enforce"; config.management.degenGraceMinutes = 5;
+  const P = adopted({ entry_tvl: 42_000 }); const pos = S.getTrackedPosition(P);
+  pos.adopted_at = ago(10); pos.hold_mode = true;
+  S.stampOpenTvlLanes();
+  assert.ok(pos.profit_grace_ended_at); assert.equal(pos.profit_grace_ended_min, 5);
+  config.screening.degenLaneMode = "shadow";
+  assert.equal(S.profitGraceRemainingMin(pos, MG()), 0);
+  S.recordInPlaceStraddle(P, { bin_range: { min: 0, max: 100 }, strategy: "spot" });
+  assert.equal(Math.round(S.profitGraceRemainingMin(pos, MG())), 60, "the straddle's own window counts");
+  pos.profit_grace_until = ago(1);
+  assert.equal(S.profitGraceRemainingMin(pos, MG()), 0, "and its end does not reopen the adoption window");
+  pos.closed = true;
+  S.adoptOrphanPosition({ position: P, pool: pos.pool, pair: "T-SOL", lower_bin: 0, upper_bin: 100, active_bin: 50 });
+  assert.equal(pos.closed, false); assert.equal(pos.profit_grace_ended_at, undefined);
+  assert.ok(S.profitGraceRemainingMin(pos, MG()) > 59);
+  // Never stamped degen: base behaviour — a longer adoptedProfitGraceMinutes reopens the grace.
+  const N = adopted({ entry_tvl: 200_000 }); const n = S.getTrackedPosition(N);
+  n.adopted_at = ago(70);
+  S.updatePnlAndCheckExits(N, row(1), MG()); S.stampOpenTvlLanes();
+  assert.equal(n.profit_grace_ended_at, undefined);
+  assert.ok(S.profitGraceRemainingMin(n, MG({ adoptedProfitGraceMinutes: 120 })) > 49);
 });
 
 // ── visibility ───────────────────────────────────────────────────────────────────────────────
@@ -344,7 +403,27 @@ test("Telegram mark, card fields, adoption note, funnel names, prompt sentence",
   const prompt = () => buildSystemPrompt("SCREENER", {}, [], null).replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "T");
   config.screening.degenLaneMode = "off"; const off = prompt();
   config.screening.degenLaneMode = "shadow"; assert.equal(prompt(), off);
-  config.screening.degenLaneMode = "enforce"; assert.match(prompt(), /DEGEN LANE: a candidate/);
+  config.screening.degenLaneMode = "enforce"; const en = prompt();
+  assert.match(en, /DEGEN LANE: a candidate/);
+  assert.match(off, /THE CASE THAT MATTERS: a candidate BELOW the floor reaches you only as a scout/);
+  assert.doesNotMatch(en, /BELOW the floor reaches you only as a scout|THE CASE THAT MATTERS|like any other candidate/);
+  assert.match(en, /SCOUTS \(only candidates with a scout_tier: line in their block; nothing here applies to a tvl_lane: degen candidate\)/);
+  assert.match(en, /apply the usual conviction bar, not the scout rule/);
+});
+
+test("wiring: row, report and index.js use the lane pieces", () => {
+  const src = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
+  assert.match(src("tools/pnl.js"), /^\s+\.\.\.laneCardFields\(tracked, config\.management, profitGraceMinutes\(tracked, config\.management\)\),$/m);
+  assert.match(src("report.js"), /^\s+\.\.\.\(p\.tvl_lane !== undefined \? \{ tvl_lane: p\.tvl_lane \?\? null, profit_grace_minutes: p\.profit_grace_minutes \?\? null \} : \{\}\),$/m);
+  const idx = src("index.js");
+  assert.match(idx, /const degenLine = pool\._degenLane \? degenCandidateLine\(/);
+  assert.match(idx, /^\s+scoutLine,\n\s+degenLine,$/m);
+  assert.match(idx, /passing\.some\(\(c\) => c\.pool\?\._degenLane\) && degenPromptSentence\(config\.screening\)/);
+  const cycle = idx.slice(idx.indexOf("export async function runManagementCycle"));
+  const at = cycle.indexOf("try { stampOpenTvlLanes(); }");
+  assert.ok(at > 0 && at < cycle.indexOf("const livePositions = await getMyPositions({ force: true })"), "stamped before the cycle reads the positions");
+  assert.match(idx, /async function waitForEntryTvl\([^\n]*\n\s+if \(degenLaneConfig\(config\.screening\)\.mode === "off"\) return;/);
+  assert.match(idx, /await waitForEntryTvl\(p\.position\);/);
 });
 
 test("briefing line: only with a degen close; derived lanes; other", () => {
@@ -379,6 +458,11 @@ test("grader: lanes block, count spec, review rule", async () => {
   assert.equal(s.windows[1].rows.find((x) => x.lane === "normal" && x.owner === "operator").derived, 1);
   assert.deepEqual(G.laneSplit([rec(1, { entry_tvl: 50_000 })], { now }).windows[2].rows.map((x) => x.closes), [0, 0, 0, 0]);
   assert.equal(G.countRecords({ population: "bot", tvl_lane: "degen" }, recs, now), 2);
+  // A bot deploy recovered through the adoption path is the bot's in the count AND in the review.
+  const recovered = [...recs, rec(1, { tvl_lane: "degen", adopted: true, owner: "bot" })];
+  assert.equal(G.countRecords({ population: "bot", tvl_lane: "degen" }, recovered, now), 3);
+  assert.equal(G.gradeAll([EXPERIMENTS.find((e) => e.id === "degen-lane")], recovered, { cfg: {}, now }).experiments[0].metrics.n, 3);
+  assert.equal(G.countRecords({ population: "bot_and_operator", tvl_lane: "degen" }, recs, now), 3);
   assert.match(G.countSpecError({ population: "bot", tvl_lane: "x" }), /tvl_lane/);
   const def = EXPERIMENTS.find((e) => e.id === "degen-lane");
   const g = (r, cfg = { degenLaneMode: "enforce" }) => G.gradeAll([def], r, { cfg, now });

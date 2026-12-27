@@ -139,6 +139,31 @@ export function graceMinutesFor(pos, mgmt = {}, kind = "adoption", { ignoreMode 
 }
 
 /**
+ * Is the adoption grace over for good, whatever the settings say now? Either the operator released
+ * it, or it ended on a position stamped degen (`profit_grace_ended_at`, noteAdoptionGraceEnded):
+ * its length is recomputed from live settings, so without the latch a rollback of the lane would
+ * reopen a finished grace and pause the stops again. Every reader of the adoption window asks this.
+ */
+export function adoptionGraceClosed(pos) {
+  return !!(pos?.profit_grace_released_at || pos?.profit_grace_ended_at);
+}
+
+/**
+ * Latch the end of the adoption grace of a degen-lane position; mutates `pos`, true when it wrote.
+ * Positions never stamped degen are left alone (their grace follows the settings as it always
+ * has). A straddle's window is an absolute time (`profit_grace_until`) and needs no latch.
+ */
+export function noteAdoptionGraceEnded(pos, mgmt = {}, nowMs = Date.now()) {
+  if (pos?.tvl_lane !== "degen" || !pos.adopted || !pos.adopted_at || pos.closed || adoptionGraceClosed(pos)) return false;
+  const min = graceMinutesFor(pos, mgmt, "adoption");
+  const elapsed = (nowMs - new Date(pos.adopted_at).getTime()) / 60_000;
+  if (!(min > 0) || !Number.isFinite(elapsed) || elapsed < min) return false;
+  pos.profit_grace_ended_at = new Date(nowMs).toISOString();
+  pos.profit_grace_ended_min = min; // the length it had: what the card keeps showing
+  return true;
+}
+
+/**
  * Size of a new degen deploy: the requested SOL, capped at sharePct % of the pool's TVL.
  * Fails closed without a SOL price; refuses when the cap is under the minimum deploy size.
  * → { ok, amount, capSol, capped, reason }
@@ -181,5 +206,5 @@ export function degenCandidateLine(tvlUsd, sharePct) {
 export function degenPromptSentence(cfg = {}) {
   const c = degenLaneConfig(cfg, { warn: null });
   if (c.mode !== "enforce") return null;
-  return `DEGEN LANE: a candidate with a "tvl_lane: degen" line comes from a pool with TVL ${usd(c.minTvlUsd)}–${usd(c.normalMinTvlUsd)}, admitted on purpose by the operator although it is under the normal minimum; the executor caps its size at ${c.sharePct} % of pool TVL, so judge it like any other candidate, on token quality, flow and safety.`;
+  return `DEGEN LANE: a candidate with a "tvl_lane: degen" line comes from a pool with TVL ${usd(c.minTvlUsd)}–${usd(c.normalMinTvlUsd)}, admitted on purpose by the operator although it is under the normal minimum; the executor caps its size at ${c.sharePct} % of pool TVL, and it is a normal candidate otherwise: apply the usual conviction bar, not the scout rule.`;
 }
