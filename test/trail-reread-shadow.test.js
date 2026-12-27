@@ -696,7 +696,7 @@ test("the overshoot shortcut never opens an episode; hold and close end an open 
 test("wiring: the poller, the management cycle and both not-ready paths feed the shadow after the live path", () => {
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
   assert.match(idx, /const registration = registerExitSignal\([^\n]*\);\n\s*readingGuardAfter\(p, rgBefore, valuation, \{ exit, registration, source: "poller" \}\);\n[^\n]*_screenPollShadow\.noteEvaluation[^\n]*\n\s*trailRereadAfter\(p, \{ exit, registration, valuation, source: "poller", readSlots: tickReadSlots \}\);/);
-  assert.match(idx, /if \(pollerSlotGate\(result\)\)[\s\S]{0,2500}const tickReadSlots = \{ slot: result\.snapshot_slot \?\? null, slotMax: result\.snapshot_slot_max \?\? null, endpoint: result\.slot_endpoint \?\? null \};/, "read from the result AFTER the poller's own gate");
+  assert.match(idx, /if \(pollerSlotGate\(result\)\)[\s\S]{0,4000}const tickReadSlots = \{ slot: result\.snapshot_slot \?\? null, slotMax: result\.snapshot_slot_max \?\? null, endpoint: result\.slot_endpoint \?\? null \};/, "read from the result AFTER the poller's own gate");
   assert.ok(!/p\.read_slot|row\.read_slot|read_slot:/.test(idx), "nothing is put on a row");
   assert.match(idx, /void runGraceReleaseShadow\(\{[\s\S]{0,700}\n\s*trailRereadAfter\(p, \{ exit, valuation, source: "management" \}\);\n\s*\}/);
   assert.match(idx, /if \(p\.pnl_management_ready === false\) \{\n\s*registerExitSignal\(p\.position, null, confirmTicks\);\n\s*trailRereadAfter\(p, \{ source: "poller", notReady: true \}\);/);

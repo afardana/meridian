@@ -21,7 +21,7 @@ import { hookTree, createSim } from "./straddle-sim-harness.js";
 const root = fs.realpathSync(process.argv[2]); // module URLs carry the real path
 const mode = process.argv[3];
 const lines = [];
-console.log = (...a) => { lines.push(a.join(" ")); };
+console.log = (...a) => { const l = a.join(" "); if (!/compute units for \d+ → \d+ bins, simulated; limit/.test(l)) lines.push(l); }; // the compute check's own line is new, and the only difference
 console.error = console.log;
 globalThis.fetch = async () => { throw new Error("offline"); };
 
@@ -48,7 +48,8 @@ const SCENARIOS = {
   shadow_mode: { moves: UP, cfg: { harvestStraddleMode: "shadow" } },
   mode_off: { moves: UP, cfg: { harvestStraddleMode: "off" } },
   odd_width_two_sided: { moves: UP, sim: { lower: -480, upper: -428, sol: 1.4, base: 300, feeSol: 0.02, moveAfter: { A: 1, B: -2 } } },
-  wide_account: { moves: UP, sim: { lower: -560, upper: -431, sol: 2 } },
+  // Over 90 bins the compute check runs (wide-range.js): here it passes, so the straddle must be the base's.
+  wide_account: { moves: UP, sim: { lower: -560, upper: -431, sol: 2, simulate: async () => ({ value: { err: null, unitsConsumed: 900_000 } }) } },
   new_bin_array: { moves: UP, sim: { missingArrays: [-7] } },
   pre_check: { moves: UP, sim: { impact: 0.08 } },
   a_rejected: { moves: UP, sim: { fail: { "straddle:withdraw": [boom("custom program error: 0x17c3")] } } },
