@@ -14,7 +14,7 @@ import { buildTranscript } from "../llm-cli.js";
 
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
-const BASE_COMMIT = "0697b9f"; // the commit before the router
+const BASE_COMMIT = "4d4c6c1"; // the commit before the router
 // The base's LLM layer on today's other files, so a later change of a prompt or a tool is not a difference.
 const LLM_LAYER = ["agent.js", "llm-cli.js", "llm-fallback.js", "llm-status.js"];
 const REAL = "example-model-sentinel-77";
@@ -395,14 +395,22 @@ test("a gateway role without the env pair: the id left in claudeCliFallbackModel
   noLeak(own);
 });
 
-test("mask: the id in any letter case, its last segment, echoed names; a text that still looks like it names one is withheld", () => {
+test("mask: the id in any letter case or spelling, its last segment; a text that still looks like it names one is withheld", () => {
   const m = (t, modelId = "vendor/Example-Chat-9") => maskGatewayText(t, { modelId, baseUrl: "https://api.gateway.example/v1", apiKey: "k-1" });
+  const W = "provider text withheld";
+  assert.equal(m("example-chat-9 failed", "examplechat9"), "<model> failed", "separators the configured id does not have");
   for (const [text, want] of [
     ["VENDOR/EXAMPLE-CHAT-9 is overloaded", "<model> is overloaded"], ["example-chat-9 overloaded", "<model> overloaded"],
-    ["The model `other-name` does not exist", "The model <model> does not exist"], ["Received Model Group=some-name", "Received Model Group<model>"],
-    ["model: abc", "model<model>"], ["the model is overloaded, retry", "the model is overloaded, retry"], ["max_tokens 16384 is too large", "max_tokens 16384 is too large"],
-    ["upstream other-chat-4 failed", "provider text withheld"], ["see org/thing-2", "provider text withheld"],
+    ["Example_Chat_9 failed", "<model> failed"], ["ExampleChat9 failed", "<model> failed"], ["EXAMPLE CHAT 9 failed", "<model> failed"], ["vendor.example-chat.9 failed", "<model> failed"],
+    ["The model `other-name` does not exist", W], ["The model `Example-Chat-9` does not exist", W], ["Received Model Group=some-name", W], ["model: abc", W], ["unknown model foo-chat", W],
+    ["key not allowed. allowed: foo-chat, bar-pro", W], ["use foo-chat or bar", W], ["allowed: foo-chat", W], ["no such model, try foo and bar", W], ["models available: foo", W],
+    ["the model is overloaded", "the model is overloaded"], ["model Example-Chat-9 at https://api.gateway.example/v1 rejects this", "model <model> at <url> rejects this"], ["max_tokens 16384 is too large", "max_tokens 16384 is too large"],
+    ["upstream other-chat-4 failed", W], ["see org/thing-2", W],
+    ["upstream foo-chat failed", "upstream foo-chat failed"], // not recognised: no digit, no list, no "model"
   ]) assert.equal(m(text), want, text);
+  const t0 = Date.now();
+  for (const big of ["a-", "a.", "model x, ", "Example "]) { m(big.repeat(1e5)); gatewayRefusal({ status: 400, message: big.repeat(1e5) }); }
+  assert.ok(Date.now() - t0 < 2000, "a huge error body does not hold up the bot");
   assert.equal(maskGatewayText("other-chat-4 at https://api.gateway.example/x", { baseUrl: "https://api.gateway.example/v1" }), "other-chat-4 at <url>", "without a hidden id the text is as before");
 });
 
@@ -427,6 +435,19 @@ test("no-cache refused: the same request once without it, remembered, one log li
   assert.deepEqual(again.requests.map((r) => "cache" in r.body), [true, false, true]);
   assert.equal(again.alerts.length, 0);
   assert.doesNotMatch(again.report, /no-cache/);
+  // The real cause was another field: what counts is an answer to the request that lacked only `cache`.
+  const general = { ...SCREEN, role: "GENERAL", goal: "close SOL-X" };
+  const unnamed = err(400, "unknown parameter");
+  const choice = await drive({ ...ON, cli: "ok", primary: [unnamed, unnamed, calls(call("get_my_positions")), say("ok")], runs: [general] });
+  assert.deepEqual(choice.requests.map((r) => ["cache" in r.body, r.body.tool_choice]), [[true, "required"], [false, "required"], [true, "auto"], [true, "auto"]]);
+  assert.deepEqual([choice.alerts, choice.results], [[], ["ok"]]);
+  const effort = await drive({ ...ON, primary: [unnamed, err(400, "Unknown field: reasoning_effort"), say("NO DEPLOY: a")], runs: [SCREEN, SCREEN] });
+  assert.deepEqual(effort.requests.map((r) => ["cache" in r.body, "reasoning_effort" in r.body]), [[true, true], [false, true], [true, false], [true, false]]);
+  assert.deepEqual(effort.alerts, []);
+  // Both refused: the cache refusal is still learned, once it was the only change.
+  const both = await drive({ ...ON, primary: [unnamed, calls(call("get_my_positions")), say("ok")], primaryRefuses: { field: "cache", status: 400, message: "Unknown field: cache" }, runs: [general] });
+  assert.deepEqual(both.requests.map((r) => ["cache" in r.body, r.body.tool_choice]), [[true, "required"], [false, "required"], [true, "auto"], [false, "auto"], [false, "auto"]]);
+  assert.equal(both.alerts.filter((a) => /refused the no-cache field/.test(a)).length, 1);
 });
 
 test("five refused requests in a row: one alert, two minutes on Claude, back when the probe is answered", async () => {
