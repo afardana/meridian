@@ -119,8 +119,9 @@ function reasonError(gatewayReason, extra = {}) {
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Log detail without URLs, the gateway's domain, IP addresses or anything shaped like a key. */
-export function maskGatewayText(text, { baseUrl = "", apiKey = "" } = {}) {
+export function maskGatewayText(text, { baseUrl = "", apiKey = "", modelId = "" } = {}) {
   let s = String(text ?? "");
+  if (modelId) s = s.split(modelId).join("<model>");
   if (apiKey) s = s.split(apiKey).join("***");
   if (baseUrl) s = s.split(baseUrl).join("<url>");
   s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>)\]}]+/gi, "<url>");
@@ -139,6 +140,17 @@ export function maskGatewayText(text, { baseUrl = "", apiKey = "" } = {}) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 200);
+}
+
+export const GATEWAY_REFUSED_COOLDOWN_MS = 30 * 60_000;
+const BUDGET_RE = /budget.{0,60}exceed|exceed.{0,60}budget|spend(?:ing)? (?:cap|limit)|insufficient_quota|quota exceeded/i;
+
+/** A rejected key or a used-up budget: { reason } when no retry can help for a while, else null. */
+export function gatewayRefusal(error) {
+  const status = Number(error?.status);
+  if (!(status >= 400 && status < 500)) return null;
+  if (BUDGET_RE.test(`${error?.code ?? ""} ${error?.type ?? ""} ${errText(error)}`)) return { reason: `spend cap reached (HTTP ${status})` };
+  return status === 401 || status === 403 ? { reason: `${describeGatewayError(error)} — key refused` } : null;
 }
 
 // ── Circuit breaker ──────────────────────────────────────────────────────────
@@ -163,9 +175,9 @@ export function createBreaker({
   let probe = null;
   const call = (fn, arg) => { try { fn?.(arg); } catch { /* an alert never breaks a step */ } };
   const toWall = (t) => (t == null ? null : Math.round(wall() + (t - now())));
-  const probeFailed = (why) => {
+  const probeFailed = (why, waitMs = cooldownMs) => {
     probe = null;
-    retryAt = now() + cooldownMs;
+    retryAt = now() + waitMs;
     reason = why;
     call(onDown, { reason, retryAt: toWall(retryAt), probe: true });
   };
@@ -187,15 +199,16 @@ export function createBreaker({
       open = false; since = null; retryAt = null; reason = null;
       call(onBack, { since: downSince });
     },
-    failure(ticket, why) {
+    /** `immediate`: open at once, for `waitMs` (a refused key does not get better by asking again). */
+    failure(ticket, why, { immediate = false, waitMs = cooldownMs } = {}) {
       consecutive += 1;
       if (open) {
         // A step that started before the opening says nothing new; a failed probe restarts the wait.
-        if (probe !== null && ticket === probe) probeFailed(why);
+        if (probe !== null && ticket === probe) probeFailed(why, waitMs);
         return;
       }
-      if (consecutive < failures) return;
-      open = true; since = now(); retryAt = since + cooldownMs; reason = why;
+      if (consecutive < failures && !immediate) return;
+      open = true; since = now(); retryAt = since + waitMs; reason = why;
       call(onDown, { reason, retryAt: toWall(retryAt), probe: false });
     },
     state: () => ({ open, since: toWall(since), retryAt: toWall(retryAt), reason, consecutive }),
@@ -296,16 +309,23 @@ const errText = (e) => String(e?.message || e?.error?.message || e || "");
  * @param txTools      names of the tools that send transactions (see toolCallProblem)
  * attempt(request) takes and settles its own breaker ticket and never throws:
  * { ok: true, message, usage } | { ok: false, reason, detail, outage } (`skipped` = breaker open).
+ * request.optional: extra body fields; one the gateway refuses by name is dropped and remembered.
+ * noCache ()=>bool: the gateway stores whole answers and would serve an identical question an old
+ * one, so every request asks for a fresh one.
+ * As PRIMARY (llm-router.js): `normalize` runs on the raw answer, `maskModel` keeps the model id out
+ * of the log detail, `strictRefusals` opens the breaker at once on a refused key / used-up budget.
  */
 export function createFallbackGateway({
   baseUrl, apiKey, client, timeoutMs = FALLBACK_TIMEOUT_DEFAULT_MS,
   connectCheck = tcpConnectCheck, breaker = createBreaker(), txTools = new Set(),
+  noCache = () => false, normalize = (r) => r, maskModel = () => false, strictRefusals = false, onFieldRefused = null,
 }) {
   const noRequired = new Set(); // models that refused tool_choice=required
   const noToolChoice = new Set(); // models that refused tool_choice at all
+  const refusedFields = new Set(); // optional fields the gateway refused
   let lastFailure = null; // reason of the last attempt when it failed (shown by /llm)
 
-  async function complete({ model, messages, tools, temperature, maxTokens, toolChoice }, signal) {
+  async function complete({ model, messages, tools, temperature, maxTokens, toolChoice, optional = {} }, signal) {
     await connectCheck(baseUrl);
     let choice = noToolChoice.has(model) ? null : toolChoice;
     if (choice === "required" && noRequired.has(model)) choice = "auto";
@@ -313,15 +333,19 @@ export function createFallbackGateway({
       signal.throwIfAborted();
       const params = { model, messages: portableMessages(messages), tools, temperature, max_tokens: maxTokens };
       if (choice) params.tool_choice = choice;
+      if (noCache()) params.cache = { "no-cache": true };
+      for (const [k, v] of Object.entries(optional)) if (!refusedFields.has(k)) params[k] = v;
       try {
         const response = await client.chat.completions.create(params, { signal, timeout: timeoutMs });
-        const message = usableMessage(response, txTools);
+        const message = usableMessage(normalize(response), txTools);
         if (toolChoice === "required" && choice === "auto") noRequired.add(model);
         if (toolChoice && !choice) noToolChoice.add(model);
         return { message, usage: response.usage };
       } catch (error) {
         // A refusal of the tool_choice value is not an outage: same request, weaker choice.
         const refused = error?.status === 400 || error?.status === 422;
+        const field = refused && Object.keys(optional).find((k) => k in params && errText(error).includes(k));
+        if (field) { refusedFields.add(field); onFieldRefused?.(field); continue; }
         if (refused && choice === "required") { choice = "auto"; continue; }
         if (refused && choice && /tool_choice/i.test(errText(error))) { choice = null; continue; }
         throw error;
@@ -354,13 +378,14 @@ export function createFallbackGateway({
         lastFailure = null;
         return { ok: true, ...result };
       } catch (error) {
-        const reason = describeGatewayError(error);
-        const outage = isGatewayOutage(error);
+        const refusal = strictRefusals ? gatewayRefusal(error) : null;
+        const reason = refusal?.reason ?? describeGatewayError(error);
+        const outage = !!refusal || isGatewayOutage(error);
         lastFailure = reason;
         settled = true;
         // An answer that only refuses this request still shows the gateway is reachable.
-        if (outage) breaker.failure(ticket, reason); else breaker.success(ticket);
-        return { ok: false, reason, outage, detail: error?.gatewayReason ? "" : maskGatewayText(errText(error), { baseUrl, apiKey }) };
+        if (outage) breaker.failure(ticket, reason, refusal ? { immediate: true, waitMs: GATEWAY_REFUSED_COOLDOWN_MS } : {}); else breaker.success(ticket);
+        return { ok: false, reason, outage, detail: error?.gatewayReason ? "" : maskGatewayText(errText(error), { baseUrl, apiKey, modelId: maskModel() ? request?.model : "" }) };
       } finally {
         clearTimeout(timer);
         if (!settled) breaker.failure(ticket, "request failed");

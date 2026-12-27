@@ -1,7 +1,10 @@
 // Runs agentLoop of the checkout named in argv[2] against two local fake endpoints and a fake
 // `claude` binary, and prints what was sent. argv[3] = scenario JSON:
 //   { config, gateway: "on" | "off" | "dead" | "half", last: [answers], primary: [answers],
-//     runs: [{ goal, role, model, maxOutputTokens?, tools? }], cli: "fail" | "ok" | [raw reply, …] }
+//     runs: [{ goal, role, model, maxOutputTokens?, tools?, history?, single? }],
+//     cli: "fail" | "ok" | [raw reply, …], settings?: true }
+// run.single = { timeoutMs }: singleCompletion instead of agentLoop. settings: out.settings = the
+// rendered LLM settings page and the served settings document.
 // cli as a list: the fake `claude` prints these result texts in order (the last one repeats) and its
 // stdin is recorded. run.tools = { name: { ms, result } }: the tools are not executed; a toolGate
 // answers for them (other names get {}) and out.tools records every start and end.
@@ -97,12 +100,12 @@ dns.lookup = (host, opts, cb) => {
 const at = (f) => import(pathToFileURL(path.join(root, f)).href);
 const status = await at("llm-status.js");
 status.setLlmStatusNotifier((html) => { out.alerts.push(html); });
-const { agentLoop } = await at("agent.js");
+const { agentLoop, singleCompletion } = await at("agent.js");
 for (const run of sc.runs) {
   if (run.shiftMs) clockShift += run.shiftMs;
   const t0 = realNow();
   try {
-    const r = await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5", run.maxOutputTokens ?? null, {
+    const r = run.single ? { content: await singleCompletion({ role: run.role, model: run.model, system: "SYS", user: "Q", label: "single", ...run.single }) } : await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, run.history ?? [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5", run.maxOutputTokens ?? null, {
       onToolStart: async ({ name, args }) => { out.callbacks.push({ at: "start", name, args }); },
       onToolFinish: async ({ name, args, result, success }) => { out.callbacks.push({ at: "finish", name, args, result, success }); },
       ...(run.tools ? { toolGate: async (name) => {
@@ -122,8 +125,13 @@ for (const run of sc.runs) {
   out.walls.push(realNow() - t0);
 }
 if (fs.existsSync(cliLog)) out.cliInputs = fs.readFileSync(cliLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-out.statusLine = status.formatLlmStatusLine({ roleModel: "claude-cli/claude-opus-5-5" });
-out.report = status.formatLlmStatusReport({ claudeCliFallbackModel: sc.config?.claudeCliFallbackModel });
+const roleModel = sc.config?.screeningModel;
+out.statusLine = status.formatLlmStatusLine({ roleModel: roleModel ?? "claude-cli/claude-opus-5-5" });
+out.report = status.formatLlmStatusReport(roleModel ? (await at("config.js")).config.llm : { claudeCliFallbackModel: sc.config?.claudeCliFallbackModel });
+if (sc.settings) {
+  const { config } = await at("config.js");
+  out.settings = [(await at("settings-menu.js")).renderSettingsMenu("llm"), (await at("settings-command.js")).buildSettingsDoc(config)];
+}
 await new Promise((r) => { process.stdout.write(JSON.stringify(out) + "\n", r); });
 fs.rmSync(dir, { recursive: true, force: true });
 process.exit(0);

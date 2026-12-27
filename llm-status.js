@@ -17,11 +17,15 @@
  * rejected login or rate limit (those set a cooldown in llm-cli.js).
  * With a fallback gateway configured (llm-fallback.js) it also sends one alert when
  * the gateway's breaker opens and one when it answers again, and shows the chain.
+ * Roles on gateway/default (llm-router.js) start on the gateway instead, with Claude behind it. For
+ * those the state above says nothing about Claude: its failures count only when it was needed
+ * (recordStandbyFailure), and the gateway has its own unavailable / back pair.
  * Never throws into the agent loop.
  */
 import { log } from "./logger.js";
 import { sendHTML, escapeHTML } from "./telegram.js";
 import { fmtWib } from "./wib-time.js";
+import { GATEWAY_LABEL, GATEWAY_ROLE_ID, isGatewayRoleModel, ROUTER_ROLES } from "./llm-router.js";
 
 const CLI_PREFIX = "claude-cli/";
 const CLI_ERROR_ALERT_STREAK = 3;
@@ -58,14 +62,34 @@ function fallbackChain() {
   try { return _chainSource?.() ?? null; } catch { return null; }
 }
 
+// () => { problem, claude: { SCREENER, … }, lastResort, open, since, retryAt, reason, lastFailure } — agent.js.
+let _routerSource = null;
+
+export function setRouterSource(fn) {
+  _routerSource = typeof fn === "function" ? fn : null;
+}
+
+function routerState() {
+  try { return _routerSource?.() ?? null; } catch { return null; }
+}
+
+// Steps of gateway/default roles: who answered last, and Claude's health as their fallback.
+const freshRouter = () => ({ last: null, gateway: 0, claude: 0, lastResort: 0 });
+const freshStandby = () => ({ broken: false, kind: null, detail: null, retryAt: null, streak: 0, alertedAt: null });
+const _router = freshRouter();
+const _standby = freshStandby();
+const STANDBY_ALERT_WINDOW_MS = 60 * 60_000;
+
 // A flapping gateway sends at most one unavailable / back pair per window; further outages are
 // counted and named in the next alert. Log lines are not limited.
 const GATEWAY_ALERT_WINDOW_MS = 60 * 60_000;
-const _gatewayAlerts = { lastDownAt: null, announced: false, suppressed: 0 };
+const freshAlerts = () => ({ lastDownAt: null, announced: false, suppressed: 0 });
+const _gatewayAlerts = freshAlerts(); // as the fallback behind Claude
+const _primaryAlerts = freshAlerts(); // as the first provider (gateway/default roles)
 
-function suppressedNote() {
-  const n = _gatewayAlerts.suppressed;
-  _gatewayAlerts.suppressed = 0;
+function suppressedNote(a) {
+  const n = a.suppressed;
+  a.suppressed = 0;
   return n ? ` (${n} more flap${n === 1 ? "" : "s"} suppressed)` : "";
 }
 
@@ -74,10 +98,11 @@ function suppressedNote() {
  * an outage whose alert was suppressed: it is announced once the window is over.
  * `reason` is describeGatewayError() text.
  */
-export function recordGatewayDown({ model, lastResortModel, reason, retryAt, probe = false }) {
+export function recordGatewayDown({ model, lastResortModel, reason, retryAt, probe = false, primary = false }) {
   try {
-    log("llm_status", `[LLM_STATUS] fallback gateway ${probe ? "still " : ""}unavailable (${model}: ${reason}) — using ${lastResortModel}`);
-    const a = _gatewayAlerts;
+    log("llm_status", primary ? `[LLM_STATUS] gateway model ${probe ? "still " : ""}unavailable (${reason}) — using Claude`
+      : `[LLM_STATUS] fallback gateway ${probe ? "still " : ""}unavailable (${model}: ${reason}) — using ${lastResortModel}`);
+    const a = primary ? _primaryAlerts : _gatewayAlerts;
     if (probe && a.announced) return;
     if (a.lastDownAt != null && Date.now() - a.lastDownAt < GATEWAY_ALERT_WINDOW_MS) {
       if (!probe) a.suppressed += 1;
@@ -86,20 +111,24 @@ export function recordGatewayDown({ model, lastResortModel, reason, retryAt, pro
     if (probe && a.suppressed) a.suppressed -= 1; // this outage was counted when it opened
     a.lastDownAt = Date.now();
     a.announced = true;
-    send(`⚠️ <b>Fallback gateway unavailable</b> — using <code>${escapeHTML(shortModelName(lastResortModel))}</code> · ` +
-      `${escapeHTML(reason || "?")} · skipped until <code>${hhmm(retryAt)}</code>${suppressedNote()}`);
+    send((primary ? "⚠️ <b>Gateway model unavailable</b> — using Claude · "
+      : `⚠️ <b>Fallback gateway unavailable</b> — using <code>${escapeHTML(shortModelName(lastResortModel))}</code> · `) +
+      `${escapeHTML(reason || "?")} · skipped until <code>${hhmm(retryAt)}</code>${suppressedNote(a)}`);
   } catch (e) {
     log("llm_status", `recordGatewayDown failed (ignored): ${e.message}`);
   }
 }
 
 /** The gateway is reachable again after its breaker had opened; alerted only when the outage was. */
-export function recordGatewayBack({ model, since }) {
+export function recordGatewayBack({ model, since, primary = false }) {
   try {
-    log("llm_status", `[LLM_STATUS] fallback gateway reachable again (${model})`);
-    if (!_gatewayAlerts.announced) return;
-    _gatewayAlerts.announced = false;
-    send(`✅ <b>Fallback gateway back</b> — <code>${escapeHTML(shortModelName(model))}</code> reachable again · down since <code>${hhmm(since)}</code>${suppressedNote()}`);
+    log("llm_status", primary ? "[LLM_STATUS] gateway model reachable again" : `[LLM_STATUS] fallback gateway reachable again (${model})`);
+    const a = primary ? _primaryAlerts : _gatewayAlerts;
+    if (!a.announced) return;
+    a.announced = false;
+    send((primary ? "✅ <b>Gateway model back</b> — first in line again"
+      : `✅ <b>Fallback gateway back</b> — <code>${escapeHTML(shortModelName(model))}</code> reachable again`) +
+      ` · down since <code>${hhmm(since)}</code>${suppressedNote(a)}`);
   } catch (e) {
     log("llm_status", `recordGatewayBack failed (ignored): ${e.message}`);
   }
@@ -128,7 +157,10 @@ export function resetLlmStatus() {
     fallbackModel: null, cliErrorStreak: 0, fallbackCalls: 0, lastCall: null,
     lastDownAlertAt: 0, lastDownDetail: null, cliReason: null,
   });
-  Object.assign(_gatewayAlerts, { lastDownAt: null, announced: false, suppressed: 0 });
+  Object.assign(_gatewayAlerts, freshAlerts());
+  Object.assign(_primaryAlerts, freshAlerts());
+  Object.assign(_router, freshRouter());
+  Object.assign(_standby, freshStandby());
 }
 
 export function getLlmStatus() {
@@ -138,6 +170,7 @@ export function getLlmStatus() {
 /** "claude-cli/claude-opus-5-5" → "Claude Opus 5.5"; "google/gemini-3.7-flash" → "gemini-3.7-flash". */
 export function shortModelName(model) {
   if (typeof model !== "string" || !model) return "?";
+  if (model === GATEWAY_ROLE_ID) return GATEWAY_LABEL;
   let m = model.startsWith(CLI_PREFIX) ? model.slice(CLI_PREFIX.length) : model;
   const full = m.match(/^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/i);
   if (full) {
@@ -204,9 +237,64 @@ function classifyCliError(message, cooldown) {
   return "error";
 }
 
-/** A claude-cli/ model answered. */
-export function recordClaudeSuccess({ role, model }) {
+function countRouted(via) {
+  _router[via] += 1;
+  _router.last = { at: Date.now(), via };
+}
+
+/** The gateway answered as the first provider of a gateway/default role. */
+export function recordGatewayAnswer({ role }) {
   try {
+    countRouted("gateway");
+    _status.lastCall = { at: Date.now(), role, model: GATEWAY_ROLE_ID, via: "gateway" };
+    if (_status.state !== "down") return;
+    setState("ok", { reason: null, detail: null, retryAt: null });
+    log("llm_status", "[LLM_STATUS] LLM answering again via the gateway model");
+    send(`✅ <b>LLM answering again</b> via <code>${GATEWAY_LABEL}</code>`);
+  } catch (e) {
+    log("llm_status", `recordGatewayAnswer failed (ignored): ${e.message}`);
+  }
+}
+
+/**
+ * The gateway did not answer a step and Claude, its fallback, failed too. Login and rate-limit
+ * failures alert at once, others after CLI_ERROR_ALERT_STREAK in a row; the same cause at most
+ * once an hour, and not when a claude-cli/ role has already reported it.
+ */
+export function recordStandbyFailure({ role, model, error, lastResortModel, cooldown = null }) {
+  try {
+    const message = String(error?.message || error || "");
+    let kind = classifyCliError(message, cooldown);
+    if (kind === "cooldown") {
+      if (_standby.broken) return; // a known outage, no new information
+      kind = cooldown?.reason ?? "error";
+    }
+    _standby.streak += 1;
+    if (kind === "error" && _standby.streak < CLI_ERROR_ALERT_STREAK) return;
+    const now = Date.now();
+    const repeat = _standby.kind === kind && _standby.alertedAt != null && now - _standby.alertedAt < STANDBY_ALERT_WINDOW_MS;
+    const known = _status.state === "degraded" && _status.reason === kind;
+    Object.assign(_standby, { broken: true, kind, detail: trim(message, 300), retryAt: cooldown?.until ?? null });
+    if (repeat || known) return;
+    _standby.alertedAt = now;
+    log("llm_status", `[LLM_STATUS] Claude unavailable as the gateway's fallback (${kind}) — using ${lastResortModel} (${role} ${model})`);
+    const why = { login: "login rejected", rate_limit: "rate-limited" }[kind] ?? `${CLI_ERROR_ALERT_STREAK} errors in a row`;
+    send(`⚠️ <b>Claude fallback unavailable</b> — ${why}\n<code>${escapeHTML(trim(message))}</code>\n` +
+      `• The gateway model did not answer either: using <code>${escapeHTML(shortModelName(lastResortModel))}</code>` +
+      `${_standby.retryAt ? `; Claude is retried after <code>${hhmm(_standby.retryAt)}</code>` : ""}` +
+      (kind === "login" ? "\n• Fix on the VM as <code>angga</code>: <code>claude setup-token</code> → <code>CLAUDE_CODE_OAUTH_TOKEN</code> in <code>/opt/meridian/.env</code> → restart" : ""));
+  } catch (e) {
+    log("llm_status", `recordStandbyFailure failed (ignored): ${e.message}`);
+  }
+}
+
+/** A claude-cli/ model answered; `router`: as the fallback of a gateway/default role. */
+export function recordClaudeSuccess({ role, model, router = false }) {
+  try {
+    if (router) countRouted("claude");
+    const standbyBack = _standby.broken && _standby.alertedAt != null && _status.state === "ok";
+    Object.assign(_standby, freshStandby());
+    if (standbyBack) send(`✅ <b>Claude fallback back</b> — <code>${escapeHTML(shortModelName(model))}</code> answering again`);
     const wasState = _status.state;
     const since = _status.since;
     const fallbackCalls = _status.fallbackCalls;
@@ -252,16 +340,18 @@ export function recordClaudeFailure({ role, model, error, fallbackModel, cooldow
 }
 
 /** A non-CLI model answered: the fallback (after a CLI failure) or a role configured without claude-cli/. */
-export function recordProviderSuccess({ role, model, viaFallback = false }) {
+export function recordProviderSuccess({ role, model, viaFallback = false, router = false }) {
   try {
+    if (router) countRouted("lastResort");
     _status.lastCall = { at: Date.now(), role, model, via: viaFallback ? "fallback" : "direct" };
     if (viaFallback) _status.fallbackCalls += 1;
     if (_status.state === "down") {
-      const next = viaFallback ? "degraded" : "ok";
+      const next = viaFallback && !router ? "degraded" : "ok";
       setState(next, next === "ok" ? { reason: null, detail: null, retryAt: null } : { reason: _status.cliReason ?? "error" });
       log("llm_status", `[LLM_STATUS] LLM answering again via ${model}`);
       send(`✅ <b>LLM answering again</b> via <code>${escapeHTML(shortModelName(model))}</code>` +
-        (viaFallback ? "\n• Still on the fallback — Claude is not answering yet" : ""));
+        (router ? "\n• On the last resort — neither the gateway model nor Claude is answering yet"
+          : viaFallback ? "\n• Still on the fallback — Claude is not answering yet" : ""));
     }
   } catch (e) {
     log("llm_status", `recordProviderSuccess failed (ignored): ${e.message}`);
@@ -289,12 +379,31 @@ export function recordProviderFailure({ role, model, error }) {
   }
 }
 
+/** "Gateway model ✓ → Claude → gemini-3.7-flash" for a gateway/default role. */
+function routerChainText(src, claude = "Claude") {
+  const via = _router.last?.via;
+  const mark = (name, id, down) => `${escapeHTML(name)}${down ? " ✗" : via === id ? " ✓" : ""}`;
+  return [
+    mark(GATEWAY_LABEL, "gateway", src.open),
+    mark(claude, "claude", _standby.broken || _status.state === "degraded"),
+    mark(shortModelName(src.lastResort), "lastResort", false),
+  ].join(" → ");
+}
+
 /** One line for the rolling management/screening messages. */
 export function formatLlmStatusLine({ roleModel = null } = {}) {
   const s = _status;
   const last = s.lastCall ? ` · last answer ${ago(s.lastCall.at)}` : "";
   if (s.state === "down") {
     return `🤖 <b>LLM down</b> since <code>${hhmm(s.since)}</code> — <code>${escapeHTML(trim(s.detail, 80))}</code>`;
+  }
+  if (isGatewayRoleModel(roleModel)) {
+    const src = routerState();
+    if (!src || src.problem) return `${formatLlmStatusLine({ roleModel: src?.claude?.SCREENER })} · ⚠️ gateway model not configured`;
+    const r = _router.last;
+    if (!r) return `🤖 ${routerChainText(src)} · no LLM call since restart`;
+    const retry = src.open && src.retryAt > Date.now() ? ` · retry <code>${hhmm(src.retryAt)}</code>` : "";
+    return `🤖 ${r.via === "gateway" && !src.open ? "" : "⚠️ "}${routerChainText(src)}${retry} · last answer ${ago(r.at)}`;
   }
   if (s.state === "degraded") {
     const why = s.reason === "login" ? "Claude login rejected"
@@ -317,6 +426,7 @@ export function formatLlmStatusLine({ roleModel = null } = {}) {
 /** /llm command reply. */
 export function formatLlmStatusReport(llmConfig = {}) {
   const s = _status;
+  if (Object.values(ROUTER_ROLES).some((r) => isGatewayRoleModel(llmConfig[r.modelKey]))) return routerReport(llmConfig);
   const header = s.state === "ok" ? "✅ <b>LLM: Claude answering</b>"
     : s.state === "degraded" ? "⚠️ <b>LLM: on the fallback</b>"
       : "🛑 <b>LLM: down</b>";
@@ -344,6 +454,44 @@ export function formatLlmStatusReport(llmConfig = {}) {
   if (s.retryAt && s.retryAt > Date.now()) lines.push(`• Claude retried at <code>${hhmm(s.retryAt)}</code>`);
   if (s.detail) lines.push(`• Last error: <code>${escapeHTML(trim(s.detail, 200))}</code>`);
   if (s.fallbackCalls) lines.push(`• Steps answered by the fallback: ${s.fallbackCalls}`);
+  lines.push(s.lastCall
+    ? `• Last answer: ${escapeHTML(s.lastCall.role || "?")} · <code>${escapeHTML(shortModelName(s.lastCall.model))}</code> · ${ago(s.lastCall.at)}`
+    : "• No LLM call since the last restart");
+  try {
+    const usage = formatLlmUsageLines();
+    if (usage.length) lines.push("", ...usage.map((l) => `• ${l}`));
+  } catch { /* telemetry never breaks /llm */ }
+  return lines.join("\n");
+}
+
+/** /llm when at least one role runs on gateway/default: the chain of every role, never the gateway's id. */
+function routerReport(llmConfig) {
+  const s = _status;
+  const src = routerState() ?? { problem: "the agent is not loaded", claude: {}, lastResort: "?" };
+  const via = _router.last?.via;
+  const header = s.state === "down" ? "🛑 <b>LLM: down</b>"
+    : src.problem ? "⚠️ <b>LLM: gateway model not configured</b>"
+      : via === "claude" ? "⚠️ <b>LLM: on the Claude fallback</b>"
+        : via === "lastResort" ? "⚠️ <b>LLM: on the last resort</b>"
+          : via === "gateway" ? "✅ <b>LLM: gateway model answering</b>" : "<b>LLM: gateway model first</b>";
+  const chainOf = (role, r) => {
+    const model = llmConfig[r.modelKey];
+    const last = shortModelName(src.lastResort);
+    if (!isGatewayRoleModel(model)) return String(model || "?").startsWith(CLI_PREFIX) ? [model, ...(src.problem ? [] : [GATEWAY_LABEL]), last] : [model || "?"];
+    const claude = shortModelName(src.claude?.[role]);
+    return src.problem ? [claude, last] : [GATEWAY_LABEL, claude, last];
+  };
+  const lines = [
+    header, "",
+    ...Object.entries(ROUTER_ROLES).map(([role, r]) => `• ${r.name[0].toUpperCase()}${r.name.slice(1)}: ${chainOf(role, r).map((m) => `<code>${escapeHTML(m)}</code>`).join(" → ")}`),
+    src.problem ? `• Gateway model: not used — ${escapeHTML(src.problem)}`
+      : `• Gateway model: ${src.open ? `unavailable since <code>${hhmm(src.since)}</code> (${escapeHTML(src.reason || "?")}), ${src.retryAt > Date.now() ? `retried at <code>${hhmm(src.retryAt)}</code>` : "tried on the next step"}`
+        : src.lastFailure ? `last attempt failed: ${escapeHTML(src.lastFailure)}` : "no failure recorded"}`,
+    `• Claude: ${_standby.broken ? `failed when last needed (${escapeHTML(_standby.kind)})` : s.state === "degraded" ? `unavailable (${escapeHTML(s.reason || "?")})` : "no failure recorded"}`,
+    `• Steps since restart: gateway ${_router.gateway} · Claude ${_router.claude} · last resort ${_router.lastResort}`,
+  ];
+  const detail = _standby.broken ? _standby.detail : s.detail;
+  if (detail) lines.push(`• Last error: <code>${escapeHTML(trim(detail, 200))}</code>`);
   lines.push(s.lastCall
     ? `• Last answer: ${escapeHTML(s.lastCall.role || "?")} · <code>${escapeHTML(shortModelName(s.lastCall.model))}</code> · ${ago(s.lastCall.at)}`
     : "• No LLM call since the last restart");

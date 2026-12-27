@@ -2,7 +2,7 @@ import OpenAI from "openai";
 import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
 import { executeTool, TX_TOOLS } from "./tools/executor.js";
-import { tools } from "./tools/definitions.js";
+import { getToolsForRole, permittedTools } from "./role-tools.js";
 import { sanitizeModelToolArgs, droppedArgsLogLine, cleanName } from "./tool-args.js";
 
 // Cache unsupported model capabilities to avoid repeating API failures across cycles
@@ -10,90 +10,6 @@ const _unsupportedRequiredModels = new Set();
 const _unsupportedToolChoiceModels = new Set();
 // Fallback models the existing endpoint refused (logged once each)
 const _refusedFallbackModels = new Set();
-const MANAGER_TOOLS  = new Set(["close_position", "claim_fees", "swap_token", "get_position_pnl", "simulate_pnl_curve", "predict_range_survival", "get_my_positions", "get_wallet_positions", "get_wallet_balance", "set_position_note"]);
-const SCREENER_TOOLS = new Set(["deploy_position", "get_active_bin", "get_top_candidates", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_pool_memory", "simulate_pool", "get_wallet_balance", "get_my_positions"]);
-const GENERAL_INTENT_ONLY_TOOLS = new Set([
-  "self_update",
-  "update_config",
-  "add_to_blacklist",
-  "remove_from_blacklist",
-  "block_deployer",
-  "unblock_deployer",
-  "add_pool_note",
-  "set_position_note",
-  "add_smart_wallet",
-  "remove_smart_wallet",
-  "add_lesson",
-  "pin_lesson",
-  "unpin_lesson",
-  "clear_lessons",
-  "add_strategy",
-  "remove_strategy",
-  "set_active_strategy",
-]);
-
-// Intent → tool subsets for GENERAL role
-const INTENT_TOOLS = {
-  decisions:   new Set(["get_recent_decisions"]),
-  deploy:      new Set(["deploy_position", "get_top_candidates", "get_active_bin", "get_pool_memory", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_wallet_balance", "get_my_positions", "add_pool_note"]),
-  close:       new Set(["close_position", "get_my_positions", "get_position_pnl", "get_wallet_balance", "swap_token"]),
-  claim:       new Set(["claim_fees", "get_my_positions", "get_position_pnl", "get_wallet_balance"]),
-  swap:        new Set(["swap_token", "get_wallet_balance"]),
-  config:      new Set(["update_config"]),
-  blocklist:   new Set(["add_to_blacklist", "remove_from_blacklist", "list_blacklist", "block_deployer", "unblock_deployer", "list_blocked_deployers"]),
-  selfupdate:  new Set(["self_update"]),
-  balance:     new Set(["get_wallet_balance", "get_my_positions", "get_wallet_positions"]),
-  positions:   new Set(["get_my_positions", "get_position_pnl", "get_wallet_balance", "set_position_note", "get_wallet_positions", "get_recent_decisions"]),
-  strategy:    new Set(["list_strategies", "get_strategy", "add_strategy", "update_strategy", "delete_strategy", "remove_strategy", "set_active_strategy"]),
-  screen:      new Set(["get_top_candidates", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "check_smart_wallets_on_pool", "get_pool_detail", "get_my_positions"]),
-  memory:      new Set(["get_pool_memory", "add_pool_note", "list_blacklist", "add_to_blacklist", "remove_from_blacklist"]),
-  smartwallet: new Set(["add_smart_wallet", "remove_smart_wallet", "list_smart_wallets", "check_smart_wallets_on_pool"]),
-  study:       new Set(["study_top_lpers", "get_top_lpers", "get_pool_detail", "search_pools", "get_token_info", "add_smart_wallet", "list_smart_wallets"]),
-  performance: new Set(["get_performance_history", "get_my_positions", "get_position_pnl"]),
-  lessons:     new Set(["add_lesson", "pin_lesson", "unpin_lesson", "list_lessons", "clear_lessons"]),
-};
-
-const INTENT_PATTERNS = [
-  { intent: "decisions",   re: /\b(why did you|why'd you|why was (?:this|that|it)|what made you|what was the reason|why no deploy|why didn't you deploy|why did you close|why did you deploy|why did you skip|why.*rebalance|rebalanced?|drift|drifting)\b/i },
-  { intent: "deploy",      re: /\b(deploy|open|add liquidity|lp into|invest in)\b/i },
-  { intent: "close",       re: /\b(close|exit|withdraw|remove liquidity|shut down)\b/i },
-  { intent: "claim",       re: /\b(claim|harvest|collect)\b.*\bfee/i },
-  { intent: "swap",        re: /\b(swap|convert|sell|exchange)\b/i },
-  { intent: "selfupdate",  re: /\b(self.?update|git pull|pull latest|update (the )?bot|update (the )?agent|update yourself)\b/i },
-  { intent: "blocklist",   re: /\b(blacklist|block|unblock|blocklist|blocked deployer|rugger|block dev|block deployer)\b/i },
-  { intent: "config",      re: /\b(config|setting|threshold|update|set |change)\b/i },
-  { intent: "balance",     re: /\b(balance|wallet|sol|how much)\b/i },
-  { intent: "positions",   re: /\b(position|portfolio|open|pnl|yield|range|drift|drifting)\b/i },
-  { intent: "strategy",    re: /\b(strategy|strategies)\b/i },
-  { intent: "screen",      re: /\b(screen|candidate|find pool|search|research|token)\b/i },
-  { intent: "memory",      re: /\b(memory|pool history|note|remember)\b/i },
-  { intent: "smartwallet", re: /\b(smart wallet|kol|whale|watch.?list|add wallet|remove wallet|list wallet|tracked wallet|check pool|who.?s in|wallets in|add to (smart|watch|kol))\b/i },
-  { intent: "study",       re: /\b(study top|top lpers?|best lpers?|who.?s lping|lp behavior|lpers?)\b/i },
-  { intent: "performance", re: /\b(performance|history|how.?s the bot|how.?s it doing|stats|report)\b/i },
-  { intent: "lessons",     re: /\b(lesson|learned|teach|pin|unpin|clear lesson|what did you learn)\b/i },
-];
-
-// What a role may RUN, whatever schemas a call was sent: GENERAL is the operator's chat and may run
-// every tool (operator decision 2026-12-25), so its intent sets above only choose which schemas are sent.
-const ALL_TOOLS = new Set(tools.map((t) => t.function.name));
-const permittedTools = (agentType) => (agentType === "MANAGER" ? MANAGER_TOOLS : agentType === "SCREENER" ? SCREENER_TOOLS : ALL_TOOLS);
-
-function getToolsForRole(agentType, goal = "") {
-  if (agentType === "MANAGER")  return tools.filter(t => MANAGER_TOOLS.has(t.function.name));
-  if (agentType === "SCREENER") return tools.filter(t => SCREENER_TOOLS.has(t.function.name));
-
-  // GENERAL: match intent from goal, combine matched tool sets
-  const matched = new Set();
-  for (const { intent, re } of INTENT_PATTERNS) {
-    if (re.test(goal)) {
-      for (const t of INTENT_TOOLS[intent]) matched.add(t);
-    }
-  }
-
-  // Fall back to all tools if no intent matched
-  if (matched.size === 0) return tools.filter(t => !GENERAL_INTENT_ONLY_TOOLS.has(t.function.name));
-  return tools.filter(t => matched.has(t.function.name));
-}
 import { getWalletBalances } from "./tools/wallet.js";
 import { getMyPositions } from "./tools/dlmm.js";
 import { log } from "./logger.js";
@@ -123,8 +39,15 @@ import {
   recordGatewayDown,
   recordGatewayBack,
   setFallbackChainSource,
+  setRouterSource,
+  recordGatewayAnswer,
+  recordStandbyFailure,
 } from "./llm-status.js";
 import { createBreaker, createFallbackGateway, fallbackOutputTokens, FALLBACK_PROBE_GRACE_MS, gatewayEnv, gatewayModel, toolCallProblem, toolNameOf } from "./llm-fallback.js";
+import {
+  createLimiter, gatewayMessages, gatewayRoleConfigured, gatewayRoleProblem, GATEWAY_ROLE_ID, isGatewayRoleModel, normalizePrimaryResponse,
+  PRIMARY_BREAKER_COOLDOWN_MS, PRIMARY_MAX_PARALLEL_READS, primaryOptionalFields, primaryOutputTokens, resolveRoute, ROUTER_ROLES, withoutSystemRole,
+} from "./llm-router.js";
 
 // Role models prefixed `claude-cli/` run through the VM's Claude Code CLI
 // (llm-cli.js, subscription login). Everything else — and the CLI's fallback —
@@ -147,8 +70,16 @@ const client = new OpenAI({
 // `client` above with FALLBACK_LLM_MODEL is then the last resort. Roles on a plain model id
 // never use it. PRIVACY: prompts sent there pass through that gateway's operator.
 const GATEWAY_ENV = gatewayEnv();
+// Once a role runs on gateway/default, the gateway's real model id is not printed anywhere, also not
+// where a claude-cli/ role falls back to it. With no such role every text is as before.
+let _gatewayRoleSeen = false;
+const hideGatewayId = () => _gatewayRoleSeen || gatewayRoleConfigured(config.llm);
+const gwName = (id) => (id && hideGatewayId() ? GATEWAY_ROLE_ID : id);
+const gatewayNoCache = () => config.llm.gatewayNoCache !== false;
 const fallbackGateway = GATEWAY_ENV && createFallbackGateway({
   ...GATEWAY_ENV,
+  noCache: gatewayNoCache,
+  maskModel: hideGatewayId,
   timeoutMs: config.llm.fallbackTimeoutMs,
   txTools: TX_TOOLS,
   client: new OpenAI({
@@ -160,13 +91,13 @@ const fallbackGateway = GATEWAY_ENV && createFallbackGateway({
   }),
   breaker: createBreaker({
     probeMaxMs: config.llm.fallbackTimeoutMs + FALLBACK_PROBE_GRACE_MS,
-    onDown: ({ reason, retryAt, probe }) => recordGatewayDown({ model: config.llm.claudeCliFallbackModel, lastResortModel: FALLBACK_LLM_MODEL, reason, retryAt, probe }),
-    onBack: ({ since }) => recordGatewayBack({ model: config.llm.claudeCliFallbackModel, since }),
+    onDown: ({ reason, retryAt, probe }) => recordGatewayDown({ model: gwName(config.llm.claudeCliFallbackModel), lastResortModel: FALLBACK_LLM_MODEL, reason, retryAt, probe }),
+    onBack: ({ since }) => recordGatewayBack({ model: gwName(config.llm.claudeCliFallbackModel), since }),
   }),
 });
 if (fallbackGateway) {
   setFallbackChainSource(() => ({
-    primary: gatewayModel(config.llm.claudeCliFallbackModel, FALLBACK_LLM_MODEL),
+    primary: gwName(gatewayModel(config.llm.claudeCliFallbackModel, FALLBACK_LLM_MODEL)),
     lastResort: FALLBACK_LLM_MODEL,
     ...fallbackGateway.state(),
   }));
@@ -175,6 +106,70 @@ if (fallbackGateway) {
   }
 } else if (process.env.LLM_FALLBACK_BASE_URL || process.env.LLM_FALLBACK_API_KEY) {
   log("llm_status", "[LLM_FALLBACK] only one of LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY is set — the fallback gateway is not used");
+}
+
+// The same gateway as the FIRST provider of a gateway/default role (llm-router.js): its own deadline,
+// and its own breaker, because "down" means something else here (steps go straight to Claude).
+const primaryGateway = GATEWAY_ENV && createFallbackGateway({
+  ...GATEWAY_ENV,
+  timeoutMs: config.llm.gatewayTimeoutMs,
+  txTools: TX_TOOLS,
+  noCache: gatewayNoCache,
+  maskModel: () => true,
+  normalize: normalizePrimaryResponse,
+  strictRefusals: true,
+  onFieldRefused: (field) => log("agent", `[LLM_ROUTER] the gateway refused ${field} — not sent any more`),
+  client: new OpenAI({
+    baseURL: GATEWAY_ENV.baseUrl,
+    apiKey: GATEWAY_ENV.apiKey,
+    timeout: config.llm.gatewayTimeoutMs,
+    maxRetries: 0,
+    defaultHeaders: { "Connection": "close" },
+  }),
+  breaker: createBreaker({
+    cooldownMs: PRIMARY_BREAKER_COOLDOWN_MS,
+    probeMaxMs: config.llm.gatewayTimeoutMs + FALLBACK_PROBE_GRACE_MS,
+    onDown: ({ reason, retryAt, probe }) => recordGatewayDown({ reason, retryAt, probe, primary: true }),
+    onBack: ({ since }) => recordGatewayBack({ since, primary: true }),
+  }),
+});
+
+const gatewayProblem = () => gatewayRoleProblem({ llm: config.llm, hasEnv: !!GATEWAY_ENV, lastResortModel: FALLBACK_LLM_MODEL });
+let _routerWarned = false;
+function warnRouter(problem, roles) {
+  if (_routerWarned) return;
+  _routerWarned = true;
+  log("llm_status", `[LLM_ROUTER] ${GATEWAY_ROLE_ID} is configured but ${problem} — ${roles} on the Claude CLI until this is fixed`);
+}
+{
+  const roles = Object.values(ROUTER_ROLES).filter((r) => isGatewayRoleModel(config.llm[r.modelKey]));
+  const problem = roles.length ? gatewayProblem() : null;
+  if (problem) warnRouter(problem, `${roles.map((r) => `${r.name} (${config.llm[r.claudeKey]})`).join(", ")} run${roles.length === 1 ? "s" : ""}`);
+}
+setRouterSource(() => ({
+  problem: gatewayProblem(),
+  claude: Object.fromEntries(Object.entries(ROUTER_ROLES).map(([role, r]) => [role, config.llm[r.claudeKey]])),
+  lastResort: FALLBACK_LLM_MODEL,
+  ...(primaryGateway?.state() ?? {}),
+}));
+
+/** The provider order for a role's model id (llm-router.js). */
+function routeFor(model, role) {
+  const route = resolveRoute({ model, role, llm: config.llm, hasEnv: !!GATEWAY_ENV, lastResortModel: FALLBACK_LLM_MODEL });
+  if (route.kind === "gateway") _gatewayRoleSeen = true;
+  else if (route.problem) warnRouter(route.problem, `${role} runs`);
+  return route;
+}
+
+const failureLine = (gw, t0) => `after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}${gw.outage ? "" : " (no outage)"}`;
+
+/** One attempt on the gateway as primary, in the request shape of llm-router.js. Never throws. */
+function askPrimaryGateway({ route, role, messages, tools, toolChoice, maxTokens }) {
+  return primaryGateway.attempt({
+    model: route.gatewayModel, messages: gatewayMessages(messages, role), tools, toolChoice,
+    temperature: config.llm.temperature, maxTokens: primaryOutputTokens(maxTokens, route.effort),
+    optional: primaryOptionalFields({ role, effort: route.effort, hasTools: !!tools?.length }),
+  });
 }
 
 const DEFAULT_MODEL = process.env.LLM_MODEL || DEFAULT_LLM_MODEL;
@@ -298,12 +293,15 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
  * (2026-12-27, the harvest straddle question — straddle-decision.js). Same provider chain as
  * agentLoop (Claude CLI → fallback gateway while its breaker allows it → last resort), one attempt
  * each, all inside `timeoutMs`; the CLI gets at most 2/3 of it when it is first, so a hanging CLI
- * still leaves time for a fallback. An answer that is a tool call or has no text is unusable. Each
+ * still leaves time for a fallback. A gateway/default role asks the gateway first (at most half of it),
+ * then the CLI, then the last resort. An answer that is a tool call or has no text is unusable. Each
  * answered step writes one [LLM_USAGE] line with step=`label`.
  * → { text, model } ; throws when no provider gave a usable text in time.
  */
 export async function singleCompletion({ role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600 }) {
-  const activeModel = normalizeLlmModel(model) || DEFAULT_MODEL;
+  const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
+  const activeModel = route.model;
+  const viaRouter = route.kind === "gateway";
   const deadline = Date.now() + timeoutMs;
   const left = () => deadline - Date.now();
   const messages = [{ role: "system", content: system }, { role: "user", content: user }];
@@ -329,10 +327,39 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
       throw error;
     }
     const text = textOf(response?.choices?.[0]?.message);
-    recordProviderSuccess({ role, model: usedModel, viaFallback });
+    recordProviderSuccess({ role, model: usedModel, viaFallback, router: viaRouter });
     recordLlmUsage({ role, step: label, provider, model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
     return { text, model: usedModel };
   };
+
+  if (viaRouter) {
+    const t0 = Date.now();
+    let timer;
+    // A gateway cut off by this caller's budget settles its own attempt later, by its own deadline.
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, reason: "too late", detail: "" }), Math.round(timeoutMs / 2)); });
+    const gw = await Promise.race([askPrimaryGateway({ route, role, messages, maxTokens }), late]).finally(() => clearTimeout(timer));
+    let why = gw.ok ? null : failureLine(gw, t0);
+    if (gw.ok) {
+      recordGatewayAnswer({ role });
+      recordLlmUsage({ role, step: label, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars });
+      try { return { text: textOf(gw.message), model: GATEWAY_ROLE_ID }; } catch (e) { why = e.message; }
+    }
+    if (!gw.skipped) log("agent", `[LLM_ROUTER] ${label}: gateway model failed ${why}; using ${route.claudeModel}`);
+    const cliMs = Math.round((left() * 2) / 3);
+    const t1 = Date.now();
+    try {
+      const { text, usage } = await runClaudeCliDetailed(route.claudeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
+      if (!text) throw new Error("Empty response from Claude CLI");
+      recordClaudeSuccess({ role, model: route.claudeModel, router: true });
+      recordLlmUsage({ role, step: label, provider: "claude-fallback", model: route.claudeModel, usage, wallMs: Date.now() - t1, promptChars });
+      return { text, model: route.claudeModel };
+    } catch (cliErr) {
+      const ownDeadline = /timed out after/i.test(String(cliErr?.message)) && cliMs < (config.llm?.claudeCliTimeoutMs ?? 240000);
+      log("agent", `[CLAUDE_CLI] ${label}: falling back to ${FALLBACK_LLM_MODEL}: ${cliErr?.message || cliErr}`);
+      if (!ownDeadline) recordStandbyFailure({ role, model: route.claudeModel, error: cliErr, lastResortModel: FALLBACK_LLM_MODEL, cooldown: getClaudeCliCooldown() });
+    }
+    return viaClient(FALLBACK_LLM_MODEL, "fallback-last", true);
+  }
 
   if (!isClaudeCliModel(activeModel)) return viaClient(activeModel, "openai-compatible", false);
 
@@ -351,7 +378,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
   } catch (cliErr) {
     // Our own short deadline is not evidence that Claude is down: it raises no alert.
     const ownDeadline = /timed out after/i.test(String(cliErr?.message)) && cliMs < (config.llm?.claudeCliTimeoutMs ?? 240000);
-    const fb = gwModel && fallbackGateway.available() ? gwModel : lastResort;
+    const fb = gwModel && fallbackGateway.available() ? gwName(gwModel) : lastResort;
     log("agent", `[CLAUDE_CLI] ${label}: falling back to ${fb}: ${cliErr?.message || cliErr}`);
     if (!ownDeadline) recordClaudeFailure({ role, model: activeModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
   }
@@ -367,11 +394,11 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
     ]).finally(() => clearTimeout(timer));
     if (gw.ok) {
       const text = textOf(gw.message);
-      recordProviderSuccess({ role, model: gwModel, viaFallback: true });
-      recordLlmUsage({ role, step: label, provider: "fallback-primary", model: gwModel, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
-      return { text, model: gwModel };
+      recordProviderSuccess({ role, model: gwName(gwModel), viaFallback: true });
+      recordLlmUsage({ role, step: label, provider: "fallback-primary", model: gwName(gwModel), usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
+      return { text, model: gwName(gwModel) };
     }
-    log("agent", `[LLM_FALLBACK] ${label}: ${gwModel} failed: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}; using ${lastResort}`);
+    log("agent", `[LLM_FALLBACK] ${label}: ${gwName(gwModel)} failed: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}; using ${lastResort}`);
   }
   return viaClient(lastResort, fallbackGateway ? "fallback-last" : "openai-compatible", true);
 }
@@ -389,7 +416,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // its exclusive section). Absent → executeTool is called directly, exactly as before.
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   const { defaultRangeDeploys = false } = options;
-  const resolvedModel = normalizeLlmModel(model) || DEFAULT_MODEL;
+  // The provider order: a gateway/default role starts on the gateway (llm-router.js); a claude-cli/ or
+  // plain id behaves as it always has.
+  const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, agentType);
+  const viaRouter = route.kind === "gateway";
+  const resolvedModel = route.model;
   // Build dynamic system prompt with the current wallet and position state (not read for
   // SCREENER — see loadPromptPortfolio)
   const [portfolio, positions] = await loadPromptPortfolio(agentType);
@@ -437,6 +468,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   }
 
   let emptyStreak = 0;
+  const limitReads = createLimiter(PRIMARY_MAX_PARALLEL_READS); // only used for the gateway's answers
   for (let step = 0; step < maxSteps; step++) {
     log("agent", `Step ${step + 1}/${maxSteps}`);
 
@@ -452,13 +484,45 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       // as it can on Claude, which never receives tool_choice. An invented screening outcome is still
       // refused by the no-tool guard below.
       const ACTION_INTENTS = /\b(deploy|open|add liquidity|close|exit|withdraw|claim|swap|block|unblock)\b/i;
-      let toolChoice = (agentType === "GENERAL" && step === 0 && (ACTION_INTENTS.test(goal) || mustUseRealTool)) ? "required" : "auto";
+      // Gateway first: only when a text answer would be refused below. A question that merely contains
+      // "close" or "open" ("why did you close …") must not force a call; Claude was never forced.
+      let toolChoice = (agentType === "GENERAL" && step === 0 && (mustUseRealTool || (!viaRouter && ACTION_INTENTS.test(goal)))) ? "required" : "auto";
       if (toolChoice === "required" && _unsupportedRequiredModels.has(usedModel)) {
         toolChoice = "auto";
       }
 
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
+          // ── Gateway first ────────────────────────────────────────────────
+          // One attempt (none while its breaker is open); any failure, an empty or malformed
+          // answer included, gives this step to Claude, and a Claude failure to the last resort
+          // on the retry loop below. The next step starts on the gateway again: the transcript is
+          // provider-neutral (gatewayMessages / buildTranscript / plain OpenAI fields).
+          if (viaRouter && usedModel === activeModel) {
+            const t0 = Date.now();
+            const gw = await askPrimaryGateway({ route, role: agentType, messages, tools: offeredTools, toolChoice, maxTokens: maxOutputTokens ?? config.llm.maxTokens });
+            if (gw.ok) {
+              response = { choices: [{ message: gw.message }] };
+              recordGatewayAnswer({ role: agentType });
+              recordLlmUsage({ role: agentType, step, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
+              break;
+            }
+            if (!gw.skipped) log("agent", `[LLM_ROUTER] gateway model failed ${failureLine(gw, t0)}; using ${route.claudeModel}`);
+            usedModel = route.claudeModel;
+            const t1 = Date.now();
+            try {
+              const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter);
+              response = { choices: [{ message: cli.message }] };
+              recordClaudeSuccess({ role: agentType, model: usedModel, router: true });
+              recordLlmUsage({ role: agentType, step, provider: "claude-fallback", model: usedModel, usage: cli.usage, wallMs: Date.now() - t1, promptChars: () => cli.promptChars });
+              break;
+            } catch (cliErr) {
+              log("agent", `[CLAUDE_CLI] falling back to ${FALLBACK_MODEL}: ${cliErr?.message || cliErr}`);
+              recordStandbyFailure({ role: agentType, model: usedModel, error: cliErr, lastResortModel: FALLBACK_MODEL, cooldown: getClaudeCliCooldown() });
+              usedModel = FALLBACK_MODEL;
+              continue; // this step on the last resort
+            }
+          }
           // ── Claude Code CLI backend ──────────────────────────────────────
           // When the resolved model is prefixed `claude-cli/`, route this
           // completion through `claude -p` instead of the OpenAI client. On
@@ -482,7 +546,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               // With a gateway configured, cfgFb is ITS model and never goes to `client`.
               const lastResort = fallbackGateway ? FALLBACK_MODEL
                 : (cfgFb && !isClaudeCliModel(cfgFb)) ? cfgFb : FALLBACK_MODEL;
-              const fb = useGateway ? gwModel : lastResort;
+              const fb = useGateway ? gwName(gwModel) : lastResort;
               log("agent", `[CLAUDE_CLI] falling back to ${fb}: ${cliErr?.message || cliErr}`);
               recordClaudeFailure({ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
               response = undefined;
@@ -493,13 +557,13 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
                   temperature: config.llm.temperature, maxTokens: fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens),
                 });
                 if (gw.ok) {
-                  usedModel = gwModel;
+                  usedModel = gwName(gwModel);
                   response = { choices: [{ message: gw.message }] };
                   recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: true });
                   recordLlmUsage({ role: agentType, step, provider: "fallback-primary", model: usedModel, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
                   break;
                 }
-                log("agent", `[LLM_FALLBACK] ${gwModel} failed after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}${gw.outage ? "" : " (request refused, not an outage)"}; using ${lastResort}`);
+                log("agent", `[LLM_FALLBACK] ${gwName(gwModel)} failed after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}${gw.outage ? "" : " (request refused, not an outage)"}; using ${lastResort}`);
               }
               usedModel = lastResort;
               continue; // retry this step on the existing client
@@ -516,14 +580,15 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           const t0 = Date.now();
           response = await client.chat.completions.create(reqParams);
           if (response?.choices?.length) {
-            recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: usedModel !== activeModel });
+            recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: usedModel !== activeModel, router: viaRouter });
             recordLlmUsage({ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel ? "fallback-last" : "openai-compatible", model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
           }
           }
         } catch (error) {
           if (providerMode === "system" && isSystemRoleError(error)) {
             providerMode = "user_embedded";
-            messages = buildMessages(systemPrompt, sessionHistory, goal, providerMode);
+            // Mid-loop (gateway or Claude answered earlier steps) the history must survive the switch.
+            messages = viaRouter ? withoutSystemRole(messages) : buildMessages(systemPrompt, sessionHistory, goal, providerMode);
             log("agent", "Provider rejected system role — retrying with embedded system instructions");
             attempt -= 1;
             continue;
@@ -775,7 +840,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       let lastTx = null;
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
         if (!permitted.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
-        if (!TX_TOOLS.has(toolNameOf(toolCall))) return runToolCall(toolCall);
+        if (!TX_TOOLS.has(toolNameOf(toolCall))) return usedModel === GATEWAY_ROLE_ID ? limitReads(() => runToolCall(toolCall)) : runToolCall(toolCall);
         sawTxCall = true;
         lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);
         return lastTx;

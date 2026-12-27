@@ -41,7 +41,9 @@ import { addToBlacklist, removeFromBlacklist, listBlacklist } from "../token-bla
 import { blockDev, unblockDev, listBlockedDevs } from "../dev-blocklist.js";
 import { addSmartWallet, removeSmartWallet, listSmartWallets, checkSmartWalletsOnPool } from "../smart-wallets.js";
 import { getTokenInfo, getTokenHolders, getTokenNarrative } from "./token.js";
-import { config, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW, PLAYSTYLE_PRESETS } from "../config.js";
+import { gatewayEnv } from "../llm-fallback.js";
+import { GATEWAY_ROLE_ID, gatewayRoleConfigured, gatewayRoleProblem, isGatewayRoleModel } from "../llm-router.js";
+import { config, FALLBACK_LLM_MODEL, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW, PLAYSTYLE_PRESETS } from "../config.js";
 import { getRecentDecisions } from "../decision-log.js";
 import fs from "fs";
 import { execSync, spawn } from "child_process";
@@ -87,6 +89,7 @@ const SENSITIVE_CONFIG_KEYS = new Set([
 ]);
 
 function redactConfigValue(key, value) {
+  if (key === "claudeCliFallbackModel" && gatewayRoleConfigured(config.llm)) return "(not shown)"; // the gateway's real id
   if (!SENSITIVE_CONFIG_KEYS.has(key)) return value;
   return typeof value === "string" && value ? "***redacted***" : value;
 }
@@ -1212,6 +1215,15 @@ const toolMap = {
       // Telegram /skim on|off|set, handled in index.js without the LLM or this tool —
       // and the destination / confirmation requirement / ceilings are .env-only.
     };
+
+    // A gateway/… role model (llm-router.js): only the placeholder, and only while the gateway can
+    // answer. Refused before anything is logged, because what was typed may be the gateway's real id.
+    for (const [key, val] of Object.entries(changes)) {
+      if (!/^(screening|management|general)Model$/i.test(key) || !isGatewayRoleModel(val)) continue;
+      const problem = val !== GATEWAY_ROLE_ID ? `a gateway role model is written exactly ${GATEWAY_ROLE_ID}`
+        : gatewayRoleProblem({ llm: config.llm, hasEnv: !!gatewayEnv(), lastResortModel: FALLBACK_LLM_MODEL });
+      if (problem) return { success: false, error: `${key} not changed: ${problem}`, reason };
+    }
 
     const applied = {};
     const unknown = [];

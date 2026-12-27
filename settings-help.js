@@ -35,6 +35,7 @@ import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
 import { DEGEN_LANE_MODES, degenRangeText } from "./tvl-lane.js";
 import { SAME_TOKEN_POOL_PREFERENCES } from "./same-token-pool.js";
 import { RUNUP_ENTRY_MODES, runupRangeText } from "./runup-entry.js";
+import { GATEWAY_LABEL, GATEWAY_ROLE_ID } from "./llm-router.js";
 
 const distressAccepts = (key, unit) => {
   const range = tvlDistressRangeText(key); // the validator's own wording, e.g. "−95 … −1"
@@ -58,23 +59,27 @@ export const SETTINGS_PAGES = Object.freeze({
  * Fable 5.2 as unrecognized_model; the CLI auto-updated the same morning). Haiku 4.5 is not
  * offered any more (Haiku 5.5 replaces it). The stored value is always the full id; buttons show
  * the label.
+ * 2026-12-28: gateway/default = the internal gateway first, Claude behind it (llm-router.js). A
+ * placeholder: the real model id is never in a button, a served setting or this repo.
  */
 export const LLM_MODEL_CHOICES = Object.freeze([
   "claude-cli/claude-fable-5-2",
   "claude-cli/claude-opus-5-6",
   "claude-cli/claude-sonnet-5-6",
   "claude-cli/claude-haiku-5-5",
+  GATEWAY_ROLE_ID,
 ]);
 export const LLM_MODEL_LABELS = Object.freeze({
   "claude-cli/claude-fable-5-2": "Fable 5.2",
   "claude-cli/claude-opus-5-6": "Opus 5.6",
   "claude-cli/claude-sonnet-5-6": "Sonnet 5.6",
   "claude-cli/claude-haiku-5-5": "Haiku 5.5",
+  [GATEWAY_ROLE_ID]: GATEWAY_LABEL,
 });
 
 const LLM_COMMON_HELP = "Applies from the next LLM call without a restart and is saved to user-config.json. If the Claude CLI fails or is rate-limited, the step runs on the fallback (claudeCliFallbackModel, then OpenRouter).";
 const LLM_TIER_HELP = "Fable: strongest, slowest, most quota. Opus: strong. Sonnet: balanced. Haiku: fastest, cheapest, weakest judgement.";
-const LLM_ACCEPTS = `${LLM_MODEL_CHOICES.map((id) => `${LLM_MODEL_LABELS[id]} (${id})`).join(", ")}; any other stored id shows as custom until a button replaces it`;
+const LLM_ACCEPTS = `${LLM_MODEL_CHOICES.map((id) => `${LLM_MODEL_LABELS[id]} (${id})`).join(", ")}; any other stored id shows as custom until a button replaces it. Gateway model: the internal gateway answers first (prompts pass through its operator), Claude takes any step it cannot, then OpenRouter; refused while no gateway is configured`;
 const llmEntry = (label, role) => ({
   label, page: "llm", kind: "choice", choices: LLM_MODEL_CHOICES, choiceLabels: LLM_MODEL_LABELS, allowCustom: true,
   help: `${role} ${LLM_COMMON_HELP} ${LLM_TIER_HELP}`,
