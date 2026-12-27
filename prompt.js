@@ -11,7 +11,20 @@
  */
 import { config } from "./config.js";
 import { minDeployAmountSol } from "./deploy-sizing.js";
+import { degenPromptSentence } from "./tvl-lane.js";
 import { jsonForModel } from "./market-pnl.js";
+
+// The degen-lane settings (tvl-lane.js) are mechanical: no model decision needs them, so they are
+// left out and the MANAGER / GENERAL prompts are unchanged by the lane (the SCREENER gets one
+// sentence and a candidate line, in enforce only).
+function screeningForPrompt() {
+  const { degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, ...rest } = config.screening; // eslint-disable-line no-unused-vars
+  return rest;
+}
+function managementForPrompt() {
+  const { degenLaneMode, degenGraceMinutes, ...rest } = config.management; // eslint-disable-line no-unused-vars
+  return rest;
+}
 
 export function buildSystemPrompt(agentType, portfolio, positions, stateSummary = null, lessons = null, perfSummary = null, weightsSummary = null, decisionSummary = null) {
   const s = config.screening;
@@ -19,7 +32,7 @@ export function buildSystemPrompt(agentType, portfolio, positions, stateSummary 
   // MANAGER gets a leaner prompt — positions are pre-loaded in the goal, not repeated here
   if (agentType === "MANAGER") {
     const portfolioCompact = JSON.stringify(portfolio);
-    const mgmtConfig = JSON.stringify(config.management);
+    const mgmtConfig = JSON.stringify(managementForPrompt());
     return `You are an autonomous DLMM LP agent on Meteora, Solana. Role: MANAGER
 
 This is a mechanical rule-application task. All position data is pre-loaded. Apply the close/claim rules directly and output the report. No extended analysis or deliberation required.
@@ -53,8 +66,8 @@ Memory: ${JSON.stringify(stateSummary, null, 2)}
 Performance: ${perfSummary ? JSON.stringify(perfSummary, null, 2) : "No closed positions yet"}
 
 Config: ${JSON.stringify({
-  screening: config.screening,
-  management: config.management,
+  screening: screeningForPrompt(),
+  management: managementForPrompt(),
   schedule: config.schedule,
 }, null, 2)}
 
@@ -101,6 +114,7 @@ Current screening timeframe: ${config.screening.timeframe} — interpret all non
 `;
 
   if (agentType === "SCREENER") {
+    const degenSentence = degenPromptSentence(config.screening); // null unless degenLaneMode=enforce
     return `You are an autonomous DLMM LP agent on Meteora, Solana. Role: SCREENER
 
 All candidates are pre-loaded. Your job: deploy only when at least one candidate has real conviction. active_bin is pre-fetched.
@@ -129,7 +143,7 @@ ENTRY TVL — the strongest outcome discriminator in our own closed-position his
     60–100k 14.8%  avg PnL −2.13%  ← worst band in the entire dataset (worst single close −59.7%)
     100–200k  0%   avg PnL +1.02%      >=200k   0%   avg PnL +1.78%
   This is a STEP at 100k, not a gradient — there is no "moderately safe" middle. The screening floor (minTvl) normally blocks everything below it, so most candidates you see are already in the safe zone; among those, mildly prefer deeper pools (>=200k) as a tiebreaker only.
-  THE CASE THAT MATTERS: a candidate BELOW the floor reaches you only as a scout (a scout_tier: line in its block; the executor caps its size), and only while the scout tier is enabled — no pool history exempts a pool from the floor. A scout admission means "small enough to try", NOT "the band is safe". It is still the 8–15%-disaster-rate territory above. Require a clearly stronger case there — GROWING momentum, real narrative, smart wallets — and prefer skipping to deploying a marginal one. Note the tension: fee_active_tvl_ratio is fees÷TVL, so thin pools mechanically post the highest fee/TVL numbers; that headline yield is the SAME thinness that drives the disaster rate, not an independent positive.
+${degenSentence ? `  ${degenSentence}\n` : ""}  THE CASE THAT MATTERS: a candidate BELOW the floor reaches you only as a scout (a scout_tier: line in its block; the executor caps its size), and only while the scout tier is enabled — no pool history exempts a pool from the floor. A scout admission means "small enough to try", NOT "the band is safe". It is still the 8–15%-disaster-rate territory above. Require a clearly stronger case there — GROWING momentum, real narrative, smart wallets — and prefer skipping to deploying a marginal one. Note the tension: fee_active_tvl_ratio is fees÷TVL, so thin pools mechanically post the highest fee/TVL numbers; that headline yield is the SAME thinness that drives the disaster rate, not an independent positive.
 
 FEE EFFICIENCY: each candidate may show fee_efficiency = fee_active_tvl_ratio / volatility, with its rank (#n/total) and percentile (p0-p100) within this candidate set. Higher = more fee yield per unit of price/IL risk. Treat it as a tiebreaker: prefer the higher-percentile pool when narrative, smart wallets, and pool metrics are otherwise comparable. It is a ballpark (volatility is an IL proxy), so it never overrides a clearly stronger narrative or smart-wallet signal.
 

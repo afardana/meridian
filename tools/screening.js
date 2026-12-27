@@ -10,6 +10,7 @@ import { recordTvlSnapshot, checkTvlDrain } from "../tvl-guard.js";
 import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
+import { degenLaneConfig, tvlLaneOf } from "../tvl-lane.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
@@ -706,6 +707,15 @@ export function degenScore(pool, targets = {}) {
 // [POST_STOP_COOLDOWN_SHADOW] de-duplication: pool → last log time (in-memory).
 const POST_STOP_SHADOW_LOG_MS = 15 * 60_000;
 const _postStopShadowLogged = new Map();
+// [DEGEN_LANE] / [DEGEN_LANE_SHADOW] de-duplication: once per pool per 15 min (the opportunity poll
+// re-runs admission every 45 s).
+const _degenLogged = new Map();
+function degenLogDue(poolAddress, now = Date.now()) {
+  if (now - (_degenLogged.get(poolAddress) || 0) < POST_STOP_SHADOW_LOG_MS) return false;
+  _degenLogged.set(poolAddress, now);
+  if (_degenLogged.size > 200) for (const [k, ts] of _degenLogged) if (now - ts > POST_STOP_SHADOW_LOG_MS) _degenLogged.delete(k);
+  return true;
+}
 
 /**
  * "Rank, don't gate" admission pipeline (meteora source). Fetch a broad
@@ -767,6 +777,10 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
       p._scoutTier = true;
       log("screening", `[SCOUT] admitting ${sv.name} as scout: TVL $${Math.round(sv.tvl)} < minTvl $${s.minTvl} — size capped at ${s.scoutSizeSol ?? 0.15} SOL by the executor`);
     }
+    if (sv.degen) {
+      p._degenLane = true;
+      if (degenLogDue(sv.address)) log("screening", `[DEGEN_LANE] admitting ${sv.name}: TVL $${Math.round(sv.tvl)} in the degen band — size capped at ${degenLaneConfig(s).sharePct} % of pool TVL by the executor`);
+    }
     scoreCandidate(p); // informational intel (signal snapshot, decision records) — not a gate
     if (p.top_performer || p._isTopPerformer) {
       _topPerformerHints.set(p.pool, { bins_below: 69, bins_above: 0, shape: "spot", at: Date.now() });
@@ -774,6 +788,9 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
     admitted.push(p);
   }
   const survivors = ranked.survivors;
+  for (const w of ranked.degenWouldAdmit || []) {
+    if (degenLogDue(w.pool)) log("screening", `[DEGEN_LANE_SHADOW] would-admit ${w.name}: TVL $${Math.round(w.tvl)} in the degen band (degenLaneMode=shadow)`);
+  }
 
   // Fee-efficiency + organic-momentum candidate-block annotations (advisory
   // lines the LLM sees).
@@ -862,10 +879,11 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
   }
 
   // Funnel telemetry (rank variant).
+  const degenAdmitted = admitted.filter((p) => p._degenLane).length;
   try {
     log("screening",
       `funnel[rank]: universe=${universeCount} → safety=${safe.length}` +
-      ` → gates=${survivors} → admitted=${admitted.length}`);
+      ` → gates=${survivors} → admitted=${admitted.length}${degenAdmitted ? ` (degen ${degenAdmitted})` : ""}`);
   } catch { /* telemetry only */ }
 
   // Rejected-candidate capture (unchanged store; must still run).
@@ -887,6 +905,7 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
       safety: safe.length,
       gates: survivors,
       admitted: admitted.length,
+      ...(degenAdmitted ? { admitted_degen: degenAdmitted } : {}),
     },
     all_filtered: filteredOut,
   };
@@ -1148,6 +1167,11 @@ export function feeRate24hEq(p, tfMinutes) {
   return candidates.length ? Math.max(...candidates) : null;
 }
 
+//
+// Degen lane (tvl-lane.js, 2026-12-27): a pool with TVL in [degenMinTvlUsd, minTvl) is, in enforce,
+// admitted as a degen candidate (survivor `degen: true`, ranked after the normal pools and before
+// scouts, every other gate unchanged). In shadow it is treated as before and the pools enforce
+// would have admitted into the free slots are listed in `degenWouldAdmit` (absent when none).
 export function admitByFeeRate(pools, { screening: s, limit } = {}) {
   const cfg = s || config.screening;
   const tfMinutes = TIMEFRAME_MINUTES[cfg.timeframe] || 5;
@@ -1155,8 +1179,10 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
   const minBinStep = Number(cfg.minBinStep ?? 0), maxBinStep = Number(cfg.maxBinStep ?? Infinity);
   const minVolTvl = Number(cfg.minVolumeTvlRatio ?? 0);
   const effectiveMinTx = getMinTxPerMinForTimeframe(cfg.timeframe, cfg.minTxPerMin);
+  const degenCfg = degenLaneConfig(cfg);
   const rejected = [];
   const survivors = [];
+  const degenShadow = [];
   for (const p of pools || []) {
     const name = p.name || String(p.pool || "").slice(0, 8);
     const reject = (reason) => rejected.push({ name, pool: p.pool ?? p.pool_address ?? null, reason });
@@ -1180,21 +1206,34 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
     const isTop = !!(p.top_performer || p._isTopPerformer);
     const change = numeric(p.price_change_pct);
     if (change != null && change <= -20 && !isTop) { reject(`window dump ${change.toFixed(1)}% ≤ −20%`); continue; }
+    const velocityReject = () => {
+      const volTvl = numeric(p.volume_tvl_ratio) ?? (tvl > 0 && p.volume_window != null ? numeric(p.volume_window) / tvl : null);
+      if (minVolTvl > 0 && (volTvl == null || volTvl < minVolTvl)) return `volume/TVL ${volTvl != null ? volTvl.toFixed(4) : "unknown"} < ${minVolTvl}`;
+      const txPerMin = p.tx_per_min != null ? numeric(p.tx_per_min) : (numeric(p.swap_count) != null && tfMinutes > 0 ? numeric(p.swap_count) / tfMinutes : null);
+      if (effectiveMinTx > 0 && (txPerMin == null || txPerMin < effectiveMinTx)) return `tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} < ${effectiveMinTx}`;
+      return null;
+    };
+    const survivor = () => ({ pool: p, name, address: p.pool ?? p.pool_address ?? null, feeRate: feeRate24hEq(p, tfMinutes) ?? -Infinity, scout: false, tvl });
     let scout = false;
+    let degen = false;
     if (Number.isFinite(minTvl) && minTvl > 0 && tvl > 0 && tvl < minTvl) {
-      if (!cfg.scoutTierEnabled) { reject(`TVL $${Math.round(tvl)} below minTvl $${minTvl}`); continue; }
-      scout = true;
+      const inBand = degenCfg.mode !== "off" && tvlLaneOf(tvl, cfg) === "degen";
+      degen = inBand && degenCfg.mode === "enforce";
+      if (inBand && !degen && velocityReject() == null) degenShadow.push(survivor());
+      if (!degen) {
+        if (!cfg.scoutTierEnabled) { reject(`TVL $${Math.round(tvl)} below minTvl $${minTvl}`); continue; }
+        scout = true;
+      }
     }
-    const volTvl = numeric(p.volume_tvl_ratio) ?? (tvl > 0 && p.volume_window != null ? numeric(p.volume_window) / tvl : null);
-    if (minVolTvl > 0 && (volTvl == null || volTvl < minVolTvl)) { reject(`volume/TVL ${volTvl != null ? volTvl.toFixed(4) : "unknown"} < ${minVolTvl}`); continue; }
-    const txPerMin = p.tx_per_min != null ? numeric(p.tx_per_min) : (numeric(p.swap_count) != null && tfMinutes > 0 ? numeric(p.swap_count) / tfMinutes : null);
-    if (effectiveMinTx > 0 && (txPerMin == null || txPerMin < effectiveMinTx)) { reject(`tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} < ${effectiveMinTx}`); continue; }
-    const feeRate = feeRate24hEq(p, tfMinutes);
-    survivors.push({ pool: p, name, address: p.pool ?? p.pool_address ?? null, feeRate: feeRate ?? -Infinity, scout, tvl });
+    const slow = velocityReject();
+    if (slow) { reject(slow); continue; }
+    survivors.push({ ...survivor(), scout, ...(degen ? { degen: true } : {}) });
   }
-  // Full-size candidates first, then scouts; each group by fee rate (desc). One pool per
-  // base token (the executor refuses a second position on the same base mint anyway).
-  survivors.sort((a, b) => (a.scout === b.scout ? b.feeRate - a.feeRate : a.scout ? 1 : -1));
+  // Full-size candidates first, then degen-lane pools, then scouts; each group by fee rate
+  // (desc). One pool per base token (the executor refuses a second position on the same base
+  // mint anyway).
+  const tier = (x) => (x.scout ? 2 : x.degen ? 1 : 0);
+  survivors.sort((a, b) => tier(a) - tier(b) || b.feeRate - a.feeRate);
   const seenMint = new Set();
   const ranked = [];
   for (const sv of survivors) {
@@ -1206,7 +1245,20 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
   const n = Math.max(1, Number(limit ?? cfg.rankAdmitCount ?? 5));
   const admitted = ranked.slice(0, n);
   for (const sv of ranked.slice(n)) rejected.push({ name: sv.name, pool: sv.address, reason: `ranked #${ranked.indexOf(sv) + 1} by fee rate (${sv.feeRate === -Infinity ? "?" : sv.feeRate.toFixed(2)}%/d), top ${n} admitted` });
-  return { admitted, rejected, survivors: ranked.length };
+  // Shadow: what enforce would have put into the slots the normal pools leave free.
+  const degenWouldAdmit = [];
+  if (degenShadow.length) {
+    const normal = admitted.filter((sv) => !sv.scout);
+    const taken = new Set(ranked.filter((sv) => !sv.scout).map((sv) => sv.pool.base?.mint).filter(Boolean));
+    for (const sv of degenShadow.sort((a, b) => b.feeRate - a.feeRate)) {
+      if (normal.length + degenWouldAdmit.length >= n) break;
+      const mint = sv.pool.base?.mint || null;
+      if (mint && taken.has(mint)) continue;
+      if (mint) taken.add(mint);
+      degenWouldAdmit.push({ name: sv.name, pool: sv.address, tvl: sv.tvl });
+    }
+  }
+  return { admitted, rejected, survivors: ranked.length, ...(degenWouldAdmit.length ? { degenWouldAdmit } : {}) };
 }
 
 

@@ -194,6 +194,8 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...reportYoungTokenFields(p), // hold_thin_limit_young, base_token_age_h_at_entry, hold_thin_limit_young_hours
         hands_off_until: reportHandsOffUntil(p), // ISO while the operator's hands-off is in force, else null
         ...(p.hold_take_profit_pct != null ? { hold_take_profit_pct: p.hold_take_profit_pct } : {}), // take profit on HOLD: the level for a held position in enforce; absent otherwise (hold-take-profit.js)
+        // Degen lane (tvl-lane.js): the scan row's fields; absent while degenLaneMode is off.
+        ...(p.tvl_lane !== undefined ? { tvl_lane: p.tvl_lane ?? null, profit_grace_minutes: p.profit_grace_minutes ?? null } : {}),
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,

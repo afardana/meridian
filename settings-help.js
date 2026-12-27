@@ -32,6 +32,7 @@
 
 import { tvlDistressRangeText } from "./tvl-floor-distress.js";
 import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
+import { DEGEN_LANE_MODES, degenRangeText } from "./tvl-lane.js";
 
 const distressAccepts = (key, unit) => {
   const range = tvlDistressRangeText(key); // the validator's own wording, e.g. "−95 … −1"
@@ -201,6 +202,26 @@ export const SETTINGS_HELP = Object.freeze({
     check: { min: 1, integer: true },
     help: "Inert: candle count of the removed Top-Performer trend gate; no code reads this key since 2026-09-26.",
     accepts: "a whole number, 1 or more (no effect)",
+  },
+  degenLaneMode: {
+    label: "Degen lane", page: "screen", kind: "choice", choices: [...DEGEN_LANE_MODES], button: "Degen",
+    help: "Second entry path for pools with TVL from Degen min TVL up to minTvl. enforce: such pools are admitted (after normal ones, every other gate unchanged) at a capped size, and positions in them get the shorter Degen grace, your own included. shadow (default): only logged. off: nothing tagged. In our history 60–100k entry TVL was the worst band.",
+    accepts: "off, shadow or enforce",
+  },
+  degenMinTvlUsd: {
+    label: "Degen min TVL ($)", page: "screen", kind: "number", unit: "$", digits: 0,
+    help: "Smallest pool TVL ($) the degen lane takes; the band ends at minTvl. Lower admits thinner pools. A position keeps the lane it was tagged with at entry. No effect while Degen lane is off.",
+    accepts: `a $ amount, ${degenRangeText("degenMinTvlUsd")}`,
+  },
+  degenMaxPoolSharePct: {
+    label: "Degen max share", page: "screen", kind: "number", unit: "%", digits: 1,
+    help: "Largest degen deploy as a % of the pool's TVL: the normal size is cut to it, and the deploy is refused when that is under the minimum deploy size. Applies to manual /deploy too. No effect unless Degen lane is enforce.",
+    accepts: `a % in the range ${degenRangeText("degenMaxPoolSharePct")}`,
+  },
+  degenGraceMinutes: {
+    label: "Degen grace", page: "screen", kind: "number", unit: "min", digits: 0,
+    help: "Profit grace (minutes) of a degen-lane position, after adoption or a straddle, instead of the normal one. Stops and profit rules start sooner when it is shorter. Used only when shorter than the grace it replaces and while Degen lane is enforce; it also changes graces already running after an adoption.",
+    accepts: `a number of minutes ${degenRangeText("degenGraceMinutes")}`,
   },
   minTxPerMin: {
     label: "Min Tx/min", page: "screen", kind: "number", unit: "swaps/min", digits: 1,

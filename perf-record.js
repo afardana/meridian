@@ -261,6 +261,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     signal_snapshot: "signal_snapshot" in close ? close.signal_snapshot : (tracked.signal_snapshot ?? null),
     entry_mcap: tracked.entry_mcap ?? null,
     entry_tvl: tracked.entry_tvl ?? null,
+    ...(tracked.tvl_lane ? { tvl_lane: tracked.tvl_lane } : {}), // "degen" | "normal" (tvl-lane.js); absent = never stamped
     entry_volume: tracked.entry_volume ?? null,
     entry_holders: tracked.entry_holders ?? null,
     gas_cost_sol: close.gas_sol,

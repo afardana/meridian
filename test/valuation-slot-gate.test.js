@@ -36,6 +36,7 @@ process.env.WALLET_PRIVATE_KEY = bs58.encode(Keypair.generate().secretKey); // t
 const unhandled = [];
 process.on("unhandledRejection", (reason) => { unhandled.push(reason); });
 
+(await import("../config.js")).config.screening.degenLaneMode = "off"; // degen lane (2026-12-27) postdates the parent: its row fields are absent while off
 const rpc = await import("../tools/rpc.js");
 const pnl = await import("../tools/pnl.js");
 const wallet = await import("../tools/wallet.js");

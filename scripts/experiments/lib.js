@@ -20,6 +20,7 @@
 import { modeFor, RULE_MODE_SPECS } from "../../rule-mode.js";
 import { summarizeMaxHoldCf, maxHoldCfRecords, maxHoldConfig, MAX_HOLD_EVOLVE } from "../../max-hold.js";
 import { exitFamilyOf } from "../../exit-family.js";
+import { laneOfRecord } from "../../tvl-lane.js";
 
 const DAY_MS = 86_400_000;
 export const BOOTSTRAP_B = 2000;
@@ -58,6 +59,8 @@ export const ownerOf = (r) => (r?.adopted ? "operator" : "bot");
 // Spec: { population: "bot" | "bot_and_operator", exit_family?: string | string[], since?: ISO }.
 // Counts perf records in the population (inPopulation) whose family (stored exit_family, else
 // derived from close_reason — exitFamilyOf) is one of exit_family, with since ≤ recorded_at ≤ asOf.
+// Optional tvl_lane: "degen" | "normal" (2026-12-27): only records STAMPED with that lane (never a
+// derived one), scouts left out.
 // Second source (2026-11-27, fresh-top-lane): { source: "lane_paper_trades", lane: "paper" |
 // "operator", status?: "ended" | "open", since?: ISO } counts the lane's paper-trade rows
 // (fresh-lane-paper.js) — by ended_at when status is "ended" (the pass rule grades only ended
@@ -75,7 +78,8 @@ export function countSpecError(spec) {
     if (!COUNT_LANES.includes(spec.lane)) return `count.lane must be one of ${COUNT_LANES.join(" | ")}`;
     if (spec.status !== undefined && !["ended", "open"].includes(spec.status)) return "count.status must be ended | open";
   } else {
-    for (const k of Object.keys(spec)) if (!["source", "population", "exit_family", "since"].includes(k)) return `unknown count key ${k}`;
+    for (const k of Object.keys(spec)) if (!["source", "population", "exit_family", "since", "tvl_lane"].includes(k)) return `unknown count key ${k}`;
+    if (spec.tvl_lane !== undefined && !["degen", "normal"].includes(spec.tvl_lane)) return "count.tvl_lane must be degen | normal";
     if (!COUNT_POPULATIONS.includes(spec.population)) return `count.population must be one of ${COUNT_POPULATIONS.join(" | ")}`;
     if (spec.exit_family !== undefined) {
       const fams = Array.isArray(spec.exit_family) ? spec.exit_family : [spec.exit_family];
@@ -89,6 +93,7 @@ const countTime = (spec, r) => Date.parse(isLaneCount(spec) ? (spec.status === "
 function countMatches(spec, r) {
   if (isLaneCount(spec)) return r?.lane === spec.lane && (spec.status === undefined || (r?.status || "open") === spec.status);
   if (!inPopulation({ population: spec.population }, r)) return false;
+  if (spec.tvl_lane !== undefined && (r.tvl_lane !== spec.tvl_lane || r.scout === true)) return false;
   const fams = spec.exit_family === undefined ? null : Array.isArray(spec.exit_family) ? spec.exit_family : [spec.exit_family];
   return !fams || fams.includes(exitFamilyOf(r));
 }
@@ -1259,7 +1264,99 @@ function reportPostStop(def, records) {
   };
 }
 
+// ── TVL lanes (tvl-lane.js, 2026-12-27) ──────────────────────────────────────────────────────
+
+const recordOwner = (r) => (r?.owner === "bot" || r?.owner === "operator" ? r.owner : ownerOf(r));
+const isStampedBotDegen = (r) => r?.tvl_lane === "degen" && recordOwner(r) === "bot" && r.scout !== true && !isRebalanceLeg(r);
+
+/** When the lane went live: the deploy time (ms) of the first BOT deploy stamped degen, or null. */
+export function laneLiveSince(records) {
+  let first = null;
+  for (const r of Array.isArray(records) ? records : []) {
+    if (!isStampedBotDegen(r)) continue;
+    const t = tsOf(r) - (num(r.minutes_held) ?? 0) * 60_000;
+    if (Number.isFinite(t) && (first === null || t < first)) first = t;
+  }
+  return first;
+}
+
+/**
+ * Closes split by lane × owner over the last 7 / 30 days and since the lane went live (rebalance
+ * legs left out). A record without a stamp is placed by entry_tvl and the current thresholds in
+ * `cfg` and counted in the row's `derived`; "unknown" (no entry TVL, or under the band) is listed
+ * only when it has closes. disaster_share = fraction (0–1) of closes at ≤ −10 %.
+ */
+export function laneSplit(records, { cfg = {}, now = Date.now() } = {}) {
+  const liveSince = laneLiveSince(records);
+  const pool = (Array.isArray(records) ? records : []).filter((r) => r && !isRebalanceLeg(r) && Number.isFinite(tsOf(r)) && tsOf(r) <= now)
+    .map((r) => ({ r, t: tsOf(r), owner: recordOwner(r), ...laneOfRecord(r, cfg) }));
+  const window = (key, days, label, from) => {
+    const rows = [];
+    for (const lane of ["degen", "normal", "unknown"]) for (const owner of ["bot", "operator"]) {
+      const list = from == null ? [] : pool.filter((x) => x.t >= from && (x.lane || "unknown") === lane && x.owner === owner);
+      if (lane === "unknown" && !list.length) continue;
+      const pcts = list.map((x) => num(x.r.pnl_pct)).filter((v) => v != null);
+      rows.push({
+        lane, owner, window: key, closes: list.length,
+        net_sol: r6(sum(list, (x) => netSol(x.r))),
+        mean_pnl_pct: pcts.length ? r4(pcts.reduce((a, b) => a + b, 0) / pcts.length) : null,
+        disaster_share: list.length ? r4(list.filter((x) => isDisaster(x.r)).length / list.length) : null,
+        derived: list.filter((x) => x.derived).length,
+      });
+    }
+    return { key, days, label, rows };
+  };
+  return {
+    live_since: liveSince == null ? null : new Date(liveSince).toISOString(),
+    windows: [
+      window("d7", 7, "Last 7 days", now - 7 * DAY_MS),
+      window("d30", 30, "Last 30 days", now - 30 * DAY_MS),
+      window("live", null, "Since the lane went live", liveSince),
+    ],
+  };
+}
+
+/** Text rows of a lanes block (grader output). */
+export function laneLines(lanes) {
+  const L = [];
+  for (const w of lanes?.windows || []) {
+    if (w.key === "live" && !lanes.live_since) { L.push(`  ${w.label}: no bot deploy stamped degen yet`); continue; }
+    for (const x of w.rows) L.push(`  ${pad(w.key, 5)}${pad(x.lane, 8)}${pad(x.owner, 9)}${pad(`${x.closes} closed`, 12)}${pad(`Σ ${fmtSol(x.net_sol)}`, 14)}mean ${fmtPct(x.mean_pnl_pct, 2)}, ≤ −10 % ${x.disaster_share == null ? "n/a" : fmtPct(100 * x.disaster_share)}${x.derived ? ` (${x.derived} derived from entry_tvl)` : ""}`);
+  }
+  return L;
+}
+
+/**
+ * Review of the degen lane (docs/experiments/degen-lane.md, registered 2026-12-27): bot closes
+ * stamped degen vs the bot's normal-lane closes since the lane went live. Report only.
+ */
+function reportDegenLane(def, records, { cfg = {}, now = Date.now() } = {}) {
+  const since = laneLiveSince(records);
+  const degen = records.filter(isStampedBotDegen);
+  const normal = since == null ? [] : records.filter((r) => tsOf(r) >= since && !isRebalanceLeg(r) && recordOwner(r) === "bot" && laneOfRecord(r, cfg).lane === "normal");
+  const nets = degen.map((r) => netSol(r) ?? 0);
+  const net = nets.reduce((a, b) => a + b, 0);
+  const rate = (rows) => (rows.length ? rows.filter(isDisaster).length / rows.length : null);
+  const dr = rate(degen), nr = rate(normal);
+  const days = since == null ? null : (now - since) / DAY_MS;
+  const due = degen.length >= 20 || (days != null && days >= 21);
+  const checks = {
+    net_positive: degen.length ? net > 0 : null,
+    net_positive_without_best: degen.length ? net - Math.max(...nets) > 0 : null,
+    disaster_rate_at_most_2x_normal: dr == null || nr == null ? null : dr <= 2 * nr,
+  };
+  return {
+    n: degen.length, live_since: since == null ? null : new Date(since).toISOString(), days_live: days == null ? null : r4(days),
+    net_sol: r6(net), net_sol_without_best: degen.length ? r6(net - Math.max(...nets)) : null,
+    disaster_rate: r4(dr), normal_n: normal.length, normal_disaster_rate: r4(nr),
+    review_due: due, ...checks,
+    keep: due ? Object.values(checks).every((v) => v === true) : null,
+    note: "review at 20 bot degen closes or 21 days; keep = all three checks, otherwise a proposal to switch back to shadow — the operator decides, never automatic",
+  };
+}
+
 const REPORTERS = {
+  report_degen_lane: reportDegenLane,
   report_grace_shadow: reportGraceShadow,
   report_grace_release: reportGraceRelease,
   report_hold_downside: reportHoldDownside,
@@ -1320,7 +1417,7 @@ export function gradeExperiment(def, records, { cfg = {}, now = Date.now() } = {
   const { kept: recs, excluded } = applyExclusions(def, Array.isArray(records) ? records : []);
   if (excluded) base.excluded = excluded;
   if (REPORTERS[def.grader]) {
-    const metrics = REPORTERS[def.grader](def, recs);
+    const metrics = REPORTERS[def.grader](def, recs, { cfg, now });
     const enforced = m.mode === "enforce";
     const carrying = recs.filter((r) => hasField(r, def.tagField));
     return {
@@ -1473,6 +1570,7 @@ export function gradeAll(defs, records, { cfg = {}, now = Date.now(), only = nul
       return { id: e.id, action: actionFor(e, decided), verdict: e.verdict, mode: e.mode, ...(decided ? { decided } : {}) };
     }),
     revert_checks: reverts,
+    lanes: laneSplit(records, { cfg, now }),
     ungraded: only ? [] : ungraded,
   };
 }
@@ -1500,6 +1598,7 @@ function keyNumbers(e) {
   if (e.id === "grace-early-release") return `n ${m.n}, Σ final−release ${m.sum_final_minus_would_release_pp} pp`;
   if (e.id === "hold-downside") return `n ${m.n_carrying}`;
   if (e.id === "straddle-trend-ceiling") return `flagged ${m.ceiling_would_skip?.n}, straddled ${m.ceiling_would_skip_straddled?.n} Σ ${fmtSol(m.ceiling_would_skip_straddled?.net_sol)}`;
+  if (e.id === "degen-lane") return `degen bot closes ${m.n}/20, Σ ${fmtSol(m.net_sol)}, keep ${m.keep ?? "not due"}`;
   if (e.id === "post-stop-cooldown") return `would-skips ${m.would_skips}/${m.bot_carrying}, Σ ${fmtSol(m.would_skip_net_sol)}`;
   return "";
 }
@@ -1547,6 +1646,7 @@ export function formatHuman(report) {
     const dec = report.action_list.find((x) => x.id === e.id)?.decided;
     if (dec) L.push(`  decided ${dec.at}: ${dec.decision} — ${dec.note ?? ""}`);
   }
+  if (report.lanes) L.push("", "TVL lanes (lane × owner):", ...laneLines(report.lanes));
   if (report.revert_checks?.length) {
     L.push("", "Revert checks:");
     for (const r of report.revert_checks) L.push(`  ${r.id}: ${r.verdict} — ${r.reason}`);

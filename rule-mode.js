@@ -129,6 +129,9 @@ export const RULE_MODE_SPECS = Object.freeze({
   reentryGateMode: spec({ allowed: OSE, fallback: "shadow", normalize: "string", missing: "nullish" }),
   // post-stop-cooldown.js postStopCooldownConfig() + config.js load. Unknown → shadow (a typo must never enforce).
   postStopCooldownMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
+  // tvl-lane.js degenLaneConfig() + config.js load (2026-12-27; no earlier parse). The degen entry
+  // lane: absent and any unknown value → shadow (log only — a typo never admits a pool).
+  degenLaneMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // fee-edge.js evaluateFeeEdgeGate() + tools/executor.js (String(x ?? "shadow"), enforce not
   // built → shadow); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   feeEdgeGateMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),

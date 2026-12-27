@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { countRecords, countSpecError, firstCountedAt, isLaneCount } from "./lib.js";
+import { countRecords, countSpecError, firstCountedAt, isLaneCount, laneSplit } from "./lib.js";
 
 const DAY = 86400000;
 const WIB_MS = 7 * 3600000;
@@ -254,7 +254,7 @@ export function objective(records, now) {
 }
 
 // ---------- assembly ----------
-export function buildScoreboard({ files, schedule, decisions, records, now, replayRuns, laneTrades = null }) {
+export function buildScoreboard({ files, schedule, decisions, records, now, replayRuns, laneTrades = null, modes = {} }) {
   const rows = buildRows({ schedule, decisions, files, records, now, replayRuns, laneTrades });
   const today = wibDate(now);
   const weekEnd = wibDate(now + 7 * DAY);
@@ -275,7 +275,7 @@ export function buildScoreboard({ files, schedule, decisions, records, now, repl
     newest_status: newest ? `${newest.date} (generated ${wibDateTime(newest.at)})` : null,
     status_files: files.length,
     records: records.length,
-    rows, finished, objective: objective(records, now), due_this_week: dueWeek,
+    rows, finished, objective: objective(records, now), lanes: laneSplit(records, { cfg: modes || {}, now }), due_this_week: dueWeek,
   };
 }
 
@@ -300,6 +300,13 @@ export function renderMarkdown(sb) {
     L.push(`| ${w === "d7" ? "7 d" : "30 d"} | ${label} | ${s.closes} | ${sol(s.net_sol)} | ${pct(s.win_rate)} | ${pct(s.disaster_share)} |`);
   }
   L.push("", `Newest bot close: ${sb.objective.newest_bot_close ? wibDateTime(sb.objective.newest_bot_close) : "none"} | newest record: ${sb.objective.newest_record ? wibDateTime(sb.objective.newest_record) : "none"}`);
+  L.push("", "## TVL lanes (degen vs normal)", "");
+  L.push("| window | lane | owner | closes | net SOL | mean % | share <= -10 % | derived |", "|---|---|---|---|---|---|---|---|");
+  for (const w of sb.lanes?.windows || []) for (const x of w.rows) {
+    if (w.key === "live" && !sb.lanes.live_since) continue;
+    L.push(`| ${w.label} | ${x.lane} | ${x.owner} | ${x.closes} | ${sol(x.net_sol)} | ${x.mean_pnl_pct === null ? "—" : x.mean_pnl_pct.toFixed(2)} | ${pct(x.disaster_share)} | ${x.derived} |`);
+  }
+  if (!sb.lanes?.live_since) L.push("", "The degen lane has no bot deploy yet (\"since live\" is empty).");
   L.push("", "## Due this week", "");
   if (!sb.due_this_week.length) L.push("nothing");
   for (const d of sb.due_this_week) L.push(`- ${d.id}: ${d.why}`);
@@ -329,7 +336,7 @@ function main() {
   const replayRuns = readJson(path.join(statusDir, "replay-runs.json")) || {};
   const laneRaw = readJson(a.lanes || path.join(statusDir, "lane-trades.json")); // export.sh (fresh-top-lane); absent → n/a
   const laneTrades = Array.isArray(laneRaw) ? laneRaw : null;
-  const sb = buildScoreboard({ files, schedule, decisions, records, now, replayRuns, laneTrades });
+  const sb = buildScoreboard({ files, schedule, decisions, records, now, replayRuns, laneTrades, modes: readJson(path.join(statusDir, "modes.json")) || {} });
   const md = renderMarkdown(sb);
   const outFile = a.out || ".experiments/SCOREBOARD.md";
   try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, md); } catch (e) { console.error(`could not write ${outFile}: ${e.message}`); }

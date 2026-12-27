@@ -383,6 +383,22 @@ export const EXPERIMENTS = Object.freeze([
     rule: "after ≥ 10 would-skips or three weeks, enforce only if the would-skipped deploys' Σ net (pnl_sol_net) < 0 AND their winners' Σ ≤ ⅓ of |their losers' Σ|.",
     tagField: "post_stop_gate_would_skip",
   },
+  {
+    id: "degen-lane",
+    title: "Degen lane (entries into pools with TVL $15k–$100k, capped size, short grace)",
+    configKey: "degenLaneMode",
+    codeDefault: "shadow",
+    modeKind: "mode",
+    grader: "report_degen_lane",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's instruction, never the grader's decision
+    kind: "report",
+    shadowSince: "2026-12-27",
+    registeredAt: "2026-12-27",
+    ruleSource: "docs/experiments/degen-lane.md, Review rule (2026-12-27)",
+    rule: "report at 20 bot degen closes or 21 days after the lane went live; keep needs Σ net > 0, Σ net > 0 without the best record, and a ≤ −10 % rate not above 2× the normal lane's over the same window; otherwise a proposal to switch back to shadow (operator decision, never automatic).",
+    tagField: "tvl_lane",
+  },
 ]);
 
 // Shadows that write nothing gradable into the perf records (or nothing with an outcome).

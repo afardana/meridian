@@ -12,6 +12,8 @@
 // A bot deploy that landed despite a reported failure is recovered through the adoption path
 // (adopted = true, strategy_source "bot_recovery" / "bot_deploy_recovered"): still the bot's.
 
+import { laneTag } from "./tvl-lane.js";
+
 const BOT = Object.freeze({ owner: "bot", emoji: "🤖", label: "Bot" });
 const MANUAL = Object.freeze({ owner: "manual", emoji: "🧑", label: "Manual" });
 
@@ -28,8 +30,12 @@ export const isManualOwner = (x) => ownerTag(x).owner === "manual";
 /**
  * "🤖 QI-SOL" / "🧑 CRAWL-SOL". `owner` is a position or record; `null`/`undefined` means the
  * caller does not know which position this is about (a hand swap, a wallet token) — no tag.
+ * A position / record stamped with the degen lane (tvl-lane.js) gets " 🎲 degen" after the pair, so
+ * every message that names a position shows its lane.
  * The pair is returned as given: escape it before or after, the emoji needs none.
  */
 export function tagPair(pair, owner) {
-  return owner == null ? String(pair) : `${ownerTag(owner).emoji} ${pair}`;
+  if (owner == null) return String(pair);
+  const lane = laneTag(owner);
+  return `${ownerTag(owner).emoji} ${pair}${lane ? ` ${lane}` : ""}`;
 }

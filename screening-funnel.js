@@ -8,7 +8,9 @@ const baseName = (name) => String(name || "").replace(/-SOL$/i, "").trim();
 const names = (list, max = 6) => {
   const out = [];
   for (const item of Array.isArray(list) ? list : []) {
-    const n = baseName(typeof item === "string" ? item : (item?.pool?.name ?? item?.name));
+    const plain = baseName(typeof item === "string" ? item : (item?.pool?.name ?? item?.name));
+    // 🎲 = admitted through the degen lane (tvl-lane.js).
+    const n = plain && (item?._degenLane || item?.pool?._degenLane) ? `${plain} 🎲` : plain;
     if (n && !out.includes(n)) out.push(n);
     if (out.length >= max) break;
   }

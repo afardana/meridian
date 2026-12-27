@@ -13,6 +13,7 @@
  */
 
 import { modeFor } from "./rule-mode.js";
+import { graceMinutesFor } from "./tvl-lane.js";
 
 export const GRACE_RELEASE_STEP_MIN = 10;
 export const GRACE_RELEASE_CANDLES = 3;
@@ -31,7 +32,7 @@ export function graceEarlyReleaseMode(mgmt = {}) {
 export function graceWindow(pos, mgmt = {}, nowMs = Date.now()) {
   if (!pos || pos.closed) return null;
   const found = [];
-  const adoptMin = Number(mgmt.adoptedProfitGraceMinutes ?? 0);
+  const adoptMin = graceMinutesFor(pos, mgmt, "adoption"); // tvl-lane.js: shorter on a degen-lane position
   const adoptedAt = pos.adopted && pos.adopted_at ? new Date(pos.adopted_at).getTime() : NaN;
   if (adoptMin > 0 && Number.isFinite(adoptedAt) && !pos.profit_grace_released_at) {
     const remaining = adoptMin - (nowMs - adoptedAt) / 60_000;
@@ -42,12 +43,27 @@ export function graceWindow(pos, mgmt = {}, nowMs = Date.now()) {
     const straddledAt = pos.straddled_at ? new Date(pos.straddled_at).getTime() : NaN;
     const start = Number.isFinite(straddledAt) && straddledAt <= nowMs
       ? straddledAt
-      : until - Number(mgmt.harvestStraddleGraceMinutes ?? 60) * 60_000;
+      : until - graceMinutesFor(pos, mgmt, "straddle") * 60_000;
     found.push({ kind: "straddle", start_ms: start, remaining_min: (until - nowMs) / 60_000 });
   }
   if (!found.length) return null;
   const w = found.sort((a, b) => b.remaining_min - a.remaining_min)[0];
   return { ...w, elapsed_min: Math.max(0, (nowMs - w.start_ms) / 60_000) };
+}
+
+/**
+ * The planned length (min) of the position's profit grace — display only: the window it is in now,
+ * else the length its adoption (or last straddle) grace had, also after it ran out or was released,
+ * so a reader combining it with `adopted_at` / `straddled_at` gets the bot's own window. null = no
+ * grace applies (a bot position never straddled, the rule off, closed).
+ */
+export function profitGraceMinutes(pos, mgmt = {}, nowMs = Date.now()) {
+  if (!pos || pos.closed) return null;
+  const w = graceWindow(pos, mgmt, nowMs);
+  if (w) return Math.round(w.elapsed_min + w.remaining_min);
+  const kind = pos.adopted && pos.adopted_at ? "adoption" : pos.straddled_at ? "straddle" : null;
+  const min = kind ? graceMinutesFor(pos, mgmt, kind) : 0;
+  return min > 0 ? min : null;
 }
 
 /**
