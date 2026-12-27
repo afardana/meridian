@@ -17,11 +17,11 @@ import readline from "readline";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
-import { agentLoop } from "./agent.js";
+import { agentLoop, singleCompletion } from "./agent.js";
 import { log } from "./logger.js";
 import http from "node:http";
 import { recordError } from "./error-telemetry.js";
-import { getMyPositions, getActiveBin, estimateExitGasCost, setPositionDiscoveryTrigger, reconcileExternallyClosedPosition, getPoolOnChainTvlUsd } from "./tools/dlmm.js";
+import { getMyPositions, getActiveBin, estimateExitGasCost, setPositionDiscoveryTrigger, reconcileExternallyClosedPosition, getPoolOnChainTvlUsd, exitRefPriceSolPerBase, straddleBuyPreCheck } from "./tools/dlmm.js";
 import { tvlFloorExitConfig, readPoolTvlUsd, crossCheckTvlFloor, buildTvlFloorExit } from "./tvl-floor-exit.js";
 import { nonSolQuotedReason } from "./close-audit.js"; // SOL-quote test on stored mints (leaf; distress gate price leg)
 import { tvlFloorDistressConfig, readPoolVolumeUsd, evaluateTvlFloorDistress, distressPnlFromReading, distressRefBin, tvlFloorDistressGate, distressEvidenceText, distressHeldBackText, distressHeldBackAlertText, distressTriggerText } from "./tvl-floor-distress.js";
@@ -57,7 +57,7 @@ import { formatFeeEfficiency } from "./fee-efficiency.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
-import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, PERF_RECORD_CHANGED } from "./lessons.js";
+import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
 import { configKeySaves, executeTool, registerCronRestarter, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
@@ -103,8 +103,9 @@ import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./repo
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
+import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
 import { parseShape } from "./bin-shape.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -137,7 +138,7 @@ import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGa
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getCachedLpStudy, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
 import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache } from "./screening-skip.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
 import { getPoolDetail, fetchAdoptionPoolDetail, isPoolNotFoundError, TIMEFRAME_MINUTES } from "./tools/screening.js";
@@ -642,6 +643,78 @@ const _trailRereadEnforcer = createTrailRereadEnforcer({
 });
 export { _trailRereadEnforcer as _trailRereadEnforcerForTest };
 
+/**
+ * Harvest straddle decision by the model (straddle-decision.js, 2026-12-27). `_straddleDecisionRuntime`
+ * is registered by startCronJobs and dropped by stopCronJobs like the runtime above: with the jobs
+ * stopped nothing is asked and the trend rule decides.
+ */
+let _straddleDecisionRuntime = null;
+const _straddleDecider = createStraddleDecider({
+  mgmt: () => config.management,
+  running: () => _straddleDecisionRuntime != null,
+  isDraining,
+  getTracked: (addr) => peekTrackedPosition(addr),
+  ruleDecide: ({ p, tracked, log: to }) => decideHarvestStraddle({ p, tracked, cfg: config.management, log: to, recordGate: noteStraddleGate }),
+  gather: (o) => gatherStraddleContext(o),
+  ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision" }),
+  stateBlocker: (addr, asked, row) => straddleDecisionBlocker(addr, asked, row, config.management),
+  processBlocker: (addr, opts) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
+  runExclusive: (check, work) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
+  readRow: async (addr) => (await getMyPositions({ force: true, silent: true }))?.positions?.find((p) => p.position === addr) ?? null,
+  execute: async (row, action, opts) => {
+    try {
+      return await executeManagementActions([row], new Map([[row.position, action]]), opts);
+    } catch (e) {
+      log("cron_error", `Straddle decision: the action failed: ${e.message}`);
+      return `failed: ${e.message}`;
+    } finally {
+      clearPriceHistory(row.position); // as after a poller-fired exit
+    }
+  },
+  isClosed: (addr) => peekTrackedPosition(addr)?.closed === true,
+  note: (addr, entry) => {
+    noteStraddleDecision(addr, entry);
+    if (peekTrackedPosition(addr)?.closed) amendStraddleDecision(addr, entry); // the record may be written already
+  },
+  notify: (entry, row) => { sendHTML(straddleDecisionHtml(entry, tagPair(`<code>${escapeHTML(row.pair)}</code>`, ownerOf(row)), escapeHTML)).catch(() => {}); },
+  log,
+});
+export { _straddleDecider as _straddleDeciderForTest };
+
+/** What the straddle question shows the model beside the row itself; every part is optional, ≤ 8 s in all. */
+async function gatherStraddleContext({ p, tracked, quote, proceeds }) {
+  const soft = (work) => {
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8_000); });
+    return Promise.race([Promise.resolve().then(work).catch(() => null), late]).finally(() => clearTimeout(timer));
+  };
+  const cfg = config.management;
+  const candles = (timeframe, limit) => soft(async () => summarizeCandles(await fetchPoolCandles(p.pool, { timeframe, limit })));
+  const [c5, c15, c1h, h1, h24, buy] = await Promise.all([
+    candles("5m", 12), candles("15m", 8), candles("1h", 24),
+    soft(() => getPoolDetail({ pool_address: p.pool, timeframe: "1h" })),
+    soft(() => getPoolDetail({ pool_address: p.pool, timeframe: "24h" })),
+    // The purchase a half / half straddle would make; the chosen range is quoted again before anything is sent.
+    quote && proceeds > 0 && tracked?.base_mint ? soft(async () => {
+      const solPerBase = exitRefPriceSolPerBase({ activeId: p.active_bin, binStep: p.bin_step, decX: p.token_x_decimals, decY: p.token_y_decimals, quoteMint: config.tokens.SOL });
+      const sol = Math.floor(proceeds * 0.5 * 1e4) / 1e4;
+      const r = await straddleBuyPreCheck({
+        swapSol: sol, solPerBase, decX: p.token_x_decimals, maxImpactPct: Number(cfg.harvestStraddleMaxImpactPct ?? 3),
+        getQuote: (amount) => getSwapQuote({ input_mint: config.tokens.SOL, output_mint: tracked.base_mint, amount, skip_taker: true }),
+      });
+      return { sol_converted: sol, impact_pct: r.impactPct == null ? null : Math.round(r.impactPct * 100) / 100 };
+    }) : null,
+  ]);
+  const row = h1 || h24 || {};
+  return {
+    c5, c15, c1h, quote: buy, history: getPoolDeploys(p.pool), grace_min: graceMinutesFor(tracked, cfg, "straddle"),
+    pool: {
+      tvl: row.tvl, volume_1h: h1?.volume, fee_tvl_1h: h1?.fee_active_tvl_ratio, volume_24h: h24?.volume, fee_tvl_24h: h24?.fee_active_tvl_ratio,
+      dynamic_fee_pct: row.dynamic_fee_pct, mcap: row.token_x?.market_cap, holders: row.base_token_holders,
+    },
+  };
+}
+
 /** Start the one isolated re-read of an episode (its in-flight slot is already reserved). Detached. */
 function launchTrailReread(positionAddress, pool, launch) {
   let started = false;
@@ -1013,6 +1086,7 @@ function schedulerStopSteps() {
     ["fresh lane timer", () => { if (_freshLaneTimer) { try { _freshLaneTimer.stop(); } catch { /* capture only */ } _freshLaneTimer = null; } }],
     ["post-close track timer", () => { if (_postCloseTrackTimer) { try { _postCloseTrackTimer.stop(); } catch { /* capture only */ } _postCloseTrackTimer = null; } }],
     ["trail re-read close runner", () => { _trailRereadRuntime = null; }],
+    ["straddle decision runner", () => { _straddleDecisionRuntime = null; }],
     ["cron task list", () => { _cronTasks = []; }],
   ];
 }
@@ -1401,7 +1475,7 @@ const _closeRetryState = new Map();
 const CLOSE_RETRY_INITIAL_MS = 30_000;
 const CLOSE_RETRY_MAX_MS = 5 * 60_000;
 
-async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null } = {}) {
+async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null } = {}) {
   const lines = [];
   // Fired as soon as this cycle does something that changes on-chain/position
   // state (close/flip/claim). The caller uses it to finalize the cycle with a
@@ -1456,9 +1530,11 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         straddle_ratio: sp.ratio ?? 0.5,
         straddle_max_impact_pct: sp.maxImpactPct ?? 3,
         in_place: sp.inPlace !== false,
+        ...(sp.binsBelow != null ? { straddle_bins_below: sp.binsBelow, straddle_bins_above: sp.binsAbove } : {}), // range chosen by the model
         lane: "straddle",
         reason: `harvest straddle: ${act.reason}`,
       }).catch((e) => ({ error: e.message }));
+      onStraddleResult?.(res); // straddle-decision.js: before a refused straddle is closed to cash below
       const ok = res?.success !== false && !res?.error && !res?.blocked;
       await liveMessage?.toolFinish("rebalance_position", res, ok, sctx);
       if (ok) {
@@ -1857,6 +1933,10 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       // Hard exit — highest priority
       if (exitMap.has(p.position)) {
+        if (_straddleDecider.intercept(p, exitMap.get(p.position))) {
+          actionMap.set(p.position, { action: "STAY", reason: "harvest: the model is deciding between cash and a straddle" });
+          continue;
+        }
         actionMap.set(p.position, await buildExitAction(p, exitMap.get(p.position)));
         continue;
       }
@@ -3460,6 +3540,26 @@ export function startCronJobs() {
       if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
     }
   };
+  // Harvest straddle decision (straddle-decision.js): the same exclusive section for its execution.
+  // Nothing is held while the model is asked.
+  const runStraddleDecisionExclusive = async (check, work) => {
+    const blocker = check();
+    if (blocker || _managementBusy || _pnlPollBusy || _pnlPollTickActive) {
+      return { ran: false, reason: blocker || "the management flag or a poller tick is held" };
+    }
+    const releaseManagementFlag = _managementFlag.take("straddle_decision");
+    try {
+      _pnlPollBusy = true;
+      _pnlPollTickActive = true;
+      return { ran: true, result: await work() };
+    } finally {
+      releaseManagementFlag(); // only this decision's hold
+      _pnlPollBusy = false;
+      _pnlPollTickActive = false;
+      if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
+    }
+  };
+  _straddleDecisionRuntime = { processBlocker: trailRereadProcessBlocker, runExclusive: runStraddleDecisionExclusive };
   _trailRereadRuntime = {
     waitBlocker: () => (_pnlPollBusy || _pnlPollTickActive ? "a poller tick is running" : _pnlDiscoveryBusy ? "an owner-discovery read is running" : null),
     processBlocker: trailRereadProcessBlocker,
@@ -3777,6 +3877,9 @@ export function startCronJobs() {
               overshoot_threshold_pct: firstContext?.overshoot_threshold_pct ?? null,
             }
           : null;
+        // harvestStraddleDecisionMode=llm: the model is asked detached and the decision is executed
+        // later (straddle-decision.js); this tick goes on with the other positions.
+        if (_straddleDecider.intercept(p, exit, { exit_context: exitContext })) continue;
         const actionSpec = await buildExitAction(p, exit, { exit_context: exitContext });
         log("state", `[PnL poll] ${exit.action} confirmed (${effectiveConfirm} ticks${exit.bypass_confirmation ? "; overshoot-immediate" : ""}): ${p.pair} — ${exit.reason} — ${actionSpec.action === "STRADDLE" ? "straddling" : "closing directly"}`);
         // Hold the management lock so the cron cycle can't double-act on this position.
@@ -4300,6 +4403,7 @@ async function buildExitAction(p, exit, extra = {}) {
   }
   if (exit.action === "ROUND_TRIP_HARVEST") {
     const sd = await decideHarvestStraddle({ p, tracked: getTrackedPosition(p.position), cfg: config.management, log, recordGate: noteStraddleGate });
+    _straddleDecider.shadow(p, exit, sd); // harvestStraddleDecisionMode=shadow: asked detached, log and record only
     if (sd.enforce) {
       return { action: "STRADDLE", rule: exit.rule, family: exit.family, reason: exit.reason, straddle: sd.params, ...extra };
     }

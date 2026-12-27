@@ -15,6 +15,7 @@ import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
 import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
+import { straddleDecisionMode } from "./straddle-decision.js";
 import { degenLaneConfig, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
@@ -652,6 +653,15 @@ export const config = {
     harvestStraddleShape:         shapeSetting("harvestStraddleShape", u.harvestStraddleShape), // spot | curve | bid_ask (balanced builder supports all three)
     harvestStraddleBins:          u.harvestStraddleBins          ?? 34,    // ±bins of the CLOSE-AND-REOPEN variant only (harvestStraddleInPlace=false); in place keeps the account's width
     harvestStraddleRatio:         u.harvestStraddleRatio         ?? 0.5,
+    // Who decides a harvest (straddle-decision.js, 2026-12-27): rule (the trend rule below) | shadow
+    // (the model is asked, logged, recorded) | llm (the model decides cash or straddle and the range).
+    harvestStraddleDecisionMode:  straddleDecisionMode(u),
+    // Operator-only (user-config.json): the longest wait for the model's answer (10–120 s; then the
+    // trend rule decides) and tighter limits for a chosen range (straddle-range.js clamps them).
+    harvestStraddleDecisionTimeoutSec: u.harvestStraddleDecisionTimeoutSec ?? 45,
+    harvestStraddleLlmMinSideBins: u.harvestStraddleLlmMinSideBins ?? 5,
+    harvestStraddleLlmMinBins:    u.harvestStraddleLlmMinBins    ?? 20,
+    harvestStraddleLlmMaxBins:    u.harvestStraddleLlmMaxBins    ?? 69,
     harvestStraddleTrendCandles:  u.harvestStraddleTrendCandles  ?? 3,
     harvestStraddleTrendTimeframe:u.harvestStraddleTrendTimeframe?? "5m",
     // Net-gain ceiling on the trend gate: off | shadow ([STRADDLE_CEILING_SHADOW]) | enforce.
@@ -1321,6 +1331,8 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.burnMaxUsd != null) config.management.burnMaxUsd = Number(fresh.burnMaxUsd);
     if (fresh.autoSwapRateLimitExtraAttempts != null) config.management.autoSwapRateLimitExtraAttempts = Number(fresh.autoSwapRateLimitExtraAttempts);
     for (const k of ["harvestStraddleMode", "harvestStraddleTrendTimeframe", "harvestStraddleTrendCeilingMode"]) if (fresh[k] != null) config.management[k] = String(fresh[k]);
+    if (fresh.harvestStraddleDecisionMode != null) config.management.harvestStraddleDecisionMode = straddleDecisionMode(fresh);
+    for (const k of ["harvestStraddleDecisionTimeoutSec", "harvestStraddleLlmMinSideBins", "harvestStraddleLlmMinBins", "harvestStraddleLlmMaxBins"]) if (fresh[k] != null) config.management[k] = fresh[k];
     if (fresh.harvestStraddleShape != null) config.management.harvestStraddleShape = shapeSetting("harvestStraddleShape", fresh.harvestStraddleShape);
     for (const k of ["harvestStraddleMaxTrendNetPct", "harvestStraddleBins", "harvestStraddleRatio", "harvestStraddleTrendCandles", "harvestStraddleMinProceedsSol", "harvestStraddleMaxImpactPct", "harvestStraddleGraceMinutes", "harvestStraddleHeadroomBps"]) if (fresh[k] != null) config.management[k] = Number(fresh[k]);
     if (fresh.harvestStraddleInPlace != null) config.management.harvestStraddleInPlace = fresh.harvestStraddleInPlace !== false;

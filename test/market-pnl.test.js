@@ -558,8 +558,8 @@ describe("(f) the model never sees the market fields", () => {
         // 2026-12-06: the hold-override line no longer lists "crash" among the automatic actions
         // (the crash / rug exit rules were removed); that is the only other text change since the parent.
         const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health")
-          // The parent serialises today's config: the five degen-lane entries (2026-12-27) are left out of the prompt now.
-          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|degenGraceMinutes)":\s*(?:"[a-z]+"|[\d.]+),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
+          // The parent serialises today's config: the five degen-lane entries and the five of the harvest straddle decision (2026-12-27) are left out of the prompt now.
+          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|degenGraceMinutes|harvestStraddleDecisionMode|harvestStraddleDecisionTimeoutSec|harvestStraddleLlmM(?:inSide|in|ax)Bins)":\s*(?:"[a-z]+"|[\d.]+),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
         assert.equal(a, b, String(role));
         for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
       }

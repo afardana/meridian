@@ -364,6 +364,7 @@ const WRITABLE = [
   "topPerformersEnabled", "topPerformersRequireTrend", "topPerformerTrendTimeframe", "topPerformersMinTvl",
   "topPerformersLimit", "topPerformerTrendCandles", "minTxPerMin", "minVolumeTvlRatio", "blockPvpSymbols",
   "degenLaneMode", "degenMinTvlUsd", "degenMaxPoolSharePct", "degenGraceMinutes", // 2026-12-27, operator: tunable from the menu
+  "harvestStraddleDecisionMode", // 2026-12-27, operator: the model may decide a harvest
   "managementIntervalMin", "screeningIntervalMin",
   "tvlFloorExitMode", "tvlFloorExitDistressMode", "tvlFloorExitUsd", "tvlFloorExitMinReadings", "tvlFloorExitMinMinutes",
   "tvlFloorExitLossPct", "tvlFloorExitPriceDropPct", "tvlFloorExitDumpTurnover", "tvlFloorExitDumpPricePct",
@@ -378,7 +379,7 @@ const OPERATOR_ONLY = [
   "claudeCliFallbackModel",
 ];
 
-test("writable keys: exactly the menu table's 50, whatever else update_config or user-config.json knows", async () => {
+test("writable keys: exactly the menu table's 51, whatever else update_config or user-config.json knows", async () => {
   const C = await import("../settings-command.js");
   const { SETTINGS_HELP } = await import("../settings-help.js");
   const ex = read("../tools/executor.js");

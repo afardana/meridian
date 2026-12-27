@@ -22,6 +22,7 @@ import { handsOffActive, handsOffRefusal, validateHandsOffUntil, handsOffUntilLa
 import { advanceHoldThinLimitDual, holdThinLimitConfig, thinPoolEntry, shouldWarnThinPoolAdoption, holdThinLimitPnl, avgCostBasisEnabled, youngTokenStatus, holdThinYoungTokenHours, advanceYoungTokenRecord, tokenCreatedFromPoolRow, validTokenCreatedMs } from "./hold-thin-limit.js";
 import { mergeEntryCost } from "./net-cost.js";
 import { mergeStraddleLeftover } from "./straddle-flow.js";
+import { mergeStraddleDecision } from "./straddle-decision.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
 import { evaluateMaxHold, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
 import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
@@ -195,6 +196,44 @@ export function noteStraddleGate(position_address, gate) {
   pos.straddle_gate_events = [...(Array.isArray(pos.straddle_gate_events) ? pos.straddle_gate_events : []), gate].slice(-6);
   save(state);
   return true;
+}
+
+/** Add or update (same `at`) one harvest straddle decision (straddle-decision.js; last 6). Closed rows too. */
+export function noteStraddleDecision(position_address, entry) {
+  if (!position_address || !entry?.at) return false;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos) return false;
+  pos.straddle_decision = mergeStraddleDecision(pos.straddle_decision, entry);
+  save(state);
+  return true;
+}
+
+/**
+ * Why a straddle decision taken on `asked` ({ lower, upper, pnl, amountSol }) may not be executed any
+ * more, or null (straddle-decision.js, 2026-12-27). Reads only. With `row` (a fresh scan row) the
+ * harvest condition itself is checked again on it; without, only what the tracked row shows.
+ */
+export function straddleDecisionBlocker(position_address, asked, row = null, mgmtConfig = config.management, nowMs = Date.now()) {
+  const pos = peekTrackedPosition(position_address);
+  if (!pos) return "position not tracked";
+  if (pos.closed) return "position already closed";
+  if (pos.hold_mode === true) return "position is on HOLD";
+  if (handsOffActive(pos, nowMs)) return "position is hands-off";
+  if (mgmtConfig.roundTripHarvestEnabled !== true) return "the round-trip harvest was switched off";
+  if (profitGraceRemainingMin(pos, mgmtConfig) > 0 || isProfitExitSuppressed(pos, "ROUND_TRIP_HARVEST", mgmtConfig)) return "profit exits are paused for this position";
+  if (pos.capital_rebase_pending) return "a capital re-base is pending";
+  if (pos.hold_resume_rebase) return "a peak re-base is pending";
+  if (pendingFlowFor(pos, nowMs)) return "a bot flow is pending";
+  if (Number(pos.amount_sol) !== asked.amountSol) return "the capital changed";
+  if (!row) return null;
+  if (Number(row.lower_bin) !== asked.lower || Number(row.upper_bin) !== asked.upper) return "the range changed";
+  if (row.pnl_management_ready === false || row.pnl_pct_suspicious === true || row.flow_pending) return "the fresh reading is not usable";
+  const pnl = Number(row.pnl_pct);
+  const eps = Number.isFinite(mgmtConfig.roundTripFrozenEpsilonPct) ? mgmtConfig.roundTripFrozenEpsilonPct : DEFAULT_ROUNDTRIP_EPSILON_PCT;
+  if (row.pnl_pct == null || !(Math.abs(pnl - asked.pnl) <= eps)) return `PnL is no longer frozen (${asked.pnl}% → ${row.pnl_pct ?? "?"}%)`;
+  if (!evaluateRoundTripHarvest(pos, pnl, mgmtConfig, row.active_bin, row.upper_bin).harvest) return `the harvest condition no longer holds (active bin ${row.active_bin ?? "?"}, range top ${row.upper_bin ?? "?"})`;
+  return null;
 }
 
 export function recordInPlaceStraddle(position_address, { bin_range, strategy, amount_x = 0, swapped_sol = 0, gas_sol = 0, reason = "harvest straddle", buy_premium_sol = null, leftover = null } = {}) {

@@ -21,8 +21,13 @@ function screeningForPrompt() {
   const { degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, ...rest } = config.screening; // eslint-disable-line no-unused-vars
   return rest;
 }
+// Likewise the settings of the harvest straddle decision: that question carries its own limits.
 function managementForPrompt() {
-  const { degenLaneMode, degenGraceMinutes, ...rest } = config.management; // eslint-disable-line no-unused-vars
+  const {
+    degenLaneMode, degenGraceMinutes,
+    harvestStraddleDecisionMode, harvestStraddleDecisionTimeoutSec, harvestStraddleLlmMinSideBins, harvestStraddleLlmMinBins, harvestStraddleLlmMaxBins,
+    ...rest
+  } = config.management; // eslint-disable-line no-unused-vars
   return rest;
 }
 

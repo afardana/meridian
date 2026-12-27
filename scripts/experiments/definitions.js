@@ -399,6 +399,22 @@ export const EXPERIMENTS = Object.freeze([
     rule: "report at 20 bot degen closes or 21 days after the lane went live; keep needs Σ net > 0, Σ net > 0 without the best record, and a ≤ −10 % rate not above 2× the normal lane's over the same window; otherwise a proposal to switch back to shadow (operator decision, never automatic).",
     tagField: "tvl_lane",
   },
+  {
+    id: "straddle-llm-decision",
+    title: "Harvest decided by the model (cash out, or re-centre over bins it chooses) vs the trend rule",
+    configKey: "harvestStraddleDecisionMode",
+    codeDefault: "rule",
+    modeKind: "mode",
+    grader: "report_straddle_llm",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's instruction, never the grader's decision
+    kind: "report",
+    shadowSince: "2026-12-27",
+    registeredAt: "2026-12-27",
+    ruleSource: "docs/experiments/straddle-llm-decision.md, Review rule (2026-12-27)",
+    rule: "report at 20 decisions or 21 days after the first one: where the model and the trend rule differ, the result of the executed choice vs the rule's counterfactual; keep llm only if Σ (model − rule) > 0, also without the largest case; otherwise a proposal to go back to rule (operator decision, never automatic).",
+    tagField: "straddle_decision",
+  },
 ]);
 
 // Shadows that write nothing gradable into the perf records (or nothing with an outcome).

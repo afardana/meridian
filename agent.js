@@ -291,6 +291,88 @@ export async function loadPromptPortfolio(agentType, readers = { getWalletBalanc
 }
 
 /**
+ * One plain completion for a role: no tools, no lessons / portfolio prompt, one answer text
+ * (2026-12-27, the harvest straddle question — straddle-decision.js). Same provider chain as
+ * agentLoop (Claude CLI → fallback gateway while its breaker allows it → last resort), one attempt
+ * each, all inside `timeoutMs`; the CLI gets at most 2/3 of it when it is first, so a hanging CLI
+ * still leaves time for a fallback. An answer that is a tool call or has no text is unusable. Each
+ * answered step writes one [LLM_USAGE] line with step=`label`.
+ * → { text, model } ; throws when no provider gave a usable text in time.
+ */
+export async function singleCompletion({ role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600 }) {
+  const activeModel = normalizeLlmModel(model) || DEFAULT_MODEL;
+  const deadline = Date.now() + timeoutMs;
+  const left = () => deadline - Date.now();
+  const messages = [{ role: "system", content: system }, { role: "user", content: user }];
+  const promptChars = system.length + user.length;
+  const textOf = (msg) => {
+    if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length) throw new Error("the answer is a tool call");
+    const text = typeof msg?.content === "string" ? msg.content.trim() : "";
+    if (!text) throw new Error("empty answer");
+    return text;
+  };
+  const viaClient = async (usedModel, provider, viaFallback) => {
+    if (left() < 1000) throw new Error("no time left");
+    const t0 = Date.now();
+    let response;
+    try {
+      response = await client.chat.completions.create({
+        model: usedModel, messages, temperature: config.llm.temperature,
+        max_tokens: viaFallback ? fallbackOutputTokens(maxTokens) : maxTokens,
+      }, { timeout: left(), maxRetries: 0 });
+    } catch (error) {
+      recordProviderFailure({ role, model: usedModel, error });
+      throw error;
+    }
+    const text = textOf(response?.choices?.[0]?.message);
+    recordProviderSuccess({ role, model: usedModel, viaFallback });
+    recordLlmUsage({ role, step: label, provider, model: usedModel, usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
+    return { text, model: usedModel };
+  };
+
+  if (!isClaudeCliModel(activeModel)) return viaClient(activeModel, "openai-compatible", false);
+
+  const cfgFb = config.llm?.claudeCliFallbackModel;
+  const gwModel = fallbackGateway ? gatewayModel(cfgFb, FALLBACK_LLM_MODEL) : null;
+  const lastResort = fallbackGateway ? FALLBACK_LLM_MODEL : (cfgFb && !isClaudeCliModel(cfgFb)) ? cfgFb : FALLBACK_LLM_MODEL;
+  const cliMs = Math.round((timeoutMs * 2) / 3);
+  const t0 = Date.now();
+  let claudeText = null;
+  try {
+    const { text, usage } = await runClaudeCliDetailed(activeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
+    if (!text) throw new Error("Empty response from Claude CLI");
+    recordClaudeSuccess({ role, model: activeModel });
+    recordLlmUsage({ role, step: label, provider: "claude-cli", model: activeModel, usage, wallMs: Date.now() - t0, promptChars });
+    claudeText = text;
+  } catch (cliErr) {
+    // Our own short deadline is not evidence that Claude is down: it raises no alert.
+    const ownDeadline = /timed out after/i.test(String(cliErr?.message)) && cliMs < (config.llm?.claudeCliTimeoutMs ?? 240000);
+    const fb = gwModel && fallbackGateway.available() ? gwModel : lastResort;
+    log("agent", `[CLAUDE_CLI] ${label}: falling back to ${fb}: ${cliErr?.message || cliErr}`);
+    if (!ownDeadline) recordClaudeFailure({ role, model: activeModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
+  }
+  if (claudeText != null) return { text: claudeText, model: activeModel };
+
+  if (gwModel && fallbackGateway.available() && left() > 1000) {
+    const t1 = Date.now();
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, reason: "too late", detail: "" }), left()); });
+    const gw = await Promise.race([
+      fallbackGateway.attempt({ model: gwModel, messages, temperature: config.llm.temperature, maxTokens: fallbackOutputTokens(maxTokens) }),
+      late,
+    ]).finally(() => clearTimeout(timer));
+    if (gw.ok) {
+      const text = textOf(gw.message);
+      recordProviderSuccess({ role, model: gwModel, viaFallback: true });
+      recordLlmUsage({ role, step: label, provider: "fallback-primary", model: gwModel, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
+      return { text, model: gwModel };
+    }
+    log("agent", `[LLM_FALLBACK] ${label}: ${gwModel} failed: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}; using ${lastResort}`);
+  }
+  return viaClient(lastResort, fallbackGateway ? "fallback-last" : "openai-compatible", true);
+}
+
+/**
  * Core ReAct agent loop.
  *
  * @param {string} goal - The task description for the agent

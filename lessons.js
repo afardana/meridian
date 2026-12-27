@@ -7,6 +7,7 @@
  */
 
 import fs from "fs";
+import { mergeStraddleDecision } from "./straddle-decision.js";
 import { log } from "./logger.js";
 import { getSharedLessonsForPrompt, pushHiveLesson, pushHivePerformanceEvent } from "./hivemind.js";
 import { dataPath } from "./repo-root.js";
@@ -1016,6 +1017,18 @@ export function amendHoldLimitBounceShadow(position, field) {
     save(data);
     return true;
   } catch { return false; /* log only: never throws into the follower */ }
+}
+
+/** Straddle decision (straddle-decision.js) that finished after the close: added to the written record. */
+export function amendStraddleDecision(position, entry) {
+  try {
+    const data = load();
+    const rec = findPerfByPosition(data, position);
+    if (!rec || !entry?.at) return false;
+    rec.straddle_decision = mergeStraddleDecision(rec.straddle_decision, entry);
+    save(data);
+    return true;
+  } catch { return false; /* record only */ }
 }
 
 /** No exit_mcap baseline → mark done immediately so the scan never re-visits it. */

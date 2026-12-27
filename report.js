@@ -5,7 +5,8 @@ import { log } from "./logger.js";
 import { config } from "./config.js";
 import { getPerformanceSummary, getExitQualitySummary } from "./lessons.js";
 import { formatDeployTimingBriefing } from "./deploy-timing.js";
-import { getBaselineState } from "./state.js";
+import { getBaselineState, peekTrackedPosition } from "./state.js";
+import { straddleDecisionReportField } from "./straddle-decision.js";
 import { getSolPriceUsd } from "./sol-price.js";
 import { getLatestLedgerTruth } from "./ledger-truth.js";
 import { holdThinLimitConfig, holdThinYoungTokenHours } from "./hold-thin-limit.js";
@@ -196,6 +197,7 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...(p.hold_take_profit_pct != null ? { hold_take_profit_pct: p.hold_take_profit_pct } : {}), // take profit on HOLD: the level for a held position in enforce; absent otherwise (hold-take-profit.js)
         // Degen lane (tvl-lane.js): the scan row's fields; absent while degenLaneMode is off.
         ...(p.tvl_lane !== undefined ? { tvl_lane: p.tvl_lane ?? null, profit_grace_minutes: p.profit_grace_minutes ?? null } : {}),
+        ...straddleDecisionReportField(peekTrackedPosition(p.position)), // straddle_decision_last (straddle-decision.js); absent without one
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,

@@ -62,6 +62,7 @@ import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
+import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
 import { postStopCooldownConfig, postStopVerdict, POST_STOP_COOLDOWN_MODES } from "../post-stop-cooldown.js";
@@ -972,6 +973,7 @@ const toolMap = {
       maxHoldEvolveMode: ["management", "maxHoldEvolveMode"],
       maxHoldAppliesToAdopted: ["management", "maxHoldAppliesToAdopted"],
       harvestStraddleMode: ["management", "harvestStraddleMode"],
+      harvestStraddleDecisionMode: ["management", "harvestStraddleDecisionMode"],
       harvestStraddleShape: ["management", "harvestStraddleShape"],
       harvestStraddleBins: ["management", "harvestStraddleBins"],
       harvestStraddleRatio: ["management", "harvestStraddleRatio"],
@@ -1246,6 +1248,7 @@ const toolMap = {
         if (!shape) { unknown.push(key); continue; }
         normalizedVal = shape;
       }
+      if (match[0] === "harvestStraddleDecisionMode" && !STRADDLE_DECISION_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
       if (match[0] === "degenMinTvlUsd" || match[0] === "degenMaxPoolSharePct" || match[0] === "degenGraceMinutes") {
         // Ranges: degenRangeText (tvl-lane.js); the band must stay under the normal minimum.
