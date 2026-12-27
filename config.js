@@ -23,6 +23,7 @@ import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-co
 import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
 import { postCloseTrackConfig } from "./post-close-track-config.js";
 import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.js";
+import { wideRangeMaxTotal } from "./wide-range.js";
 import { fallbackTimeoutFrom } from "./llm-fallback.js";
 import { GATEWAY_ROLE_ID, isGatewayRoleModel, routerConfig } from "./llm-router.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
@@ -84,6 +85,9 @@ const gmgnUserConfig = readJsonIfExists(GMGN_CONFIG_PATH);
 export const MIN_SAFE_BINS_BELOW = 35;
 export const MAX_SAFE_BINS_BELOW = 69; // 69 bins below + 1 active bin = 70 bins (Meteora single position account limit for 1-click rebalance)
 
+/** Highest bins_below a deploy may use: 69 as always, or a higher configured maxBinsBelow (it cannot exceed binsBelowCap). */
+export const deployBinsBelowLimit = () => Math.max(MAX_SAFE_BINS_BELOW, Number(config.strategy.maxBinsBelow) || 0);
+
 function numericConfig(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
@@ -93,6 +97,7 @@ function numericConfig(value) {
 // historical default (min = MIN_SAFE_BINS_BELOW, max = 69), so an unset/balanced playstyle is a
 // no-op. Explicit minBinsBelow/maxBinsBelow always override the preset.
 // All presets are bounded by MAX_SAFE_BINS_BELOW (69) to fit within 1 Meteora position account.
+// A wider range is set explicitly: wideRangeMaxBins plus maxBinsBelow (2026-12-28).
 export const PLAYSTYLE_PRESETS = {
   tight:    { min: MIN_SAFE_BINS_BELOW, max: 45 },
   balanced: { min: MIN_SAFE_BINS_BELOW, max: 69 },
@@ -113,8 +118,10 @@ const configuredMinBinsBelow = numericConfig(u.minBinsBelow) ?? _playstylePreset
 const configuredMaxBinsBelow = numericConfig(u.maxBinsBelow)
   ?? (legacyBinsBelow != null ? Math.max(legacyBinsBelow, configuredMinBinsBelow) : _playstylePreset.max);
 const configuredDefaultBinsBelow = numericConfig(u.defaultBinsBelow) ?? legacyBinsBelow ?? configuredMaxBinsBelow;
-const strategyMinBinsBelow = Math.min(MAX_SAFE_BINS_BELOW, Math.max(MIN_SAFE_BINS_BELOW, Math.round(configuredMinBinsBelow)));
-const strategyMaxBinsBelow = Math.min(MAX_SAFE_BINS_BELOW, Math.max(strategyMinBinsBelow, Math.round(configuredMaxBinsBelow)));
+// Highest bins_below a config key may hold: 69, or wideRangeMaxBins − 1 when the operator set that key.
+export const binsBelowCap = (strategy = config.strategy) => wideRangeMaxTotal(strategy.wideRangeMaxBins) - 1;
+const strategyMinBinsBelow = Math.min(binsBelowCap(u), Math.max(MIN_SAFE_BINS_BELOW, Math.round(configuredMinBinsBelow)));
+const strategyMaxBinsBelow = Math.min(binsBelowCap(u), Math.max(strategyMinBinsBelow, Math.round(configuredMaxBinsBelow)));
 const strategyDefaultBinsBelow = Math.max(
   strategyMinBinsBelow,
   Math.min(strategyMaxBinsBelow, Math.round(configuredDefaultBinsBelow)),
@@ -893,6 +900,11 @@ export const config = {
     minBinsBelow: strategyMinBinsBelow,
     maxBinsBelow: strategyMaxBinsBelow,
     defaultBinsBelow: strategyDefaultBinsBelow,
+    // Most bins one deploy may span, active bin included (wide-range.js, 2026-12-28). Absent = 70,
+    // one standard account, and every bins key stays clamped to 69 as before; up to 250. It only
+    // opens the bound: the width comes from min / max / defaultBinsBelow. Operator only
+    // (user-config.json, startup and hot reload), deliberately NOT an update_config key.
+    wideRangeMaxBins: wideRangeMaxTotal(u.wideRangeMaxBins),
     dynamicVolatilityThreshold: u.dynamicVolatilityThreshold ?? 2.5,
     targetDownsidePct: u.targetDownsidePct ?? null,
     // Bin-distribution SHAPE fallback (2026-12-18, resolveDeployShape in bin-shape.js): used for
@@ -1021,6 +1033,10 @@ export const config = {
     //    invalid → 5 with one config_warn. Operator only: user-config.json, read at startup and
     //    on hot reload, deliberately NOT an update_config key (a model must not widen it).
     deploySlippagePct:              deploySlippagePctFrom(u.deploySlippagePct),
+    // Close a position wider than 70 bins in ONE transaction when that simulates cleanly, instead of
+    // the SDK's 70-bin transactions one after another (wide-range.js oneTxClose, 2026-12-28).
+    // Operator only: user-config.json, read at startup, NOT an update_config key.
+    closeWideInOneTx:               u.closeWideInOneTx               === true,
   },
 
   // ─── Common Token Mints ────────────────
@@ -1401,8 +1417,9 @@ export function reloadScreeningThresholds(overrides = null) {
     const minBinsBelow = numericConfig(fresh.minBinsBelow) ?? config.strategy.minBinsBelow;
     const maxBinsBelow = numericConfig(fresh.maxBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.maxBinsBelow;
     const defaultBinsBelow = numericConfig(fresh.defaultBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.defaultBinsBelow ?? maxBinsBelow;
-    config.strategy.minBinsBelow = Math.min(MAX_SAFE_BINS_BELOW, Math.max(MIN_SAFE_BINS_BELOW, Math.round(minBinsBelow)));
-    config.strategy.maxBinsBelow = Math.min(MAX_SAFE_BINS_BELOW, Math.max(config.strategy.minBinsBelow, Math.round(maxBinsBelow)));
+    if (overrides == null || fresh.wideRangeMaxBins !== undefined) config.strategy.wideRangeMaxBins = wideRangeMaxTotal(fresh.wideRangeMaxBins);
+    config.strategy.minBinsBelow = Math.min(binsBelowCap(), Math.max(MIN_SAFE_BINS_BELOW, Math.round(minBinsBelow)));
+    config.strategy.maxBinsBelow = Math.min(binsBelowCap(), Math.max(config.strategy.minBinsBelow, Math.round(maxBinsBelow)));
     config.strategy.defaultBinsBelow = Math.max(
       config.strategy.minBinsBelow,
       Math.min(config.strategy.maxBinsBelow, Math.round(defaultBinsBelow)),

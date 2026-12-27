@@ -42,10 +42,10 @@ test("base share: buying it at the active price gives every bin the same liquidi
   assert.equal(R.straddleBaseShare(10, 10, 0), null);
 });
 
-test("limits: operator keys only tighten, junk falls back", () => {
+test("limits: operator keys stay inside the hard limits, junk falls back", () => {
   assert.deepEqual(R.straddleRangeLimits({}), { minSide: 5, minTotal: 20, maxTotal: 69, maxBaseShare: 0.8, minConvertSol: 0.06 });
   const wide = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: 500, harvestStraddleLlmMinBins: 1, harvestStraddleLlmMinSideBins: 0 });
-  assert.deepEqual([wide.minSide, wide.minTotal, wide.maxTotal], [5, 20, 70]);
+  assert.deepEqual([wide.minSide, wide.minTotal, wide.maxTotal], [5, 20, 150]);
   const tight = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: "40", harvestStraddleLlmMinBins: 60, harvestStraddleLlmMinSideBins: 12 });
   assert.deepEqual([tight.minSide, tight.minTotal, tight.maxTotal], [12, 40, 40]);
   for (const junk of ["x", null, NaN, 30.5, true, {}]) assert.equal(R.straddleRangeLimits({ harvestStraddleLlmMaxBins: junk }).maxTotal, 69);
@@ -66,7 +66,7 @@ test("clamp: keeps the skew, refuses what is not a range; every result is inside
   let seed = 7;
   const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
   for (let i = 0; i < 20000; i++) {
-    const limits = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: 20 + rnd(60), harvestStraddleLlmMinBins: 10 + rnd(50), harvestStraddleLlmMinSideBins: rnd(20) });
+    const limits = R.straddleRangeLimits({ harvestStraddleLlmMaxBins: 20 + rnd(160), harvestStraddleLlmMinBins: 10 + rnd(50), harvestStraddleLlmMinSideBins: rnd(20) });
     const proceedsSol = 0.1 + rnd(400) / 100;
     const r = R.clampStraddleRange({ below: rnd(200), above: rnd(200), binStep: [5, 20, 80, 100, 125, 250][rnd(6)], proceedsSol, limits });
     if (!r.ok) { assert.match(r.reason, /too small to split/); continue; }
@@ -258,4 +258,22 @@ test("HOLD and DRY_RUN: nothing is sent", async () => {
   sim.S.setPositionHold(sim.position, true, "op");
   assert.equal((await go(sim, 30, 20)).blocked, true);
   assert.equal(sim.sent.length, 0);
+});
+
+test("over 70 bins (harvestStraddleLlmMaxBins raised): the account grows, its rent is not taken from the proceeds", async () => {
+  const run = async (above70, wallet = { sol: 0.5, base: 0 }) => {
+    const sim = await createSim(ROOT, { sol: 2, wallet });
+    sim.config.management.harvestStraddleLlmMaxBins = 150;
+    try { return { sim, res: await go(sim, above70 ? 75 : 35, above70 ? 74 : 34) }; } finally { sim.config.management.harvestStraddleLlmMaxBins = 69; }
+  };
+  const { sim, res } = await run(true);
+  assert.equal(res.success, true, res.error);
+  assert.deepEqual(res.chosen_range, { below: 75, above: 74 });
+  assert.deepEqual(sim.sent.map((t) => t.range), [[-495, -346], [-495, -346]]);
+  const share = R.straddleBaseShare(75, 74, 100);
+  near(sim.swaps[0].amount / (2 * share), 0.995, 2e-3, "the whole share is converted although ◎0.06 of rent left the wallet");
+  const poor = await run(true, { sol: 0.05, base: 0 });
+  assert.equal(poor.res.pre_check, true); assert.match(poor.res.error, /grows the account for ◎0\.0\d+ of rent/);
+  assert.equal(poor.sim.sent.length, 0);
+  assert.equal((await run(false, { sol: 0.05, base: 0 })).res.success, true, "no rent, no refusal, up to 70 bins");
 });

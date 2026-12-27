@@ -43,7 +43,8 @@ import { addSmartWallet, removeSmartWallet, listSmartWallets, checkSmartWalletsO
 import { getTokenInfo, getTokenHolders, getTokenNarrative } from "./token.js";
 import { gatewayEnv } from "../llm-fallback.js";
 import { GATEWAY_ROLE_ID, gatewayRoleConfigured, gatewayRoleProblem, isGatewayRoleModel } from "../llm-router.js";
-import { config, FALLBACK_LLM_MODEL, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW, MAX_SAFE_BINS_BELOW, PLAYSTYLE_PRESETS } from "../config.js";
+import { config, FALLBACK_LLM_MODEL, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW, binsBelowCap, deployBinsBelowLimit, PLAYSTYLE_PRESETS } from "../config.js";
+import { WIDE_RANGE, positionRentSol } from "../wide-range.js";
 import { getRecentDecisions } from "../decision-log.js";
 import fs from "fs";
 import { execSync, spawn } from "child_process";
@@ -1251,7 +1252,7 @@ const toolMap = {
           unknown.push(key);
           continue;
         }
-        normalizedVal = Math.min(MAX_SAFE_BINS_BELOW, Math.max(MIN_SAFE_BINS_BELOW, Math.round(numericVal)));
+        normalizedVal = Math.min(binsBelowCap(), Math.max(MIN_SAFE_BINS_BELOW, Math.round(numericVal)));
       }
       if (match[0] === "rebalanceBinsBelow" || match[0] === "rebalanceBinsAbove") {
         const numericVal = Number(val);
@@ -1490,8 +1491,8 @@ const toolMap = {
       applied.maxBinsBelow != null ||
       applied.defaultBinsBelow != null
     ) {
-      config.strategy.minBinsBelow = Math.min(MAX_SAFE_BINS_BELOW, Math.max(MIN_SAFE_BINS_BELOW, Math.round(Number(config.strategy.minBinsBelow ?? MIN_SAFE_BINS_BELOW))));
-      config.strategy.maxBinsBelow = Math.min(MAX_SAFE_BINS_BELOW, Math.max(config.strategy.minBinsBelow, Math.round(Number(config.strategy.maxBinsBelow ?? config.strategy.minBinsBelow))));
+      config.strategy.minBinsBelow = Math.min(binsBelowCap(), Math.max(MIN_SAFE_BINS_BELOW, Math.round(Number(config.strategy.minBinsBelow ?? MIN_SAFE_BINS_BELOW))));
+      config.strategy.maxBinsBelow = Math.min(binsBelowCap(), Math.max(config.strategy.minBinsBelow, Math.round(Number(config.strategy.maxBinsBelow ?? config.strategy.minBinsBelow))));
       config.strategy.defaultBinsBelow = Math.max(
         config.strategy.minBinsBelow,
         Math.min(
@@ -2599,7 +2600,7 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       delete args.lane_min_bins;
       const topHint = getTopPerformerHint(args.pool_address);
       if (topHint) {
-        if (args.bins_below == null && args.downside_pct == null) args.bins_below = topHint.bins_below ?? 69;
+        if (args.bins_below == null && args.downside_pct == null) args.bins_below = Math.max(topHint.bins_below ?? 69, Number(config.strategy.minBinsBelow) || 0);
         if (args.bins_above == null && args.upside_pct == null) args.bins_above = topHint.bins_above ?? 0;
         // An explicit strategy is the caller's shape choice (shape beats strategy in deployPosition),
         // so the hint's shape is not added on top of it (2026-12-18).
@@ -2607,12 +2608,13 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         args.lane = "top_performer";
         log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} ${args.shape != null ? `shape=${args.shape}` : `strategy=${args.strategy} kept (no hint shape)`}`);
       }
-      if (args.bins_below != null && Number(args.bins_below) > MAX_SAFE_BINS_BELOW) {
-        log("executor", `Clamping args.bins_below from ${args.bins_below} to ${MAX_SAFE_BINS_BELOW} to preserve single position account (<= 70 total bins)`);
-        args.bins_below = MAX_SAFE_BINS_BELOW;
+      const binsLimit = deployBinsBelowLimit(); // 69, or a higher maxBinsBelow (wideRangeMaxBins)
+      if (args.bins_below != null && Number(args.bins_below) > binsLimit) {
+        log("executor", `Clamping args.bins_below from ${args.bins_below} to ${binsLimit} to preserve single position account (<= ${binsLimit + 1} total bins)`);
+        args.bins_below = binsLimit;
       }
       const requestedBinsBelow = Math.min(
-        MAX_SAFE_BINS_BELOW,
+        binsLimit,
         Number(args.bins_below ?? config.strategy.defaultBinsBelow ?? config.strategy.minBinsBelow),
       );
       const requestedBinsAbove = Number(args.bins_above ?? 0);
@@ -2803,13 +2805,17 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
 
       // Check SOL balance
       if (process.env.DRY_RUN !== "true") {
+        // A range over 70 bins needs a bigger account: its extra rent (refunded at the close) must not
+        // come out of the gas reserve.
+        const deployBins = args.downside_pct != null ? binsLimit + 1 : requestedTotalBins + 1;
+        const extraRent = deployBins > WIDE_RANGE.accountBins ? positionRentSol(deployBins) - positionRentSol(WIDE_RANGE.accountBins) : 0;
         const balance = await getWalletBalances();
         const gasReserve = config.management.gasReserve;
         const minRequired = amountY + gasReserve;
-        if (balance.sol < minRequired) {
+        if (balance.sol < minRequired + extraRent) {
           return {
             pass: false,
-            reason: `Insufficient SOL: have ${balance.sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve).`,
+            reason: `Insufficient SOL: have ${balance.sol} SOL, need ${minRequired + extraRent} SOL (${amountY} deploy + ${gasReserve} gas reserve${extraRent ? ` + ${extraRent.toFixed(4)} account rent for ${deployBins} bins` : ""}).`,
           };
         }
       }

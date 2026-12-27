@@ -13,6 +13,7 @@
 import { log as defaultLog } from "./logger.js";
 import { modeFor } from "./rule-mode.js";
 import { canonicalShape } from "./bin-shape.js";
+import { WIDE_RANGE, canRecentreInPlace } from "./wide-range.js";
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -28,6 +29,14 @@ export function evaluateHarvestStraddle({ tracked, cfg = {}, trend = null }) {
   const minProceeds = Number(cfg.harvestStraddleMinProceedsSol ?? 0.3);
   const amt = Number(tracked.amount_sol ?? 0);
   if (!(amt >= minProceeds)) return { ...base, reason: `position ◎${amt.toFixed(3)} below harvestStraddleMinProceedsSol ◎${minProceeds}` };
+  // An account this wide cannot be re-centred in one instruction: stage A or, after the token was
+  // bought, stage C runs out of compute, and a failed stage A re-fires for ever. Cash out instead.
+  // Operator positions keep today's behaviour until a range over 70 bins is configured.
+  const width = Number(tracked.bin_range?.max) - Number(tracked.bin_range?.min) + 1;
+  if (cfg.harvestStraddleInPlace !== false && !canRecentreInPlace(width)
+    && (tracked.adopted !== true || Number(cfg.harvestStraddleLlmMaxBins) > WIDE_RANGE.accountBins)) {
+    return { ...base, reason: `account of ${width} bins is too wide to re-centre in place (over ${WIDE_RANGE.straddleAccountMax})` };
+  }
   if (!trend?.confirmed) return { ...base, reason: trend?.reason ? `trend not up (${trend.reason})` : "trend not confirmed" };
   // Net-gain ceiling (2026-10-03, log-only by default): of 27 harvests the passes that had
   // already run >= +15 % over the gate's candles did worst afterwards (price-only straddle

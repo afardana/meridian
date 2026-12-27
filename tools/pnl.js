@@ -1,6 +1,6 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { unpackMint } from "@solana/spl-token";
-import { config } from "../config.js";
+import { config, binsBelowCap } from "../config.js";
 import { log } from "../logger.js";
 import { guardClient } from "../ws-call-guard.js";
 import { holdThinLimitCardFields, avgCostBasisCardFields, youngTokenCardFields } from "../hold-thin-limit.js";
@@ -2096,10 +2096,10 @@ export function flattenPositionMap(map) {
         // getMeteoraData only, never copied to a row.
         chain: chainStampOf(d),
         // Per-bin liquidity breakdown (raw-unit strings from the SDK), capped at
-        // 160 bins — above the max configured range width — so the flat item
+        // 160 bins, or the widest deploy wideRangeMaxBins allows, so the flat item
         // stays bounded regardless of how wide a position gets deployed.
         binData: Array.isArray(d.positionBinData)
-          ? d.positionBinData.slice(0, 160).map((bd) => ({
+          ? d.positionBinData.slice(0, Math.max(160, binsBelowCap() + 1)).map((bd) => ({
               b: bd.binId,
               x: (Number(bd.positionXAmount) / 10 ** decX) || 0,
               y: (Number(bd.positionYAmount) / 10 ** decY) || 0,
