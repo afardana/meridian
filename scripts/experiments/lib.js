@@ -92,8 +92,11 @@ export function countSpecError(spec) {
 const countTime = (spec, r) => Date.parse(isLaneCount(spec) ? (spec.status === "ended" ? r?.ended_at : r?.entered_at) : r?.recorded_at);
 function countMatches(spec, r) {
   if (isLaneCount(spec)) return r?.lane === spec.lane && (spec.status === undefined || (r?.status || "open") === spec.status);
-  if (!inPopulation({ population: spec.population }, r)) return false;
-  if (spec.tvl_lane !== undefined && (r.tvl_lane !== spec.tvl_lane || r.scout === true)) return false;
+  if (spec.tvl_lane !== undefined) {
+    // The same records the lane review counts (isStampedLane): "bot" by the record's `owner`, so a
+    // bot deploy recovered through adoption is the bot's here too.
+    if (!isStampedLane(r, spec.tvl_lane) || (spec.population === "bot" && recordOwner(r) !== "bot")) return false;
+  } else if (!inPopulation({ population: spec.population }, r)) return false;
   const fams = spec.exit_family === undefined ? null : Array.isArray(spec.exit_family) ? spec.exit_family : [spec.exit_family];
   return !fams || fams.includes(exitFamilyOf(r));
 }
@@ -1267,7 +1270,8 @@ function reportPostStop(def, records) {
 // ── TVL lanes (tvl-lane.js, 2026-12-27) ──────────────────────────────────────────────────────
 
 const recordOwner = (r) => (r?.owner === "bot" || r?.owner === "operator" ? r.owner : ownerOf(r));
-const isStampedBotDegen = (r) => r?.tvl_lane === "degen" && recordOwner(r) === "bot" && r.scout !== true && !isRebalanceLeg(r);
+const isStampedLane = (r, lane) => r?.tvl_lane === lane && r.scout !== true && !isRebalanceLeg(r);
+const isStampedBotDegen = (r) => isStampedLane(r, "degen") && recordOwner(r) === "bot";
 
 /** When the lane went live: the deploy time (ms) of the first BOT deploy stamped degen, or null. */
 export function laneLiveSince(records) {

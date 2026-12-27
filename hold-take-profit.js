@@ -70,7 +70,7 @@
  */
 
 import { modeFor } from "./rule-mode.js";
-import { graceMinutesFor } from "./tvl-lane.js";
+import { adoptionGraceClosed, graceMinutesFor } from "./tvl-lane.js";
 import { effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
 
 export const HOLD_TAKE_PROFIT_HOLD_OVERRIDE = "take_profit";
@@ -131,7 +131,7 @@ export function holdTakeProfitEnforcing(mgmt = {}) {
  */
 export function profitGraceActive(pos, mgmt = {}, nowMs = Date.now()) {
   const graceMin = graceMinutesFor(pos, mgmt, "adoption"); // tvl-lane.js
-  if (graceMin > 0 && pos?.adopted && pos?.adopted_at && !pos.profit_grace_released_at) {
+  if (graceMin > 0 && pos?.adopted && pos?.adopted_at && !adoptionGraceClosed(pos)) {
     const el = (nowMs - new Date(pos.adopted_at).getTime()) / 60_000;
     if (Number.isFinite(el) && graceMin - el > 0) return true;
   }

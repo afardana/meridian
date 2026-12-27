@@ -17,7 +17,7 @@ import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetc
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens, STRICT_EXIT_SWAP_LABELS, resolveExitSwapToken } from "../exit-swap-wait.js";
 import { getSolPriceUsd, isSolPriceStale } from "../sol-price.js";
-import { getCachedSymbol } from "./pnl.js";
+import { getCachedSymbol, getJupiterPrices } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
 import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
 import { countPositionsTowardCap, positionReadProblem } from "../position-cap.js";
@@ -2646,10 +2646,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false } = {}) {
       // share of the pool's TVL. Refused without a SOL price or when the cap is under the minimum
       // deploy size — never raised to it. Manual /deploy follows the same rule.
       if (poolThresholds.degenLane) {
-        let solPriceUsd = getSolPriceUsd();
-        if (isSolPriceStale()) {
-          solPriceUsd = Number((await getWalletBalances())?.sol_price) || 0;
-        }
+        // Fresh price first; the shared cache only while it is not stale. Not getWalletBalances():
+        // on a failed price request it answers with that same cache and re-stamps it as fresh.
+        let solPriceUsd = Number((await getJupiterPrices([config.tokens.SOL], { timeoutMs: 2500 }))[config.tokens.SOL]) || 0;
+        if (!(solPriceUsd > 0) && !isSolPriceStale()) solPriceUsd = getSolPriceUsd();
         const cap = applyDegenSize(args, poolThresholds.degenLane, { solPriceUsd, minDeploySol });
         if (!cap.ok) return { pass: false, reason: cap.reason };
       }

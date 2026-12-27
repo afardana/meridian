@@ -32,7 +32,7 @@ import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guar
 import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
-import { degenLaneConfig, graceMinutesFor, tvlLaneOf } from "./tvl-lane.js";
+import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, noteAdoptionGraceEnded, tvlLaneOf } from "./tvl-lane.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
@@ -140,7 +140,7 @@ export function clearRecentActiveBins(positionAddress) {
 export function adoptedProfitGraceRemainingMin(pos, mgmtConfig = {}) {
   const graceMin = graceMinutesFor(pos, mgmtConfig, "adoption"); // tvl-lane.js: shorter on a degen-lane position
   if (!(graceMin > 0) || !pos?.adopted || !pos?.adopted_at) return 0;
-  if (pos.profit_grace_released_at) return 0; // operator ended the grace early
+  if (adoptionGraceClosed(pos)) return 0; // released by the operator, or ended for good (degen lane latch)
   const elapsedMin = (Date.now() - new Date(pos.adopted_at).getTime()) / 60_000;
   return Number.isFinite(elapsedMin) ? Math.max(0, graceMin - elapsedMin) : 0;
 }
@@ -2024,6 +2024,8 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     }
     existing.adopted = true;
     existing.adopted_at = new Date().toISOString(); // anchor the post-adoption exit grace
+    delete existing.profit_grace_ended_at; // degen lane: the new adoption starts a new grace
+    delete existing.profit_grace_ended_min;
     existing.valuation_valid_ticks = 0;
     existing.management_armed = false;
     existing.management_armed_at = null;
@@ -2351,22 +2353,28 @@ function stampTvlLane(pos) {
   pos.tvl_lane = lane;
   if (lane === "degen") {
     const after = graceMinutesFor(pos, mgmt, "adoption");
-    const grace = pos.adopted && after < before && !pos.profit_grace_released_at ? ` — adoption grace ${after} min instead of ${before}` : "";
+    const grace = pos.adopted && after < before && !adoptionGraceClosed(pos) ? ` — adoption grace ${after} min instead of ${before}` : "";
     log("state", `[DEGEN_LANE] ${pos.pool_name || pos.position}: tvl_lane=degen (pool TVL at entry $${Math.round(Number(pos.entry_tvl)).toLocaleString("en-US")})${grace}`);
   }
   return true;
 }
 
-/** Lazy stamp of every open position that has an entry TVL and no lane yet (management cycle). */
+/**
+ * Management cycle: latch finished degen graces (held positions never reach the evaluator; runs in
+ * every mode, a stamped position keeps its latch after a rollback), then lazily stamp every open
+ * position that has an entry TVL and no lane yet. Returns the number stamped.
+ */
 export function stampOpenTvlLanes() {
-  if (degenLaneConfig(config.screening).mode === "off") return 0;
+  const off = degenLaneConfig(config.screening).mode === "off";
   const state = load();
   let n = 0;
+  let latched = 0;
   for (const row of getTrackedPositions(true)) {
-    if (row.tvl_lane || row.entry_tvl == null) continue;
+    if (row.tvl_lane === "degen" && !row.profit_grace_ended_at && noteAdoptionGraceEnded(posAt(state, row.position), config.management)) latched++;
+    if (off || row.tvl_lane || row.entry_tvl == null) continue;
     if (stampTvlLane(posAt(state, row.position))) n++;
   }
-  if (n) save(state);
+  if (n || latched) save(state);
   return n;
 }
 
@@ -5619,6 +5627,8 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   }
 
   const rangeHarvest = pos.management_profile === RANGE_HARVEST_PROFILE;
+  // Degen lane: a finished adoption grace stays finished whatever the settings become (tvl-lane.js).
+  if (noteAdoptionGraceEnded(pos, mgmtConfig, nowMs)) changed = true;
   const profitGraceMin = profitGraceRemainingMin(pos, mgmtConfig);
   const profitGrace = profitGraceMin > 0;
   if (profitGrace && !pos.adopt_grace_logged) {

@@ -42,5 +42,20 @@ switched automatically. With no normal-lane close in the window check 3 has no a
 report says so. Operator positions, scouts, rebalance legs and lanes derived from `entry_tvl` are
 shown in the lanes block and not counted here.
 
+The schedule's count and the review use the same records: stamped degen, `owner` bot (a bot deploy
+recovered through adoption included), no scouts, no rebalance legs.
+
+## Before enforce
+- Rolling back (`degenLaneMode` shadow or off) is safe for running positions: a degen grace that has
+  ended is latched and does not reopen.
+- Lowering `minTvl` to 15000 is not this lane: the lane goes inert, and such pools get full size and
+  the 60-minute grace.
+- The 60-minute grace also covered inflated readings after a top-up Meteora has not indexed yet. With
+  5 minutes, take-profit, trailing and the stop can act on one from minute 5 on an operator position
+  in the band. HOLD, or no top-up in the first minutes, avoids it; the reading guard for non-held
+  positions is only a shadow.
+- Enforce can be set through `update_config` (chat, settings menu, dashboard), unlike the
+  operator-only enforce switches: the operator decided that settings access from chat is not limited.
+
 ## Grading log
 - 2026-12-27: registered, no records yet (0 / 20).

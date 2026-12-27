@@ -13,7 +13,7 @@
  */
 
 import { modeFor } from "./rule-mode.js";
-import { graceMinutesFor } from "./tvl-lane.js";
+import { adoptionGraceClosed, graceMinutesFor } from "./tvl-lane.js";
 
 export const GRACE_RELEASE_STEP_MIN = 10;
 export const GRACE_RELEASE_CANDLES = 3;
@@ -34,7 +34,7 @@ export function graceWindow(pos, mgmt = {}, nowMs = Date.now()) {
   const found = [];
   const adoptMin = graceMinutesFor(pos, mgmt, "adoption"); // tvl-lane.js: shorter on a degen-lane position
   const adoptedAt = pos.adopted && pos.adopted_at ? new Date(pos.adopted_at).getTime() : NaN;
-  if (adoptMin > 0 && Number.isFinite(adoptedAt) && !pos.profit_grace_released_at) {
+  if (adoptMin > 0 && Number.isFinite(adoptedAt) && !adoptionGraceClosed(pos)) {
     const remaining = adoptMin - (nowMs - adoptedAt) / 60_000;
     if (remaining > 0) found.push({ kind: "adoption", start_ms: adoptedAt, remaining_min: remaining });
   }
@@ -61,6 +61,7 @@ export function profitGraceMinutes(pos, mgmt = {}, nowMs = Date.now()) {
   if (!pos || pos.closed) return null;
   const w = graceWindow(pos, mgmt, nowMs);
   if (w) return Math.round(w.elapsed_min + w.remaining_min);
+  if (pos.adopted && pos.profit_grace_ended_at && pos.profit_grace_ended_min > 0) return pos.profit_grace_ended_min;
   const kind = pos.adopted && pos.adopted_at ? "adoption" : pos.straddled_at ? "straddle" : null;
   const min = kind ? graceMinutesFor(pos, mgmt, kind) : 0;
   return min > 0 ? min : null;
