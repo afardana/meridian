@@ -84,16 +84,18 @@ const wait = async (fn, ms = 2000) => { const t = Date.now(); while (!fn()) { if
 function rig(o = {}) {
   const x = {
     mgmt: { harvestStraddleMode: "enforce", harvestStraddleDecisionMode: "llm", rebalanceMaxCount: 2, harvestStraddleMinProceedsSol: 0.3, harvestStraddleDecisionTimeoutSec: 45, ...o.mgmt },
-    asks: [], ruleCalls: 0, executed: [], notes: [], notified: [], logs: [], busy: null, blocked: null, rowBlocked: null, draining: false, closed: new Set(), flags: 0, tracked: {}, clock: 0, readRow: null,
+    asks: [], ruleCalls: 0, executed: [], notes: [], notified: [], logs: [], busy: null, ownedBusy: null, closing: null, blocked: null, rowBlocked: null, draining: false, closed: new Set(), flags: 0, tracked: {}, clock: 0, readRow: null,
   };
   const deps = {
     mgmt: () => x.mgmt, running: () => o.running !== false, isDraining: () => x.draining,
     getTracked: (a) => (x.tracked[a] ??= { position: a, amount_sol: 1, pool_name: `${a}-SOL` }),
-    ruleDecide: async ({ log }) => { x.ruleCalls++; log("straddle", "[STRADDLE] rule line"); return o.rule ?? { enforce: true, eligible: true, reason: "up", params: { shape: "spot", bins: 34, ratio: 0.5, maxImpactPct: 3, inPlace: true } }; },
+    ruleDecide: async ({ log, ...o2 }) => { if (x.ruleDecide) return x.ruleDecide({ log, ...o2 }); x.ruleCalls++; log("straddle", "[STRADDLE] rule line"); return o.rule ?? { enforce: true, eligible: true, reason: "up", params: { shape: "spot", bins: 34, ratio: 0.5, maxImpactPct: 3, inPlace: true } }; },
     gather: o.gather ?? (async () => ({ pool: { tvl: 1 } })),
     ask: async (q) => { x.asks.push(q); return (o.ask ?? (async () => ({ text: GOOD, model: "m" })))(x.asks.length, q); },
-    stateBlocker: (a, asked, r) => x.blocked ?? (r ? x.rowBlocked : null),
-    processBlocker: () => x.busy,
+    // rowBlocked: only the fresh read (active bin -418) shows it, not the row the harvest fired on
+    stateBlocker: (a, asked, r) => x.blocked ?? (r?.active_bin === -418 ? x.rowBlocked : null),
+    processBlocker: (a, opts) => x.busy ?? (opts?.owned ? x.ownedBusy : null),
+    closing: () => x.closing,
     runExclusive: async (check, work) => { const why = check(); if (why || x.flags) return { ran: false, reason: why || "held" }; x.flags++; try { return { ran: true, result: await work() }; } finally { x.flags--; } },
     readRow: async (a) => (x.readRow ? x.readRow(a) : row(a, { active_bin: -418 })),
     execute: async (r, action, opts) => {
@@ -186,7 +188,12 @@ test("the condition lapsed, HOLD, closed, no read, draining → nothing is execu
     [(x) => { x.rowBlocked = "the harvest condition no longer holds"; }, /no longer holds/],
     [(x) => { x.readRow = async () => null; }, /no fresh position read/],
     [(x) => { x.readRow = async () => { throw new Error("rpc"); }; }, /no fresh position read/],
-    [(x) => { x.mgmt.harvestStraddleMode = "off"; }, /no longer eligible/],
+    [(x) => { x.ownedBusy = "a close of this position is already in flight"; }, /already in flight/], // seen only after the read
+    [(x) => { x.mgmt.harvestStraddleMode = "off"; }, /harvestStraddleMode is no longer enforce/],
+    [(x) => { x.mgmt.harvestStraddleMode = "shadow"; }, /harvestStraddleMode is no longer enforce/],
+    [(x) => { x.mgmt.harvestStraddleDecisionMode = "rule"; }, /harvestStraddleDecisionMode is rule now/],
+    [(x) => { x.mgmt.harvestStraddleDecisionMode = "shadow"; }, /harvestStraddleDecisionMode is shadow now/],
+    [(x) => { x.mgmt.rebalanceMaxCount = 0; }, /no longer eligible/],
   ]) {
     let release;
     const x = rig({ ask: () => new Promise((r) => { release = () => r({ text: GOOD, model: "m" }); }) });
@@ -213,6 +220,80 @@ test("busy: waits for a free moment, bounded; an exclusive refusal is retried", 
   assert.equal(y.executed.length, 0); assert.match(y.last().not_executed_why, /nothing free for 0 s \(a close of this position/);
 });
 
+test("switched off while the fresh position read runs, or while waiting for a free moment → dropped", async () => {
+  const x = rig(); let read;
+  x.readRow = () => new Promise((r) => { read = () => r(row("A", { active_bin: -418 })); });
+  x.d.intercept(row("A"), HARVEST); await wait(() => read);
+  x.mgmt.harvestStraddleDecisionMode = "rule"; read(); await x.idle();
+  assert.equal(x.executed.length, 0); assert.match(x.last().not_executed_why, /is rule now/);
+  assert.equal(x.d.intercept(row("A"), HARVEST), false, "the next signal is the rule's");
+  const y = rig({ execWaitMs: 5000 }); y.busy = "management_cycle";
+  y.d.intercept(row("A"), HARVEST); await wait(() => y.asks.length);
+  y.mgmt.harvestStraddleDecisionMode = "rule"; await y.idle();
+  assert.equal(y.executed.length, 0); assert.match(y.last().not_executed_why, /is rule now/);
+});
+
+test("what is already known to forbid the execution forbids the question: the rule path at the first signal", () => {
+  for (const set of [(x) => { x.blocked = "a bot flow is pending"; }, (x) => { x.closing = "a failed close of this position is backing off"; }, (x) => { x.draining = true; }]) {
+    const x = rig(); set(x);
+    assert.equal(x.d.intercept(row("A"), HARVEST), false);
+    assert.equal(x.asks.length, 0); assert.equal(x.d.isPending("A"), false);
+  }
+});
+
+test("a cash-out whose close fails: one question, one message, every retry closes, the rule never reverses it", async () => {
+  const x = rig({ ask: async () => ({ text: CASH, model: "m" }), closes: false }); // the trend rule would straddle
+  assert.equal(x.d.intercept(row("A"), HARVEST), true); await x.idle();
+  assert.equal(x.last().executed, false);
+  x.closing = "a failed close of this position is backing off";
+  for (let i = 0; i < 12; i++) {
+    x.clock += 60_000;
+    const a = x.d.intercept(row("A", { pnl_pct: 3.2 + (i % 2) * 0.03 }), HARVEST, { exit_context: null });
+    assert.deepEqual([a.action, a.rule, a.family, a.reason, a.exit_context], ["CLOSE", "round_trip", "harvest", HARVEST.reason, null], `retry ${i}`);
+  }
+  assert.equal(x.asks.length, 1); assert.equal(x.notified.length, 1); assert.equal(x.executed.length, 1);
+  assert.deepEqual([x.last().executed, x.last().not_executed_why, x.last().source], [true, null, "llm"], "the record the retried close is built from");
+  x.closing = null;
+  // Another harvest is a new decision: moved PnL, changed range, a long silence, or a closed position.
+  for (const p of [row("A", { pnl_pct: 4.1 }), row("A", { lower_bin: -490 }), row("A")]) {
+    const y = rig({ ask: async () => ({ text: CASH, model: "m" }), closes: false });
+    y.d.intercept(row("A"), HARVEST); await y.idle();
+    if (p.pnl_pct === 3.2 && p.lower_bin === -500) y.clock += 11 * 60_000;
+    assert.equal(y.d.intercept(p, HARVEST), true); await y.idle(); assert.equal(y.asks.length, 2);
+  }
+});
+
+test("a cash-out that found nothing free closes at the next signal, announced once; the rule's own cash-out and a refused straddle are kept too", async () => {
+  const x = rig({ ask: async () => ({ text: CASH, model: "m" }), execWaitMs: 20 }); x.busy = "screening_cycle";
+  x.d.intercept(row("A"), HARVEST); await x.idle();
+  assert.equal(x.executed.length, 0); assert.equal(x.notified.length, 0);
+  assert.equal(x.d.intercept(row("A"), HARVEST).action, "CLOSE"); assert.equal(x.d.intercept(row("A"), HARVEST).action, "CLOSE");
+  assert.equal(x.notified.length, 1); assert.equal(x.asks.length, 1); assert.equal(x.last().executed, true);
+
+  const r = rig({ ask: async () => { throw new Error("down"); }, rule: { enforce: false, reason: "trend not up" }, closes: false });
+  r.d.intercept(row("A"), HARVEST); await r.idle();
+  assert.equal(r.d.intercept(row("A"), HARVEST).action, "CLOSE"); assert.equal(r.ruleCalls, 1);
+
+  const s = rig({ result: { success: false, in_place: true, position_intact: true, pre_check: true, changed: false, stage: "pre", error: "impact" } }); // refused, and its close did not land
+  s.d.intercept(row("A"), HARVEST); await s.idle();
+  assert.equal(s.d.intercept(row("A"), HARVEST).action, "CLOSE"); assert.equal(s.asks.length, 1); assert.equal(s.notified.length, 1);
+});
+
+test("the trend ceiling in enforce binds the model: not asked, the rule cashes out; in shadow mode it is asked", async () => {
+  const { decideHarvestStraddle } = await import("../harvest-straddle.js");
+  for (const confirmed of [true, false]) {
+    const spike = { confirmed, reason: "spike", netGainPct: 22, greenCount: 3, candles: [] };
+    for (const [ceiling, asks] of [["enforce", 0], ["shadow", 1], ["off", 1]]) {
+      const x = rig({ mgmt: { harvestStraddleTrendCeilingMode: ceiling, harvestStraddleMaxTrendNetPct: 15 } });
+      x.ruleDecide = (o) => decideHarvestStraddle({ ...o, cfg: x.mgmt, fetchTrend: async () => spike });
+      x.d.intercept(row("A"), HARVEST); await x.idle();
+      assert.equal(x.asks.length, asks, `${ceiling} ${confirmed}`);
+      assert.equal(x.executed[0].action.action, asks ? "STRADDLE" : "CLOSE");
+      if (!asks) { assert.equal(x.last().source, "ceiling"); assert.ok(x.logs.some((l) => /not asked — trend ceiling, net \+22\.0%.*the trend rule decides/.test(l))); }
+    }
+  }
+});
+
 test("two positions at once: two questions, two executions, never together", async () => {
   const x = rig({ ask: async (n) => { await new Promise((r) => setTimeout(r, 10)); return { text: n === 1 ? GOOD : CASH, model: "m" }; } });
   x.d.intercept(row("A"), HARVEST); x.d.intercept(row("B"), HARVEST);
@@ -228,7 +309,7 @@ test("a chosen range that did not land: recorded, and the rule decides for 30 mi
   assert.equal(x.d.intercept(row("A"), HARVEST), false); assert.ok(x.logs.some((l) => /did not land/.test(l)));
   x.clock = 31 * 60_000; assert.equal(x.d.intercept(row("A"), HARVEST), true); await x.idle();
   const y = rig({ result: { success: false, in_place: true, position_intact: true, changed: false, pre_check: true, stage: "pre", error: "buy impact 5% vs cap 3%" } });
-  y.d.intercept(row("A"), HARVEST); await y.idle();
+  y.d.intercept(row("A"), HARVEST); y.closed.add("A"); await y.idle(); // refused → closed to cash
   assert.match(y.last().not_executed_why, /refused before anything was sent: buy impact/);
   assert.equal(y.d.intercept(row("A"), HARVEST), true); await y.idle();
 });
@@ -304,6 +385,7 @@ test("Telegram line: escaped, both sources", () => {
   const e = { source: "llm", action: "straddle", bins_below: 40, bins_above: 20, reason: "vol < cap <b>" };
   assert.equal(D.straddleDecisionHtml(e, "🤖 <code>A-SOL</code>", esc), "🧭 Straddle decision — 🤖 <code>A-SOL</code>: re-centre −40/+20 bins (model: vol &lt; cap &lt;b>)");
   assert.equal(D.straddleDecisionHtml({ ...e, action: "cash_out" }, "A", esc), "🧭 Straddle decision — A: cash out (model: vol &lt; cap &lt;b>)");
+  assert.match(D.straddleDecisionHtml({ source: "ceiling", action: "cash_out", why: "trend ceiling, net +22%" }, "A", esc), /cash out \(model not asked: trend ceiling, net \+22%\)/);
   assert.match(D.straddleDecisionHtml({ source: "timeout", action: "straddle", bins_below: null, why: "no answer within 45 s" }, "A", esc), /re-centre over its own width \(trend rule — no usable model answer: no answer within 45 s\)/);
 });
 
@@ -335,10 +417,30 @@ test("singleCompletion: Claude's text and one [LLM_USAGE] line; every provider d
   __setLlmUsageLoggerForTests(null);
 });
 
+test("singleCompletion: a last resort cut off by the caller's own short budget is no provider failure; a real one is", () => {
+  const hang = path.join(TMP, "claude-hang"); fs.writeFileSync(hang, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+  const run = (script) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import http from "node:http";
+    const srv = http.createServer((q, r) => { ${script} }).listen(0, "127.0.0.1", async () => {
+      process.env.LLM_BASE_URL = "http://127.0.0.1:" + srv.address().port + "/v1";
+      console.log = () => {}; console.error = () => {};
+      const st = await import(${JSON.stringify(path.join(ROOT, "llm-status.js"))});
+      const alerts = []; st.setLlmStatusNotifier(async (h) => { alerts.push(h); });
+      const { singleCompletion } = await import(${JSON.stringify(path.join(ROOT, "agent.js"))});
+      const error = await singleCompletion({ model: "claude-cli/claude-sonnet-5-6", system: "s", user: "u", timeoutMs: 4500 }).then(() => null, (e) => e.message);
+      process.stdout.write(JSON.stringify({ alerts, error, state: st.getLlmStatus().state }), () => process.exit(0));
+    });`], { env: { ...process.env, CLAUDE_PATH: hang, LLM_FALLBACK_BASE_URL: "", LLM_FALLBACK_API_KEY: "", MERIDIAN_DATA_DIR: fs.mkdtempSync(path.join(TMP, "llm-")) } }));
+  const slow = run(`setTimeout(() => { r.setHeader("content-type", "application/json"); r.end(JSON.stringify({ choices: [{ message: { content: "late" } }] })); }, 5000);`);
+  assert.ok(slow.error); assert.deepEqual(slow.alerts, []); assert.notEqual(slow.state, "down");
+  const broken = run(`r.statusCode = 401; r.end("{}");`);
+  assert.equal(broken.alerts.filter((a) => /LLM down/.test(a)).length, 1, "a refusal still alerts");
+});
+
 test("wiring: both harvest sites ask first; the wait holds no flag; the runner is dropped with the cron jobs", () => {
   const idx = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
-  assert.match(idx, /if \(_straddleDecider\.intercept\(p, exitMap\.get\(p\.position\)\)\) \{\s*actionMap\.set\(p\.position, \{ action: "STAY"/);
-  assert.match(idx, /if \(_straddleDecider\.intercept\(p, exit, \{ exit_context: exitContext \}\)\) continue;\s*const actionSpec = await buildExitAction\(p, exit, \{ exit_context: exitContext \}\);/);
+  assert.match(idx, /const taken = _straddleDecider\.intercept\(p, exitMap\.get\(p\.position\)\);\s*if \(taken\) \{[^}]*actionMap\.set\(p\.position, taken === true \? \{ action: "STAY"[^}]*\} : taken\);\s*continue;\s*\}\s*actionMap\.set\(p\.position, await buildExitAction\(p, exitMap\.get\(p\.position\)\)\);/);
+  assert.match(idx, /closing: \(addr\) => \{\s*if \(isPositionCloseInFlight\(addr\)\)[^\n]+\s*const retry = _closeRetryState\.get\(addr\);/);
+  assert.match(idx, /const taken = _straddleDecider\.intercept\(p, exit, \{ exit_context: exitContext \}\);\s*if \(taken === true\) continue;\s*const actionSpec = taken \|\| await buildExitAction\(p, exit, \{ exit_context: exitContext \}\);/);
   assert.match(idx, /\["straddle decision runner", \(\) => \{ _straddleDecisionRuntime = null; \}\]/);
   assert.doesNotMatch(fs.readFileSync(path.join(ROOT, "straddle-decision.js"), "utf8"), /_managementFlag|\.take\(/);
 });

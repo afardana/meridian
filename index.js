@@ -655,6 +655,11 @@ const _straddleDecider = createStraddleDecider({
   isDraining,
   getTracked: (addr) => peekTrackedPosition(addr),
   ruleDecide: ({ p, tracked, log: to }) => decideHarvestStraddle({ p, tracked, cfg: config.management, log: to, recordGate: noteStraddleGate }),
+  closing: (addr) => {
+    if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+    const retry = _closeRetryState.get(addr);
+    return retry && Date.now() < retry.retryAt ? "a failed close of this position is backing off" : null;
+  },
   gather: (o) => gatherStraddleContext(o),
   ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision" }),
   stateBlocker: (addr, asked, row) => straddleDecisionBlocker(addr, asked, row, config.management),
@@ -1933,8 +1938,10 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       // Hard exit — highest priority
       if (exitMap.has(p.position)) {
-        if (_straddleDecider.intercept(p, exitMap.get(p.position))) {
-          actionMap.set(p.position, { action: "STAY", reason: "harvest: the model is deciding between cash and a straddle" });
+        const taken = _straddleDecider.intercept(p, exitMap.get(p.position));
+        if (taken) {
+          // An action = a cash-out already decided, its close retried.
+          actionMap.set(p.position, taken === true ? { action: "STAY", reason: "harvest: the model is deciding between cash and a straddle" } : taken);
           continue;
         }
         actionMap.set(p.position, await buildExitAction(p, exitMap.get(p.position)));
@@ -3879,8 +3886,9 @@ export function startCronJobs() {
           : null;
         // harvestStraddleDecisionMode=llm: the model is asked detached and the decision is executed
         // later (straddle-decision.js); this tick goes on with the other positions.
-        if (_straddleDecider.intercept(p, exit, { exit_context: exitContext })) continue;
-        const actionSpec = await buildExitAction(p, exit, { exit_context: exitContext });
+        const taken = _straddleDecider.intercept(p, exit, { exit_context: exitContext });
+        if (taken === true) continue;
+        const actionSpec = taken || await buildExitAction(p, exit, { exit_context: exitContext }); // taken: a cash-out already decided, its close retried
         log("state", `[PnL poll] ${exit.action} confirmed (${effectiveConfirm} ticks${exit.bypass_confirmation ? "; overshoot-immediate" : ""}): ${p.pair} — ${exit.reason} — ${actionSpec.action === "STRADDLE" ? "straddling" : "closing directly"}`);
         // Hold the management lock so the cron cycle can't double-act on this position.
         const releaseManagementFlag = _managementFlag.take("poller_exit_close");
