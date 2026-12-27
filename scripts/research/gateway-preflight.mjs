@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
  * Preflight for roles on `gateway/default` (llm-router.js): run on the server BEFORE a role is
- * switched. It only calls the gateway (one request at a time, three at once in one check) with synthetic data; it reads the
- * configuration and changes nothing (no state, no config, no transaction, no Claude call).
+ * switched. It only calls the gateway (one request at a time, three at once in one check) with synthetic
+ * data; it reads the configuration and changes nothing (no state, no config, no transaction, no Claude call).
  *
  *   cd /opt/meridian && sudo -u angga node scripts/research/gateway-preflight.mjs > /tmp/gateway-preflight.json
  *
- * URL and key: LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY (.env). Model: GATEWAY_PREFLIGHT_MODEL,
+ * Nothing has to be exported: the repo's .env is loaded first (envcrypt.js) and wins over the
+ * environment, as in the bot. URL and key: LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY. Model: GATEWAY_PREFLIGHT_MODEL,
  * else gatewayModel from user-config.json, as the router resolves it.
  * PASS / FAIL / INFO lines go to stderr, one JSON summary to stdout; neither names the model, the
  * host or the key. Exit 0 = every required check passed, 1 = one failed, 2 = not configured.
@@ -14,9 +15,10 @@
  * Cost of one run: 32–33 requests and about 0.17M prompt tokens, i.e. about USD 0.01–0.02 at the rate
  * seen in the capability probes (USD 0.08 per million prompt tokens, output included); 3–6 minutes.
  */
+import "../../envcrypt.js"; // first: loads .env (config.js does not)
 import { randomBytes } from "node:crypto";
 import OpenAI from "openai";
-import { config, FALLBACK_LLM_MODEL } from "../../config.js"; // loads .env
+import { config, FALLBACK_LLM_MODEL } from "../../config.js";
 import {
   createFallbackGateway, gatewayEnv, gatewayRefusal, maskGatewayText, portableMessages, usableMessage,
 } from "../../llm-fallback.js";
@@ -199,8 +201,8 @@ if (checks[0].ok) {
     const args = cut.json?.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
     let valid = null;
     if (typeof args === "string") { try { JSON.parse(args); valid = true; } catch { valid = false; } }
-    // Either the guard refused it, or the call really was complete.
-    report(`f${cap}`, `max_tokens ${cap}: a cut-off call is never usable`, cut.status !== 0 && (!cut.message || (finish !== "length" || valid !== false)), `finish_reason ${finish}, arguments ${valid == null ? "absent" : valid ? "valid" : "broken"}, router: ${cut.message ? "accepted" : `dropped (${cut.why})`}`, { data: { finish_reason: finish, arguments_valid: valid, dropped: !cut.message } });
+    // A gateway may close the object where the cap hit, so valid arguments prove nothing (toolCallProblem).
+    report(`f${cap}`, `max_tokens ${cap}: a cut-off call is never usable`, cut.status !== 0 && (!cut.message || finish !== "length"), `finish_reason ${finish}, arguments ${valid == null ? "absent" : valid ? "valid" : "broken"}, router: ${cut.message ? "accepted" : `dropped (${cut.why})`}`, { data: { finish_reason: finish, arguments_valid: valid, dropped: !cut.message } });
   }
 
   // g) stored answers

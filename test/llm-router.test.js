@@ -275,6 +275,29 @@ test("a deploy from the gateway: executed once, arguments sanitised, roles enfor
   assert.deepEqual(o.results, ["done"]);
 });
 
+test("a transaction call in an answer stopped by the token cap never runs, valid arguments or not; reads still do", async () => {
+  // Closed by the gateway where the cap hit: `"conviction":"low"` never came, i.e. a full-size deploy.
+  const cut = (...c) => answer({ tool_calls: c }, "length");
+  const deploy = call("deploy_position", { pool_address: "A", amount_y: 0.4 });
+  const tools = { deploy_position: { result: { success: true } } };
+  const o = await drive({ ...ON, cli: [cliCall("deploy_position", { pool_address: "A", conviction: "low" }), cliSay("done")], primary: [cut(deploy), say("done")], runs: [{ ...SCREEN, tools }] });
+  assert.deepEqual(o.callbacks.filter((c) => c.at === "start").map((c) => c.args), [{ pool_address: "A", conviction: "low" }], "only Claude's complete call ran");
+  assert.deepEqual(providers(o), ["claude-fallback", "gateway-primary"]);
+  assert.ok(o.logs.some((l) => /gateway model failed .*deploy_position in an answer cut off by the output token cap/.test(l)));
+  assert.deepEqual(o.alerts, []);
+  // beside a read: the whole answer is dropped; a read alone is used
+  const mixed = await drive({ ...ON, cli: [cliSay("NO DEPLOY: c")], primary: [cut(call("get_pool_memory", { pool_address: "A" }), deploy)], runs: [{ ...SCREEN, tools }] });
+  assert.deepEqual([mixed.tools, mixed.results], [[], ["NO DEPLOY: c"]]);
+  const read = await drive({ ...ON, primary: [cut(call("get_pool_memory", { pool_address: "A" })), say("NO DEPLOY: r")], runs: [SCREEN] });
+  assert.deepEqual([providers(read), read.tools.filter((t) => t.at === "start").map((t) => t.name)], [["gateway-primary", "gateway-primary"], ["get_pool_memory"]]);
+  // the last resort and a role on a plain model id follow the same rule
+  for (const sc of [{ ...ON, cli: "fail", primary: [err(500)], runs: [{ ...SCREEN, tools }] }, { gateway: "off", runs: [{ ...SCREEN, model: "some/plain", tools }] }]) {
+    const r = await drive({ ...sc, last: [cut(deploy), say("NO DEPLOY: l")] });
+    assert.deepEqual(r.tools, []);
+    assert.deepEqual(r.results, ["NO DEPLOY: l"]);
+  }
+});
+
 test("NO DEPLOY from the gateway is final; an unclear text is asked again as a user reminder, then given up", async () => {
   const ok = await drive({ ...ON, primary: [say("<think>maybe deploy A</think>\n**⛔ NO DEPLOY** — thin pools")], runs: [SCREEN] });
   assert.deepEqual(ok.results, ["**⛔ NO DEPLOY** — thin pools"]);
