@@ -100,13 +100,17 @@ for (const seed of cfg.seeds) {
     let pnl = bin > upper ? 1 + (bin - upper) * 0.05 * pct : -depth * 0.35 * pct + (rnd() - 0.5) * 0.6;
     if (adopted) pnl += 1.5;
     pnl = Math.round(pnl * 100) / 100;
-    const suspect = rnd() < 0.04;
+    const suspectRoll = rnd() < 0.04;
     const ready = rnd() >= 0.05;
     // operator events
     const ev = rnd();
     let event = null;
     if (ev < 0.03) { held = !held; state.setPositionHold(pos, held, "driver"); event = held ? "hold" : "unhold"; }
     else if (ev < 0.05) { state.releasePositionProfitGrace(pos, mgmt); event = "grace_release"; }
+    // Never suspect while an ended grace's trailing re-base is due: this tree waits for a trusted
+    // reading there (2026-12-27, test/grace-end-suspect-reading.test.js), the base did not.
+    const tr = state.getTrackedPosition(pos);
+    const suspect = suspectRoll && !(tr?.profit_grace_active === true && !(state.profitGraceRemainingMin(tr, mgmt) > 0));
     const row = {
       position: pos, pool, pair: `RC${n}-SOL`, pnl_pct: pnl, effective_pnl_pct: pnl, pnl_pct_sol: pnl, pnl_basis: "sol",
       active_bin: bin, lower_bin: lower, upper_bin: upper, in_range: inRange, bin_step: binStep,

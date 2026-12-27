@@ -94,8 +94,9 @@ function countMatches(spec, r) {
   if (isLaneCount(spec)) return r?.lane === spec.lane && (spec.status === undefined || (r?.status || "open") === spec.status);
   if (spec.tvl_lane !== undefined) {
     // The same records the lane review counts (isStampedLane): "bot" by the record's `owner`, so a
-    // bot deploy recovered through adoption is the bot's here too.
-    if (!isStampedLane(r, spec.tvl_lane) || (spec.population === "bot" && recordOwner(r) !== "bot")) return false;
+    // bot deploy recovered through adoption is the bot's here too — and only with an entry TVL
+    // (isStampedBotLane).
+    if (!(spec.population === "bot" ? isStampedBotLane(r, spec.tvl_lane) : isStampedLane(r, spec.tvl_lane))) return false;
   } else if (!inPopulation({ population: spec.population }, r)) return false;
   const fams = spec.exit_family === undefined ? null : Array.isArray(spec.exit_family) ? spec.exit_family : [spec.exit_family];
   return !fams || fams.includes(exitFamilyOf(r));
@@ -1271,7 +1272,11 @@ function reportPostStop(def, records) {
 
 const recordOwner = (r) => (r?.owner === "bot" || r?.owner === "operator" ? r.owner : ownerOf(r));
 const isStampedLane = (r, lane) => r?.tvl_lane === lane && r.scout !== true && !isRebalanceLeg(r);
-const isStampedBotDegen = (r) => isStampedLane(r, "degen") && recordOwner(r) === "bot";
+// A bot deploy into the lane always records its entry TVL. A record without one is the child of a
+// `/rebalance`: a new row with owner bot that only inherited its parent's stamp, possibly from an
+// operator position — neither counted nor allowed to start the lane's clock.
+const isStampedBotLane = (r, lane) => isStampedLane(r, lane) && recordOwner(r) === "bot" && fin(r.entry_tvl);
+const isStampedBotDegen = (r) => isStampedBotLane(r, "degen");
 
 /** When the lane went live: the deploy time (ms) of the first BOT deploy stamped degen, or null. */
 export function laneLiveSince(records) {

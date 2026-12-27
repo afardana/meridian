@@ -5578,6 +5578,12 @@ export function noteUnverifiedRangeReading(position_address, positionData, mgmtC
   return { rangeChanged: sync.rangeChanged };
 }
 
+/** A PnL of ≤ −90 % on a position that still holds value is a mispriced tick, not a loss. */
+function readsWorthlessWithValue(pos, positionData) {
+  const pnl = positionData.pnl_pct;
+  return pnl != null && !(Number(pnl) > -90) && !!pos.amount_sol && (positionData.total_value_usd ?? 0) > 0.01;
+}
+
 /**
  * Check all exit conditions for a position (trailing TP, stop loss, OOR, low yield).
  * Updates peak_pnl_pct, trailing_active, and OOR state.
@@ -5678,37 +5684,49 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // 2026-09-26: peak +2.63 % at 00:36Z inside the grace, −5.40 % at grace end 01:17Z,
   // closed at −5.02 %). Re-base the reference to the current valuation so trailing only
   // ever measures a drop from a peak it was allowed to act on.
+  // Two steps since 2026-12-27. (a) The first tick after the grace closes the log-only grace records
+  // with the real end time, whatever the reading is worth. (b) The re-base needs a TRUSTED reading:
+  // `profit_grace_active` stays set until one arrives (it is on the row, so a restart or a HOLD in
+  // between keeps it) and, while it is, trailing, take-profit and the round-trip harvest stay off
+  // (graceRebasePending below). Before, a suspect reading on the grace-end tick cleared the flag
+  // without a re-base and trailing armed on the in-grace peak (9 % → −8 %, closed at once).
+  // The stop-class rules do not wait: they are live from the grace's end, on trusted readings.
+  const mispricedTick = readsWorthlessWithValue(pos, positionData);
+  const graceEndReadingTrusted = !pnl_pct_suspicious && !mispricedTick && currentPnlPct != null && Number.isFinite(Number(currentPnlPct));
   if (!profitGrace && pos.profit_grace_active && !capitalChangedThisTick) {
-    pos.profit_grace_active = false;
-    const before = pos.peak_pnl_pct;
-    if (Number.isFinite(Number(currentPnlPct)) && !pnl_pct_suspicious) {
+    if (graceEndReadingTrusted) {
+      const before = pos.peak_pnl_pct;
+      pos.profit_grace_active = false;
       pos.peak_pnl_pct = Number(currentPnlPct);
       pos.pending_peak_pnl_pct = null;
       pos.pending_peak_confirm_count = 0;
       pos.trailing_active = false;
+      changed = true;
+      log("state", `[GRACE_END] ${pos.pool_name || position_address}: profit rules live again — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak seen during the grace is not actionable)`);
     }
-    changed = true;
-    log("state", `[GRACE_END] ${pos.pool_name || position_address}: profit rules live again — trailing reference re-based from ${before != null ? Number(before).toFixed(2) : "n/a"}% to the current ${Number(currentPnlPct).toFixed(2)}% (a peak seen during the grace is not actionable)`);
     // Grace counterfactual, LOG ONLY (grace-shadow.js): close the record of the grace that just
     // ended (an operator release has already closed it in releasePositionProfitGrace).
     try {
       const line = finishGraceShadow(pos, {
         endedBy: "timer",
-        endPct: !pnl_pct_suspicious && Number.isFinite(Number(currentPnlPct)) ? Number(currentPnlPct) : null,
+        endPct: graceEndReadingTrusted ? Number(currentPnlPct) : null,
         mgmt: mgmtConfig,
       });
-      if (line) log("grace_shadow", line);
+      if (line) { changed = true; log("grace_shadow", line); }
     } catch (e) {
       log("state_warn", `[GRACE_SHADOW] ${position_address}: ${e.message}`);
     }
     // Grace profit lock, LOG ONLY (grace-lock-shadow.js): stamp the timer end (a release has
     // already stamped its record; an interrupted one stays as it is).
     try {
-      finishGraceLockShadow(pos, { endedBy: "timer", endPct: !pnl_pct_suspicious && Number.isFinite(Number(currentPnlPct)) ? Number(currentPnlPct) : null });
+      if (finishGraceLockShadow(pos, { endedBy: "timer", endPct: graceEndReadingTrusted ? Number(currentPnlPct) : null })) changed = true;
     } catch (e) {
       log("state_warn", `[GRACE_LOCK_SHADOW] ${position_address}: ${e.message}`);
     }
   }
+
+  const graceRebasePending = !profitGrace && pos.profit_grace_active === true;
+  if (graceRebasePending && pos.trailing_active) { pos.trailing_active = false; changed = true; }
 
   // HOLD just released (setPositionHold): re-base the trailing reference on the first
   // trusted valuation; until then trailing stays disarmed (see the activation below).
@@ -5749,7 +5767,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     triggerPct: Number(mgmtConfig.trailingTriggerPct ?? 3),
     dropPct: Number(mgmtConfig.trailingDropPct ?? 1.5),
   };
-  if (!rangeHarvest && !profitGrace && mgmtConfig.trailingTakeProfit && !pos.hold_resume_rebase && !pos.capital_rebase_pending && !pos.trailing_active && (pos.peak_pnl_pct ?? 0) >= trailingParams.triggerPct) {
+  if (!rangeHarvest && !profitGrace && mgmtConfig.trailingTakeProfit && !graceRebasePending && !pos.hold_resume_rebase && !pos.capital_rebase_pending && !pos.trailing_active && (pos.peak_pnl_pct ?? 0) >= trailingParams.triggerPct) {
     pos.trailing_active = true;
     changed = true;
     log("state", `Position ${position_address} trailing TP activated (confirmed peak: ${pos.peak_pnl_pct}%, trigger: ${trailingParams.triggerPct}%)`);
@@ -5757,7 +5775,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // Straddle trailing shadow, LOG ONLY (trail-straddle-shadow.js): the same confirmed peak and
   // the same arming conditions, with trailStraddleShadowTrigger instead of trailingTriggerPct.
   try {
-    const shadowEligible = !rangeHarvest && !profitGrace && !!mgmtConfig.trailingTakeProfit && !pos.hold_resume_rebase && !pos.capital_rebase_pending;
+    const shadowEligible = !rangeHarvest && !profitGrace && !graceRebasePending && !!mgmtConfig.trailingTakeProfit && !pos.hold_resume_rebase && !pos.capital_rebase_pending;
     if (advanceTrailStraddleShadow(pos, { eligible: shadowEligible, mgmt: mgmtConfig }).changed) changed = true;
   } catch (e) {
     log("state_warn", `[TRAIL_STRADDLE_SHADOW] ${position_address}: ${e.message}`);
@@ -5898,9 +5916,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // ≤ −90 % while the position still holds value (a mispriced tick).
   const pnlSuspect = (() => {
     if (pnl_pct_suspicious) return true;
-    if (currentPnlPct == null) return false;
-    if (Number(currentPnlPct) > -90) return false;
-    if (pos.amount_sol && (positionData.total_value_usd ?? 0) > 0.01) {
+    if (mispricedTick) {
       log("state_warn", `Suspect PnL for ${pos.pool_name || position_address}: ${currentPnlPct}% but position still has value — skipping PnL rules`);
       return true;
     }
@@ -6087,7 +6103,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   }
 
   // ── 3. Trailing TP ────────────────────────────────────────────────────
-  if (!rangeHarvest && !profitGrace && !pnl_pct_suspicious && pos.trailing_active) {
+  if (!rangeHarvest && !profitGrace && !pnl_pct_suspicious && pos.trailing_active && !graceRebasePending) {
     const trailing = evaluateTrailingTakeProfit(pos.peak_pnl_pct, currentPnlPct, {
       dropPct: trailingParams.dropPct,
       minPnlPct: mgmtConfig.trailingMinPnlPct,
@@ -6100,7 +6116,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   }
 
   // ── 4. Take profit (fixed target; same profit-rule guards as trailing) ─────
-  if (!rangeHarvest && !profitGrace && !pnlSuspect && effectivePnlPct != null && mgmtConfig.takeProfitPct != null && Number.isFinite(Number(mgmtConfig.takeProfitPct)) && effectivePnlPct >= Number(mgmtConfig.takeProfitPct)) {
+  if (!rangeHarvest && !profitGrace && !pnlSuspect && effectivePnlPct != null && mgmtConfig.takeProfitPct != null && !graceRebasePending && Number.isFinite(Number(mgmtConfig.takeProfitPct)) && effectivePnlPct >= Number(mgmtConfig.takeProfitPct)) {
     const exit = gateExit({
       action: "TAKE_PROFIT",
       rule: "take_profit",
@@ -6115,7 +6131,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // OOR block, whose above-range half deliberately does not run here.
   if (!pnl_pct_suspicious) {
     const rt = evaluateRoundTripHarvest(pos, currentPnlPct, mgmtConfig, active_bin, upper_bin);
-    if (rt.harvest && profitGrace) {
+    if (rt.harvest && (profitGrace || graceRebasePending)) {
       // Operator grace: the harvest is provably free, but the operator asked for no
       // profit-taking in the first minutes; it re-evaluates every tick after the grace.
     } else if (rt.harvest) {
