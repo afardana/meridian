@@ -708,7 +708,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   }
 
   log("agent", "Max steps reached without final answer");
-  return { content: "Max steps reached. Review logs for partial progress.", userMessage: goal };
+  // A SCREENER that never got a permitted tool call through (only refusals, or none) made no
+  // judgment on the candidates: a model failure, like the no-tool exits above.
+  const failed = agentType === "SCREENER" && !sawToolCall;
+  return { content: "Max steps reached. Review logs for partial progress.", userMessage: goal, ...(failed ? { noToolFallback: true } : {}) };
 }
 
 function sleep(ms) {
