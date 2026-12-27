@@ -203,6 +203,9 @@ export const config = {
     degenLaneMode:        degenLaneConfig(u, { warn: null }).configuredMode,
     degenMinTvlUsd:       u.degenMinTvlUsd ?? DEGEN_DEFAULT_MIN_TVL_USD,
     degenMaxPoolSharePct: degenLaneConfig(u).sharePct,
+    // Which eligible pool of ONE token is admitted (same-token-pool.js, 2026-12-28, operator):
+    // fee_pct = the highest base fee tier, whatever the lane; fee_rate = the older order.
+    sameTokenPoolPreference: modeFor("sameTokenPoolPreference", u.sameTokenPoolPreference),
     // ── Probe tier (plan #12, 2026-08-22) — removed 2026-10-10 (operator). A
     //    lower-conviction pick is deployed at management.deployAmountSol instead
     //    (deploy_position conviction:"low", deploy-sizing.js), with no slot cap.
@@ -1187,6 +1190,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.minTvl         != null) s.minTvl         = fresh.minTvl;
     // Degen lane (tvl-lane.js): same reader as the startup load (absent / unknown mode → shadow).
     if (overrides == null || fresh.degenLaneMode !== undefined) s.degenLaneMode = degenLaneConfig(fresh, { warn: null }).configuredMode;
+    if (overrides == null || fresh.sameTokenPoolPreference !== undefined) s.sameTokenPoolPreference = modeFor("sameTokenPoolPreference", fresh.sameTokenPoolPreference);
     if (fresh.degenMinTvlUsd != null) s.degenMinTvlUsd = fresh.degenMinTvlUsd;
     if (fresh.degenMaxPoolSharePct != null) s.degenMaxPoolSharePct = degenLaneConfig({ ...s, degenMaxPoolSharePct: fresh.degenMaxPoolSharePct }).sharePct;
     if (fresh.degenGraceMinutes != null) config.management.degenGraceMinutes = fresh.degenGraceMinutes;

@@ -559,7 +559,7 @@ describe("(f) the model never sees the market fields", () => {
         // (the crash / rug exit rules were removed); that is the only other text change since the parent.
         const b = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health")
           // The parent serialises today's config: the five degen-lane entries and the five of the harvest straddle decision (2026-12-27) are left out of the prompt now.
-          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|degenGraceMinutes|harvestStraddleDecisionMode|harvestStraddleDecisionTimeoutSec|harvestStraddleLlmM(?:inSide|in|ax)Bins)":\s*(?:"[a-z]+"|[\d.]+),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
+          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|sameTokenPoolPreference|degenGraceMinutes|harvestStraddleDecisionMode|harvestStraddleDecisionTimeoutSec|harvestStraddleLlmM(?:inSide|in|ax)Bins)":\s*(?:"[a-z_]+"|[\d.]+),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
         assert.equal(a, b, String(role));
         for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
       }

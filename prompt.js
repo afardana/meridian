@@ -16,9 +16,9 @@ import { jsonForModel } from "./market-pnl.js";
 
 // The degen-lane settings (tvl-lane.js) are mechanical: no model decision needs them, so they are
 // left out and the MANAGER / GENERAL prompts are unchanged by the lane (the SCREENER gets one
-// sentence and a candidate line, in enforce only).
+// sentence and a candidate line, in enforce only). Same for the same-token pool preference.
 function screeningForPrompt() {
-  const { degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, ...rest } = config.screening; // eslint-disable-line no-unused-vars
+  const { degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, sameTokenPoolPreference, ...rest } = config.screening; // eslint-disable-line no-unused-vars
   return rest;
 }
 // Likewise the settings of the harvest straddle decision: that question carries its own limits.

@@ -11,6 +11,7 @@ import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
 import { degenLaneConfig, tvlLaneOf } from "../tvl-lane.js";
+import { byFeeTier, feeTierPct, noteEligiblePools, sameTokenPreference } from "../same-token-pool.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
@@ -717,6 +718,104 @@ function degenLogDue(poolAddress, now = Date.now()) {
   return true;
 }
 
+/** The two per-pool gates behind admission; removes what an enforce mode drops from `admitted`. */
+async function applyPoolGates(admitted, s, filteredOut) {
+  // 24h pump gate (pump-gate.js, 2026-09-29): log-only by default. Candidates that
+  // already ran ≥ pumpGateMax24hPct in 24 h carried most of the backtest's disasters.
+  // Not shown to the LLM (it must not change decisions while in shadow).
+  const pumpMode = modeFor("pumpGateMode", s.pumpGateMode);
+  if (pumpMode !== "off" && admitted.length > 0) {
+    try {
+      const { getPoolChange24h, evaluatePumpGate } = await import("../pump-gate.js");
+      const verdicts = await Promise.all(admitted.map(async (p) => evaluatePumpGate(await getPoolChange24h(p.pool), s)));
+      const kept = [];
+      admitted.forEach((p, i) => {
+        const v = verdicts[i];
+        p._pumpGate = v;
+        if (!v.wouldSkip) { kept.push(p); return; }
+        if (pumpMode === "enforce") {
+          pushFilteredReason(filteredOut, p, `pump gate: ${v.reason}`);
+          log("screening", `[PUMP_GATE] skipping ${p.name}: ${v.reason}`);
+        } else {
+          kept.push(p);
+          log("screening", `[PUMP_GATE_SHADOW] would-skip ${p.name}: ${v.reason} (pumpGateMode=shadow)`);
+        }
+      });
+      admitted.splice(0, admitted.length, ...kept);
+    } catch (e) {
+      log("screening_warn", `pump gate error (ignored): ${e.message}`);
+    }
+  }
+
+  // Post-win cooling gate (reentry-gate.js, 2026-10-02): log-only by default. Re-entering a
+  // pool 60–240 min after a winning close there was the worst entry bucket in the history.
+  // Not shown to the LLM while in shadow.
+  const reentryMode = modeFor("reentryGateMode", s.reentryGateMode);
+  if (reentryMode !== "off" && admitted.length > 0) {
+    try {
+      const { getReentryVerdict } = await import("../reentry-gate.js");
+      const verdicts = await Promise.all(admitted.map((p) => getReentryVerdict(p.pool, s)));
+      const kept = [];
+      admitted.forEach((p, i) => {
+        const v = verdicts[i];
+        p._reentryGate = v;
+        if (!v.wouldSkip) { kept.push(p); return; }
+        if (reentryMode === "enforce") {
+          pushFilteredReason(filteredOut, p, `re-entry gate: ${v.reason}`);
+          log("screening", `[REENTRY_GATE] skipping ${p.name}: ${v.reason}`);
+        } else {
+          kept.push(p);
+          log("screening", `[REENTRY_GATE_SHADOW] would-skip ${p.name}: ${v.reason} (reentryGateMode=shadow)`);
+        }
+      });
+      admitted.splice(0, admitted.length, ...kept);
+    } catch (e) {
+      log("screening_warn", `re-entry gate error (ignored): ${e.message}`);
+    }
+  }
+}
+
+const PVP_FIELDS = ["is_pvp", "pvp_risk", "pvp_symbol", "pvp_rival_name", "pvp_rival_mint", "pvp_rival_pool", "pvp_rival_tvl", "pvp_rival_holders", "pvp_rival_fees"];
+
+/**
+ * A pool the per-pool gates dropped hands its slot to the token's next eligible pool. Mutates
+ * `admitted` (kept in the order the pools' own metrics give) and returns the pools put in.
+ * No-op without `alternates`, i.e. always in mode fee_rate. Exported for tests.
+ */
+export async function replaceDroppedPools({ admitted, beforeGates, ranked, prepare, gate, filteredOut = [] }) {
+  const kept = new Set(admitted);
+  const replacedBy = new Map();
+  for (const sv of ranked.admitted) {
+    // Not in beforeGates = removed by a token-level filter (PVP): its other pools share the reason.
+    if (!sv.alternates?.length || kept.has(sv.pool) || !beforeGates.includes(sv.pool)) continue;
+    const lost = [];
+    let current = sv.pool;
+    for (let i = 0; i < sv.alternates.length; i++) {
+      const why = filteredOut.findLast((f) => f.pool_address === current.pool)?.reason || "a pool gate";
+      lost.push({ fee_pct: feeTierPct(current), reason: why });
+      const next = { ...sv.alternates[i], alternates: sv.alternates.slice(i + 1) };
+      const p = prepare(next);
+      for (const k of PVP_FIELDS) if (sv.pool[k] !== undefined) p[k] = sv.pool[k]; // token-level
+      const list = [p];
+      await gate(list);
+      if (list.length) {
+        p._poolChoice = { others: p._poolChoice?.others || [], dropped: lost };
+        log("screening", `[POOL_FEE_PREF] ${sv.name}: the ${lost[0].fee_pct ?? "?"} % pool was dropped (${lost[0].reason}) — using the token's ${feeTierPct(p) ?? "?"} % pool`);
+        replacedBy.set(sv.pool, next);
+        break;
+      }
+      current = p;
+    }
+  }
+  if (!replacedBy.size) return [];
+  const rows = ranked.admitted.map((sv) => (kept.has(sv.pool) ? sv : replacedBy.get(sv.pool))).filter(Boolean).sort(compareSurvivors);
+  admitted.splice(0, admitted.length, ...rows.map((sv) => sv.pool));
+  // The pool now in use is no longer a rejected one.
+  const inUse = new Set(rows.map((sv) => sv.address));
+  for (let i = filteredOut.length - 1; i >= 0; i--) if (inUse.has(filteredOut[i].pool_address)) filteredOut.splice(i, 1);
+  return [...replacedBy.values()].map((sv) => sv.pool);
+}
+
 /**
  * "Rank, don't gate" admission pipeline (meteora source). Fetch a broad
  * safety-envelope universe → SAFETY hard gates only → payload-only pre-score →
@@ -770,7 +869,7 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
     if (cand) pushFilteredReason(filteredOut, cand, r.reason);
   }
   const admitted = [];
-  for (const sv of ranked.admitted) {
+  const prepare = (sv) => {
     const p = sv.pool;
     p._feeRate24hEq = sv.feeRate === -Infinity ? null : sv.feeRate;
     if (sv.scout) {
@@ -785,8 +884,15 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
     if (p.top_performer || p._isTopPerformer) {
       _topPerformerHints.set(p.pool, { bins_below: 69, bins_above: 0, shape: "spot", at: Date.now() });
     }
-    admitted.push(p);
-  }
+    // Same-token pool choice (same-token-pool.js): what the other eligible pools of the token were.
+    if (sv.alternates?.length) {
+      p._poolChoice = {
+        others: sv.alternates.map((o) => ({ pool: o.address, fee_pct: feeTierPct(o.pool), tvl: o.tvl, degen_score: degenScore(o.pool, config.opportunity) })),
+      };
+    }
+    return p;
+  };
+  for (const sv of ranked.admitted) admitted.push(prepare(sv));
   const survivors = ranked.survivors;
   for (const w of ranked.degenWouldAdmit || []) {
     if (degenLogDue(w.pool)) log("screening", `[DEGEN_LANE_SHADOW] would-admit ${w.name}: TVL $${Math.round(w.tvl)} in the degen band (degenLaneMode=shadow)`);
@@ -809,58 +915,18 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
     }
   }
 
-  // 24h pump gate (pump-gate.js, 2026-09-29): log-only by default. Candidates that
-  // already ran ≥ pumpGateMax24hPct in 24 h carried most of the backtest's disasters.
-  // Not shown to the LLM (it must not change decisions while in shadow).
-  const pumpMode = modeFor("pumpGateMode", s.pumpGateMode);
-  if (pumpMode !== "off" && admitted.length > 0) {
-    try {
-      const { getPoolChange24h, evaluatePumpGate } = await import("../pump-gate.js");
-      const verdicts = await Promise.all(admitted.map(async (p) => evaluatePumpGate(await getPoolChange24h(p.pool), s)));
-      const kept = [];
-      admitted.forEach((p, i) => {
-        const v = verdicts[i];
-        p._pumpGate = v;
-        if (!v.wouldSkip) { kept.push(p); return; }
-        if (pumpMode === "enforce") {
-          pushFilteredReason(filteredOut, p, `pump gate: ${v.reason}`);
-          log("screening", `[PUMP_GATE] skipping ${p.name}: ${v.reason}`);
-        } else {
-          kept.push(p);
-          log("screening", `[PUMP_GATE_SHADOW] would-skip ${p.name}: ${v.reason} (pumpGateMode=shadow)`);
-        }
-      });
-      admitted.splice(0, admitted.length, ...kept);
-    } catch (e) {
-      log("screening_warn", `pump gate error (ignored): ${e.message}`);
-    }
+  // Pool-specific gates (pump, re-entry). In enforce they can drop the chosen pool: the token then
+  // goes to its next eligible pool (fee_pct only), which passes the same gates first.
+  const beforeGates = [...admitted];
+  await applyPoolGates(admitted, s, filteredOut);
+  const replaced = await replaceDroppedPools({ admitted, beforeGates, ranked, prepare, gate: (l) => applyPoolGates(l, s, filteredOut), filteredOut });
+  if (replaced.length) {
+    if (momentumCfg.enabled) annotateOrganicMomentum(replaced, momentumCfg);
+    rankByFeeEfficiency(admitted);
   }
-
-  // Post-win cooling gate (reentry-gate.js, 2026-10-02): log-only by default. Re-entering a
-  // pool 60–240 min after a winning close there was the worst entry bucket in the history.
-  // Not shown to the LLM while in shadow.
-  const reentryMode = modeFor("reentryGateMode", s.reentryGateMode);
-  if (reentryMode !== "off" && admitted.length > 0) {
-    try {
-      const { getReentryVerdict } = await import("../reentry-gate.js");
-      const verdicts = await Promise.all(admitted.map((p) => getReentryVerdict(p.pool, s)));
-      const kept = [];
-      admitted.forEach((p, i) => {
-        const v = verdicts[i];
-        p._reentryGate = v;
-        if (!v.wouldSkip) { kept.push(p); return; }
-        if (reentryMode === "enforce") {
-          pushFilteredReason(filteredOut, p, `re-entry gate: ${v.reason}`);
-          log("screening", `[REENTRY_GATE] skipping ${p.name}: ${v.reason}`);
-        } else {
-          kept.push(p);
-          log("screening", `[REENTRY_GATE_SHADOW] would-skip ${p.name}: ${v.reason} (reentryGateMode=shadow)`);
-        }
-      });
-      admitted.splice(0, admitted.length, ...kept);
-    } catch (e) {
-      log("screening_warn", `re-entry gate error (ignored): ${e.message}`);
-    }
+  if (ranked.eligible) {
+    const dropped = new Set(filteredOut.filter((f) => /^(pump gate|re-entry gate|PVP hard filter)/.test(f.reason)).map((f) => f.pool_address));
+    noteEligiblePools(ranked.eligible.filter((p) => !dropped.has(p.pool)));
   }
 
   // Post-stop cooldown, shadow: the pool was admitted; say once (per pool, at most every
@@ -1167,6 +1233,48 @@ export function feeRate24hEq(p, tfMinutes) {
   return candidates.length ? Math.max(...candidates) : null;
 }
 
+// Order of the pools that passed every gate: full size, degen lane, scouts; then fee rate.
+const survivorTier = (x) => (x.scout ? 2 : x.degen ? 1 : 0);
+const compareSurvivors = (a, b) => survivorTier(a) - survivorTier(b) || b.feeRate - a.feeRate;
+
+/** One pool per base token, the first in the order above (sameTokenPoolPreference=fee_rate). */
+function onePoolPerToken(survivors, rejected) {
+  const seenMint = new Set();
+  const ranked = [];
+  for (const sv of survivors) {
+    const mint = sv.pool.base?.mint || null;
+    if (mint && seenMint.has(mint)) { rejected.push({ name: sv.name, pool: sv.address, reason: `same base token as a better-ranked pool` }); continue; }
+    if (mint) seenMint.add(mint);
+    ranked.push(sv);
+  }
+  return ranked;
+}
+
+/**
+ * One pool per base token (by mint), the one with the highest base fee tier whatever its lane;
+ * equal tiers keep the order above. The tokens are then ordered by their chosen pool. The chosen
+ * entry carries the token's other pools, best first, as `alternates` (absent when it had none).
+ */
+function onePoolPerTokenByFeeTier(survivors, rejected = []) {
+  const groups = new Map();
+  for (const sv of survivors) {
+    const key = sv.pool.base?.mint || sv; // no mint: never grouped
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(sv);
+  }
+  const ranked = [];
+  for (const group of groups.values()) {
+    const [chosen, ...alternates] = byFeeTier(group);
+    ranked.push(alternates.length ? { ...chosen, alternates } : chosen);
+    const top = feeTierPct(chosen.pool);
+    for (const o of alternates) {
+      const own = feeTierPct(o.pool);
+      rejected.push({ name: o.name, pool: o.address, reason: top === own ? "same base token as a better-ranked pool" : `same base token as a higher-fee pool (${top} % over ${own ?? "?"} %)` });
+    }
+  }
+  return ranked.sort(compareSurvivors);
+}
+
 //
 // Degen lane (tvl-lane.js, 2026-12-27): a pool with TVL in [degenMinTvlUsd, minTvl) is, in enforce,
 // admitted as a degen candidate (survivor `degen: true`, ranked after the normal pools and before
@@ -1231,23 +1339,24 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
   }
   // Full-size candidates first, then degen-lane pools, then scouts; each group by fee rate
   // (desc). One pool per base token (the executor refuses a second position on the same base
-  // mint anyway).
-  const tier = (x) => (x.scout ? 2 : x.degen ? 1 : 0);
-  survivors.sort((a, b) => tier(a) - tier(b) || b.feeRate - a.feeRate);
-  const seenMint = new Set();
-  const ranked = [];
-  for (const sv of survivors) {
-    const mint = sv.pool.base?.mint || null;
-    if (mint && seenMint.has(mint)) { rejected.push({ name: sv.name, pool: sv.address, reason: `same base token as a better-ranked pool` }); continue; }
-    if (mint) seenMint.add(mint);
-    ranked.push(sv);
-  }
+  // mint anyway): which one is sameTokenPoolPreference (same-token-pool.js).
+  survivors.sort(compareSurvivors);
+  const preferFeeTier = sameTokenPreference(cfg) === "fee_pct";
+  const ranked = preferFeeTier ? onePoolPerTokenByFeeTier(survivors, rejected) : onePoolPerToken(survivors, rejected);
   const n = Math.max(1, Number(limit ?? cfg.rankAdmitCount ?? 5));
   const admitted = ranked.slice(0, n);
   for (const sv of ranked.slice(n)) rejected.push({ name: sv.name, pool: sv.address, reason: `ranked #${ranked.indexOf(sv) + 1} by fee rate (${sv.feeRate === -Infinity ? "?" : sv.feeRate.toFixed(2)}%/d), top ${n} admitted` });
   // Shadow: what enforce would have put into the slots the normal pools leave free.
   const degenWouldAdmit = [];
-  if (degenShadow.length) {
+  if (degenShadow.length && preferFeeTier) {
+    // The same selection with the band's pools in: a token's higher-fee band pool would replace
+    // its normal one, and the lane would follow.
+    const inBand = new Set(degenShadow.map((sv) => sv.pool));
+    const all = [...survivors.filter((sv) => !inBand.has(sv.pool)), ...degenShadow.map((sv) => ({ ...sv, degen: true }))].sort(compareSurvivors);
+    for (const sv of onePoolPerTokenByFeeTier(all).slice(0, n)) {
+      if (sv.degen) degenWouldAdmit.push({ name: sv.name, pool: sv.address, tvl: sv.tvl });
+    }
+  } else if (degenShadow.length) {
     const normal = admitted.filter((sv) => !sv.scout);
     const taken = new Set(ranked.filter((sv) => !sv.scout).map((sv) => sv.pool.base?.mint).filter(Boolean));
     for (const sv of degenShadow.sort((a, b) => b.feeRate - a.feeRate)) {
@@ -1258,7 +1367,11 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
       degenWouldAdmit.push({ name: sv.name, pool: sv.address, tvl: sv.tvl });
     }
   }
-  return { admitted, rejected, survivors: ranked.length, ...(degenWouldAdmit.length ? { degenWouldAdmit } : {}) };
+  return {
+    admitted, rejected, survivors: ranked.length,
+    ...(degenWouldAdmit.length ? { degenWouldAdmit } : {}),
+    ...(preferFeeTier ? { eligible: survivors.map((sv) => sv.pool) } : {}),
+  };
 }
 
 

@@ -364,6 +364,7 @@ const WRITABLE = [
   "topPerformersEnabled", "topPerformersRequireTrend", "topPerformerTrendTimeframe", "topPerformersMinTvl",
   "topPerformersLimit", "topPerformerTrendCandles", "minTxPerMin", "minVolumeTvlRatio", "blockPvpSymbols",
   "degenLaneMode", "degenMinTvlUsd", "degenMaxPoolSharePct", "degenGraceMinutes", // 2026-12-27, operator: tunable from the menu
+  "sameTokenPoolPreference", // 2026-12-28, operator: highest fee tier among one token's pools
   "harvestStraddleDecisionMode", // 2026-12-27, operator: the model may decide a harvest
   "managementIntervalMin", "screeningIntervalMin",
   "tvlFloorExitMode", "tvlFloorExitDistressMode", "tvlFloorExitUsd", "tvlFloorExitMinReadings", "tvlFloorExitMinMinutes",
