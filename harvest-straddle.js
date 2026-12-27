@@ -137,8 +137,12 @@ export async function decideHarvestStraddle({ p, tracked, cfg = {}, log = defaul
   } else {
     log("straddle", `[STRADDLE_SHADOW] would straddle ${pair} after the harvest: trend up (${d.reason}); ${d.params.shape} ${straddleWidthText(d.params, p, tracked)}, ${Math.round(d.params.ratio * 100)}% to base — harvestStraddleMode=shadow, closing to cash`);
   }
-  // For the ceiling in straddle-decision.js: d.ceiling exists only when the trend is confirmed.
-  return { ...d, trend_net_pct: Number.isFinite(trend?.netGainPct) ? trend.netGainPct : null };
+  // For straddle-decision.js: d.ceiling exists only when the trend is confirmed, and too few candles
+  // read as a net move of 0, so whether the trend was measured at all is said separately (the same
+  // count as in isRebalanceTrendIncreasing).
+  const needed = Math.max(3, Number(Number(cfg.harvestStraddleTrendCandles ?? 3) || 6));
+  const usable = Array.isArray(trend?.candles) && trend.candles.length >= needed;
+  return { ...d, trend_usable: usable, trend_net_pct: usable && Number.isFinite(trend.netGainPct) ? trend.netGainPct : null };
 }
 
 // ── Stage C funding headroom (2026-09-30) ────────────────────────────────────

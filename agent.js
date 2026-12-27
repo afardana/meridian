@@ -290,6 +290,9 @@ export async function loadPromptPortfolio(agentType, readers = { getWalletBalanc
   return Promise.all([readers.getWalletBalances(), readers.getMyPositions()]);
 }
 
+/** Whether a request failed only because the caller's budget ran out: a timeout, with nothing left. Any other error counts. */
+export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error instanceof OpenAI.APIConnectionTimeoutError || error?.name === "AbortError");
+
 /**
  * One plain completion for a role: no tools, no lessons / portfolio prompt, one answer text
  * (2026-12-27, the harvest straddle question — straddle-decision.js). Same provider chain as
@@ -322,8 +325,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
       }, { timeout: left(), maxRetries: 0 });
     } catch (error) {
       // Cut off by this caller's own short budget: says nothing about the provider, raises no alert.
-      const ownDeadline = left() <= 250 && (error instanceof OpenAI.APIConnectionTimeoutError || error?.name === "AbortError");
-      if (!ownDeadline) recordProviderFailure({ role, model: usedModel, error });
+      if (!cutOffByOwnBudget(error, left())) recordProviderFailure({ role, model: usedModel, error });
       throw error;
     }
     const text = textOf(response?.choices?.[0]?.message);

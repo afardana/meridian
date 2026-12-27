@@ -1578,6 +1578,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       markStateChanged(); // announce even if the close ultimately fails — a failed close matters too
       const closeCtx = { pair: p.pair, reason, key: `close:${p.position}` };
       await liveMessage?.toolStart("close_position", closeCtx);
+      act.on_close?.before(); // straddle-decision.js: a kept cash-out records whether its close completed
       const res = await executeTool("close_position", {
         position_address: p.position,
         reason,
@@ -1586,6 +1587,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         ...(holdOverride ? { hold_override: act.hold_override } : {}),
       }).catch(e => ({ error: e.message }));
       const ok = res?.success !== false && !res?.error && !res?.blocked;
+      act.on_close?.after(ok ? null : String(res?.error || res?.reason || "unknown"));
       await liveMessage?.toolFinish("close_position", res, ok, closeCtx);
       if (ok) {
         _closeRetryState.delete(p.position);

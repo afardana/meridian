@@ -22,7 +22,7 @@ break-even over the 30 days to 2026-11-25 (15 closes, wallet +◎0.008).
 
 ## Capture
 `straddle_decision` on the position and the perf record, last 6 per position: time, mode, source
-(`llm`, `rule` = no provider answered, `timeout`, `invalid`, `ceiling` = not asked, the trend ceiling in enforce), action, bins, base share, reason,
+(`llm`, `rule` = no provider answered, `timeout`, `invalid`, `ceiling` = not asked, the trend ceiling in enforce, `no_candles` = not asked, the trend rule had no usable candles), action, bins, base share, reason,
 `rule_would`, model, latency, PnL at the decision, executed or why not.
 
 ## Feasibility
