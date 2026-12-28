@@ -1,0 +1,225 @@
+# Position agent — contract between the gate / runner (part A) and the core (part B)
+
+2026-12-28, version 1. Part A owns every existing file plus `position-agent-gate.js`, `close-runner.js`,
+`position-step.js`. Part B owns `position-agent.js`, `position-agent-context.js`,
+`position-agent-schema.js`, `untrusted-text.js`, `db/agent-decision-store.js`, its migration and grader.
+Spec: plan 20. The repo is public: "the internal gateway" / "the gateway model", never a name, host or id.
+
+## 0. Wiring
+
+Part B exports ONE factory. It imports nothing from index.js / state.js; everything arrives in `deps`.
+
+```js
+// position-agent.js
+export function createPositionAgent(deps) {
+  return {
+    notifyAgentTrigger(trigger) {},      // called by the hooks: synchronous, returns at once, may be called every tick
+    urgentAvailable() { return true; },  // false (urgent breaker known open / no gateway) → part A opens NO window
+    start() {}, stop() {},               // heartbeat timer (unref'd); stop() also aborts running calls. Both idempotent
+    onModeChange(mode) {},               // "off" → drop the queue and abort calls at once
+    status() { return {}; },             // small plain object for /agent status, GET health and the report doc
+    recentDecisions(position, n) { return []; }, // for /why: sync or a promise, newest first (shape in §7)
+    dailySummary() { return null; },     // for the briefing: { decisions, invalid, p50_ms, p95_ms, … } or null
+  };
+}
+```
+
+index.js (part A) exposes `installPositionAgentCore(core)` and `positionAgentCoreDeps()`. The merge step is
+two lines in index.js, at the marker `POSITION AGENT CORE`:
+
+```js
+import { createPositionAgent } from "./position-agent.js";
+installPositionAgentCore(createPositionAgent(positionAgentCoreDeps()));
+```
+
+Without an installed core the agent is INERT whatever the mode key says: no hook, no window, no field.
+Part A calls `start()` from startCronJobs, `stop()` from schedulerStopSteps, `onModeChange` on every mode change.
+Every call into the core is wrapped in try/catch; a throw is logged and ignored.
+
+## 1. Modes and keys (all `config.management`, operator only: user-config.json, `/agent`, `POST /command/agent`)
+
+`positionAgentConfig(mgmt)` (position-agent-gate.js) is the ONLY reader; it clamps and never throws.
+
+| Key | Default | Range | Field in the parsed object |
+|---|---|---|---|
+| `positionAgentMode` | off | off / shadow / on; absent, unknown → off (case-sensitive) | `mode` |
+| `positionAgentOnHold` | true | only false / "false" switch it off | `onHold` |
+| `positionAgentStopWindowSec` | 5 | 0–10 | `stopWindowMs` |
+| `positionAgentSoftWindowSec` | 12 | 0–30 | `softWindowMs` |
+| `positionAgentStopDeferMaxMin` | 10 | 0–30 (0 = no stop deferral) | `stop.maxMin` |
+| `positionAgentStopDeferMaxLossPp` | 4 | 0.5–10 | `stop.maxLossPp` |
+| `positionAgentStopDeferMaxCount` | 1 per position, all stop families together | 0–3 | `stop.maxCount` |
+| `positionAgentStopDeferMaxOpen` | 1 across the book | 1–5 | `stop.maxOpen` |
+| `positionAgentSoftDeferMaxMin` | 30 | 0–240 | `soft.maxMin` |
+| `positionAgentSoftDeferMaxLossPp` | 3 | 0.5–15 | `soft.maxLossPp` |
+| `positionAgentSoftDeferMaxCount` | 2 per family | 0–10 | `soft.maxCount` |
+| `positionAgentDeferMaxTotalMin` | 90 per position | 0–600 | `maxTotalMin` |
+| `positionAgentHeartbeatMin` | 10 | 0–240 (0 = events only) | `heartbeatMin` (core) |
+| `positionAgentMovePp` / `positionAgentMoveBins` | 3 / 8 (step-100 bins) | 0.5–50 / 1–200 | `movePp` / `moveBins` |
+| `positionAgentMaxConcurrent` | 4 | 1–8 | `maxConcurrent` (core) |
+| `positionAgentMaxClosesPerHour` / `PerDay` | 4 / 12 | 0–60 / 0–200 | `closesPerHour` / `closesPerDay` |
+
+`shadow`: triggers fire and the core asks and journals; `submitAgentDecision` answers
+`{ accepted: false, why: "shadow", would: "<what on would have done>" }`. No window, no deferral, no close.
+
+## 2. Families
+
+| Class | Families | |
+|---|---|---|
+| `stop` | stop_loss, young_stop, probation_stop, grace_backstop, hold_limit | deferrable once per position |
+| `soft` | trailing_tp, take_profit (also on HOLD), oor_above, oor_above_unfilled, oor_below, low_yield, max_hold, surge_decay, toxic_conversion | deferrable twice per family |
+| never | tvl_floor, flow_guard, harvest (owned by straddle-decision.js), every operator close, the resume of a close already started (close_resume), agent, anything unknown | no question, no window |
+
+`agentFamilyClass(family)` → `"stop" | "soft" | null`.
+
+## 3. Persisted fields on the position row (absent until the agent first touches the position)
+
+```
+agent_seq       integer ≥ 1. +1 on: range change, capital change, percent-basis switch, HOLD / hands-off /
+                note change, straddle, a wallet operation of ours starting on the position, every agent execution.
+agent_question  { episode, family, action, class, asked_at, seq, answer: null | { decision_id, action:"defer"|"act",
+                minutes, floor_pnl_pct, reason, at } }          a rule's breach the core was asked about
+agent_window    { episode, family, class, action, exit, exit_context, opened_at, until, pnl_pct, boot_id }
+agent_deferral  { id, decision_id, class, family, action, started_at, until, minutes, grant_pnl_pct, floor_pnl_pct,
+                count, total_min, reason, model, held, exit, last_pnl_pct, last_bin, suspect_floor_hits }
+agent_budget    { stop_count, soft_count: { family: n }, minutes_used, floors: { stop, soft } }
+agent_last      { at, action, reason (≤ 200), decision_id, model }
+agent_stamp     { decision_id, action:"close", seq, at }         HOLD override, see §6
+agent_history   { decisions, closes, windows: { count, timeouts, total_wait_ms }, deferrals: [last 8] }  → perf record `agent`
+```
+
+Caps: `reason` 200 characters, `deferrals` 8, one window / deferral / question at a time. Never write these
+fields from the core.
+
+Book-wide state (state_meta singleton, part A): times of discretionary closes (24 h), stop-deferral outcomes, tripwire.
+
+## 4. The gate's pure API (`position-agent-gate.js`, leaf: no imports)
+
+Every function takes the row and returns values; none mutates. `patch` = fields to assign to the row
+(a value of `undefined` deletes). `cfg` = `positionAgentConfig(mgmt)`, `reading` =
+`{ pnl_pct, active_bin, bin_step, trusted, at }`.
+
+- `openWindow(row, exit, reading, cfg, now, { episode, exitContext, levels, bootId, urgentAvailable, screeningPausesPoller, stopOpenElsewhere, stopTripped })`
+  → `{ opened: true, patch, until }` | `{ opened: false, why }` (then the rule acts now)
+- `recordDecision(row, decision, reading, cfg, now, ctx)` → `{ accepted, why?, effect: "stored" | "deferred" | "act" | "none", patch, clamped? }`
+- `gateVerdict(row, exit, reading, cfg, now, ctx)` →
+  `{ verdict, exit?, why?, patch? }`, verdict one of
+  `"act"` (pass the rule's exit on) · `"wait"` (window open) · `"defer-active"` (suppress this exit) ·
+  `"expired"` (close with the returned latched exit) · `"floor-hit"` (same) · `"none"` (no exit, nothing pending)
+
+Final bound of a deferral (all figures in % of capital, higher = closer to break-even):
+
+```
+stop:  floor = max( first_grant − loss,  level − maxLossPp,  stopLossPct − maxLossPp,  next deeper stop level )
+soft:  floor = max( first_grant − loss,  previous soft floor,  stopLossPct )
+loss  = min(requested, class maxLossPp);  until = started_at + min(requested, class maxMin, minutes left of maxTotalMin)
+```
+
+`level` = the deferred rule's own threshold. A grant with less than 0.5 pp of room to its floor is refused.
+
+## 5. Decision object and runner
+
+```js
+decision = {
+  decision_id,            // string, unique, ≤ 64 chars
+  position,               // full address (the core keeps the P1 alias map)
+  agent_seq,              // the value getView() returned when the context was built
+  action,                 // "hold" | "defer" | "close" | "claim" | "note"
+  family,                 // required for "defer"; for "close"/"hold" at a breach: the breached family
+  episode,                // copy of trigger.episode when the decision answers a rule breach, else null
+  minutes, floor_pnl_pct, // "defer" only; requests, clamped down, never up. Missing → the class maximum
+  reason,                 // ≤ 200 chars, already cleaned
+  model, asked_at, answered_at,   // ms or ISO
+  pnl_shown_pct,          // the PnL figure in the context; REQUIRED for a "close" with no rule breached
+  lane,                   // "urgent" | "standard"
+  confirmations,          // optional, informational; the runner keeps its own record of the first look
+}
+const { accepted, executed, why, clamped, retry } = await submitAgentDecision(decision);
+```
+
+Never throws, never rejects. Meaning:
+
+| action | rule breached (question or window open) | no rule breached |
+|---|---|---|
+| hold | "let the rule act": an open window closes at once, otherwise the rule closes when it confirms | recorded, nothing else |
+| defer | stored until the rule confirms, or granted at once when the window is open | refused `no rule breached` |
+| close | window open → the rule's own close runs now; not confirmed yet → agent close, one answer is enough | two looks |
+| claim | – | claims through the normal path; ≤ 1 per 60 min per position |
+| note | recorded | recorded |
+
+**Two looks.** The first discretionary `close` returns `{ accepted: false, why: "second_look_required",
+retry: { not_before, not_after } }` (45–90 s after `answered_at`). The core asks again, independently, on a
+fresh context, without mentioning the first answer. A second `close` with a different `decision_id`,
+`asked_at` ≥ the first `answered_at`, `answered_at` inside the window and an unchanged `agent_seq` runs. A `hold` (or anything else)
+in between erases the first look.
+
+Checked at execution, in this order: mode on · core installed · not draining · tracked and open · not hands-off ·
+HOLD only with `positionAgentOnHold` · `agent_seq` equal · decision age (`answered_at` ≤ 15 s urgent, ≤ 60 s
+other) · no operation on the position in flight · 4 / h and 12 / day (closes) · then, inside one exclusive section,
+a fresh read: management-ready, not suspicious, no capital re-base or bot flow pending, PnL within 2 pp of
+`pnl_shown_pct` (not at a breach). `why` is one short machine-readable word or phrase; treat unknown values as final.
+
+## 6. HOLD and reasons
+
+`hold_override: "position_agent"` (hold-override.js). Stamp `agent_stamp`, written ONLY by the runner, synchronously
+right before the close, valid 60 s, cleared in `finally`; opens only with mode `on`, `positionAgentOnHold`, no
+hands-off, and `stamp.seq === agent_seq`. The core has no way to write it. `hold_mode` is never changed.
+Agent close: exit action `AGENT_CLOSE`, rule / family `agent`, reason `Position agent: <reason>`.
+
+## 7. Triggers (`notifyAgentTrigger`)
+
+```js
+{ position, pair, pool, kind, urgent, at, agent_seq,
+  episode,       // rule breaches only: a string that identifies this breach
+  exit,          // rule breaches only: { action, family, class, rule, reason, threshold_pct }
+  window_until,  // ms, when a window is already open; else null
+  reading,       // { at, pnl_pct, active_bin, lower_bin, upper_bin, in_range, ready, suspect } or null
+  detail }       // small object, per kind
+```
+
+| kind | urgent | when |
+|---|---|---|
+| `rule_breach` | yes | first breach of a deferrable rule (streak count 1) |
+| `window_open` | yes | the rule confirmed and waits (same `episode`; do not ask twice for one episode) |
+| `deferral_ending` | yes | 60 s before the end, or half of the allowed loss used (once each) |
+| `hold_rule` | yes | a HOLD rule's own proof started (take profit on HOLD, thin-pool limit) |
+| `tvl_count` | no (first in queue) | the TVL exit's count started, or its liquidity ratio fell ≥ 15 points |
+| `pnl_move`, `bin_move` | no | since the last trigger or decision |
+| `range_edge` | no | left / re-entered the range, or within 5 bins of an edge |
+| `grace_ending`, `grace_end` | no | 5 min before, and at, the end of a profit grace |
+| `giveback` | no | a step of the held give-back alert |
+| `flow_count` | no | flow guard or its shadow started counting |
+| `adopted`, `rerange`, `capital_change` | no | state changes |
+| `fees` | no | unclaimed fees over the claim minimum that the cycle did not claim |
+| `valuation_ready` | no | readings usable again after > 2 min |
+| `operator_change` | no | note, HOLD or hands-off changed |
+| `review` | no | `detail: { source: "instruction" | "health", text }` — replaces the cycle's MANAGER call |
+
+The heartbeat is the core's own timer. Movement kinds fire only on usable readings.
+
+## 8. Read access: `positionAgentCoreDeps()`
+
+```js
+{
+  config: () => positionAgentConfig(...),     // parsed, current
+  now: Date.now, log(category, line),
+  submitAgentDecision,
+  listOpenPositions(),   // [{ position, pair, pool, held, hands_off, capital_sol, agent_seq }]
+  getView(position),     // null when closed; else a frozen copy:
+                         // { agent_seq, row (tracked row), reading (last scan row), reading_at, ready, suspect,
+                         //   owner, held, hands_off, grace_min_left, rules: [...], deferral: {...}, pool: {...}|null }
+                         // rules[]: { family, class, state: "live"|"paused"|"off", threshold_pct, value_pct, distance_pp, streak, note }
+                         // deferral: { active: {family, until, floor_pnl_pct}|null, stop_left, soft_left: {family:n}, minutes_left }
+  tickRing(position, n), // [{ at, pnl_pct, active_bin }] oldest first, in-memory, usable readings only
+  tickPath(position, { sinceMs }),   // Promise of price_ticks rows (pg), [] on failure
+  candles(pool, { timeframe, limit }), // Promise; may reject
+  ask({ system, user, label, timeoutMs, maxTokens }), // Promise<{ text, model }>: agent.js singleCompletion, role MANAGER
+}
+```
+
+`ask` walks gateway → Claude → last resort. For the urgent lane the core must pass a `timeoutMs` no longer than the
+time left to `window_until` and must drop an answer that comes later (the runner refuses it anyway).
+
+## 9. `/why` rows (from `recentDecisions`)
+
+`{ at, action, family?, reason, valid, executed, refused_why?, pnl_shown_pct?, model }`.
