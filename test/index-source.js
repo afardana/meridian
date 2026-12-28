@@ -24,6 +24,7 @@ const AGENT_PARTS = [
   [/^ *\/\/ Position agent: (?:its loss|a deferral or).*\n/gm, "", 2],
   [/^ *\/\/ an answer closes at once, as before; .*\n/gm, "", 1],
   [/^ *if \(holdLimitExit\?\.agent_latched .*\n/gm, "", 1],
+  [/^ *holdLimitExit\?\.announce\?\.\(\);.*\n/gm, "", 2],
   [/let holdLimitExit = /g, "const holdLimitExit = ", 2],
   [/^      let exit = await applyExitGates/gm, "      const exit = await applyExitGates", 1],
   [/^ *const run = \(spec\) => .*\n *const rpt = holdLimitExit\.agent_latched .*\n/gm, "          const rpt = await executeManagementActions([p], new Map([[p.position, actionSpec]]), {});\n", 1],
@@ -43,6 +44,11 @@ function withoutAgent(step) {
 export function indexSource() {
   const step = withoutAgent(read("position-step.js"));
   let s = read("index.js");
+  // A stop that waits for the agent keeps screening from starting (position-agent-deadlines.test.js).
+  for (const re of [/  \/\/ A stop waits for the position agent:[\s\S]*?_stopPendingLogged = false;\n/, / \|\| _agentHooks\.stopPending\(\)(?=\) return;)/]) {
+    if (!re.test(s)) throw new Error(`index.js: no match for ${re}`);
+    s = s.replace(re, "");
+  }
   for (const [line, name, extra] of [[/^ *if \(await pollerPositionStep\(p, .*$/m, "pollerPositionStep", 4], [/^ *await managementExitStep\(p, .*$/m, "managementExitStep", 2]]) {
     if (!line.test(s)) throw new Error(`index.js no longer calls ${name}`);
     s = s.replace(line, () => inline(body(step, name), extra));

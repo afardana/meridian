@@ -2,8 +2,8 @@
  * The one place where the position agent touches the rest of the bot (contract: plan 20 part A,
  * `positionAgentCoreDeps()`). Everything injected is wrapped here so that a missing or throwing
  * dependency reads as "unknown" and never as a decision; a contract change is an edit of this file.
- * Leaf: imports nothing.
  */
+import { deferralFloor } from "./position-agent-gate.js";
 
 const quiet = (fn, fallback) => { try { const v = fn(); return v === undefined ? fallback : v; } catch { return fallback; } };
 const fin = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -45,8 +45,8 @@ export const promptLimits = (cfg = {}) => ({
 
 /**
  * What may be asked for at this breach, or null when no deferral is possible (then nothing is
- * asked and the rule acts). The gate computes the final bound; this one is never wider than what
- * the config and the view allow, so the model is not offered more than it can get.
+ * asked and the rule acts). The same formula as the gate's grant (deferralFloor, on the view's levels and
+ * earlier limits), so the model is offered exactly what it can get on this reading.
  */
 export function deferBounds(view, exit, cfg) {
   const cls = exit?.class === "stop" ? cfg.stop : exit?.class === "soft" ? cfg.soft : null;
@@ -57,12 +57,14 @@ export function deferBounds(view, exit, cfg) {
   const maxMinutes = Math.min(fin(cls.maxMin) ?? 0, fin(d.minutes_left) ?? fin(cfg.maxTotalMin) ?? 0);
   const loss = fin(cls.maxLossPp) ?? 0;
   if (!(left > 0) || !(maxMinutes > 0) || !(loss > 0)) return null;
-  const level = fin(exit.threshold_pct);
-  const floor = Math.max(pnl - loss, exit.class === "stop" && level != null ? level - loss : -Infinity);
-  const minFloorPnlPct = Math.ceil(floor * 100 - 1e-6) / 100 + 0; // + 0: never −0
-  if (pnl - minFloorPnlPct < MIN_FLOOR_ROOM_PP) return null;
+  const floor = deferralFloor({ cls: exit.class, family: exit.family, pnl, lossPp: loss, cfg, levels: d.levels ?? {}, stopLossPct: d.stop_loss_pct ?? null, previous: d.floors?.[exit.class] ?? null });
+  if (pnl - floor < MIN_FLOOR_ROOM_PP) return null;
+  const minFloorPnlPct = Math.ceil(floor * 100 - 1e-9) / 100 + 0; // + 0: never −0
   return { allowed: ["let_rule_act", "defer"], family: exit.family, maxMinutes, minFloorPnlPct, pnlPct: pnl };
 }
+
+/** The figure a look judges by: the plain percent, or on the cost basis after a partial withdrawal (reading-proof.js). */
+export const judgedPnl = (view) => fin(view?.proof?.pnl) ?? fin(view?.reading?.pnl_pct);
 
 /** The view split into what the context builder takes. */
 export function contextInputs(view) {
@@ -71,7 +73,7 @@ export function contextInputs(view) {
   return {
     p: view.reading ?? {},
     tracked: { ...tracked, adopted: view.owner ? view.owner !== "bot" : tracked.adopted, hold_mode: view.held === true },
-    flow, deferral: view.deferral?.active ?? null, rules: view.rules ?? null, graceMinLeft: view.grace_min_left ?? null, pool: view.pool ?? null, closes: view.closes ?? null,
+    proof: view.proof ?? null, flow, deferral: view.deferral?.active ?? null, rules: view.rules ?? null, graceMinLeft: view.grace_min_left ?? null, pool: view.pool ?? null, closes: view.closes ?? null,
   };
 }
 
@@ -86,7 +88,7 @@ export function toDecision({ id, position, view, answer, lane, trigger = null, m
     ...(answer.action === "defer" ? { minutes: answer.minutes, floor_pnl_pct: answer.floor_pnl_pct } : {}),
     reason: Array.from(answer.reason).slice(0, 200).join(""),
     model, asked_at: askedAt, answered_at: answeredAt,
-    pnl_shown_pct: fin(view.reading?.pnl_pct), lane,
+    pnl_shown_pct: breach ? fin(view.reading?.pnl_pct) : judgedPnl(view), lane,
     ...(look === 2 ? { confirmations: 2 } : {}),
   };
 }

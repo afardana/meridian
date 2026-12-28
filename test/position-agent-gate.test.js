@@ -171,7 +171,7 @@ test("loss limit: a drop the bins do not explain needs a second reading 5 s late
   assert.equal(G.gateVerdict(r, null, read(-9, { active_bin: -14 }), on(), T0 + 1000, ctx({ lastReading: last })).verdict, "floor-hit", "14 bins explain it");
 });
 
-test("expiry: rule still there → closes; gone → recovered; unusable reading → decided on the next one", () => {
+test("expiry: rule still there → closes; gone → recovered; nobody can tell → a stop closes, a softer rule decides on its next reading", () => {
   const r = deferred(EXITS.trail, 4, { minutes: 5 });
   const t = T0 + 5 * 60_000;
   const v = G.gateVerdict(r, EXITS.trail, read(3), on(), t, ctx());
@@ -181,7 +181,24 @@ test("expiry: rule still there → closes; gone → recovered; unusable reading 
   assert.equal(g.verdict, "none");
   assert.equal(g.ended.end, "recovered");
   assert.equal(apply(r, g.patch).agent_budget.minutes_used, 5);
-  assert.equal(G.gateVerdict(r, null, read(5, { trusted: false }), on(), t, ctx()).ended, undefined);
+  const u = G.gateVerdict(r, null, read(5, { trusted: false }), on(), t, ctx());
+  assert.deepEqual([u.verdict, u.ended.end, apply(r, u.patch).agent_deferral], ["none", "unjudged", undefined]);
+  const s = deferred(EXITS.stop, -22.6, { minutes: 5 });
+  const c = G.gateVerdict(s, null, read(-9, { trusted: false }), on(), t, ctx());
+  assert.deepEqual([c.verdict, c.ended.end, c.exit.family], ["floor-hit", "unjudged", "stop_loss"]);
+  const s2 = apply(s, c.patch);
+  assert.equal(G.gateVerdict(s2, null, read(-1, { trusted: false }), on(), t + 5000, ctx()).verdict, "floor-hit", "until it is closed");
+  assert.equal(s2.agent_history.deferrals.length, 1);
+  assert.equal(apply(s2, G.interrupt(s2, "operator", t + 6000)).agent_history.deferrals.length, 1, "booked once");
+});
+
+test("a deferral that ends in silence: booked, its close due from then on, no second deferral", () => {
+  const s = deferred(EXITS.stop, -22.6, { minutes: 5 });
+  const x = apply(s, G.makeCloseDue(s, "no_reading", T0 + 20_000));
+  assert.equal(x.agent_history.deferrals[0].ended_by, "no_reading");
+  assert.match(G.dueExit(x.agent_deferral).reason, /^Stop loss.*ended without a usable reading\)$/);
+  assert.deepEqual(G.makeCloseDue(x, "no_reading", T0 + 21_000), {});
+  assert.match(G.deferralBlocked(x, "trailing_tp", on(), ctx()), /is running/);
 });
 
 test("another process's window is dropped; mode off or shadow never touches an exit", () => {

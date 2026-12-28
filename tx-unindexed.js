@@ -190,6 +190,7 @@ export function txUnindexedLine(event, pair, mode = "enforce") {
  *   announce(address) → events[]          once per read, after the fetch: the "start" event
  *   noteOwnTx(address, now)               the bot sends / sent a transaction on it
  *   status(address) → { active, explained, flag } | null
+ *   activityAt(address, now) → ms | null  last time a transaction on it was seen or still settling, explained or not
  *   noteFlaggedReading(address)           a reading was marked unverified
  * Events: { type: "start" | "indexed" | "indexed_further" | "settled" | "timeout", address, ms?,
  * from?, to?, moved?, summary? } — emitted only for an unexplained episode. "indexed" /
@@ -209,6 +210,7 @@ export function createTxUnindexedGuard() {
   const finish = (address, s, type, now, { settled = false } = {}) => {
     const ep = s.episode;
     s.episode = null;
+    s.activityAt = now;
     if (ep.moves.length > 0) s.totals = ep.baseline; // the latest totals seen
     if (!ep.announced || ep.explained) return [];
     const first = ep.moves[0] ?? null;
@@ -263,6 +265,7 @@ export function createTxUnindexedGuard() {
       if (trigger) {
         const explained = !!ownFlow || !!s.own; // decided here, once: the order of note and observation
         s.own = null;                           // a note explains one change
+        s.activityAt = now;
         const ep = s.episode;
         if (ep) {
           // A second transaction inside the episode: the totals have not moved yet (or the
@@ -341,6 +344,10 @@ export function createTxUnindexedGuard() {
       const ep = byPosition.get(address)?.episode;
       if (!ep) return null;
       return { active: true, explained: !!ep.explained, flag: !ep.explained, since: ep.firstAt };
+    },
+    activityAt(address, now = Date.now()) {
+      const s = byPosition.get(address);
+      return s?.episode ? now : s?.activityAt ?? null;
     },
     noteFlaggedReading(address) {
       const ep = byPosition.get(address)?.episode;

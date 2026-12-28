@@ -44,6 +44,8 @@ import { flowGuardMode, parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRef
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
+import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
+import { createAgentCandles } from "./candle-cache.js";
 import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
@@ -733,7 +735,8 @@ const _agentHooks = createAgentHooks({
   screeningPausesPoller: () => _screeningBusy && _screeningCycleMode !== "enforce",
   graceMinLeft: (row) => profitGraceRemainingMin(row, config.management), handsOff: (row) => handsOffActive(row), unsettled: agentUnsettled,
   urgentReady: () => gatewayAnswersFor("MANAGER", config.llm.managementModel),
-  bootId: _agentBootId, log, armWindow: (addr, episode, until) => _closeRunner.armWindow(addr, episode, until), onDeferral: onAgentEvent,
+  txActivityAt: positionTxActivityAt,
+  bootId: _agentBootId, log, armWindow: (addr, episode, until) => _closeRunner.armWindow(addr, episode, until), watchDeferral: (addr) => _closeRunner.watchDeferral(addr), onDeferral: onAgentEvent,
 });
 const _closeRunner = createCloseRunner({
   mgmt: () => config.management, hooks: _agentHooks, getRow: (addr) => peekTrackedPosition(addr), updateFields: updateAgentFields,
@@ -747,12 +750,22 @@ const _closeRunner = createCloseRunner({
   waitBlocker: () => (_agentRuntime ? _agentRuntime.waitBlocker() : null),
   processBlocker: (addr, opts) => (_agentRuntime ? _agentRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
   runExclusive: (check, work) => (_agentRuntime ? _agentRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
+  latchedBlocker: (addr) => (_agentRuntime ? _agentRuntime.latchedBlocker(addr) : "the PnL poller is stopped"),
+  runLatched: (check, work) => (_agentRuntime ? _agentRuntime.runLatched(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
+  claimWorthIt: (p) => (p.unclaimed_fees_usd ?? 0) >= claimMinimum(), bootId: _agentBootId,
   readRow: async (addr) => (await getMyPositions({ force: true, silent: true }))?.positions?.find((p) => p.position === addr) ?? null,
   buildExitAction: (p, exit, extra) => buildExitAction(p, exit, extra), finalizeExit,
   execute: (p, action) => executeManagementActions([p], new Map([[p.position, action]]), {}),
   clearHistory: (addr) => clearPriceHistory(addr), onEvent: onAgentEvent, log,
 });
 export { _agentHooks as _agentHooksForTest, _closeRunner as _closeRunnerForTest };
+
+/** `minClaimAmount` (USD) in the unit of `unclaimed_fees_usd` (SOL under solMode); no price known → never. */
+function claimMinimum() {
+  if (!config.management.solMode) return config.management.minClaimAmount;
+  const px = getSolPriceUsd();
+  return px > 0 ? config.management.minClaimAmount / px : Infinity;
+}
 
 /** The agent core (position-agent.js). null removes it. */
 export function installPositionAgentCore(core) {
@@ -761,6 +774,7 @@ export function installPositionAgentCore(core) {
 
 /** Everything the agent core may read and call (position-agent-contract.md §8). */
 export function positionAgentCoreDeps() {
+  const agentCandles = createAgentCandles({ fetchCandles: fetchPoolCandles });
   const handsOff = (row) => handsOffActive(row);
   return {
     config: () => positionAgentConfig(config.management),
@@ -771,7 +785,7 @@ export function positionAgentCoreDeps() {
     getView: (position) => agentView(position),
     tickRing: (position, n) => _agentHooks.ring(position, n),
     tickPath: (position, { sinceMs } = {}) => getPositionTickPath(position, sinceMs ? { from: sinceMs } : {}).catch(() => []),
-    candles: (pool, o) => fetchPoolCandles(pool, o),
+    candles: agentCandles,
     ask: (o) => agentCompletion(o),
   };
 }
@@ -782,10 +796,10 @@ const AGENT_ASK = Object.freeze({ gatewayMs: 14_000, marginMs: 300 });
  * whole budget, no reasoning, nobody after it; a late or failed answer means the rule acts. Standard: about 14 of
  * 20 s for the gateway, the rest for the role's normal fallbacks.
  */
-function agentCompletion({ system, user, label, timeoutMs, maxTokens, urgent = false, effort }) {
+function agentCompletion({ system, user, label, timeoutMs, maxTokens, urgent = false, effort, signal }) {
   const budget = Math.max(500, timeoutMs - AGENT_ASK.marginMs);
   return singleCompletion({
-    role: "MANAGER", usageRole: "AGENT", model: config.llm.managementModel, system, user, label, maxTokens, timeoutMs: budget,
+    role: "MANAGER", usageRole: "AGENT", model: config.llm.managementModel, system, user, label, maxTokens, timeoutMs: budget, signal,
     ...(urgent ? { gatewayOnly: true, gatewayMs: budget, effort: "none" } : { gatewayMs: Math.round(Math.min(AGENT_ASK.gatewayMs, budget * 0.7)), ...(effort ? { effort } : {}) }),
   });
 }
@@ -800,7 +814,7 @@ function agentView(position) {
   const row = structuredClone(peekTrackedPosition(position));
   const last = _agentHooks.lastRow(position);
   const reading = last?.row ? structuredClone(last.row) : null;
-  const { rules, graceMinLeft } = agentRuleView(row, mgmt, reading || {});
+  const { rules, graceMinLeft, levels, stopLossPct } = agentRuleView(row, mgmt, reading || {});
   const b = row.agent_budget || {};
   const softFamilies = ["trailing_tp", "take_profit", "oor_above", "oor_above_unfilled", "oor_below", "low_yield", "max_hold"];
   const ctx = _agentHooks.context(position, row);
@@ -813,8 +827,10 @@ function agentView(position) {
       active: d ? { family: d.family, until: d.until, floor_pnl_pct: d.floor_pnl_pct } : null,
       stop_left: stopOk ? Math.max(0, cfg.stop.maxCount - (b.stop_count || 0)) : 0,
       soft_left: Object.fromEntries(softFamilies.map((f) => [f, Math.max(0, cfg.soft.maxCount - (b.soft_count?.[f] || 0))])),
-      minutes_left: Math.max(0, cfg.maxTotalMin - (b.minutes_used || 0)),
+      minutes_left: Math.max(0, cfg.maxTotalMin - (b.minutes_used || 0) - (d ? Math.max(0, Date.now() - Date.parse(d.started_at)) / 60_000 : 0)),
+      levels, stop_loss_pct: stopLossPct, floors: { stop: b.floors?.stop ?? null, soft: b.floors?.soft ?? null }, // what grantDeferral computes the limit from
     },
+    proof: _agentHooks.proof(position), claim_worth_it: !!reading && (reading.unclaimed_fees_usd ?? 0) >= claimMinimum(),
     pool: _agentPoolFacts.get(row.pool) ?? null,
     closes: (getAllPerformance() || []).filter((r) => r.pool === row.pool).slice(-5).reverse()
       .map((r) => ({ pnl_pct: r.pnl_pct ?? null, minutes_held: r.minutes_held ?? null, exit_family: r.exit_family ?? null, closed_at: r.recorded_at ?? null })),
@@ -842,6 +858,7 @@ function syncAgentMode({ boot = false } = {}) {
   const mode = positionAgentConfig(config.management).mode;
   if (mode === _agentModeSeen && !boot) return;
   _agentModeSeen = mode;
+  if (mode === "on") _closeRunner.resume(getTrackedPositions(true));
   if (mode !== "on") {
     const ended = endAllAgentWork("mode_off");
     _closeRunner.stop();
@@ -1066,6 +1083,7 @@ let _managementPhase = null;
 // no diagnostic counters).
 const _pollGap = createPollGapTracker({ pollMs: 5000, log: (line) => log("pnl_poll_gap", line) });
 export function getPnlPollGapStats() { return _pollGap.stats(); }
+let _stopPendingLogged = false; // one log line per wait
 let _screeningBusy = false;  // prevents overlapping screening cycles
 
 // Profit skimmer (2026-11-25): proposals bound to amount + destination + expiry + a
@@ -1784,6 +1802,11 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
   for (const p of actionPositions) {
     const act = actionMap.get(p.position);
     const heldNow = getTrackedPosition(p.position);
+    // Position agent: a latched rule exit may close a position while this cycle runs.
+    if (act.action !== "STAY" && _agentHooks.running() && (heldNow?.closed || isPositionCloseInFlight(p.position))) {
+      lines.push(`${p.pair}: ${heldNow?.closed ? "closed meanwhile" : "a close is already running"}`);
+      continue;
+    }
     // HOLD suppresses every automatic action except a close carrying a fresh confirmation of
     // the TVL exit or the thin-pool hold limit (hold-override.js — one authorisation for both).
     const holdOverride = act.action === "CLOSE" && holdOverrideActive(heldNow, config.management, act.hold_override);
@@ -1877,6 +1900,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       if (ok) {
         _closeRetryState.delete(p.position);
       } else {
+        _agentHooks.closeFailed(p.position, act.family);
         const errorText = String(res?.error || res?.reason || "");
         const stuck = noteCloseResumeFailed(p.position, errorText); // half-finished close: when to try next (no-op otherwise)
         if (stuck) {
@@ -1916,7 +1940,11 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
 
   // INSTRUCTION positions (free-text condition) and REVIEW positions (health alert fired)
   // need the LLM to judge — JS can't evaluate them.
-  if (llmPositions.length > 0) {
+  if (llmPositions.length > 0 && _agentHooks.stopPending()) {
+    // The model's answer would hold the management flag, and with it the poller, for its whole length.
+    log("cron", `Management: ${llmPositions.length} position(s) not judged this cycle — a stop loss is waiting for the position agent`);
+    lines.push(...llmPositions.map((p) => `${p.pair}: review next cycle (a stop is being watched)`));
+  } else if (llmPositions.length > 0) {
     log("cron", `Management: ${llmPositions.length} position(s) need LLM judgment (instruction/review) — invoking LLM [model: ${config.llm.managementModel}]`);
     const actionBlocks = llmPositions.map((p) => {
       const act = actionMap.get(p.position);
@@ -2007,6 +2035,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // Inside the try since 2026-12-01 (busy-flag.js), in their old order: a throw here releases the flag.
     timers.managementLastRun = Date.now();
     writeHeartbeat("management");
+    // Position agent: an exit a rule latched and that is due goes before anything this cycle does.
+    if (_agentHooks.running()) await _closeRunner.runDue(getTrackedPositions(true));
 
     // Log heap usage and telemetry warning if > 70% of 2048MB
     const mem = process.memoryUsage();
@@ -2556,6 +2586,13 @@ const candidateShare = createCandidateShare({
 });
 
 export async function runScreeningCycle({ silent = false } = {}) {
+  // A stop waits for the position agent: a cycle could pause the poller for its length. The next trigger runs it.
+  if (_agentHooks.stopPending()) {
+    if (!_stopPendingLogged) log("cron", "Screening skipped — a stop loss is waiting for the position agent");
+    _stopPendingLogged = true;
+    return null;
+  }
+  _stopPendingLogged = false;
   if (_screeningBusy || _commandCloseInFlight || busy) {
     log("cron", "Screening skipped — previous cycle or close operation in flight");
     return null;
@@ -3830,7 +3867,31 @@ export function startCronJobs() {
       if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
     }
   };
+  // An exit a fixed rule confirmed and the agent only delayed (close-runner.js runDueExit). It does not wait for a
+  // management or screening cycle: both could last minutes, and a dashboard close runs beside them too.
+  const agentLatchedBlocker = (addr) => {
+    if (isDraining()) return "the process is shutting down";
+    if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+    if (_pnlPollBusy || _pnlPollTickActive) return "a poller tick is running";
+    return _skimSendInFlight ? "a skim is being sent" : null;
+  };
+  const runAgentLatched = async (check, work) => {
+    const blocker = check();
+    if (blocker) return { ran: false, reason: blocker };
+    const releaseManagementFlag = _managementFlag.take("agent_latched_close");
+    try {
+      _pnlPollBusy = true;
+      _pnlPollTickActive = true;
+      return { ran: true, result: await work() };
+    } finally {
+      releaseManagementFlag(); // only this close's hold
+      _pnlPollBusy = false;
+      _pnlPollTickActive = false;
+      if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
+    }
+  };
   _agentRuntime = {
+    latchedBlocker: agentLatchedBlocker, runLatched: runAgentLatched,
     waitBlocker: () => (_pnlPollBusy || _pnlPollTickActive ? "a poller tick is running" : _pnlDiscoveryBusy ? "an owner-discovery read is running" : null),
     processBlocker: trailRereadProcessBlocker, runExclusive: runAgentExclusive,
   };
@@ -4110,7 +4171,7 @@ export function startCronJobs() {
     const _oppPoolLastTriggered = new Map();
     let _opportunityPollBusy = false;
     opportunityPollInterval = setInterval(async () => {
-      if (_screeningBusy || _managementBusy || _opportunityPollBusy) return;
+      if (_screeningBusy || _managementBusy || _opportunityPollBusy || _agentHooks.stopPending()) return;
       if (Date.now() - _screeningLastTriggered < oppCooldownMs) return;
       _opportunityPollBusy = true;
       try {
@@ -5086,6 +5147,14 @@ const limitFigure = (reading) => (reading?.adjusted === true
  * confirmSec at or under the limit. shadow: logs `[HOLD_THIN_LIMIT_SHADOW] would-close` once
  * per streak. Returns an exit object (enforce + confirmed) or null; any fault returns null.
  */
+/**
+ * "Closing a held position" is said when it is true: with the position agent on, position-step.js sends it once
+ * the agent's gate let the close through (a deferral has its own message). Otherwise at once, as before.
+ */
+function announceWhenClosing(exit, send) {
+  const say = () => { try { Promise.resolve(send()).catch(() => {}); } catch { /* alert only */ } };
+  if (_agentHooks.gates()) Object.defineProperty(exit, "announce", { value: say }); else say();
+}
 export function checkHoldThinLimit(p) {
   try {
     const cfg = holdThinLimitConfig(config.management);
@@ -5165,7 +5234,7 @@ export function checkHoldThinLimit(p) {
     if (!noteHoldThinLimitMark(p.position, firstAlert ? { alerted_at: new Date().toISOString() } : {}, { confirm: true })) return null;
     log("hold_thin_limit", `[HOLD_THIN_LIMIT] ${p.pair}: ${exit.reason}; closing a HELD position`);
     if (firstAlert) {
-      sendHTML(holdThinLimitAlertText({ pair: p.pair, pnlPct: reading.pnl_pct, heldSec: res.held_sec, valuations: res.count || s.count, entryTvlUsd: res.entry_tvl_usd, cfg, owner: ownerOf(p), rawPnlPct: reading.adjusted === true ? reading.raw_pnl_pct : null })).catch(() => {});
+      announceWhenClosing(exit, () => sendHTML(holdThinLimitAlertText({ pair: p.pair, pnlPct: reading.pnl_pct, heldSec: res.held_sec, valuations: res.count || s.count, entryTvlUsd: res.entry_tvl_usd, cfg, owner: ownerOf(p), rawPnlPct: reading.adjusted === true ? reading.raw_pnl_pct : null })));
     }
     return exit;
   } catch (e) {
@@ -5265,7 +5334,7 @@ export function checkHoldTakeProfit(p, guard = null, { send = sendHTML } = {}) {
     if (!noteHoldTakeProfitMark(p.position, { streakPatch: firstAlert ? { alerted_at: new Date(nowMs).toISOString() } : {}, summaryPatch, confirm: true })) return null;
     log("hold_take_profit", `[HOLD_TAKE_PROFIT] ${pair}: ${exit.reason}; closing a HELD position`);
     if (firstAlert) {
-      Promise.resolve(send(holdTakeProfitAlertText({ pair, pnlPct: res.obs.pnl, heldSec: res.held_sec, valuations: s.count, levelPct: level, owner: ownerOf(p) }))).catch(() => {});
+      announceWhenClosing(exit, () => send(holdTakeProfitAlertText({ pair, pnlPct: res.obs.pnl, heldSec: res.held_sec, valuations: s.count, levelPct: level, owner: ownerOf(p) })));
     }
     return exit;
   } catch (e) {
@@ -7288,7 +7357,7 @@ function skimInFlightReasons({ holdingCloseSlot = false } = {}) {
     managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive,
     closeInFlight: _commandCloseInFlight, holdingCloseSlot,
     positions, deferredSwapPending, positionsUnreadable,
-  });
+  }).concat(_agentHooks.stopPending() ? ["a stop loss is waiting for the position agent"] : []);
 }
 
 /** SYNC claim for the pre-broadcast window: the close slot (no cycle / dashboard close starts) + no new poller tick. */

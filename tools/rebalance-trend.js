@@ -1,11 +1,18 @@
 import { log } from "../logger.js";
+import { candleCache } from "../candle-cache.js";
 
 /**
  * Fetch OHLCV candles for a Solana pool via GeckoTerminal public API.
  * Supports "1m", "5m", "15m", "1h". Defaults to "5m".
  * Returns array of { timestamp, open, high, low, close, volume } ordered oldest to newest.
  */
-export async function fetchPoolCandles(poolAddress, { timeframe = "5m", limit = 10, currency = null } = {}) {
+export async function fetchPoolCandles(poolAddress, opts = {}) {
+  const candles = await requestPoolCandles(poolAddress, opts);
+  if (poolAddress && candles.length && !opts.currency) candleCache.note(poolAddress, opts.timeframe ?? "5m", opts.limit ?? 10, candles);
+  return candles;
+}
+
+async function requestPoolCandles(poolAddress, { timeframe = "5m", limit = 10, currency = null } = {}) {
   if (!poolAddress) return [];
   try {
     let aggregate = 5;
@@ -22,6 +29,7 @@ export async function fetchPoolCandles(poolAddress, { timeframe = "5m", limit = 
       signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) {
+      candleCache.failed();
       log("candle_warn", `GeckoTerminal ${timeframe} candle fetch returned HTTP ${res.status} for ${poolAddress}`);
       return [];
     }
@@ -41,6 +49,7 @@ export async function fetchPoolCandles(poolAddress, { timeframe = "5m", limit = 
       isGreen: Number(close) >= Number(open),
     }));
   } catch (err) {
+    candleCache.failed();
     log("candle_error", `Failed fetching ${timeframe} candles for ${poolAddress}: ${err.message}`);
     return [];
   }

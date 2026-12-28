@@ -139,7 +139,7 @@ if (fallbackGateway) {
 
 // The same gateway as the FIRST provider of a gateway/default role (llm-router.js): its own deadline,
 // and its own breaker, because "down" means something else here (steps go straight to Claude).
-const primaryGateway = GATEWAY_ENV && createFallbackGateway({
+const createPrimaryGateway = (breaker) => createFallbackGateway({
   ...GATEWAY_ENV,
   timeoutMs: config.llm.gatewayTimeoutMs,
   txTools: TX_TOOLS,
@@ -156,12 +156,17 @@ const primaryGateway = GATEWAY_ENV && createFallbackGateway({
     maxRetries: 0,
     defaultHeaders: { "Connection": "close" },
   }),
-  breaker: createBreaker({
-    cooldownMs: PRIMARY_BREAKER_COOLDOWN_MS,
-    probeMaxMs: config.llm.gatewayTimeoutMs + FALLBACK_PROBE_GRACE_MS,
-    onDown: ({ reason, retryAt, probe, kind }) => recordGatewayDown({ reason, retryAt, probe, kind, primary: true }),
-    onBack: ({ since }) => recordGatewayBack({ since, primary: true }),
-  }),
+  breaker: createBreaker({ cooldownMs: PRIMARY_BREAKER_COOLDOWN_MS, probeMaxMs: config.llm.gatewayTimeoutMs + FALLBACK_PROBE_GRACE_MS, ...breaker }),
+});
+const primaryGateway = GATEWAY_ENV && createPrimaryGateway({
+  onDown: ({ reason, retryAt, probe, kind }) => recordGatewayDown({ reason, retryAt, probe, kind, primary: true }),
+  onBack: ({ since }) => recordGatewayBack({ since, primary: true }),
+});
+// The position agent's questions have a breaker of their own: their many short deadlines must not send the
+// screener, the manager and the chat to Claude. Log lines only, no Telegram.
+const agentGateway = GATEWAY_ENV && createPrimaryGateway({
+  onDown: ({ reason }) => log("position_agent", `[AGENT] the gateway model does not answer the agent's questions (${reason}) — asked again in ${Math.round(PRIMARY_BREAKER_COOLDOWN_MS / 60_000)} min, the rules act meanwhile`),
+  onBack: () => log("position_agent", "[AGENT] the gateway model answers the agent's questions again"),
 });
 
 const gatewayProblem = () => gatewayRoleProblem({ llm: config.llm, hasEnv: !!GATEWAY_ENV, lastResortModel: FALLBACK_LLM_MODEL });
@@ -194,18 +199,18 @@ function routeFor(model, role) {
 const failureLine = (gw, t0) => `after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}${gw.outage ? "" : " (no outage)"}`;
 
 /** One attempt on the gateway as primary, in the request shape of llm-router.js. Never throws. */
-function askPrimaryGateway({ route, role, messages, tools, toolChoice, maxTokens }) {
-  return primaryGateway.attempt({
+function askPrimaryGateway({ route, role, messages, tools, toolChoice, maxTokens, gateway = primaryGateway, signal }) {
+  return gateway.attempt({
     model: route.gatewayModel, messages: gatewayMessages(messages, role), tools, toolChoice,
     temperature: config.llm.temperature, maxTokens: primaryOutputTokens(maxTokens, route.effort),
-    optional: primaryOptionalFields({ role, effort: route.effort, hasTools: !!tools?.length }),
+    optional: primaryOptionalFields({ role, effort: route.effort, hasTools: !!tools?.length }), signal,
   });
 }
 
-/** Is a role's model the gateway and does its breaker let a request through now? */
+/** Is a role's model the gateway, and does the breaker of the position agent's questions let one through now? */
 export function gatewayAnswersFor(role, model) {
   const route = resolveRoute({ model: normalizeLlmModel(model) || DEFAULT_MODEL, role, llm: config.llm, hasEnv: !!GATEWAY_ENV, lastResortModel: FALLBACK_LLM_MODEL });
-  return route.kind === "gateway" && primaryGateway?.available() === true;
+  return route.kind === "gateway" && agentGateway?.available() === true;
 }
 
 const DEFAULT_MODEL = process.env.LLM_MODEL || DEFAULT_LLM_MODEL;
@@ -351,8 +356,9 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
 export async function singleCompletion({
   role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600,
   // Position agent (2026-12-28), a gateway/… role only: the gateway's share of the time (default half), no provider
-  // after it, another reasoning effort, and the name its [LLM_USAGE] lines carry.
-  gatewayMs = null, gatewayOnly = false, effort = undefined, usageRole = role,
+  // after it, another reasoning effort, the name its [LLM_USAGE] lines carry (AGENT: also its own gateway breaker),
+  // and a signal that stops it: no provider is asked after an abort.
+  gatewayMs = null, gatewayOnly = false, effort = undefined, usageRole = role, signal = undefined,
 }) {
   let route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
   if (gatewayOnly && route.kind !== "gateway") throw new Error("the gateway model is not in use for this role");
@@ -395,13 +401,14 @@ export async function singleCompletion({
     let timer;
     // A gateway cut off by this caller's budget settles its own attempt later, by its own deadline.
     const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, reason: "too late", detail: "" }), gatewayMs ?? Math.round(timeoutMs / 2)); });
-    const gw = await Promise.race([askPrimaryGateway({ route, role, messages, maxTokens }), late]).finally(() => clearTimeout(timer));
+    const gw = await Promise.race([askPrimaryGateway({ route, role, messages, maxTokens, signal, ...(usageRole === "AGENT" ? { gateway: agentGateway } : {}) }), late]).finally(() => clearTimeout(timer));
     let why = gw.ok ? null : failureLine(gw, t0);
     if (gw.ok) {
       recordGatewayAnswer({ role });
       recordLlmUsage({ role: usageRole, step: label, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars });
       try { return { text: textOf(gw.message), model: GATEWAY_ROLE_ID }; } catch (e) { why = e.message; }
     }
+    if (signal?.aborted) throw new Error("aborted");
     if (gatewayOnly) throw new Error(gw.reason === "too late" ? "timed out" : `gateway model failed ${why}`);
     if (!gw.skipped) log("agent", `[LLM_ROUTER] ${label}: gateway model failed ${why}; using ${route.claudeModel}`);
     const cliMs = Math.min(Math.round((left() * 2) / 3), claudeFallbackTimeoutMs());
@@ -417,6 +424,7 @@ export async function singleCompletion({
       log("agent", `[CLAUDE_CLI] ${label}: falling back to ${FALLBACK_LLM_MODEL}: ${cliErr?.message || cliErr}`);
       if (!ownDeadline) recordStandbyFailure({ role, model: route.claudeModel, error: cliErr, lastResortModel: FALLBACK_LLM_MODEL, cooldown: getClaudeCliCooldown() });
     }
+    if (signal?.aborted) throw new Error("aborted");
     return viaClient(FALLBACK_LLM_MODEL, "fallback-last", true);
   }
 

@@ -375,7 +375,7 @@ function checkTakePairing(src) {
   });
   assert.deepEqual(takes.map((c) => `${c.expression.expression.getText(sf)}:${c.arguments[0]?.getText(sf)}`).sort(), [
     '_busyFlag:"agy"', '_busyFlag:"agy"', '_busyFlag:"dashboard_close"', '_busyFlag:"repl"', '_busyFlag:"repl_startup"', '_busyFlag:"telegram_agent"',
-    '_managementFlag:"agent_close"', '_managementFlag:"health_check"', '_managementFlag:"management_cycle"', '_managementFlag:"poller_close_resume"', '_managementFlag:"poller_exit_close"', '_managementFlag:"poller_hold_limit_close"', '_managementFlag:"straddle_decision"', '_managementFlag:"trail_reread_close"',
+    '_managementFlag:"agent_close"', '_managementFlag:"agent_latched_close"', '_managementFlag:"health_check"', '_managementFlag:"management_cycle"', '_managementFlag:"poller_close_resume"', '_managementFlag:"poller_exit_close"', '_managementFlag:"poller_hold_limit_close"', '_managementFlag:"straddle_decision"', '_managementFlag:"trail_reread_close"',
   ]);
   const callsRelease = (st, rel) => ts.isExpressionStatement(st) && ts.isCallExpression(st.expression) && st.expression.expression.getText(sf) === rel && st.expression.arguments.length === 0;
   const passesRelease = (st, rel) => { let f = false; walk(st, (n) => { if (ts.isPropertyAssignment(n) && n.name.getText(sf) === "release" && n.initializer.getText(sf) === rel) f = true; }); return f; };
@@ -433,7 +433,8 @@ const CHECK_TAKE_SITES = [
   { flag: "_commandCloseInFlight", take: "_commandCloseInFlight = true", fn: "claimSkimSlot" },
 ];
 // Takers that check nothing first (they rely on another exclusion, or none by design).
-const UNCHECKED_TAKES = ['_managementFlag.take("poller_close_resume")', '_managementFlag.take("poller_hold_limit_close")', '_managementFlag.take("poller_exit_close")', '_busyFlag.take("dashboard_close")', '_busyFlag.take("agy")', '_busyFlag.take("repl_startup")'];
+// agent_latched_close: a rule's own exit after its deadline; it runs beside a management cycle on purpose (its other checks are in check()).
+const UNCHECKED_TAKES = ['_managementFlag.take("agent_latched_close")', '_managementFlag.take("poller_close_resume")', '_managementFlag.take("poller_hold_limit_close")', '_managementFlag.take("poller_exit_close")', '_busyFlag.take("dashboard_close")', '_busyFlag.take("agy")', '_busyFlag.take("repl_startup")'];
 
 function findTakeStatements(sf, takeText) {
   const out = [];

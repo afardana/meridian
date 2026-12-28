@@ -26,6 +26,7 @@ export function createPollerPositionStep(deps) {
       let holdLimitExit = observeHeldPosition(p, heldRow, { source: "poller", confirmTicks, deps: holdObserverDeps() });
       holdLimitExit = _agentHooks.onReading(p, holdLimitExit, { held: true });
       if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
+      holdLimitExit?.announce?.(); // the rule's "closing" alert, held back while the agent could still defer
       if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: holdLimitExit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!holdLimitExit, fired: !!holdLimitExit });
       if (holdLimitExit) {
         const actionSpec = await buildExitAction(p, holdLimitExit);
@@ -250,6 +251,7 @@ export function createManagementExitStep(deps) {
       holdLimitExit = _agentHooks.onReading(p, holdLimitExit, { held: true });
       if (holdLimitExit?.agent_latched && !holdLimitExit.hold_override) holdLimitExit = null; // the poller closes it within seconds, with the agent's own HOLD stamp
       if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
+      holdLimitExit?.announce?.();
       if (holdLimitExit) {
         exitMap.set(p.position, holdLimitExit);
         log("state", `Exit alert for ${p.pair}: ${holdLimitExit.reason}`);

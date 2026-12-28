@@ -4,6 +4,7 @@ import { fmtWib } from "./wib-time.js";
 
 const ENDS = {
   expired: "time is up, the rule still applies: closing", recovered: "the rule no longer applies: position kept", floor: "loss limit reached: closing",
+  no_reading: "no usable reading for too long: closing", unjudged: "time is up without a usable reading: a stop closes, another rule decides on its next reading",
   harder_rule: "a stop rule took over", capital_change: "the capital changed: the rules decide again", range_change: "the range changed: the rules decide again",
   operator: "changed by you: the rules decide again", mode_off: "agent switched off: the rules decide again",
 };

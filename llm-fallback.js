@@ -260,6 +260,8 @@ export function createBreaker({
       open = true; since = now(); retryAt = since + waitMs; reason = why;
       call(onDown, { reason, retryAt: toWall(retryAt), probe: false, kind });
     },
+    /** The attempt was given up without a result: a probe is free to be made again. */
+    abandon(ticket) { if (ticket === probe) probe = null; },
     state: () => ({ open, since: toWall(since), retryAt: toWall(retryAt), reason, consecutive }),
   };
 }
@@ -432,8 +434,14 @@ export function createFallbackGateway({
       if (!ticket) return { ok: false, skipped: true, reason: "skipped", detail: "", outage: true };
       let settled = false;
       let timer;
+      const cancel = request.signal; // a caller that no longer wants the answer: the request is stopped
+      let onCancel = null;
       try {
         const ac = new AbortController();
+        if (cancel) {
+          onCancel = () => ac.abort();
+          if (cancel.aborted) ac.abort(); else cancel.addEventListener("abort", onCancel, { once: true });
+        }
         // The SDK's own timeout ends when the headers arrive; this one covers the whole attempt.
         const deadline = new Promise((_, reject) => {
           timer = setTimeout(() => {
@@ -450,6 +458,12 @@ export function createFallbackGateway({
         lastFailure = null;
         return { ok: true, ...result };
       } catch (error) {
+        if (cancel?.aborted) {
+          settled = true;
+          // Stopped because its time was up: too slow is a failure. For any other reason it says nothing.
+          if (cancel.reason === "late") breaker.failure(ticket, "no answer in the caller's time"); else breaker.abandon(ticket);
+          return { ok: false, reason: "cancelled", outage: false, detail: "" };
+        }
         const refusal = strictRefusals ? gatewayRefusal(error) : null;
         const reason = refusal?.reason ?? describeGatewayError(error);
         const outage = !!refusal || isGatewayOutage(error);
@@ -463,6 +477,7 @@ export function createFallbackGateway({
         return { ok: false, reason, outage, detail: error?.gatewayReason ? "" : maskGatewayText(errText(error), { baseUrl, apiKey, modelId: maskModel() ? request?.model : "" }) };
       } finally {
         clearTimeout(timer);
+        if (onCancel) cancel.removeEventListener("abort", onCancel);
         if (!settled) breaker.failure(ticket, "request failed");
       }
     },

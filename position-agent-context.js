@@ -108,9 +108,12 @@ function positionPart(p, tracked, now) {
   };
 }
 
-function moneyPart(p, tracked) {
+function moneyPart(p, tracked, proof = null) {
+  const judged = num(proof?.pnl), plain = num(p.pnl_pct);
   return {
-    pnl_pct: num(p.pnl_pct),
+    pnl_pct: judged ?? plain,
+    // Only after a partial withdrawal: the same result measured on the capital that is left.
+    ...(judged != null && judged !== plain ? { pnl_pct_on_remaining_capital: plain } : {}),
     pnl_sol: num(p.pnl_sol_rule, 4),
     confirmed_peak_pct: num(tracked.peak_pnl_pct),
     high_while_on_hold_pct: num(tracked.hold_peak_pnl_pct),
@@ -197,17 +200,19 @@ export function buildUrgentQuestion({ p = {}, tracked = {}, breach = {}, bounds 
 }
 
 /**
- * `ctx` (every part optional): rules, graceMinLeft, pool, candles { "5m","15m","1h" }, closes
+ * `ctx` (every part optional): proof (reading-proof.js check), rules, graceMinLeft, pool, candles { "5m","15m","1h" }, closes
  * [{ pnl_pct, minutes_held, exit_family, closed_at }], decisions [{ at, action, pnl_pct }], flow, deferral.
  */
 export function buildStandardQuestion({ p = {}, tracked = {}, triggers = [], allowed = ["hold", "close", "claim", "note"], readings = [], ctx = {}, limits = {}, nonce, now }) {
   return question("standard", standardSystemPrompt(limits), {
     nonce: String(nonce),
     question: "scheduled_look",
+    reading_proof: ctx.proof ? (ctx.proof.ok ? "ok" : word(ctx.proof.why)) : null,
+    pnl_move_explained_by_price: typeof ctx.proof?.explained === "boolean" ? ctx.proof.explained : null,
     woken_by: triggers.filter(word).slice(0, 8),
     you_may: { actions: allowed.filter(word) },
     position: positionPart(p, tracked, now),
-    money: moneyPart(p, tracked),
+    money: moneyPart(p, tracked, ctx.proof),
     rules: rulesPart(ctx.rules),
     profit_grace_min_left: num(ctx.graceMinLeft, 0),
     deferral_running: deferralPart(ctx.deferral, now),
@@ -257,6 +262,7 @@ export function standardSystemPrompt(limits = {}) {
     "- close: close the whole position now and sell what is left of the token. It cannot be undone and costs estimated_exit_cost_pct. A close is carried out only when a second, separate look a minute later comes to the same result.",
     "- claim: collect the unclaimed fees, keep the position. Worth it only when they are large compared with a transaction fee.",
     "- note: change nothing, but record an observation in `reason`.",
+    "reading_proof says whether pnl_pct is confirmed: \"ok\", or the reason why not (settling: the position or its figures changed less than 15 minutes ago; unexplained_move: the PnL moved more than the price explains, usually a deposit or withdrawal that is not booked yet). Unless it is \"ok\" you cannot close or claim in this look, and pnl_pct may be wrong.",
     "You cannot deposit, swap, re-range, change settings, or switch HOLD on or off.",
     "on_hold means the operator switched the ordinary rules off for this position on purpose: close it only when the case is clear.",
     "Close when the reason for holding is gone: liquidity or volume leaving, sellers clearly in charge, a falling price with the range nearly used up, or a gain that is being given back with nothing left to earn. A quiet market, a small loss or an unknown figure is no reason.",

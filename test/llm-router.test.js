@@ -383,6 +383,33 @@ test("singleCompletion for the position agent: gateway only with its own time an
   assert.ok(late.walls[0] >= 5500 && late.walls[0] < 6800, `${late.walls[0]} ms`);
 });
 
+test("the position agent's failures open only its own breaker; the roles' breaker does not see them", async () => {
+  const agent = { role: "MANAGER", model: GW, single: { timeoutMs: 9000, gatewayMs: 9000, gatewayOnly: true, effort: "none", usageRole: "AGENT", label: "position_agent_urgent" } };
+  const role = { role: "MANAGER", model: GW, single: { timeoutMs: 9000, label: "straddle_decision" } };
+  const o = await drive({ ...ON, cli: [cliSay("x")], primary: [err(500), err(429), say("for the role")], runs: [agent, agent, agent, role] });
+  assert.equal(to(o, "primary").length || o.requests.length, 3, "the third agent question is skipped, the role's is sent");
+  assert.deepEqual(o.results.at(-1), { text: "for the role", model: GW });
+  assert.deepEqual(o.alerts, [], "log lines only");
+  noLeak(o);
+});
+
+test("a cancelled attempt stops its request; only a cancellation for lateness counts as a failure", async () => {
+  const make = () => {
+    const aborted = [];
+    const breaker = createBreaker();
+    const gw = createFallbackGateway({ baseUrl: "http://x", apiKey: "k", connectCheck: async () => {}, breaker, client: { chat: { completions: { create: (_p, { signal }) => new Promise((_, rej) => signal.addEventListener("abort", () => { aborted.push(1); rej(new Error("aborted")); })) } } } });
+    const attempt = async (reason) => { const ac = new AbortController(); const p = gw.attempt({ model: "m", messages: [], signal: ac.signal }); await new Promise((r) => setTimeout(r, 5)); ac.abort(reason); return p; };
+    return { aborted, breaker, attempt };
+  };
+  const a = make();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await a.attempt("superseded by an urgent question"), { ok: false, reason: "cancelled", outage: false, detail: "" });
+  assert.equal(a.aborted.length, 5);
+  assert.equal(a.breaker.available(), true);
+  const b = make();
+  await b.attempt("late"); await b.attempt("late");
+  assert.equal(b.breaker.available(), false);
+});
+
 // ── not configured, settings, secrecy ───────────────────────────────────────
 
 test("without the env pair or a usable id a gateway role is its Claude chain, with one warning", async () => {
