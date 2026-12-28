@@ -11,14 +11,14 @@ const BASE_COMMIT = "4cd49f5e47"; // the last commit with the inline loops
 const BOOKS = Number(process.env.POSITION_STEP_BOOKS || 42);
 after(D.cleanup);
 
-test("extracted steps = the inline loops, over random books", async (t) => {
+test("extracted steps with the position agent off (never set, or set to off) = the inline loops, over random books", async (t) => {
   if (!D.hasCommit(BASE_COMMIT)) { t.skip(`commit ${BASE_COMMIT} is not in this checkout`); return; }
   const base = D.treeAt(BASE_COMMIT);
   const queue = D.batches(BOOKS, 6);
   const runs = [];
   await Promise.all(Array.from({ length: 2 }, async () => {
     for (let b = queue.shift(); b; b = queue.shift()) {
-      const [x, y] = await Promise.all([D.runTree(base, b), D.runTree(D.WT, b)]);
+      const [x, y] = await Promise.all([D.runTree(base, b), D.runTree(D.WT, b, { agent: b[0] % 4 === 3 ? "off" : null })]);
       assert.equal(D.firstDifference(x, y), null, `books ${b.join(",")}`);
       runs.push(...x);
     }
@@ -26,4 +26,16 @@ test("extracted steps = the inline loops, over random books", async (t) => {
   const c = D.coverage(runs);
   assert.ok(c.records >= 60 && c.held > 500 && c.handsOff > 50 && c.adopted > 500 && c.straddled > 200, JSON.stringify(c));
   for (const family of ["Stop loss", "Trailing TP", "Round-trip complete", "Grace backstop stop", "Young-token stop"]) assert.ok(c.exits[family] > 0, `${family}: ${JSON.stringify(c.exits)}`);
+});
+
+test("position agent in shadow, asking and answering all the time: exits, tool calls, rows and records are those of the base", async (t) => {
+  if (!D.hasCommit(BASE_COMMIT)) { t.skip(`commit ${BASE_COMMIT} is not in this checkout`); return; }
+  const base = D.treeAt(BASE_COMMIT);
+  let asked = 0;
+  for (const b of D.batches(Math.max(12, Math.round(BOOKS / 4)), 6)) {
+    const [x, y] = await Promise.all([D.runTree(base, b), D.runTree(D.WT, b, { agent: "shadow" })]);
+    assert.equal(D.firstDifference(D.withoutAgentLog(x), D.withoutAgentLog(y)), null, `books ${b.join(",")}`);
+    asked += y.reduce((n, r) => n + r.asked, 0);
+  }
+  assert.ok(asked > 20, `${asked} questions`);
 });

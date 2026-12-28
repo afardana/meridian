@@ -1,5 +1,6 @@
 /**
- * Position agent — the deferral gate (plan 20, 2026-12-28). Leaf module: no imports, no state, no I/O.
+ * Position agent — the deferral gate (plan 20, 2026-12-28). Leaf module: no imports, no I/O, no state but
+ * the off latch.
  *
  * The bot's fixed rules decide THAT a position should be closed. While `positionAgentMode` is "on" the
  * position agent may ask for a bounded delay. This module holds every rule of that delay:
@@ -65,6 +66,11 @@ export const AGENT_NUMBER_KEYS = Object.freeze({
 });
 export const AGENT_KEYS = Object.freeze(["positionAgentMode", "positionAgentOnHold", "positionAgentStoreContext", ...Object.keys(AGENT_NUMBER_KEYS)]);
 
+/** Set when "/agent off" could not be written to the settings file: a reload of the stale file must not switch the agent on again. */
+let offLatched = false;
+export const setAgentOffLatch = (on) => { offLatched = on === true; };
+export const agentOffLatched = () => offLatched;
+
 /** Absent or anything but the exact words → off (a typo never lets a model act). */
 export function positionAgentMode(mgmt) {
   const v = mgmt?.positionAgentMode;
@@ -104,6 +110,9 @@ export function positionAgentConfig(mgmt, problems = null) {
     closesPerDay: n.positionAgentMaxClosesPerDay,
   };
 }
+
+/** The agent's keys as stored in user-config.json, for config.management (absent keys stay absent; the reader above has the defaults). */
+export const agentKeysOf = (stored) => Object.fromEntries(AGENT_KEYS.filter((k) => stored?.[k] !== undefined).map((k) => [k, stored[k]]));
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 const fin = (v) => (v == null || v === "" || typeof v === "boolean" || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -357,11 +366,12 @@ export function recordDecision(row, decision, reading, cfg, now, ctx = {}) {
       reason: text(decision.reason), model: decision.model ?? null, at: iso(now),
     } } } };
   }
-  if (act === "hold" || act === "close") {
+  if (act === "let_rule_act") {
     if (w) return { accepted: true, effect: "act" };
-    if (q && act === "hold") return { accepted: true, effect: "stored", patch: { agent_question: { ...q, answer: { decision_id: String(decision.decision_id), action: "act", reason: text(decision.reason), at: iso(now) } } } };
+    if (q) return { accepted: true, effect: "stored", patch: { agent_question: { ...q, answer: { decision_id: String(decision.decision_id), action: "act", reason: text(decision.reason), at: iso(now) } } } };
+    return d ? { accepted: true, effect: "none" } : { accepted: false, why: "no rule breached", effect: "none" };
   }
-  return { accepted: true, effect: "none" };
+  return { accepted: false, why: "not an answer to a rule breach", effect: "none" };
 }
 
 /**
@@ -387,10 +397,6 @@ export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
 
   const d = r.agent_deferral;
   const pnl = usable(reading) ? Number(reading.pnl_pct) : null;
-  const latched = (from, note) => {
-    const { exit_context: context, ...e } = from.exit || {};
-    return { ...e, family: from.family, reason: `${e.reason || from.family} (${note})`, confirm_ticks: 1, agent_latched: true, agent_exit_context: from.exit_context ?? context ?? null };
-  };
 
   // 1. The loss limit, before anything else. Sticky: once hit, every later call closes too.
   if (d) {
@@ -413,7 +419,7 @@ export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
         add({ ...booked, agent_deferral: { ...r.agent_deferral, limit_hit_at: iso(now) } });
       }
       const at = pnl == null ? "" : ` at ${r2(pnl)}%`;
-      return out({ verdict: "floor-hit", exit: latched(d, `deferred by the position agent, loss limit ${d.floor_pnl_pct}% reached${at}`) }, first ? { ended: { end: "floor", deferral: d, pnl } } : {});
+      return out({ verdict: "floor-hit", exit: latchedExit(d, `deferred by the position agent, loss limit ${d.floor_pnl_pct}% reached${at}`) }, first ? { ended: { end: "floor", deferral: d, pnl } } : {});
     }
   }
 
@@ -425,7 +431,7 @@ export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
     }
     if (now >= ms(w.until)) {
       add(endWindow(r, now, { timeout: true }));
-      return out({ verdict: "expired", exit: latched(w, "no answer from the position agent in time"), window: w });
+      return out({ verdict: "expired", exit: latchedExit(w, "no answer from the position agent in time"), window: w });
     }
     return out({ verdict: "wait" });
   }
@@ -449,6 +455,12 @@ export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
     if (same) return out({ verdict: "defer-active" });
   }
   return out(none);
+}
+
+/** A window's or deferral's stored exit as an exit object that closes at once; the rule and family stay. */
+export function latchedExit(from, note) {
+  const { exit_context: context, ...e } = from.exit || {};
+  return { ...e, family: from.family, reason: `${e.reason || from.family} (${note})`, confirm_ticks: 1, hold_override: null, agent_latched: true, agent_exit_context: from.exit_context ?? context ?? null };
 }
 
 /** Sub-minute housekeeping of an active deferral: which reminder is due (once each), with its patch. */

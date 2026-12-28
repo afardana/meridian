@@ -37,13 +37,24 @@ import { trailRereadRecordField } from "./trail-reread-shadow.js";
 import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
+import { exitFamilyFromReason } from "./exit-family.js";
 import { ownerTag } from "./owner-tag.js";
 import { straddleLeftoverRecordField } from "./straddle-flow.js";
 import { runupRecordFields } from "./runup-entry.js";
 import { straddleDecisionRecordFields } from "./straddle-decision.js";
 import { config } from "./config.js";
 import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
+import { agentRecordField } from "./position-agent-gate.js";
 import { graceBackstopRecordField, graceBackstopConfig } from "./grace-backstop.js";
+
+/** `agent` (position-agent-gate.js): an open deferral is booked as ended by this close. */
+export function agentRecordFields(tracked, close = {}) {
+  try {
+    const pnl = close.pnl_sol != null && Number(tracked.amount_sol) > 0 ? (Number(close.pnl_sol) / Number(tracked.amount_sol)) * 100 : null; // % of capital, as at the grant
+    const field = agentRecordField(tracked, Date.now(), pnl, exitFamilyFromReason(close.close_reason) === "agent");
+    return field ? { agent: field } : {};
+  } catch { return {}; }
+}
 
 /**
  * `hold_take_profit` (hold-take-profit.js, 2026-12-06): the take profit on HOLD summary — { level_pct,
@@ -239,6 +250,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     adoption_pnl_shadow: tracked.adoption_pnl_shadow ?? null,
     max_hold_shadow: tracked.max_hold_shadow ?? null, // max-hold.js: first would-fire at the cap (shadow), or the enforced close's
     low_yield_unverified: tracked.low_yield_unverified ?? null, // low-yield-guard.js: a persisted low reading that verification did not confirm
+    ...agentRecordFields(tracked, close), // agent: decisions, windows, deferrals of the position agent; absent when it never acted
     ...holdTakeProfitRecordFields(tracked), // take profit on HOLD summary (hold-take-profit.js); absent in mode off with none
     hold_thin_limit_young: tracked.hold_thin_limit_young ?? null, // young-token exemption: the thin-pool hold limit ran log-only (hold-thin-limit.js)
     base_token_created_at: tracked.base_token_created_at ?? null, // base token creation time (ISO) the exemption read — record only

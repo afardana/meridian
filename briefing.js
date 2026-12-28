@@ -1,3 +1,4 @@
+import { agentBriefingLine } from "./position-agent-text.js";
 import fs from "fs";
 import path from "path";
 import { log } from "./logger.js";
@@ -161,11 +162,13 @@ export async function generateBriefingData() {
   let allTimeSolEra = null, allTimeEarlyUsd = null;
   let ownerLine = null;
   let laneLine = null;
+  let agentLine = null; // position agent: closes and deferrals of the day (absent without any)
   try {
     const allRecs = getAllPerformance() || [];
     const rec24 = allRecs.filter((r) => r.recorded_at && new Date(r.recorded_at) > last24h);
     ownerLine = ownerSplitLine(rec24);
     laneLine = laneSplitLine(rec24);
+    agentLine = agentBriefingLine(rec24);
     if (rec24.some((r) => r.pnl_usd_true != null)) {
       // Each record's own SOL and real-USD figures, summed — not the legacy pnl_usd (rounded
       // to 2 decimals, and it has carried dollars on some records) and not SOL × today's price.
@@ -331,6 +334,7 @@ export async function generateBriefingData() {
     `💰 Net PnL: ${netPnl24 >= 0 ? "+" : ""}${fmtPerfMoney(netPnl24, { trueUsd: pnl24TrueUsd })} · 💎 Fees: ${fmtPerfMoney(fees24, { trueUsd: fees24TrueUsd })} · 📈 Win: ${winRate24h}`,
     ownerLine,
     laneLine,
+    agentLine,
     ranked.length >= 1 ? `🏆 Best: ${fmtPerf(ranked[0])}` : null,
     ranked.length >= 2 ? `💔 Worst: ${fmtPerf(ranked[ranked.length - 1])}` : null,
     "",

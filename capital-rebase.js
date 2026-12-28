@@ -78,6 +78,11 @@ export function rescaleCapitalReferences(pos, { fromSol, toSol, triggerPct = nul
   if (pos.mfe_pnl_pct != null) pos.mfe_pnl_pct = scale(pos.mfe_pnl_pct, 2);
   if (pos.mae_pnl_pct != null) pos.mae_pnl_pct = scale(pos.mae_pnl_pct, 2);
 
+  // Position agent: the loss limits a later deferral may not go under are percentages of capital too.
+  if (factor != null && pos.agent_budget?.floors) {
+    pos.agent_budget = { ...pos.agent_budget, floors: { stop: scale(pos.agent_budget.floors.stop, 2), soft: scale(pos.agent_budget.floors.soft, 2) } };
+  }
+
   pos.pending_peak_pnl_pct = null;
   pos.pending_peak_confirm_count = 0;
   pos.pending_peak_started_at = null;

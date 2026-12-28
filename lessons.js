@@ -240,6 +240,7 @@ export async function recordPerformance(perf) {
   }
 
   save(data);
+  try { _performanceObserver?.(entry); } catch (e) { log("lessons_warn", `performance observer failed (ignored): ${e.message}`); }
   if (lesson) {
     void pushHiveLesson(lesson);
   }
@@ -1797,6 +1798,10 @@ const ROLE_TAGS = {
 // from an operator position needs the position registry. index.js registers its accessor at
 // boot (setLessonOwnerResolver); recordPerformance falls back to a lazy import of state.js.
 let _trackedResolver = null;
+let _performanceObserver = null;
+/** index.js: one call with every new performance record, after it was stored (position agent tripwire). */
+export function setPerformanceObserver(fn) { _performanceObserver = typeof fn === "function" ? fn : null; }
+
 export function setLessonOwnerResolver(fn) {
   _trackedResolver = typeof fn === "function" ? fn : null;
 }

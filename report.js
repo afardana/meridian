@@ -1,3 +1,4 @@
+import { agentRowField, positionAgentMode } from "./position-agent-gate.js";
 import { makeDocStore } from "./db/doc-store.js";
 import { usePg, query } from "./db/pool.js";
 import { dataPath } from "./repo-root.js";
@@ -100,6 +101,11 @@ export function reportYoungTokenFields(p, mgmt = config.management) {
  * `hands_off_until` of one report position: the scan row's (tools/pnl.js handsOffCardFields —
  * ISO only while the operator's hands-off is in force, hands-off.js); null for a row without it.
  */
+/** `agent` = { mode, last_look_at, last_action, last_reason, deferral, window_until } (position-agent-gate.js). */
+export function reportAgentField(p) {
+  try { const agent = agentRowField(peekTrackedPosition(p.position), positionAgentMode(config.management)); return agent ? { agent } : {}; } catch { return {}; }
+}
+
 export function reportHandsOffUntil(p) {
   if (p && Object.prototype.hasOwnProperty.call(p, "hands_off_until")) return p.hands_off_until ?? null;
   return null;
@@ -199,6 +205,7 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...(p.tvl_lane !== undefined ? { tvl_lane: p.tvl_lane ?? null, profit_grace_minutes: p.profit_grace_minutes ?? null } : {}),
         ...(peekTrackedPosition(p.position)?.entry_shape ? { entry_shape: peekTrackedPosition(p.position).entry_shape } : {}), // "runup_two_sided" (runup-entry.js); absent otherwise
         ...straddleDecisionReportField(peekTrackedPosition(p.position)), // straddle_decision_last (straddle-decision.js); absent without one
+        ...reportAgentField(p), // agent: the position agent's last look and running deferral; absent when it never touched the position
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,

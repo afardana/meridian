@@ -31,6 +31,9 @@
  * rule: the close was authorised when it started (by a rule above or by the operator) and part of it
  * has landed. Its stamp is `close_in_progress.resume_at`; a HOLD or hands-off set AFTER the close
  * started removes the marker, so it never works against a newer instruction.
+ * Position agent (close-runner.js, 2026-12-28): `hold_override: "position_agent"`, stamp `agent_stamp.at`
+ * valid 60 s, written only by the runner right before a close it has fully re-validated; opens only
+ * with positionAgentMode=on, positionAgentOnHold and an unchanged `agent_seq`; never under hands-off.
  */
 import { tvlFloorExitConfig, TVL_FLOOR_CONFIRM_TTL_MS, TVL_FLOOR_HOLD_OVERRIDE } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
@@ -39,10 +42,14 @@ import { holdThinLimitConfig, HOLD_LIMIT_HOLD_OVERRIDE, youngTokenStatus } from 
 import { handsOffActive } from "./hands-off.js";
 import { CLOSE_RESUME_HOLD_OVERRIDE, closeResumeRevoked } from "./close-resume.js";
 import { FLOW_GUARD_HOLD_OVERRIDE, flowGuardMode } from "./flow-guard.js";
+import { positionAgentConfig } from "./position-agent-gate.js";
 import { HOLD_TAKE_PROFIT_HOLD_OVERRIDE, holdTakeProfitEnforcing, profitGraceActive } from "./hold-take-profit.js";
 
 /** How long a confirmation lets a close through the HOLD guards (one value for every rule). */
 export const HOLD_OVERRIDE_TTL_MS = TVL_FLOOR_CONFIRM_TTL_MS;
+
+export const POSITION_AGENT_HOLD_OVERRIDE = "position_agent";
+export const AGENT_STAMP_TTL_MS = 60_000;
 
 /** rule name → where its stamp lives on the tracked position, and whether it is enforcing. */
 export const HOLD_OVERRIDE_RULES = Object.freeze({
@@ -88,6 +95,13 @@ export const HOLD_OVERRIDE_RULES = Object.freeze({
     // Started by the flow guard, which the operator has disarmed or switched off since.
     blocked: (tracked, mgmt) => closeResumeRevoked(tracked, flowGuardMode(mgmt) === "armed"),
   }),
+  [POSITION_AGENT_HOLD_OVERRIDE]: Object.freeze({
+    label: "position agent",
+    ttlMs: AGENT_STAMP_TTL_MS,
+    stampOf: (tracked) => (tracked?.agent_stamp?.action === "close" ? tracked.agent_stamp.at ?? null : null),
+    enforcing: (mgmt) => { const c = positionAgentConfig(mgmt); return c.mode === "on" && c.onHold; },
+    blocked: (tracked) => !Number.isInteger(tracked?.agent_seq) || tracked.agent_stamp?.seq !== tracked.agent_seq,
+  }),
 });
 
 /**
@@ -105,7 +119,7 @@ export function holdOverrideActive(tracked, mgmt, requested, nowMs = Date.now())
   if (typeof rule.blocked === "function" && rule.blocked(tracked, mgmt)) return false;
   const stamp = rule.stampOf(tracked);
   const at = stamp ? new Date(stamp).getTime() : NaN;
-  return Number.isFinite(at) && nowMs >= at && nowMs - at <= HOLD_OVERRIDE_TTL_MS;
+  return Number.isFinite(at) && nowMs >= at && nowMs - at <= (rule.ttlMs ?? HOLD_OVERRIDE_TTL_MS);
 }
 
 /** For the guard's log line: which rule opened it, and when it was confirmed. */

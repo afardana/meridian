@@ -108,6 +108,16 @@ import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } fro
 import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
 import { parseShape } from "./bin-shape.js";
 import { createPollerPositionStep, createManagementExitStep } from "./position-step.js";
+// ── Position agent (plan 20, 2026-12-28) ──
+import { positionAgentConfig, deferralSuffix, deferralBlocked, familyLabel, agentRowField } from "./position-agent-gate.js";
+import { createAgentHooks } from "./position-agent-hooks.js";
+import { createCloseRunner } from "./close-runner.js";
+import { applyPositionAgentMode, parseAgentBody } from "./position-agent-config.js";
+import { agentEventHtml, agentStatusHtml, agentWhyHtml, parseAgentCommand } from "./position-agent-text.js";
+import { updateAgentFields, ensureAgentSeq, endAllAgentWork, getAgentBook, saveAgentBook, agentRuleView, profitGraceRemainingMin } from "./state.js";
+import { setPerformanceObserver } from "./lessons.js";
+import { createPositionAgent } from "./position-agent.js";
+import { gatewayAnswersFor } from "./agent.js";
 import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, setCloseDroppedNotifier, dropRevokedCloseResume, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce, noteCloseResumeAttempt, noteCloseResumeFailed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
@@ -641,6 +651,7 @@ const _trailRereadEnforcer = createTrailRereadEnforcer({
   applyExitGates: (p, exit) => applyExitGates(p, exit),
   buildExitAction: (p, exit, extra) => buildExitAction(p, exit, extra),
   executeManagementActions: (positions, map) => executeManagementActions(positions, map, {}),
+  agentGate: (p, exit, ctx) => _agentHooks.onConfirmed(p, exit, { startedAt: ctx.startedAt }),
   isClosed: (addr) => peekTrackedPosition(addr)?.closed === true,
   clearPriceHistory: (addr) => clearPriceHistory(addr),
   noteEnforce: (addr, firstAt, fields) => noteTrailRereadEnforce(addr, firstAt, fields),
@@ -690,6 +701,202 @@ const _straddleDecider = createStraddleDecider({
   log,
 });
 export { _straddleDecider as _straddleDeciderForTest };
+
+/**
+ * Position agent (plan 20). The hooks read, the runner acts; both do nothing while positionAgentMode is off or no
+ * agent core is installed. `_agentRuntime` (the exclusive section) belongs to startCronJobs like the ones above.
+ */
+const _agentBootId = randomBytes(4).toString("hex"); // a window of an earlier process is not this one's
+let _agentRuntime = null;
+let _agentModeSeen = "off";
+const agentPairHtml = (p) => tagPair(`<code>${escapeHTML(p.pair || String(p.position).slice(0, 8))}</code>`, ownerOf(p));
+function onAgentEvent(e) {
+  if (e.type === "granted") log("position_agent", `[AGENT_DEFER] ${e.p.pair}: ${familyLabel(e.deferral.family)} deferred ${e.deferral.minutes} min at ${e.deferral.grant_pnl_pct}%, loss limit ${e.deferral.floor_pnl_pct}%${e.clamped ? ` (${e.clamped})` : ""}`);
+  if (e.type === "ended") log("position_agent", `[AGENT_DEFER] ${e.p.pair}: deferral of ${familyLabel(e.deferral.family)} ended — ${e.end}${e.pnl != null ? ` at ${Number(e.pnl).toFixed(2)}%` : ""}`);
+  const html = agentEventHtml(e, e.p ? agentPairHtml(e.p) : "", escapeHTML);
+  if (html) sendHTML(html).catch(() => {});
+}
+const _agentHooks = createAgentHooks({
+  mgmt: () => config.management, getRow: (addr) => peekTrackedPosition(addr), openRows: () => getTrackedPositions(true),
+  updateFields: updateAgentFields, ensureSeq: ensureAgentSeq, levels: (row) => agentRuleView(row, config.management),
+  stopTripped: () => _closeRunner.stopTripped(),
+  // A running screening cycle pauses the poller unless screeningPollerMode is enforce: a loss limit would go unwatched.
+  screeningPausesPoller: () => _screeningBusy && _screeningCycleMode !== "enforce",
+  graceMinLeft: (row) => profitGraceRemainingMin(row, config.management), handsOff: (row) => handsOffActive(row),
+  urgentReady: () => gatewayAnswersFor("MANAGER", config.llm.managementModel),
+  bootId: _agentBootId, log, armWindow: (addr, episode, until) => _closeRunner.armWindow(addr, episode, until), onDeferral: onAgentEvent,
+});
+const _closeRunner = createCloseRunner({
+  mgmt: () => config.management, hooks: _agentHooks, getRow: (addr) => peekTrackedPosition(addr), updateFields: updateAgentFields,
+  getBook: getAgentBook, saveBook: saveAgentBook, isDraining, handsOff: (row) => handsOffActive(row),
+  operationInFlight: (addr) => positionOperationInFlight(addr),
+  busyElsewhere: (addr) => {
+    if (_straddleDecider.isPending(addr)) return "a harvest of this position is being decided";
+    const retry = _closeRetryState.get(addr);
+    return retry && Date.now() < retry.retryAt ? "a failed close of this position is backing off" : null;
+  },
+  waitBlocker: () => (_agentRuntime ? _agentRuntime.waitBlocker() : null),
+  processBlocker: (addr, opts) => (_agentRuntime ? _agentRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
+  runExclusive: (check, work) => (_agentRuntime ? _agentRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
+  readRow: async (addr) => (await getMyPositions({ force: true, silent: true }))?.positions?.find((p) => p.position === addr) ?? null,
+  buildExitAction: (p, exit, extra) => buildExitAction(p, exit, extra), finalizeExit,
+  execute: (p, action) => executeManagementActions([p], new Map([[p.position, action]]), {}),
+  clearHistory: (addr) => clearPriceHistory(addr), onEvent: onAgentEvent, log,
+});
+export { _agentHooks as _agentHooksForTest, _closeRunner as _closeRunnerForTest };
+
+/** The agent core (position-agent.js). null removes it. */
+export function installPositionAgentCore(core) {
+  _agentHooks.install(core);
+}
+
+/** Everything the agent core may read and call (position-agent-contract.md §8). */
+export function positionAgentCoreDeps() {
+  const handsOff = (row) => handsOffActive(row);
+  return {
+    config: () => positionAgentConfig(config.management),
+    now: Date.now, log, isDraining,
+    notify: (text) => { sendHTML(`🧠 ${escapeHTML(text)}`).catch(() => {}); },
+    submitAgentDecision: (decision) => _closeRunner.submit(decision),
+    listOpenPositions: () => getTrackedPositions(true).map((r) => ({ position: r.position, pair: r.pool_name, pool: r.pool, held: r.hold_mode === true, hands_off: handsOff(r), capital_sol: r.amount_sol ?? null, agent_seq: r.agent_seq ?? 0 })),
+    getView: (position) => agentView(position),
+    tickRing: (position, n) => _agentHooks.ring(position, n),
+    tickPath: (position, { sinceMs } = {}) => getPositionTickPath(position, sinceMs ? { from: sinceMs } : {}).catch(() => []),
+    candles: (pool, o) => fetchPoolCandles(pool, o),
+    ask: (o) => agentCompletion(o),
+  };
+}
+
+const AGENT_ASK = Object.freeze({ gatewayMs: 14_000, marginMs: 300 });
+/**
+ * The agent core's model call, on the management role's model. Urgent (a rule is breached): the gateway model only, the
+ * whole budget, no reasoning, nobody after it; a late or failed answer means the rule acts. Standard: about 14 of
+ * 20 s for the gateway, the rest for the role's normal fallbacks.
+ */
+function agentCompletion({ system, user, label, timeoutMs, maxTokens, urgent = false, effort }) {
+  const budget = Math.max(500, timeoutMs - AGENT_ASK.marginMs);
+  return singleCompletion({
+    role: "MANAGER", usageRole: "AGENT", model: config.llm.managementModel, system, user, label, maxTokens, timeoutMs: budget,
+    ...(urgent ? { gatewayOnly: true, gatewayMs: budget, effort: "none" } : { gatewayMs: Math.round(Math.min(AGENT_ASK.gatewayMs, budget * 0.7)), ...(effort ? { effort } : {}) }),
+  });
+}
+
+/** One position as the agent core sees it (a copy), or null when it is not open. */
+function agentView(position) {
+  const live = peekTrackedPosition(position);
+  if (!live || live.closed) return null;
+  const mgmt = config.management;
+  const cfg = positionAgentConfig(mgmt);
+  if (cfg.mode === "on") ensureAgentSeq(position);
+  const row = structuredClone(peekTrackedPosition(position));
+  const last = _agentHooks.lastRow(position);
+  const reading = last?.row ? structuredClone(last.row) : null;
+  const { rules, graceMinLeft } = agentRuleView(row, mgmt, reading || {});
+  const b = row.agent_budget || {};
+  const softFamilies = ["trailing_tp", "take_profit", "oor_above", "oor_above_unfilled", "oor_below", "low_yield", "max_hold"];
+  const ctx = _agentHooks.context(position, row);
+  const d = row.agent_deferral;
+  const stopOk = deferralBlocked({ ...row, agent_deferral: undefined }, "stop_loss", { ...cfg, mode: "on" }, { ...ctx, now: Date.now() }) == null; // shadow asks what "on" would ask
+  return Object.freeze({
+    agent_seq: row.agent_seq ?? 0, row, reading, reading_at: last?.at ?? null, ready: last?.reading?.ready === true, suspect: last?.reading?.suspect === true,
+    owner: ownerTag(row).owner, held: row.hold_mode === true, hands_off: handsOffActive(row), grace_min_left: graceMinLeft, rules,
+    deferral: {
+      active: d ? { family: d.family, until: d.until, floor_pnl_pct: d.floor_pnl_pct } : null,
+      stop_left: stopOk ? Math.max(0, cfg.stop.maxCount - (b.stop_count || 0)) : 0,
+      soft_left: Object.fromEntries(softFamilies.map((f) => [f, Math.max(0, cfg.soft.maxCount - (b.soft_count?.[f] || 0))])),
+      minutes_left: Math.max(0, cfg.maxTotalMin - (b.minutes_used || 0)),
+    },
+    pool: _agentPoolFacts.get(row.pool) ?? null,
+    closes: (getAllPerformance() || []).filter((r) => r.pool === row.pool).slice(-5).reverse()
+      .map((r) => ({ pnl_pct: r.pnl_pct ?? null, minutes_held: r.minutes_held ?? null, exit_family: r.exit_family ?? null, closed_at: r.recorded_at ?? null })),
+  });
+}
+// POSITION AGENT CORE: installed always; it does nothing before positionAgentMode is shadow or on.
+installPositionAgentCore(createPositionAgent(positionAgentCoreDeps()));
+
+const _agentPoolFacts = new Map(); // pool → figures of the last management cycle's pool row
+/** Contract §8 `pool`: USD for tvl / volume / mcap, % for the fee figures; what the row lacks is left out. */
+function agentPoolFacts(detail, position) {
+  const tf = String(config.screening.timeframe);
+  const facts = {
+    tvl: detail.tvl, holders: detail.base_token_holders, mcap: detail.token_x?.market_cap, dynamic_fee_pct: detail.dynamic_fee_pct,
+    ...(tf === "1h" || tf === "24h" ? { [`volume_${tf}`]: detail.volume, [`fee_tvl_${tf}`]: detail.fee_active_tvl_ratio } : {}),
+  };
+  const left = peekTrackedPosition(position)?.tvl_floor_exit?.liquidity?.last_ratio;
+  if (Number.isFinite(left)) facts.liquidity_left_pct = Math.round(left * 100);
+  const out = Object.fromEntries(Object.entries(facts).filter(([, v]) => v != null && Number.isFinite(Number(v))).map(([k, v]) => [k, Number(v)]));
+  return { ...out, at: Date.now() };
+}
+
+/** Mode changes reach the core and the rows once, whoever made them (/agent, the endpoint, a reload, a start). */
+function syncAgentMode({ boot = false } = {}) {
+  const mode = positionAgentConfig(config.management).mode;
+  if (mode === _agentModeSeen && !boot) return;
+  _agentModeSeen = mode;
+  if (mode !== "on") {
+    const ended = endAllAgentWork("mode_off");
+    _closeRunner.stop();
+    if (ended.length) log("position_agent", `[AGENT] mode ${mode}: ${ended.length} deferral(s) ended — the rules decide from the next reading`);
+  }
+  try {
+    const core = _agentHooks.core();
+    core?.onModeChange?.(mode);
+    if (mode !== "off" && _agentRuntime) core?.start?.(); else core?.stop?.(); // off: no timer runs
+  } catch (e) { log("position_agent_warn", `[AGENT] mode change not taken by the core: ${e.message}`); }
+}
+
+function agentStatus() {
+  const cfg = positionAgentConfig(config.management);
+  const core = _agentHooks.core();
+  let coreStatus = {}, urgent = false;
+  try { coreStatus = core?.status?.() || {}; urgent = !!core && core.urgentAvailable?.() !== false && gatewayAnswersFor("MANAGER", config.llm.managementModel); } catch { /* status only */ }
+  const book = getAgentBook();
+  return {
+    mode: cfg.mode, core: !!core, urgent_available: urgent, on_hold: cfg.onHold, closes_24h: _closeRunner.closesToday(), tripped_at: book.tripwire?.tripped_at ?? null,
+    limits: { closes_per_hour: cfg.closesPerHour, closes_per_day: cfg.closesPerDay, stop: cfg.stop, soft: cfg.soft, total_min: cfg.maxTotalMin },
+    deferrals: getTrackedPositions(true).filter((r) => r.agent_deferral).map((r) => ({ position: r.position, pair: r.pool_name, family: r.agent_deferral.family, until: r.agent_deferral.until, floor_pnl_pct: r.agent_deferral.floor_pnl_pct })),
+    core_status: coreStatus,
+  };
+}
+
+/** Operator switch (Telegram /agent, POST /command/agent). → { ok, status, error?, warning? } */
+function setAgentMode(mode) {
+  const core = _agentHooks.core();
+  if (mode !== "off" && !core) return { ok: false, error: "the agent core is not installed" };
+  if (mode === "on") {
+    if (!gatewayAnswersFor("MANAGER", config.llm.managementModel)) return { ok: false, error: "the management role does not run on the gateway model, or the gateway is not answering; urgent questions need it" };
+  }
+  const r = applyPositionAgentMode(mode);
+  syncAgentMode();
+  if (!r.applied) return { ok: false, error: r.error };
+  return { ok: true, ...(r.persisted ? {} : { warning: `user-config.json could not be written (${r.error}): off in memory and kept off` }) };
+}
+
+/** /agent and /why, handled before the busy queue (off must act at once). Private chat only, as /skim. */
+async function handleAgentTextCommand(text, msg) {
+  const why = /^\/why(?:@\w+)?(?:\s+(\S+))?$/i.exec(text);
+  const cmd = why ? null : parseAgentCommand(text);
+  if (!why && !cmd) return false;
+  const reply = (html) => sendHTML(html).catch(() => {});
+  if (why) {
+    const open = (await getMyPositions().catch(() => null))?.positions || []; // the numbering of /positions
+    const pos = why[1] ? peekTrackedPosition(selectTelegramPosition(open, why[1], text)?.position) : null;
+    if (!pos) { await reply("Use <code>/why &lt;n&gt;</code> with a number from <code>/positions</code>."); return true; }
+    let list = [];
+    try { list = (await _agentHooks.core()?.recentDecisions?.(pos.position, 3)) || []; } catch { /* the row still has the last one */ }
+    await reply(agentWhyHtml(agentPairHtml({ position: pos.position, pair: pos.pool_name }), pos, list, escapeHTML));
+    return true;
+  }
+  if (cmd.error) { await reply(`❌ ${escapeHTML(cmd.error)}`); return true; }
+  if (cmd.cmd !== "status" && !(cmd.cmd === "mode" && cmd.mode === "off")) {
+    const refusal = skimCommandRefusal(msg);
+    if (refusal) { await reply(`❌ ${escapeHTML(refusal)}`); return true; }
+  }
+  if (cmd.cmd === "reset") { _closeRunner.resetTripwire(); log("position_agent", "[AGENT] operator reset the stop-deferral tripwire"); }
+  const r = cmd.cmd === "mode" ? setAgentMode(cmd.mode) : { ok: true };
+  await reply(`${r.ok ? "" : `❌ <b>Not changed:</b> ${escapeHTML(r.error)}\n\n`}${r.warning ? `⚠️ ${escapeHTML(r.warning)}\n\n` : ""}${agentStatusHtml(agentStatus(), escapeHTML)}`);
+  return true;
+}
 
 /** What the straddle question shows the model beside the row itself; every part is optional, ≤ 8 s in all. */
 async function gatherStraddleContext({ p, tracked, quote, proceeds }) {
@@ -794,6 +1001,7 @@ function clearPriceHistory(positionAddress) {
   clearRecentActiveBins(positionAddress);
   _lastValuation.delete(positionAddress);
   _lastSmartMoneyExodusCheck.delete(positionAddress);
+  if (peekTrackedPosition(positionAddress)?.closed) { _agentHooks.forget(positionAddress); _closeRunner.forget(positionAddress); }
   try { noteReadingGuardClosed(positionAddress); } catch { /* log only: an open reading-guard episode ends `closed` */ }
   try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` (or `fired_by_reread`) */ }
   try { if (peekTrackedPosition(positionAddress)?.closed) _trailRereadEnforcer.forget(positionAddress); } catch { /* memory only */ }
@@ -899,11 +1107,13 @@ const pollerPositionStep = createPollerPositionStep({
   noteUnverifiedRangeReading, recordTick, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak, getPoolSnapshots,
   applyExitGates, updatePnlAndCheckExits, feedGraceShadow, buildExitAction, executeManagementActions, clearPriceHistory,
   _managementFlag, _straddleDecider, _screenPollShadow, _lastSmartMoneyExodusCheck, checkGmgnSmartExodus, sendHTML, tagPair, escapeHTML, ownerOf, fmtPct,
+  _agentHooks, _closeRunner,
 });
 const managementExitStep = createManagementExitStep({
   config, log, getTrackedPosition, checkTvlFloorExit, checkTvlRelativeShadow, checkFlowGuard, flowGuardDeps, observeHeldPosition, holdObserverDeps, takeCloseResume,
   registerExitSignal, trailRereadAfter, noteUnverifiedRangeReading, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak,
   applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles, noteGraceReleaseCheck, noteGraceReleaseShadow,
+  _agentHooks,
 });
 /**
  * agentLoop toolGate for a screening cycle in mode enforce: a transaction-sending tool runs inside
@@ -1110,6 +1320,7 @@ function schedulerStopSteps() {
     ["post-close track timer", () => { if (_postCloseTrackTimer) { try { _postCloseTrackTimer.stop(); } catch { /* capture only */ } _postCloseTrackTimer = null; } }],
     ["trail re-read close runner", () => { _trailRereadRuntime = null; }],
     ["straddle decision runner", () => { _straddleDecisionRuntime = null; }],
+    ["position agent", () => { _agentRuntime = null; _closeRunner.stop(); _agentHooks.core()?.stop?.(); }],
     ["cron task list", () => { _cronTasks = []; }],
   ];
 }
@@ -1489,6 +1700,7 @@ const EXIT_LABEL = {
   toxic_conversion: "Toxic conversion", crash: "Crash fast-path", tvl_floor: "TVL floor",
   hold_limit: "Thin-pool hold limit", probation_stop: "First-entry probation", max_hold: "Max hold",
   close_resume: "Finishing a half-finished close", flow_guard: "Flow guard", hold_take_profit: "Take profit on HOLD", grace_backstop: "Grace backstop stop",
+  agent: "Position agent",
 };
 // A rate-limited RPC close should not be retried on every 5-second PnL tick.
 // Keep this in-process because it is only a safety valve for a transient
@@ -1856,11 +2068,13 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       // fallback is fine for advisory alerts and wrong for an exit that overrides HOLD.
       let tvlFloorReading = { ok: false, reason: "not fetched" };
       let tvlFloorVolumeUsd = null; // distress gate (tvl-floor-distress.js): the SAME row's windowed volume, or null
+      let agentPool = null; // position agent: this row's figures (contract §8)
       let flowPoolHolders = null; // flow guard: Meteora base_token_holders of THIS pool row (second source)
       if (poolHealthCfg.enabled || tvlFloorCfg.mode !== "off") {
         try {
           const detail = await getPoolDetail({ pool_address: p.pool, timeframe: config.screening.timeframe });
           tvlFloorReading = readPoolTvlUsd(detail, p.pool);
+          if (_agentHooks.running() && detail?.pool_address === p.pool) agentPool = agentPoolFacts(detail, p.position);
           tvlFloorVolumeUsd = tvlFloorReading.ok ? readPoolVolumeUsd(detail, p.pool) : null;
           // Young-token exemption (2026-11-28): backfill the base token's creation time once from
           // this same row for a position that has none yet (no extra request; a wrong row or an
@@ -1884,6 +2098,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
           tvlFloorReading = { ok: false, reason: `fetch failed: ${e.message}` };
         }
       }
+      if (agentPool) _agentPoolFacts.set(p.pool, agentPool);
       _mgmtPoolRowSeen.add(p.position); // young-token exemption: the backfill had its chance this process
       const enriched = { ...(poolMetrics ? { ...p, ...poolMetrics } : p), tvl_floor_reading: tvlFloorReading, tvl_floor_volume_usd: tvlFloorVolumeUsd, flow_pool_holders: flowPoolHolders };
       const priorSnaps = getPoolSnapshots(p.pool).filter((s) => s.position === p.position);
@@ -1983,6 +2198,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       // Instruction-set — pass to LLM, can't parse in JS
       if (p.instruction) {
+        // Position agent on: it reads the note on its own looks; no model is asked under the management flag.
+        if (_agentHooks.takesReview(p, { source: "instruction", text: String(p.instruction).slice(0, 280) })) { actionMap.set(p.position, { action: "STAY", reason: "note handed to the position agent" }); continue; }
         actionMap.set(p.position, { action: "INSTRUCTION" });
         continue;
       }
@@ -2011,6 +2228,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       // Health-alert review (only when autoReview is enabled; advisory otherwise)
       if (p.health?.review && p.health.alerts?.length) {
+        if (_agentHooks.takesReview(p, { source: "health", text: p.health.alerts.map((a) => a.code).join(", ") })) { actionMap.set(p.position, { action: "STAY", reason: "health alert handed to the position agent" }); continue; }
         actionMap.set(p.position, { action: "REVIEW", reason: p.health.alerts.map((a) => a.code).join(", ") });
         continue;
       }
@@ -2096,7 +2314,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       // Plan 18: no per-row $ in solMode — the header carries the wallet total in $.
       const val = dualCur(p.total_value_usd, null);
       const unclaimed = dualCur(p.unclaimed_fees_usd, null);
-      const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : (act.hold_mode ? `On Hold${handsOffRowSuffix(getTrackedPosition(p.position))}` : act.action) + flowGuardRowSuffix(getTrackedPosition(p.position));
+      const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : (act.hold_mode ? `On Hold${handsOffRowSuffix(getTrackedPosition(p.position))}` : act.action) + flowGuardRowSuffix(getTrackedPosition(p.position)) + deferralSuffix(getTrackedPosition(p.position), Date.now());
       // pnl_pct is the API's (lags fee accrual); pnl_pct_derived is the local
       // fee-inclusive total (balance + unclaimed fees − deposit). Show Σ when
       // it meaningfully differs so accruing fees are visible pre-claim.
@@ -3587,6 +3805,29 @@ export function startCronJobs() {
     }
   };
   _straddleDecisionRuntime = { processBlocker: trailRereadProcessBlocker, runExclusive: runStraddleDecisionExclusive };
+  // Position agent (close-runner.js): the same exclusive section for a close it decided or a window that ended.
+  const runAgentExclusive = async (check, work) => {
+    const blocker = check();
+    if (blocker || _managementBusy || _pnlPollBusy || _pnlPollTickActive) {
+      return { ran: false, reason: blocker || "the management flag or a poller tick is held" };
+    }
+    const releaseManagementFlag = _managementFlag.take("agent_close");
+    try {
+      _pnlPollBusy = true;
+      _pnlPollTickActive = true;
+      return { ran: true, result: await work() };
+    } finally {
+      releaseManagementFlag(); // only this close's hold
+      _pnlPollBusy = false;
+      _pnlPollTickActive = false;
+      if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) queuePnlDiscovery();
+    }
+  };
+  _agentRuntime = {
+    waitBlocker: () => (_pnlPollBusy || _pnlPollTickActive ? "a poller tick is running" : _pnlDiscoveryBusy ? "an owner-discovery read is running" : null),
+    processBlocker: trailRereadProcessBlocker, runExclusive: runAgentExclusive,
+  };
+  syncAgentMode({ boot: true });
   _trailRereadRuntime = {
     waitBlocker: () => (_pnlPollBusy || _pnlPollTickActive ? "a poller tick is running" : _pnlDiscoveryBusy ? "an owner-discovery read is running" : null),
     processBlocker: trailRereadProcessBlocker,
@@ -3687,6 +3928,7 @@ export function startCronJobs() {
     // The _pollGap calls are bookkeeping only ([PNL_POLL_GAP], poll-gap.js; they never throw).
     // Q1 (screening-poller.js): in mode enforce the screening flag refuses a tick only while the
     // cycle's deploy section is active; in off / shadow the two extra flags are always false.
+    syncAgentMode(); // a mode changed in the settings file
     const pollSkip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
     if (pollSkip) {
       _pollGap.noteRefused(pollSkip === "management_cycle" && _managementPhase ? _managementPhase : pollSkip);
@@ -4057,6 +4299,7 @@ export function startCronJobs() {
   // WebSocket active bin monitor for low-latency range checks
   // lesson-owner.js: tells a recovered bot deploy from an operator position for the lessons
   // filter (prompt text only).
+  setPerformanceObserver((entry) => _closeRunner.notePerformance(entry)); // position agent: stop-deferral tripwire
   setLessonOwnerResolver(peekTrackedPosition); // read-only, called for every adopted perf record: no persistence mark
   // plan #12: entry metrics for adopted positions; + the display-only entry-cost read (net-cost.js)
   setAdoptionEnricher((positionAddress, poolAddress, observed) => {
@@ -4183,7 +4426,7 @@ async function shutdown(signal) {
       ["liquidity ticks", () => flushLiquidityTicks(), 5000],
       // lane paper capture (plan 16) + post-close tracker: one step, flushed in parallel under the
       // lane's own 3 s bound, so the shutdown's worst case does not grow.
-      ["capture stores", () => Promise.all([_freshLaneStore?.flush(), _postCloseStore?.flush()]), 3000],
+      ["capture stores", () => Promise.all([_freshLaneStore?.flush(), _postCloseStore?.flush(), _agentHooks.core()?.flush?.()]), 3000],
     ],
     exit: (code) => {
       // Clean shutdown: remove the instance lock if it still names this pid (sync, never throws).
@@ -6217,6 +6460,25 @@ export async function handleCommandSettingsChange(req, res) {
   }
 }
 
+/** GET = status; POST { mode } or { reset_tripwire: true } (operator only; never update_config). */
+async function handleCommandAgent(req, res) {
+  if (!COMMAND_TOKEN) {
+    return commandJson(res, 503, { success: false, error: "Command authentication is not configured" });
+  }
+  if (!commandTokenMatches(req.headers["x-meridian-token"], COMMAND_TOKEN)) {
+    return commandJson(res, 401, { success: false, error: "Unauthorized" });
+  }
+  if (req.method === "GET") return commandJson(res, 200, { success: true, ...agentStatus() });
+  let body;
+  try { body = JSON.parse((await readCommandBody(req)) || "{}"); } catch { return commandJson(res, 400, { success: false, error: "Invalid JSON body" }); }
+  const input = parseAgentBody(body);
+  if (!input.ok) return commandJson(res, 400, { success: false, error: input.error });
+  if (input.resetTripwire) { _closeRunner.resetTripwire(); log("position_agent", "[AGENT] operator reset the stop-deferral tripwire"); return commandJson(res, 200, { success: true, ...agentStatus() }); }
+  const r = setAgentMode(input.mode);
+  if (r.ok) sendHTML(`🧠 <b>Position agent: ${input.mode}</b> (set from the dashboard)`).catch(() => {});
+  return commandJson(res, r.ok ? 200 : 409, r.ok ? { success: true, ...(r.warning ? { warning: r.warning } : {}), ...agentStatus() } : { success: false, error: r.error });
+}
+
 // The command server's request handler (exported for tests; startCommandServer binds it).
 export async function handleCommandRequest(req, res) {
   const url = req.url?.split("?")[0];
@@ -6257,6 +6519,10 @@ export async function handleCommandRequest(req, res) {
     if (req.method === "POST" && url === "/command/set-hands-off") {
       log("command", "POST /command/set-hands-off");
       return await handleCommandSetHandsOff(req, res);
+    }
+    if (url === "/command/agent" && (req.method === "POST" || req.method === "GET")) {
+      if (req.method === "POST") log("command", "POST /command/agent");
+      return await handleCommandAgent(req, res);
     }
     if (req.method === "POST" && url === "/command/set-flow-guard") {
       log("command", "POST /command/set-flow-guard");
@@ -7479,6 +7745,7 @@ function formatHelpText() {
     "• <code>/adopt</code> — Adopt on-chain manual LP position",
     "• <code>/closeall</code> — Close all active positions",
     "• <code>/set &lt;n&gt; &lt;note&gt;</code> — Set custom instructions",
+    "• <code>/agent on|off|status</code> — Position agent · <code>/why &lt;n&gt;</code> its last decisions",
     "• <code>/unset &lt;n&gt;</code> — Clear custom instructions",
     "",
     "🔍 <b>Screening &amp; Discovery</b>",
@@ -8184,6 +8451,9 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
   }
   // /skim acts at once like its buttons (off / cancel must reach a running confirm) — N6.
   if (await handleSkimTextCommand(text, msg)) {
+    return;
+  }
+  if (await handleAgentTextCommand(text, msg)) {
     return;
   }
   // A NEW message never overtakes queued ones (FIFO); a message the drainer is delivering passes this clause.

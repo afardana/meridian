@@ -13,6 +13,7 @@ import { config, deployBinsBelowLimit } from "./config.js";
 import { minDeployAmountSol } from "./deploy-sizing.js";
 import { degenBotHolderLimit, degenPromptSentence } from "./tvl-lane.js";
 import { runupEntryConfig, runupPromptSentence } from "./runup-entry.js";
+import { AGENT_KEYS } from "./position-agent-gate.js";
 import { jsonForModel } from "./market-pnl.js";
 
 // The degen-lane settings (tvl-lane.js) are mechanical: no model decision needs them, so they are
@@ -33,6 +34,7 @@ function managementForPrompt() {
     harvestStraddleDecisionMode, harvestStraddleDecisionTimeoutSec, harvestStraddleLlmMinSideBins, harvestStraddleLlmMinBins, harvestStraddleLlmMaxBins,
     ...rest
   } = config.management; // eslint-disable-line no-unused-vars
+  for (const k of AGENT_KEYS) delete rest[k]; // the position agent's bounds are the operator's
   return rest;
 }
 

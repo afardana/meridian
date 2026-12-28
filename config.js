@@ -12,6 +12,7 @@ import { flowGuardOffLatched } from "./flow-guard.js"; // flow guard kill-switch
 import { tvlRelativeExitConfig, TVL_RELATIVE_STORED_MODES } from "./tvl-relative-exit.js";
 import { HOLD_LIMIT_BOUNCE_STORED_MODES } from "./hold-limit-bounce-shadow.js";
 import { TRAIL_REREAD_STORED_MODES } from "./trail-reread-shadow.js";
+import { AGENT_KEYS, agentKeysOf, agentOffLatched, positionAgentConfig } from "./position-agent-gate.js";
 import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
@@ -46,6 +47,7 @@ setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values w
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 setDegenLaneWarn(warnConfig); // degen lane reader: an unusable band or share warns once (load + reload)
 setRunupEntryWarn(warnConfig); // run-up entry reader: invalid stored values warn once (load + reload)
+const warnAgentSettings = (mgmt) => { const problems = []; positionAgentConfig(mgmt, problems); for (const text of problems) warnConfig(text); };
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)
 setDeploySlippageWarn(warnConfig); // deploy price tolerance reader: invalid / clamped values warn once (load + reload)
 const GMGN_CONFIG_PATH = dataPath("gmgn-config.json");
@@ -81,6 +83,7 @@ function readJsonIfExists(filePath) {
 }
 
 const u = readJsonIfExists(USER_CONFIG_PATH);
+warnAgentSettings(u); // position agent: clamped or unreadable values are named once
 const gmgnUserConfig = readJsonIfExists(GMGN_CONFIG_PATH);
 export const MIN_SAFE_BINS_BELOW = 35;
 export const MAX_SAFE_BINS_BELOW = 69; // 69 bins below + 1 active bin = 70 bins (Meteora single position account limit for 1-click rebalance)
@@ -475,6 +478,10 @@ export const config = {
     // evaluates or fires; arming state kept). An unknown value reads as off (fail closed).
     // Operator only: user-config.json by hand or POST /command/set-flow-guard { mode } — never update_config.
     flowGuardMode: modeFor("flowGuardMode", u.flowGuardMode),
+    // Position agent (position-agent-gate.js, 2026-12-28): positionAgentMode off (default) | shadow | on and its
+    // bounds, as stored; positionAgentConfig is the one reader (defaults, clamps). OPERATOR ONLY:
+    // user-config.json, Telegram /agent, POST /command/agent — never update_config, not shown to a model.
+    ...agentKeysOf(u),
     // Alert when a held position's trusted reading reaches the stop level (once per hold, with
     // the [HOLD_DOWNSIDE_SHADOW] line). Nothing is closed.
     holdDownsideAlertEnabled: u.holdDownsideAlertEnabled ?? true,
@@ -1340,6 +1347,14 @@ export function reloadScreeningThresholds(overrides = null) {
     if (overrides == null || fresh.txUnindexedGuardMode !== undefined) config.management.txUnindexedGuardMode = modeFor("txUnindexedGuardMode", fresh.txUnindexedGuardMode);
     if (["off", "shadow"].includes(fresh.flowGuardShadowMode)) config.management.flowGuardShadowMode = fresh.flowGuardShadowMode;
     // Operator-only kill switch (POST /command/set-flow-guard { mode }): a stale file never re-arms after a failed "off" write.
+    // Position agent: whole-file reloads only (no partial override carries its keys); a failed "off" write stays off.
+    if (overrides == null) {
+      for (const k of AGENT_KEYS) {
+        if (k === "positionAgentMode" && agentOffLatched()) continue;
+        if (fresh[k] === undefined) delete config.management[k]; else config.management[k] = fresh[k];
+      }
+      warnAgentSettings(config.management);
+    }
     if (fresh.flowGuardMode !== undefined && !(flowGuardOffLatched() && fresh.flowGuardMode !== "off")) config.management.flowGuardMode = modeFor("flowGuardMode", fresh.flowGuardMode);
     if (fresh.holdDownsideAlertEnabled !== undefined) config.management.holdDownsideAlertEnabled = fresh.holdDownsideAlertEnabled !== false;
     if (fresh.lifecycleNotifyEnabled !== undefined) config.management.lifecycleNotifyEnabled = fresh.lifecycleNotifyEnabled !== false && fresh.lifecycleNotifyEnabled !== "false";

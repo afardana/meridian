@@ -12,6 +12,7 @@ export function createPollerPositionStep(deps) {
     noteUnverifiedRangeReading, recordTick, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak, getPoolSnapshots,
     applyExitGates, updatePnlAndCheckExits, feedGraceShadow, buildExitAction, executeManagementActions, clearPriceHistory,
     _managementFlag, _straddleDecider, _screenPollShadow, _lastSmartMoneyExodusCheck, checkGmgnSmartExodus, sendHTML, tagPair, escapeHTML, ownerOf, fmtPct,
+    _agentHooks, _closeRunner, // position agent (position-agent-hooks.js): returns its input at once while the mode is off
   } = deps;
   return async function pollerPositionStep(p, { confirmTicks, screenFirstTick, tickReadSlots }) {
     // Silent-subscription detector (socket-monitor.js): the poller's active bin for this pool.
@@ -22,14 +23,17 @@ export function createPollerPositionStep(deps) {
     const operatorHold = heldRow?.hold_mode === true;
     if (operatorHold) {
       // Hold branch (hold-observer.js): record-only trackers + the thin-pool hold limit.
-      const holdLimitExit = observeHeldPosition(p, heldRow, { source: "poller", confirmTicks, deps: holdObserverDeps() });
+      let holdLimitExit = observeHeldPosition(p, heldRow, { source: "poller", confirmTicks, deps: holdObserverDeps() });
+      holdLimitExit = p.pnl_management_ready === false ? holdLimitExit : _agentHooks.onReading(p, holdLimitExit, { held: true });
+      if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
       if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: holdLimitExit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!holdLimitExit, fired: !!holdLimitExit });
       if (holdLimitExit) {
         const actionSpec = await buildExitAction(p, holdLimitExit);
         log("state", `[PnL poll] ${holdLimitExit.action} confirmed: ${p.pair} — ${holdLimitExit.reason} — closing directly`);
         const releaseManagementFlag = _managementFlag.take("poller_hold_limit_close");
         try {
-          const rpt = await executeManagementActions([p], new Map([[p.position, actionSpec]]), {});
+          const run = (spec) => executeManagementActions([p], new Map([[p.position, spec]]), {});
+          const rpt = holdLimitExit.agent_latched && !holdLimitExit.hold_override ? await _closeRunner.withStamp(p.position, actionSpec, "deferral", run) : await run(actionSpec);
           if (getTrackedPosition(p.position)?.closed) clearPriceHistory(p.position);
           log("state", `[PnL poll] ${p.pair}: ${rpt || "closed"}`);
         } catch (e) {
@@ -43,6 +47,7 @@ export function createPollerPositionStep(deps) {
     }
     if (p.pnl_management_ready === false) {
       registerExitSignal(p.position, null, confirmTicks);
+      _agentHooks.onUnready(p);
       trailRereadAfter(p, { source: "poller", notReady: true }); // log only: the live streak was just cleared
       // tx-unindexed guard: the range bookkeeping the evaluator would do, without peak or exit (state.js)
       try { noteUnverifiedRangeReading(p.position, p, config.management); } catch (e) { log("state_warn", `[TX_UNINDEXED] ${p.pair}: ${e.message}`); }
@@ -68,6 +73,8 @@ export function createPollerPositionStep(deps) {
     // Grace counterfactual + profit lock, log only — after the evaluator, so a capital change
     // it reconciled on this tick is pending and the shadows skip the reading (2026-11-26).
     if (valuation.fresh && !valuation.suspect) feedGraceShadow(p, confirmTicks);
+    // Position agent: its loss limit, an open window or an active deferral come before the rule's own path.
+    exit = _agentHooks.onReading(p, exit, { suspect: valuation.suspect });
 
     // ── Event-Driven Smart Money Exodus Watcher ──
     if (config.screening?.smartExodusAlertEnabled) {
@@ -118,7 +125,10 @@ export function createPollerPositionStep(deps) {
 
     // Require N consecutive confirming ticks before acting, except for a
     // materially overshot trailing breach, which is safe to act on now.
-    const registration = registerExitSignal(p.position, exit?.action ?? null, effectiveConfirm, signalContext, { fresh: valuation.fresh });
+    const registration = exit?.agent_latched
+      ? { ...registerExitSignal(p.position, null, effectiveConfirm), fire: true } // confirmed before it was deferred
+      : registerExitSignal(p.position, exit?.action ?? null, effectiveConfirm, signalContext, { fresh: valuation.fresh });
+    _agentHooks.onSignal(p, exit, registration);
     readingGuardAfter(p, rgBefore, valuation, { exit, registration, source: "poller" });
     if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: exit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!exit?.action && Number(registration?.count) >= 1, fired: !!(exit?.action && registration?.fire) });
     trailRereadAfter(p, { exit, registration, valuation, source: "poller", readSlots: tickReadSlots }); // log only (trail-reread-shadow.js)
@@ -138,7 +148,7 @@ export function createPollerPositionStep(deps) {
     }
     if (!exit || !registration.fire) return;
 
-    if (exit.action === "TRAILING_TP") {
+    if (exit.action === "TRAILING_TP" && !exit.agent_latched) {
       const confirmedAt = new Date().toISOString();
       const firstBreachAtMs = registration.started_at ? new Date(registration.started_at).getTime() : NaN;
       const confirmationDelayMs = Number.isFinite(firstBreachAtMs) ? Math.max(0, Date.now() - firstBreachAtMs) : null;
@@ -155,7 +165,7 @@ export function createPollerPositionStep(deps) {
       );
     }
 
-    const exitContext = exit.action === "TRAILING_TP"
+    const exitContext = exit.agent_latched ? exit.agent_exit_context : exit.action === "TRAILING_TP"
       ? {
           kind: "TRAILING_TP",
           first_breach_at: registration.started_at || null,
@@ -173,6 +183,7 @@ export function createPollerPositionStep(deps) {
           overshoot_threshold_pct: firstContext?.overshoot_threshold_pct ?? null,
         }
       : null;
+    if (_agentHooks.onConfirmed(p, exit, { startedAt: registration.started_at ?? null, exitContext }) === "wait") return;
     // harvestStraddleDecisionMode=llm: the model is asked detached and the decision is executed
     // later (straddle-decision.js); this tick goes on with the other positions.
     const taken = _straddleDecider.intercept(p, exit, { exit_context: exitContext });
@@ -201,6 +212,7 @@ export function createManagementExitStep(deps) {
     config, log, getTrackedPosition, checkTvlFloorExit, checkTvlRelativeShadow, checkFlowGuard, flowGuardDeps, observeHeldPosition, holdObserverDeps, takeCloseResume,
     registerExitSignal, trailRereadAfter, noteUnverifiedRangeReading, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak,
     applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles, noteGraceReleaseCheck, noteGraceReleaseShadow,
+    _agentHooks,
   } = deps;
   return async function managementExitStep(p, { exitMap, tvlFloorCfg, tvlLiqReads, positionData, flowInputs }) {
     const heldRow = getTrackedPosition(p.position);
@@ -234,7 +246,10 @@ export function createManagementExitStep(deps) {
     if (operatorHold) {
       // Hold branch (hold-observer.js): record-only trackers, the thin-pool hold limit (its second
       // caller; the 5 s poller is the first), the give-back alert and the downside shadow.
-      const holdLimitExit = observeHeldPosition(p, heldRow, { source: "management", cfg: config.management, deps: holdObserverDeps() });
+      let holdLimitExit = observeHeldPosition(p, heldRow, { source: "management", cfg: config.management, deps: holdObserverDeps() });
+      holdLimitExit = valuationUnsafe ? holdLimitExit : _agentHooks.onReading(p, holdLimitExit, { held: true });
+      if (holdLimitExit?.agent_latched && !holdLimitExit.hold_override) holdLimitExit = null; // the poller closes it within seconds, with the agent's own HOLD stamp
+      if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
       if (holdLimitExit) {
         exitMap.set(p.position, holdLimitExit);
         log("state", `Exit alert for ${p.pair}: ${holdLimitExit.reason}`);
@@ -243,6 +258,7 @@ export function createManagementExitStep(deps) {
     }
     if (valuationUnsafe && !operatorHold) {
       registerExitSignal(p.position, null, 1);
+      _agentHooks.onUnready(p);
       trailRereadAfter(p, { source: "management", notReady: true }); // log only: the live streak was just cleared
       // tx-unindexed guard: the range bookkeeping the evaluator would do, without peak or exit (state.js)
       try { noteUnverifiedRangeReading(p.position, p, config.management); } catch (e) { log("state_warn", `[TX_UNINDEXED] ${p.pair}: ${e.message}`); }
@@ -253,9 +269,13 @@ export function createManagementExitStep(deps) {
       const rgBefore = readingGuardBefore(p);
       if (!valuation.suspect) confirmPeak(p.position, p.pnl_pct, 1);
       // Single ordered evaluator (state.js) + the close-efficiency gate.
-      const exit = await applyExitGates(p, updatePnlAndCheckExits(p.position, p, config.management));
+      let exit = await applyExitGates(p, updatePnlAndCheckExits(p.position, p, config.management));
       readingGuardAfter(p, rgBefore, valuation, { exit, source: "management" });
       if (!valuation.suspect) feedGraceShadow(p, 1); // grace shadows, log only: after the evaluator
+      // Position agent: a deferral or window holds here too. This path acts on one reading: a stop without
+      // an answer closes at once, as before; only a soft rule may wait for one.
+      exit = _agentHooks.onReading(p, exit, { suspect: valuation.suspect });
+      if (exit && _agentHooks.onConfirmed(p, exit, { window: !exit.urgent }) === "wait") exit = null;
       if (exit) {
         exitMap.set(p.position, exit); // the full exit object — urgency/family/rule travel with it
         log("state", `Exit alert for ${p.pair}: ${exit.reason}`);

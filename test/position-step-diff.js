@@ -37,6 +37,8 @@ export async function runTree(root, books, { steps = 144, segments = 2, agent = 
   }
   return res;
 }
+/** Without the agent's own log lines and those of candle reads, which it makes too (what is left must equal a run without the agent). */
+export const withoutAgentLog = (runs) => runs.map((r) => ({ ...r, out: r.out.filter((o) => !(o[0] === "log" && /^(position_agent|candle_error)/.test(o[1]))) }));
 /** First difference between two runs as text, or null. */
 export function firstDifference(a, b) {
   for (let s = 0; s < Math.max(a.length, b.length); s++) {

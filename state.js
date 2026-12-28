@@ -9,6 +9,7 @@
  */
 
 import { closeProgressMarker, closeResumeFailed, closeResumeRevoked } from "./close-resume.js";
+import { interrupt as interruptAgent } from "./position-agent-gate.js";
 import fs from "fs";
 import { config, setBeforeConfigReload } from "./config.js";
 import { log } from "./logger.js";
@@ -25,7 +26,7 @@ import { mergeEntryCost } from "./net-cost.js";
 import { mergeStraddleLeftover } from "./straddle-flow.js";
 import { mergeStraddleDecision } from "./straddle-decision.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
-import { evaluateMaxHold, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
+import { evaluateMaxHold, maxHoldConfig, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
 import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
 import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailStraddleShadowFire } from "./trail-straddle-shadow.js";
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
@@ -113,6 +114,7 @@ export const EXIT_FAMILY_BY_ACTION = Object.freeze({
   HOLD_TAKE_PROFIT: "take_profit", // built in the hold branches (hold-take-profit.js): the fixed take-profit on a held position; NOT urgent
   FLOW_GUARD: "flow_guard", // flow-guard.js: operator-armed per-position flow stop, built in the management cycle (also on HOLD / hands-off)
   MAX_HOLD: "max_hold", // max-hold.js: a bot position held maxHoldMinutes (shadow by default; not urgent)
+  AGENT_CLOSE: "agent", // close-runner.js: the position agent's own close (not urgent; not a stop family)
   GRACE_BACKSTOP_STOP: "grace_backstop", // grace-backstop.js: graceBackstopStopPct (−20) inside a paused profit grace (enforce only)
 });
 export const URGENT_EXIT_ACTIONS = new Set(["YOUNG_STOP", "STOP_LOSS", "FIRST_ENTRY_PROBATION", "GRACE_BACKSTOP_STOP", "TOXIC_CONVERSION", "TVL_FLOOR", "HOLD_THIN_LIMIT", "FLOW_GUARD"]);
@@ -247,6 +249,7 @@ export function recordInPlaceStraddle(position_address, { bin_range, strategy, a
   if (strategy) pos.strategy = strategy;
   pos.amount_x = (Number(pos.amount_x) || 0) + (Number(amount_x) || 0);
   pos.straddle_count = (Number(pos.straddle_count) || 0) + 1;
+  touchAgent(pos, "range_change");
   pos.straddled_at = new Date().toISOString();
   pos.lane = "straddle";
   pos.total_gas_sol = (Number(pos.total_gas_sol) || 0) + (Number(gas_sol) || 0);
@@ -292,6 +295,7 @@ export function notePositionStraddleFailure(position_address, note, { bin_range 
     // re-deposit, so the position must be measured on its capital (pnlPctBasisSol) like
     // any other re-ranged one (Agency-SOL 2026-10-03: real +2.37 % read +1.56 %).
     if (moved) pos.in_place_rerange_count = (Number(pos.in_place_rerange_count) || 0) + 1;
+    if (moved) touchAgent(pos, "range_change");
   }
   save(state);
   return true;
@@ -585,6 +589,7 @@ function rebaseReferencesForBasisSwitch(pos, { usable = false, pctNow = null, no
     pos.hold_giveback_alert_at = null;
   }
   // index.js rescales its valuation reference by from / to once per stamp; hold-observer.js skips that held tick.
+  touchAgent(pos, "capital_change");
   pos.pct_basis_switch = { at: nowIso, from_sol: fromSol == null ? null : Number(fromSol), to_sol: Number(toSol) };
 }
 
@@ -951,7 +956,7 @@ export function __setStatePersistenceForTests({ db = null, now = null, legacy = 
   Object.assign(_stats, newPersistStats());
 }
 
-const META_KEYS = ["baseline", "cumulative_gas_sol", "_lastBriefingDate", "recentEvents", "lastUpdated", "_screeningStarvation", "_deferredExitSwaps"];
+const META_KEYS = ["baseline", "cumulative_gas_sol", "_lastBriefingDate", "recentEvents", "lastUpdated", "_screeningStarvation", "_deferredExitSwaps", "_positionAgent"];
 
 export function positionColumns(obj) {
   return {
@@ -1010,6 +1015,7 @@ async function hydrateFromPg(metaRead = null) {
     // _deferredExitSwaps (2026-07-27): a value seeded with the agent stopped
     // flushed OK and read back null after start, twice.
     _deferredExitSwaps: meta._deferredExitSwaps ?? undefined,
+    _positionAgent: meta._positionAgent ?? undefined, // close times, tripwire (close-runner.js)
   };
 }
 
@@ -1181,6 +1187,7 @@ function enqueuePgPersist(state, { nowMs = _now(), forceFull = false, forceMeta 
     recentEvents: state.recentEvents ?? [],
     lastUpdated: state.lastUpdated,
     _screeningStarvation: state._screeningStarvation ?? null,
+    _positionAgent: state._positionAgent ?? null,
     _deferredExitSwaps: state._deferredExitSwaps ?? null,
   };
   const meta = {}; // key -> JSON string to upsert
@@ -2084,6 +2091,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     existing.tvl_floor_liquidity = null; existing.tvl_floor_liquidity_ref = null; // liquidity gate: record + reference start over (tvl-floor-liquidity.js)
     existing.hold_limit_bounce_shadow = null; // hold-limit bounce shadow: a later record carries only its own simulation
     if (existing.hold_take_profit != null) existing.hold_take_profit = null; // take profit on HOLD: streak, stamp and record start over
+    for (const k of Object.keys(existing)) if (k.startsWith("agent_")) delete existing[k]; // position agent: a reopened row starts without a history
     if (existing.grace_backstop != null) existing.grace_backstop = null; // grace backstop: the reopened row starts a new grace (new adopted_at), so a later record carries only its own
     // Same-range re-deposit (redeposit-basis.js): the counted re-deposits are a fact about this
     // account (kept, like rebalance_count); only an open split half is dropped, and the basis-switch
@@ -2862,6 +2870,7 @@ export function setPositionInstruction(position_address, instruction) {
   const pos = posAt(state, position_address);
   if (!pos) return false;
   pos.instruction = sanitizeStoredText(instruction);
+  touchAgent(pos);
   save(state);
   log("state", `Position ${position_address} instruction set: ${pos.instruction}`);
   return true;
@@ -4157,8 +4166,128 @@ export function noteCloseResumeFailed(position_address, errorText = "", nowMs = 
   return alert ? marker : null;
 }
 
+// ─── Position agent (position-agent-gate.js, close-runner.js; plan 20, 2026-12-28) ───────────────
+// `agent_*` fields exist only on positions the agent has touched (agent_seq is their marker): with
+// the mode never switched on nothing below writes anything.
+
+/** The position changed under the agent: its earlier decisions are void; with `end`, whatever it has pending ends too. */
+function touchAgent(pos, end = null, nowMs = Date.now()) {
+  if (!Number.isInteger(pos?.agent_seq)) return;
+  if (end) applyAgentPatch(pos, interruptAgent(pos, end, nowMs));
+  else if (pos.agent_question) delete pos.agent_question;
+  pos.agent_seq += 1;
+}
+function applyAgentPatch(pos, patch) {
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (!k.startsWith("agent_")) continue;
+    if (v === undefined) delete pos[k]; else pos[k] = v;
+  }
+}
+/** On close: nothing may run any more. An open deferral stays on the row for this close's perf record. */
+function clearAgentLive(pos) {
+  if (!Number.isInteger(pos?.agent_seq)) return;
+  applyAgentPatch(pos, { agent_window: undefined, agent_question: undefined, agent_stamp: undefined });
+  pos.agent_seq += 1;
+}
+
+/** One synchronous read-modify-write of the agent's fields of an OPEN position. `fn(row)` → patch or null. */
+export function updateAgentFields(position_address, fn) {
+  const peek = peekTrackedPosition(position_address);
+  if (!peek || peek.closed) return null;
+  const patch = fn(peek);
+  if (!patch || !Object.keys(patch).length) return null;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!Number.isInteger(pos.agent_seq)) pos.agent_seq = 1;
+  applyAgentPatch(pos, patch);
+  save(state);
+  return pos;
+}
+/** The decision counter of an open position (created on first use), or null. */
+export function ensureAgentSeq(position_address) {
+  const seq = peekTrackedPosition(position_address)?.agent_seq;
+  if (Number.isInteger(seq)) return seq;
+  return updateAgentFields(position_address, () => ({ agent_seq: 1 }))?.agent_seq ?? null;
+}
+/** A wallet operation of ours starts on this position (tools/dlmm.js): earlier decisions are void. */
+export function noteAgentOperation(position_address) {
+  const pos = peekTrackedPosition(position_address);
+  if (!Number.isInteger(pos?.agent_seq) || pos.closed) return;
+  const seq = pos.agent_seq + 1;
+  // The runner's own close passes the HOLD guards after this point: its stamp moves along.
+  updateAgentFields(position_address, (row) => ({ agent_seq: seq, agent_question: undefined, ...(row.agent_stamp?.seq === row.agent_seq ? { agent_stamp: { ...row.agent_stamp, seq } } : {}) }));
+}
+/** Mode switched off: every window, question and deferral ends. Rows without any are not written. → addresses that had a deferral. */
+export function endAllAgentWork(end = "mode_off", nowMs = Date.now()) {
+  const had = [];
+  for (const pos of getTrackedPositions(true)) {
+    if (!pos.agent_window && !pos.agent_question && !pos.agent_deferral && !pos.agent_stamp) continue;
+    if (pos.agent_deferral) had.push(pos.position);
+    updateAgentFields(pos.position, (row) => ({ ...interruptAgent(row, end, nowMs), agent_seq: row.agent_seq + 1 }));
+  }
+  return had;
+}
+/**
+ * The exit rules of a position as the position agent sees them: which run now, their level and the distance to
+ * it. Read through the rules' own config readers. `levels` = the levels of the stop rules that are live, by family.
+ */
+export function agentRuleView(pos, mgmtConfig = config.management, reading = {}, nowMs = Date.now()) {
+  const held = pos.hold_mode === true;
+  const fin = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+  const pnl = fin(reading.pnl_pct);
+  const graceMin = profitGraceRemainingMin(pos, mgmtConfig);
+  const paused = held ? "on HOLD" : isStopPausedByGrace(pos, mgmtConfig) ? "paused by the profit grace" : null;
+  const profitPaused = held ? "on HOLD" : graceMin > 0 ? "paused by the profit grace" : null;
+  const rules = [], levels = {};
+  const add = (family, cls, threshold, { off = false, pausedBy = null, note = null, value = pnl } = {}) => {
+    const t = fin(threshold);
+    const state = off || t == null ? "off" : pausedBy ? "paused" : "live";
+    if (state === "live" && cls === "stop") levels[family] = t;
+    rules.push({
+      family, class: cls, state, threshold_pct: t, value_pct: value, distance_pp: t == null || value == null ? null : Math.round((value - t) * 100) / 100,
+      streak: EXIT_FAMILY_BY_ACTION[pos.pending_exit_action] === family ? Number(pos.pending_exit_count) || 0 : 0, note: pausedBy || note,
+    });
+  };
+  const age = fin(pos.token_age_hours_at_deploy);
+  add("stop_loss", "stop", mgmtConfig.stopLossPct, { pausedBy: paused });
+  add("young_stop", "stop", mgmtConfig.youngStopPct ?? DEFAULT_YOUNG_STOP_PCT, { off: !mgmtConfig.youngStopEnabled || age == null || !(age < Number(mgmtConfig.youngStopMaxAgeHours ?? DEFAULT_YOUNG_STOP_MAX_AGE_HOURS)), pausedBy: paused });
+  const fe = evaluateFirstEntryProbation(pos, 0, mgmtConfig, nowMs);
+  add("probation_stop", "stop", fe?.pct, { off: fe?.mode !== "enforce", pausedBy: paused });
+  const gb = graceBackstopConfig(mgmtConfig);
+  add("grace_backstop", "stop", effectiveGraceBackstopPct(gb.pct, mgmtConfig.stopLossPct), { off: gb.mode !== "enforce" || held || !paused });
+  const hl = holdThinLimitConfig(mgmtConfig);
+  add("hold_limit", "stop", hl.limitPct, { off: hl.mode !== "enforce" || !held || !thinPoolEntry(pos, hl).thin || youngTokenStatus(pos, mgmtConfig).young === true || pos.hold_thin_limit_exempt === true });
+  const drop = fin(mgmtConfig.trailingDropPct ?? 1.5), peak = fin(pos.peak_pnl_pct);
+  add("trailing_tp", "soft", pos.trailing_active && peak != null ? peak - drop : fin(mgmtConfig.trailingTriggerPct), {
+    off: !mgmtConfig.trailingTakeProfit, pausedBy: profitPaused, note: pos.trailing_active ? `armed, closes at or under this level (peak ${peak}%)` : "not armed: arms when the peak reaches this level",
+  });
+  const tp = held ? holdTakeProfitConfig(mgmtConfig) : null;
+  add("take_profit", "soft", held ? tp.levelPct : mgmtConfig.takeProfitPct, { off: held && tp.mode !== "enforce", pausedBy: !held ? profitPaused : graceMin > 0 ? "paused by the profit grace" : null, note: "closes at or over this level" });
+  const minutes = (family, limit, value, note) => rules.push({ family, class: "soft", state: held ? "paused" : fin(limit) > 0 ? "live" : "off", threshold_pct: null, value_pct: null, distance_pp: null, streak: 0, note: `${note}: ${Math.round(value ?? 0)} of ${fin(limit) ?? "?"} min` });
+  const oorMin = pos.out_of_range_since ? (nowMs - Date.parse(pos.out_of_range_since)) / 60_000 : 0;
+  const bin = fin(reading.active_bin);
+  const under = bin != null && bin < fin(pos.bin_range?.min), over = bin != null && bin > fin(pos.bin_range?.max);
+  minutes("oor_below", mgmtConfig.outOfRangeWaitMinutesBelow, under ? oorMin : 0, "under the range");
+  minutes("oor_above", mgmtConfig.outOfRangeWaitMinutesAbove, over ? oorMin : 0, "over the range");
+  const mh = maxHoldConfig(mgmtConfig);
+  if (mh.mode === "enforce") minutes("max_hold", mh.minutes, (nowMs - Date.parse(pos.deployed_at)) / 60_000, "held");
+  return { rules, levels, stopLossPct: fin(mgmtConfig.stopLossPct), graceMinLeft: graceMin };
+}
+
+/** Book-wide agent state: { closes: [ms], tripwire: {…} }. */
+export function getAgentBook() {
+  const b = load()._positionAgent;
+  return b && typeof b === "object" ? b : {};
+}
+export function saveAgentBook(book) {
+  const state = load();
+  state._positionAgent = book;
+  save(state);
+}
+
 /** On close: the guard ends with the position; a summary is kept for this close's perf record. */
 function clearFlowGuard(pos) {
+  clearAgentLive(pos); // position agent: called at every close path, like the flow guard's own cleanup
   if (!pos) return;
   const sum = flowGuardCloseSummary(pos.flow_guard);
   if (sum) pos.flow_guard_at_close = sum;
@@ -4186,6 +4315,7 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
   if (clearing) {
     const had = pos.hands_off_until != null;
     clearHandsOff(pos);
+    touchAgent(pos, "operator");
     save(state);
     log("hands_off", `[HANDS_OFF] ${pair}: cleared${had ? "" : " (was not set)"}`);
     return { ok: true, hands_off_until: null, pair };
@@ -4196,6 +4326,7 @@ export function setPositionHandsOff(position_address, untilIso, nowMs = Date.now
   const iso = new Date(v.untilMs).toISOString();
   pos.hands_off_until = iso;
   dropCloseInProgress(pos, position_address, "hands-off set");
+  touchAgent(pos, "operator");
   pos.hands_off_set_at = new Date(nowMs).toISOString();
   pos.hands_off_thin_logged_at = null;
   pos.hold_thin_limit = null; // no streak, no HOLD-override stamp of the thin-pool limit
@@ -4258,6 +4389,7 @@ export function setPositionHold(position_address, enabled = true, reason = null)
   const hold = !!enabled;
   const wasHeld = pos.hold_mode === true;
   if (hold) dropCloseInProgress(pos, position_address, "HOLD set");
+  if (hold !== wasHeld) touchAgent(pos, "operator");
   pos.hold_mode = hold;
   pos.hold_set_at = hold ? new Date().toISOString() : null;
   if (hold) pos.ever_held = true; // sticky: marks the perf record (`was_held`) even after a release
@@ -4412,6 +4544,7 @@ export function releasePositionProfitGrace(position_address, mgmtConfig = {}) {
     log("state_warn", `[GRACE_LOCK_SHADOW] ${position_address}: ${e.message}`);
   }
   pos.profit_grace_released_at = new Date().toISOString();
+  touchAgent(pos, "operator");
   pos.profit_grace_until = null;
   pushEvent(state, {
     action: "grace_release",
@@ -5255,6 +5388,7 @@ function reconcileExternalCapital(state, pos, position_address, positionData, mg
   // reading, which may still be on the old basis: FTR-SOL BG8Q1s9B 2026-10-17 — top-up
   // ◎0.3079 → ◎0.6569, peak set to 5.51 % (old basis), next reading 2.58 % on the new
   // capital, trailing TP closed it at once on a drop that never happened.
+  touchAgent(pos, "capital_change", nowMs); // before the rescale: the ended deferral is booked on the old capital
   rescaleCapitalReferences(pos, {
     fromSol: currentAmountSol,
     toSol: pos.amount_sol,
@@ -5615,6 +5749,7 @@ function syncExternalRange(state, pos, position_address, { lower_bin, upper_bin,
     changed = true;
     log("state", `Position ${position_address} upper bin range synchronized to ${upper_bin}`);
   }
+  if (externalRangeChange) touchAgent(pos, "range_change");
   if (externalRangeChange) {
     try {
       const ev = buildRebalanceEvent(pos, { previousMin, previousMax, lower_bin, upper_bin, active_bin, pnl_after: currentPnlPct, suspicious: !!suspect });

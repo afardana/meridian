@@ -97,7 +97,7 @@ function countingDb(fake) {
 // ── independent reference: the parent commit's (fa66de2) persist semantics ─────
 // Simplified copy of fa66de2 state.js save()/persistNormalized: on EVERY save, stringify every
 // row and upsert the ones that differ from what was last persisted, delete vanished rows, and
-// upsert all seven state_meta keys. Driven by the real module's saves (onSave seam), it does not
+// upsert all eight state_meta keys. Driven by the real module's saves (onSave seam), it does not
 // share any code with the new persist path.
 const REF_META = ["baseline", "cumulative_gas_sol", "_lastBriefingDate", "recentEvents", "lastUpdated", "_screeningStarvation", "_deferredExitSwaps"];
 function makeReference() {
@@ -342,7 +342,7 @@ test("1,600 closed + 3 open rows: one pnl tick writes one row; an unchanged save
     const tickTx = fake.txLog.at(-1);
     if (legacy) {
       assert.equal(st.last.serialised, 1603);
-      assert.equal(st.last.meta_keys.length, 7);
+      assert.equal(st.last.meta_keys.length, 8);
     } else {
       assert.equal(st.last.serialised, 3, "only the open rows are serialised");
       assert.equal(st.last.skipped, 1600);
@@ -736,13 +736,13 @@ test("M1(b) + S1: the agent's timer heals a foreign state_meta write and persist
     assertImageIsCache(fake, cache, { lastUpdatedExact: true });
     assert.ok(fake.img.positions.get("C0004").includes("unmarked, no save"));
     assert.ok(lines.some((l) => /\[STATE_PERSIST\] verification pass found 1 closed position row/.test(l) && /C0004/.test(l)), "logged");
-    assert.equal(fake.txLog.at(-1).meta.length, 7, "all seven keys re-asserted");
-    // A pass with nothing to fix still re-asserts the seven keys (7 upserts a minute), no row.
+    assert.equal(fake.txLog.at(-1).meta.length, 8, "all eight keys re-asserted");
+    // A pass with nothing to fix still re-asserts the eight keys (8 upserts a minute), no row.
     advance(S.STATE_FULL_VERIFY_INTERVAL_MS);
     tick();
     await settle(fake);
     assert.deepEqual(fake.txLog.at(-1).upserts, []);
-    assert.equal(fake.txLog.at(-1).meta.length, 7);
+    assert.equal(fake.txLog.at(-1).meta.length, 8);
     // The timer never throws, even with a broken backend.
     fake.failNext = 1;
     advance(S.STATE_FULL_VERIFY_INTERVAL_MS);
@@ -788,7 +788,7 @@ test("M1: agentShutdown is honoured only in the agent process (the one that star
   advance(5_000);
   await A.flushState({ agentShutdown: true });
   await settle(fake, [A, B]);
-  assert.equal(fake.txLog.at(-1).meta.length, 7, "(b) all seven keys re-asserted by the agent's shutdown flush");
+  assert.equal(fake.txLog.at(-1).meta.length, 8, "(b) all eight keys re-asserted by the agent's shutdown flush");
   assertImageIsCache(fake, aCache, { lastUpdatedExact: true });
 });
 

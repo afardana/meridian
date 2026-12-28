@@ -1,6 +1,6 @@
 # Position agent — contract between the gate / runner (part A) and the core (part B)
 
-2026-12-28, version 1. Part A owns every existing file plus `position-agent-gate.js`, `close-runner.js`,
+2026-12-28, version 2 (integrated: both parts are in this tree). Part A owns every existing file plus `position-agent-gate.js`, `close-runner.js`,
 `position-step.js`. Part B owns `position-agent.js`, `position-agent-context.js`,
 `position-agent-schema.js`, `untrusted-text.js`, `db/agent-decision-store.js`, its migration and grader.
 Spec: plan 20. The repo is public: "the internal gateway" / "the gateway model", never a name, host or id.
@@ -19,13 +19,14 @@ export function createPositionAgent(deps) {
     onModeChange(mode) {},               // "off" → drop the queue and abort calls at once
     status() { return {}; },             // small plain object for /agent status, GET health and the report doc
     recentDecisions(position, n) { return []; }, // for /why: sync or a promise, newest first (shape in §7)
+    flush() { return Promise.resolve(); }, // shutdown, in the capture-stores step (3 s together with the others)
     dailySummary() { return null; },     // for the briefing: { decisions, invalid, p50_ms, p95_ms, … } or null
   };
 }
 ```
 
-index.js (part A) exposes `installPositionAgentCore(core)` and `positionAgentCoreDeps()`. The merge step is
-two lines in index.js, at the marker `POSITION AGENT CORE`:
+index.js exposes `installPositionAgentCore(core)` and `positionAgentCoreDeps()`; the core is installed at the
+marker `POSITION AGENT CORE`:
 
 ```js
 import { createPositionAgent } from "./position-agent.js";
@@ -33,7 +34,8 @@ installPositionAgentCore(createPositionAgent(positionAgentCoreDeps()));
 ```
 
 Without an installed core the agent is INERT whatever the mode key says: no hook, no window, no field.
-Part A calls `start()` from startCronJobs, `stop()` from schedulerStopSteps, `onModeChange` on every mode change.
+`onModeChange` runs on every mode change; `start()` when the mode is shadow or on and the cron jobs run, `stop()` when
+it is off and from schedulerStopSteps.
 Every call into the core is wrapped in try/catch; a throw is logged and ignored.
 
 ## 1. Modes and keys (all `config.management`, operator only: user-config.json, `/agent`, `POST /command/agent`)
@@ -57,10 +59,11 @@ Every call into the core is wrapped in try/catch; a throw is logged and ignored.
 | `positionAgentHeartbeatMin` | 10 | 0–240 (0 = events only) | `heartbeatMin` (core) |
 | `positionAgentMovePp` / `positionAgentMoveBins` | 3 / 8 (step-100 bins) | 0.5–50 / 1–200 | `movePp` / `moveBins` |
 | `positionAgentMaxConcurrent` | 4 | 1–8 | `maxConcurrent` (core) |
+| `positionAgentStoreContext` | false | only `true` | `storeContext` (core: journal the prompt data) |
 | `positionAgentMaxClosesPerHour` / `PerDay` | 4 / 12 | 0–60 / 0–200 | `closesPerHour` / `closesPerDay` |
 
-`shadow`: triggers fire and the core asks and journals; `submitAgentDecision` answers
-`{ accepted: false, why: "shadow", would: "<what on would have done>" }`. No window, no deferral, no close.
+`shadow`: triggers fire, the core asks and journals and submits nothing (`submitAgentDecision` would answer
+`{ accepted: false, why: "shadow" }`). No window, no deferral, no close, no field on a row.
 
 ## 2. Families
 
@@ -110,12 +113,23 @@ Every function takes the row and returns values; none mutates. `patch` = fields 
 Final bound of a deferral (all figures in % of capital, higher = closer to break-even):
 
 ```
-stop:  floor = max( first_grant − loss,  level − maxLossPp,  stopLossPct − maxLossPp,  next deeper stop level )
-soft:  floor = max( first_grant − loss,  previous soft floor,  stopLossPct )
-loss  = min(requested, class maxLossPp);  until = started_at + min(requested, class maxMin, minutes left of maxTotalMin)
+loss  = min(requested, class maxLossPp)
+stop:  floor = max( previous stop floor, reading − loss, level − maxLossPp, stopLossPct − maxLossPp, next deeper live stop level )
+soft:  floor = max( previous soft floor, reading − loss, stopLossPct )
+until = started_at + min(requested, class maxMin, minutes left of maxTotalMin)
 ```
 
-`level` = the deferred rule's own threshold. A grant with less than 0.5 pp of room to its floor is refused.
+`level` = the deferred rule's own threshold. A grant with less than 0.5 pp of room to its floor is refused. A floor that
+was reached stays reached until the position is closed. A drop to the floor that the bin move does not explain (by more
+than 5 pp) needs a second reading ≥ 5 s later. `previous … floor` lives in `agent_budget.floors` and is rescaled when
+the capital changes; the deferral itself ends then (`capital_change`).
+
+**Extension.** A running soft deferral may be extended once more: `deferral_ending` with `episode: "defer:<id>"` accepts
+`defer`. It is a second grant: it uses one of the family's grants and the minutes left of the position's total, and its
+floor never moves down. A stop deferral is not extended while `stop.maxCount` is 1.
+
+**Tripwire.** Five stop deferrals whose position closed worse than the PnL at the grant switch stop deferral off until
+`/agent reset` (the one registered in docs/experiments/position-agent.md).
 
 ## 5. Decision object and runner
 
@@ -124,8 +138,8 @@ decision = {
   decision_id,            // string, unique, ≤ 64 chars
   position,               // full address (the core keeps the P1 alias map)
   agent_seq,              // the value getView() returned when the context was built
-  action,                 // "hold" | "defer" | "close" | "claim" | "note"
-  family,                 // required for "defer"; for "close"/"hold" at a breach: the breached family
+  action,                 // rule breached: "let_rule_act" | "defer". A look: "hold" | "close" | "claim" | "note"
+  family,                 // at a breach: the breached family, else null
   episode,                // copy of trigger.episode when the decision answers a rule breach, else null
   minutes, floor_pnl_pct, // "defer" only; requests, clamped down, never up. Missing → the class maximum
   reason,                 // ≤ 200 chars, already cleaned
@@ -139,13 +153,14 @@ const { accepted, executed, why, clamped, retry } = await submitAgentDecision(de
 
 Never throws, never rejects. Meaning:
 
-| action | rule breached (question or window open) | no rule breached |
+| action | rule breached (trigger with `exit` and `episode`) | a look |
 |---|---|---|
-| hold | "let the rule act": an open window closes at once, otherwise the rule closes when it confirms | recorded, nothing else |
+| let_rule_act | an open window closes at once; otherwise the rule closes when it confirms | refused |
 | defer | stored until the rule confirms, or granted at once when the window is open | refused `no rule breached` |
-| close | window open → the rule's own close runs now; not confirmed yet → agent close, one answer is enough | two looks |
-| claim | – | claims through the normal path; ≤ 1 per 60 min per position |
-| note | recorded | recorded |
+| hold | refused | recorded |
+| close | refused | two looks |
+| claim | refused | claims through the normal path; ≤ 1 per 60 min per position |
+| note | refused | recorded |
 
 **Two looks.** The first discretionary `close` returns `{ accepted: false, why: "second_look_required",
 retry: { not_before, not_after } }` (45–90 s after `answered_at`). The core asks again, independently, on a
@@ -164,7 +179,8 @@ a fresh read: management-ready, not suspicious, no capital re-base or bot flow p
 `hold_override: "position_agent"` (hold-override.js). Stamp `agent_stamp`, written ONLY by the runner, synchronously
 right before the close, valid 60 s, cleared in `finally`; opens only with mode `on`, `positionAgentOnHold`, no
 hands-off, and `stamp.seq === agent_seq`. The core has no way to write it. `hold_mode` is never changed.
-Agent close: exit action `AGENT_CLOSE`, rule / family `agent`, reason `Position agent: <reason>`.
+Agent close: exit action `AGENT_CLOSE`, rule / family `agent`, reason `Position agent: closed at ±x.xx%`:
+the model's words are shown and journalled, never put into a close reason (other code reads those).
 
 ## 7. Triggers (`notifyAgentTrigger`)
 
@@ -181,8 +197,8 @@ Agent close: exit action `AGENT_CLOSE`, rule / family `agent`, reason `Position 
 |---|---|---|
 | `rule_breach` | yes | first breach of a deferrable rule (streak count 1) |
 | `window_open` | yes | the rule confirmed and waits (same `episode`; do not ask twice for one episode) |
-| `deferral_ending` | yes | 60 s before the end, or half of the allowed loss used (once each) |
-| `hold_rule` | yes | a HOLD rule's own proof started (take profit on HOLD, thin-pool limit) |
+| `deferral_ending` | yes | 60 s before the end, or half of the allowed loss used (once each). `exit` + `episode` only while another grant is possible; without them a standard look |
+| `hold_rule` | yes | a HOLD rule's own proof started (take profit on HOLD, thin-pool limit); carries `exit` + `episode`, the answer waits for the proof, no window |
 | `tvl_count` | no (first in queue) | the TVL exit's count started, or its liquidity ratio fell ≥ 15 points |
 | `pnl_move`, `bin_move` | no | since the last trigger or decision |
 | `range_edge` | no | left / re-entered the range, or within 5 bins of an edge |
@@ -190,7 +206,6 @@ Agent close: exit action `AGENT_CLOSE`, rule / family `agent`, reason `Position 
 | `giveback` | no | a step of the held give-back alert |
 | `flow_count` | no | flow guard or its shadow started counting |
 | `adopted`, `rerange`, `capital_change` | no | state changes |
-| `fees` | no | unclaimed fees over the claim minimum that the cycle did not claim |
 | `valuation_ready` | no | readings usable again after > 2 min |
 | `operator_change` | no | note, HOLD or hands-off changed |
 | `review` | no | `detail: { source: "instruction" | "health", text }` — replaces the cycle's MANAGER call |
@@ -202,23 +217,37 @@ The heartbeat is the core's own timer. Movement kinds fire only on usable readin
 ```js
 {
   config: () => positionAgentConfig(...),     // parsed, current
-  now: Date.now, log(category, line),
+  now: Date.now, log(category, line), isDraining(),
+  notify(text),          // one Telegram line, escaped by the wiring
   submitAgentDecision,
   listOpenPositions(),   // [{ position, pair, pool, held, hands_off, capital_sol, agent_seq }]
   getView(position),     // null when closed; else a frozen copy:
                          // { agent_seq, row (tracked row), reading (last scan row), reading_at, ready, suspect,
-                         //   owner, held, hands_off, grace_min_left, rules: [...], deferral: {...}, pool: {...}|null }
+                         //   owner, held, hands_off, grace_min_left, rules: [...], deferral: {...}, pool: {...}|null, closes: [...] }
+                         // closes: ≤ 5 of this pool, newest first { pnl_pct, minutes_held, exit_family, closed_at }
                          // rules[]: { family, class, state: "live"|"paused"|"off", threshold_pct, value_pct, distance_pp, streak, note }
                          // deferral: { active: {family, until, floor_pnl_pct}|null, stop_left, soft_left: {family:n}, minutes_left }
   tickRing(position, n), // [{ at, pnl_pct, active_bin }] oldest first, in-memory, usable readings only
   tickPath(position, { sinceMs }),   // Promise of price_ticks rows (pg), [] on failure
   candles(pool, { timeframe, limit }), // Promise; may reject
-  ask({ system, user, label, timeoutMs, maxTokens }), // Promise<{ text, model }>: agent.js singleCompletion, role MANAGER
+  ask({ system, user, label, timeoutMs, maxTokens, urgent, effort }), // Promise<{ text, model }>
 }
 ```
 
-`ask` walks gateway → Claude → last resort. For the urgent lane the core must pass a `timeoutMs` no longer than the
-time left to `window_until` and must drop an answer that comes later (the runner refuses it anyway).
+`pool` = the last management cycle's pool row; a figure that is missing there is absent:
+
+| Field | Unit |
+|---|---|
+| `tvl`, `volume_1h` or `volume_24h` (the screening timeframe's), `mcap` | USD |
+| `fee_tvl_1h` or `fee_tvl_24h`, `dynamic_fee_pct` | % |
+| `holders` | count |
+| `liquidity_left_pct` | % of the entry liquidity (TVL exit's measure, only while its count runs) |
+| `at` | ms |
+
+`ask` runs on the management role's model, logged as `[LLM_USAGE] role=AGENT`. `urgent`: the gateway model only, the
+whole budget minus 0.3 s, no reasoning, nobody after it. Otherwise the gateway gets 14 of 20 s (70 % of a shorter budget)
+and the role's normal fallbacks the rest. No window opens while the management role is not on the gateway model or its
+breaker is open.
 
 ## 9. `/why` rows (from `recentDecisions`)
 

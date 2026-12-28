@@ -12,6 +12,7 @@
  * `low_yield` ("yield"), and ratchet/young-stop/rug/manual closes as `other`.
  */
 const EXIT_FAMILY_RULES = [
+  ["position agent:", "agent"], // close-runner.js — closed on the position agent's own decision; its text is free, so it is matched before every other word
   ["grace backstop", "grace_backstop"], // grace-backstop.js — −20 % inside a paused profit grace; its reason also says "stop loss paused", so it is matched first
   ["flow guard:", "flow_guard"], // flow-guard.js — operator-armed per-position flow stop; overrides HOLD and hands-off
   ["max hold:", "max_hold"], // max-hold.js — a bot position held maxHoldMinutes (shadow by default)
