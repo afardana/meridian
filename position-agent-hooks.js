@@ -17,6 +17,8 @@ const EDGE_BINS = 5;
 const NOT_READY_MS = 2 * 60_000;
 const GRACE_WARN_MIN = 5;
 const LIQUIDITY_STEP = 0.15;
+/** After a review nobody answered, the management model judges the position's reviews for this long, or until the agent answers again. */
+const REVIEW_BACK_MS = 10 * 60_000;
 const ERROR_LOG_MS = 10 * 60_000;
 const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 
@@ -302,13 +304,26 @@ export function createAgentHooks(deps) {
     gates: () => running()?.mode === "on",
     onReading, onUnready, onSignal, onConfirmed,
     /**
-     * True when the review was handed to the agent and the cycle must not ask its own model. Mode "on" only, and
-     * only while the core takes questions: paused (no provider, unusable answers) the management model judges as usual.
+     * True when the review was handed to the agent and the cycle must not ask its own model: one model per review
+     * and cycle. Mode "on" only, and only while the core takes questions. A review the agent did not answer by the
+     * next one (error, late, unusable, dropped, still waiting) goes to the management model, and so do the ones
+     * after it until the agent has given a valid answer about this position again, or for REVIEW_BACK_MS.
      */
     takesReview(p, detail) {
       const c = running();
       if (!c || c.mode !== "on") return false;
-      return guard(false, () => { if (!mayActOn(deps.getRow(p.position), c) || core.urgentAvailable?.() === false) return false; trigger(p, "review", { detail }); return true; });
+      return guard(false, () => {
+        if (!mayActOn(deps.getRow(p.position), c)) return false;
+        const m = memOf(p.position), t = now(), last = core.lastAnswer?.(p.position) ?? null;
+        const r = m.review;
+        if (r?.handedAt != null && !(last?.lookAskedAt >= r.handedAt)) m.review = { failedAt: t };
+        const failed = m.review?.failedAt;
+        const waits = failed != null && !(last?.at > failed) && t - failed < REVIEW_BACK_MS;
+        if (waits || core.urgentAvailable?.() === false) { core.withdrawReview?.(p.position); return false; }
+        m.review = { handedAt: t };
+        trigger(p, "review", { detail });
+        return true;
+      });
     },
     /** Latest usable reading for a grant, else null. */
     freshReading(addr) {

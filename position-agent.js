@@ -227,7 +227,7 @@ export function createPositionAgent(deps = {}) {
       if (asked.length >= AGENT_LIMITS.questions) { wake(asked[0] + T.rateWindowMs); break; }
       const second = s.second, std = s.standard;
       if (second) s.second = null; else s.standard = null;
-      start(s, "standard", cfg, (q) => askStandard(s, q, second ? ["scheduled"] : [...std.kinds], second, cfg), { deadline: Math.min(t + T.standardBudgetMs, second ? second.notAfter - T.windowMarginMs : Infinity) });
+      start(s, "standard", cfg, (q) => askStandard(s, q, second ? ["scheduled"] : [...std.kinds], second, cfg), { kinds: second ? [] : [...std.kinds], deadline: Math.min(t + T.standardBudgetMs, second ? second.notAfter - T.windowMarginMs : Infinity) });
     }
   }
 
@@ -236,10 +236,10 @@ export function createPositionAgent(deps = {}) {
    * slot is taken here, before anything is awaited, and held until the model call really ends — at
    * most until the question's own deadline.
    */
-  function start(s, lane, cfg, work, { key = null, deadline }) {
+  function start(s, lane, cfg, work, { key = null, kinds = [], deadline }) {
     let end, timer, held = true;
     const mine = generation, startedAt = now();
-    const q = { lane, key, mode: cfg.mode, stopped: null, deadline, sent: false, abort: new AbortController() };
+    const q = { lane, key, kinds, mode: cfg.mode, stopped: null, deadline, sent: false, abort: new AbortController() };
     const ended = new Promise((resolve) => { end = resolve; });
     const arm = () => { cancelTimer(timer); timer = later(q.deadline - now(), () => { q.cancel("late"); q.release(); }); };
     outstanding++; if (lane === "standard") outstandingStandard++;
@@ -387,6 +387,7 @@ export function createPositionAgent(deps = {}) {
     const cfg = ports.config();
     const dropped = q.stopped ? q.stopped : !active(cfg) ? "agent off or shutting down" : cfg.mode !== q.mode ? "mode changed" : null;
     if (dropped) { note(s, { ...d, why: dropped, outcome: "dropped" }); return null; }
+    s.answered = { at: now(), lookAskedAt: d.lane === "standard" ? d.askedAt : s.answered?.lookAskedAt ?? null };
     const id = `pa-${randomUUID()}`;
     const res = cfg.mode === "shadow" ? { accepted: false, why: "shadow" }
       : await ports.submit(toDecision({ id, position: s.addr, view: d.view, answer: d.answer, lane: d.lane, trigger: d.trigger, model: d.model, askedAt: d.askedAt, answeredAt: d.answeredAt, look: d.look }));
@@ -439,6 +440,15 @@ export function createPositionAgent(deps = {}) {
 
   return {
     notifyAgentTrigger,
+    /** Valid answers about this position: { at: the last one, lookAskedAt: when the last answered look (it shows the note) was asked } or null. */
+    lastAnswer: (addr) => states.get(addr)?.answered ?? null,
+    /** The management model judges this position's note or alert now: a look for it that waits or runs is given up. */
+    withdrawReview(addr) {
+      const s = states.get(addr);
+      if (!s) return;
+      if (s.standard?.kinds.delete("review") && !s.standard.kinds.size) s.standard = null;
+      if (s.inflight?.kinds.includes("review")) s.inflight.cancel("judged by the management model");
+    },
     /** false → the gate opens no window: nothing would answer in it. */
     urgentAvailable: () => active() && !isPaused(),
     start() {
