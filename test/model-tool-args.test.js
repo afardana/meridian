@@ -186,7 +186,7 @@ for (const via of Object.keys(PATHS)) {
 }
 
 test("a refused call uses up nothing and is not tool use", async () => {
-  const both = { body: { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: ["close_position", "deploy_position"].map((name, i) => ({ id: `c${i}`, type: "function", function: { name, arguments: '{"pool_address":"A"}' } })) } }] } };
+  const both = { body: { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: ["close_position", "deploy_position"].map((name, i) => ({ id: `c${i}`, type: "function", function: { name, arguments: JSON.stringify({ pool_address: POOL }) } })) } }] } };
   const run = { role: "SCREENER", goal: "deploy the best candidate", model: "some/plain", maxSteps: 8, tools: { deploy_position: { result: { success: true } } } };
   const o = await drive({ last: [both, say("done")], runs: [run] });
   assert.deepEqual(o.callbacks.map((c) => `${c.at}:${c.name}`), ["start:deploy_position", "finish:deploy_position"]);
@@ -216,7 +216,7 @@ test("a SCREENER that runs out of steps on refusals alone is a model failure, no
     assert.equal("noToolFallback" in o.finals[0], false, role);
   }
   // a permitted call anywhere in the run: the old result, bookkeeping as before
-  const used = await drive({ last: [native("close_position", {}), native("deploy_position", { pool_address: "A" })], runs: [run("SCREENER")] });
+  const used = await drive({ last: [native("close_position", {}), native("deploy_position", { pool_address: POOL })], runs: [run("SCREENER")] });
   assert.match(used.finals[0].content, /^Max steps reached/);
   assert.equal("noToolFallback" in used.finals[0], false);
   assert.equal(book(used.finals[0], true).decision.summary, "Deploy attempt did not succeed");

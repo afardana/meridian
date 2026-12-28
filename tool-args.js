@@ -3,6 +3,7 @@
 // (`_operator_override`, `hold_override`, `straddle`, `urgent`, `mintOverride`, …). agent.js runs every
 // call through sanitizeModelToolArgs before anything reads the arguments; callers inside the bot
 // (index.js, settings-menu.js, cli.js) call executeTool directly and are not touched.
+import { PublicKey } from "@solana/web3.js";
 import { tools } from "./tools/definitions.js";
 
 // Undeclared arguments that are still read from a model on purpose. `tier: "probe"` is the retired
@@ -38,4 +39,16 @@ export function droppedArgsLogLine(tool, dropped) {
   const names = dropped.slice(0, 10).map(cleanName);
   const more = dropped.length > names.length ? ` (+${dropped.length - names.length} more)` : "";
   return `[TOOL_ARGS] ${tool}: dropped non-schema argument(s) ${names.join(", ")}${more} from a model call`;
+}
+
+/** Answers to a deploy_position call without a usable address, per loop; after that the attempt is used. */
+export const MAX_DEPLOY_ADDRESS_REFUSALS = 2;
+
+/**
+ * Can this value be a pool's address (base58, 32 bytes)? Shape only: whether the pool exists is the
+ * executor's check. Strict: surrounding whitespace is refused, never trimmed. Pure.
+ */
+export function isAddressShaped(value) {
+  if (typeof value !== "string" || value.trim() !== value) return false;
+  try { return new PublicKey(value).toBase58() === value; } catch { return false; }
 }

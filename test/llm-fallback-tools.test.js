@@ -12,6 +12,9 @@ import { withoutChaseRule } from "./removed-chase-rule.js";
 import { screeningOutcomeBookkeeping } from "../screening-poller.js";
 import * as CLI from "../llm-cli.js";
 
+// deploy_position needs a pool_address shaped like an address (tool-args.js isAddressShaped)
+const POOL_A = "7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5";
+const POOL_B = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
 const BASE_COMMIT = "da57ebf"; // the commit before the phase 0a fixes
@@ -46,12 +49,12 @@ for (const [name, sc] of Object.entries({
   "a role on a plain model id": (answers) => ({ last: answers, runs: [{ ...SCREEN, model: "some/plain", tools: DEPLOY_OK }] }),
 })) {
   test(`two deploys in one answer: only the first runs (${name})`, async () => {
-    const o = await drive(sc([calls(call("deploy_position", { pool_address: "A" }), call("deploy_position", { pool_address: "B" })), say("done")]));
+    const o = await drive(sc([calls(call("deploy_position", { pool_address: POOL_A }), call("deploy_position", { pool_address: POOL_B })), say("done")]));
     assert.deepEqual(starts(o), ["deploy_position"]);
     assert.deepEqual(o.results, ["done"]);
     const results = o.requests.at(-1).body.messages.filter((m) => m.role === "tool");
     assert.equal(results.length, 2, "every call gets a result, in order");
-    assert.equal(results[0].tool_call_id, call("deploy_position", { pool_address: "A" }).id);
+    assert.equal(results[0].tool_call_id, call("deploy_position", { pool_address: POOL_A }).id);
     assert.equal(JSON.parse(results[0].content).success, true);
     assert.equal(JSON.parse(results[1].content).blocked, true);
     assert.match(JSON.parse(results[1].content).reason, /already attempted/);
@@ -62,7 +65,7 @@ for (const [name, sc] of Object.entries({
 }
 
 test("a first deploy that is blocked still uses the cycle's one attempt", async () => {
-  const o = await drive({ ...ON, primary: [calls(call("deploy_position", { pool_address: "A" }), call("deploy_position", { pool_address: "B" })), say("x")], last: [say("never")],
+  const o = await drive({ ...ON, primary: [calls(call("deploy_position", { pool_address: POOL_A }), call("deploy_position", { pool_address: POOL_B })), say("x")], last: [say("never")],
     runs: [{ ...SCREEN, tools: { deploy_position: { result: { blocked: true, reason: "Max positions" } } } }] });
   assert.deepEqual(starts(o), ["deploy_position"]);
 });
@@ -119,7 +122,7 @@ test("the last resort returning only reasoning: never the answer, bounded, and n
   assert.equal(o.finals[0].noToolFallback, true);
   assert.doesNotMatch(JSON.stringify([o.logs, o.results, o.requests[2].body.messages]), /Let me think/);
   // after a tool ran it is reported as a missing report, not as "no tool call"
-  const p = await drive({ last: [calls(call("deploy_position", { pool_address: "A" })), answer({ reasoning_content: THOUGHT }, "length")], runs: [{ ...SCREEN, maxSteps: 20, tools: DEPLOY_OK }] });
+  const p = await drive({ last: [calls(call("deploy_position", { pool_address: POOL_A })), answer({ reasoning_content: THOUGHT }, "length")], runs: [{ ...SCREEN, maxSteps: 20, tools: DEPLOY_OK }] });
   assert.equal(p.requests.length, 4);
   assert.equal(p.finals[0].noToolFallback, undefined);
   assert.match(p.results[0], /no final answer/i);
@@ -248,7 +251,7 @@ test("which texts are a NO DEPLOY decision", () => {
 });
 
 test("an answer that opens with NO DEPLOY but announces a deploy is not taken as a decline", async () => {
-  const o = await drive({ ...ON, primary: [say("NO DEPLOY restriction found, deploying A now"), calls(call("deploy_position", { pool_address: "A" })), say("done")], last: [say("never")], runs: [{ ...SCREEN, maxSteps: 6, tools: DEPLOY_OK }] });
+  const o = await drive({ ...ON, primary: [say("NO DEPLOY restriction found, deploying A now"), calls(call("deploy_position", { pool_address: POOL_A })), say("done")], last: [say("never")], runs: [{ ...SCREEN, maxSteps: 6, tools: DEPLOY_OK }] });
   assert.deepEqual(starts(o), ["deploy_position"]);
 });
 
@@ -275,8 +278,8 @@ test("with Claude answering, everything equals the base commit: CLI input, tools
   const respond = (content) => JSON.stringify({ action: "respond", content });
   const gated = { ...DEPLOY_OK, close_position: { ms: 10, result: { success: true } }, swap_token: { result: { success: false, error: "x" } } };
   const scenarios = {
-    deploy: { cli: [tool("get_pool_memory", { pool_address: "A" }), tool("deploy_position", { pool_address: "A" }), respond("🚀 DEPLOYED")], runs: [{ ...SCREEN, tools: gated }] },
-    deploy_twice: { cli: [tool("deploy_position", { pool_address: "A" }), tool("deploy_position", { pool_address: "B" }), respond("done")], runs: [{ ...SCREEN, tools: gated }] },
+    deploy: { cli: [tool("get_pool_memory", { pool_address: "A" }), tool("deploy_position", { pool_address: POOL_A }), respond("🚀 DEPLOYED")], runs: [{ ...SCREEN, tools: gated }] },
+    deploy_twice: { cli: [tool("deploy_position", { pool_address: POOL_A }), tool("deploy_position", { pool_address: POOL_B }), respond("done")], runs: [{ ...SCREEN, tools: gated }] },
     no_deploy: { cli: [respond("NO DEPLOY: thin")], runs: [SCREEN] },
     no_tool_text: { cli: [respond("I would wait")], runs: [{ ...SCREEN, maxSteps: 6 }] },
     empty: { cli: [respond("")], runs: [{ ...SCREEN, maxSteps: 6 }] },

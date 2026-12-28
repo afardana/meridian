@@ -12,6 +12,10 @@ import * as R from "../llm-router.js";
 import { createBreaker, createFallbackGateway, gatewayRefusal, GATEWAY_REFUSAL_STREAK, GATEWAY_REFUSAL_STREAK_COOLDOWN_MS, GATEWAY_REFUSED_COOLDOWN_MS, maskGatewayText } from "../llm-fallback.js";
 import { buildTranscript } from "../llm-cli.js";
 
+// deploy_position needs a pool_address shaped like an address (tool-args.js isAddressShaped)
+const POOL_A = "7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5";
+const POOL_B = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+const POOL_C = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
 const BASE_COMMIT = "5ba4691"; // the commit before the router
@@ -268,9 +272,9 @@ test("gateway → Claude → last resort → gateway in one loop: every provider
 
 test("a deploy from the gateway: executed once, arguments sanitised, roles enforced, argument repair refused", async () => {
   const o = await drive({ ...ON, cli: "ok", runs: [{ ...SCREEN, tools: { deploy_position: { result: { success: true } } } }],
-    primary: [calls(call("deploy_position", { pool_address: "A", amount_y: 0.4, _operator_override: true }), call("deploy_position", { pool_address: "B" }), call("close_position", { position_address: "X" })), calls(call("deploy_position", { pool_address: "C" })), say("done")] });
+    primary: [calls(call("deploy_position", { pool_address: POOL_A, amount_y: 0.4, _operator_override: true }), call("deploy_position", { pool_address: POOL_B }), call("close_position", { position_address: "X" })), calls(call("deploy_position", { pool_address: POOL_C })), say("done")] });
   assert.deepEqual(o.tools.map((t) => `${t.at}:${t.name}`), ["start:deploy_position", "end:deploy_position"]);
-  assert.deepEqual(o.callbacks[0].args, { pool_address: "A", amount_y: 0.4 });
+  assert.deepEqual(o.callbacks[0].args, { pool_address: POOL_A, amount_y: 0.4 });
   assert.ok(o.logs.some((l) => /\[TOOL_ROLE\] SCREENER: refused close_position/.test(l)));
   assert.deepEqual(o.results, ["done"]);
 });
@@ -278,10 +282,10 @@ test("a deploy from the gateway: executed once, arguments sanitised, roles enfor
 test("a transaction call in an answer stopped by the token cap never runs, valid arguments or not; reads still do", async () => {
   // Closed by the gateway where the cap hit: `"conviction":"low"` never came, i.e. a full-size deploy.
   const cut = (...c) => answer({ tool_calls: c }, "length");
-  const deploy = call("deploy_position", { pool_address: "A", amount_y: 0.4 });
+  const deploy = call("deploy_position", { pool_address: POOL_A, amount_y: 0.4 });
   const tools = { deploy_position: { result: { success: true } } };
-  const o = await drive({ ...ON, cli: [cliCall("deploy_position", { pool_address: "A", conviction: "low" }), cliSay("done")], primary: [cut(deploy), say("done")], runs: [{ ...SCREEN, tools }] });
-  assert.deepEqual(o.callbacks.filter((c) => c.at === "start").map((c) => c.args), [{ pool_address: "A", conviction: "low" }], "only Claude's complete call ran");
+  const o = await drive({ ...ON, cli: [cliCall("deploy_position", { pool_address: POOL_A, conviction: "low" }), cliSay("done")], primary: [cut(deploy), say("done")], runs: [{ ...SCREEN, tools }] });
+  assert.deepEqual(o.callbacks.filter((c) => c.at === "start").map((c) => c.args), [{ pool_address: POOL_A, conviction: "low" }], "only Claude's complete call ran");
   assert.deepEqual(providers(o), ["claude-fallback", "gateway-primary"]);
   assert.ok(o.logs.some((l) => /gateway model failed .*deploy_position in an answer cut off by the output token cap/.test(l)));
   assert.deepEqual(o.alerts, []);
@@ -635,7 +639,7 @@ test("claude-cli/ and plain roles equal the base commit: requests, waits, result
   const scenarios = {
     claude_ok: { ...fb, cli: "ok", runs: [{}, { role: "GENERAL", goal: "close it" }] },
     claude_tools: { ...fb, cli: [cliCall("get_wallet_balance"), cliSay("NO DEPLOY: x")], runs: [screen] },
-    gateway_answers: { ...fb, primary: [many, calls(call("deploy_position", { pool_address: "A" })), say("done")], runs: [screen] },
+    gateway_answers: { ...fb, primary: [many, calls(call("deploy_position", { pool_address: POOL_A })), say("done")], runs: [screen] },
     gateway_errors: { ...fb, primary: [err(401), err(400), say(""), err(500)], runs: [{}, {}, {}, {}, {}] },
     gateway_dead: { ...fb, gateway: "dead", runs: [{}, {}, {}] },
     forced_choice: { ...fb, primary: [err(400, "tool_choice"), calls(call("get_my_positions")), say("x")], runs: [{ role: "GENERAL", goal: "why did you close X" }] },

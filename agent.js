@@ -3,7 +3,7 @@ import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
 import { executeTool, STATE_TOOLS, TX_TOOLS } from "./tools/executor.js";
 import { getToolsForRole, permittedTools } from "./role-tools.js";
-import { sanitizeModelToolArgs, droppedArgsLogLine, cleanName } from "./tool-args.js";
+import { sanitizeModelToolArgs, droppedArgsLogLine, cleanName, isAddressShaped, MAX_DEPLOY_ADDRESS_REFUSALS } from "./tool-args.js";
 
 // Cache unsupported model capabilities to avoid repeating API failures across cycles
 const _unsupportedRequiredModels = new Set();
@@ -519,6 +519,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const permitted = permittedTools(agentType); // what may run
   let sawToolCall = false; // a permitted tool was called (a refused one is not tool use)
   let sawTxCall = false; // a transaction tool was called (executed or refused by its checks)
+  let deployAddressRefusals = 0; // deploy_position calls answered without using the attempt
+  // The SCREENER wanted a pool but never named one that could be tried: a model failure, not a
+  // judgment on the candidates, so the next cycle shows them again (screening-poller.js).
+  const deployNeverTried = () => agentType === "SCREENER" && deployAddressRefusals > 0 && !firedOnce.has("deploy_position");
   let noToolRetryCount = 0;
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
   
@@ -820,9 +824,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         }
         log("agent", "Final answer reached");
         log("agent", msg.content);
-        return { content: msg.content, userMessage: goal };
+        return { content: msg.content, userMessage: goal, ...(deployNeverTried() ? { noToolFallback: true } : {}) };
       }
-      if (msg.tool_calls.some((tc) => permitted.has(toolNameOf(tc)))) sawToolCall = true;
       emptyStreak = 0;
 
       // A tool outside the role's permitted set: refused before the once-per-session check, the deploy
@@ -858,6 +861,27 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         const sanitized = sanitizeModelToolArgs(functionName, functionArgs);
         functionArgs = sanitized.args;
         if (sanitized.dropped.length) log("agent", droppedArgsLogLine(functionName, sanitized.dropped));
+
+        // A deploy whose pool_address cannot be an address (e.g. the pair name) could never reach a
+        // pool: tell the model, keep the cycle's attempt, no callback, no toolGate, no executor.
+        if (functionName === "deploy_position" && !firedOnce.has(functionName) &&
+            deployAddressRefusals < MAX_DEPLOY_ADDRESS_REFUSALS && !isAddressShaped(functionArgs.pool_address)) {
+          deployAddressRefusals += 1;
+          // For the operator's chat the refusal is an answer to work with (ask for the address); a
+          // screening cycle must still produce a real call or a NO DEPLOY.
+          if (agentType !== "SCREENER") sawToolCall = true;
+          log("agent", `[DEPLOY_ADDRESS] deploy_position refused (${deployAddressRefusals}/${MAX_DEPLOY_ADDRESS_REFUSALS}): pool_address ${functionArgs.pool_address == null ? "missing" : `"${cleanName(functionArgs.pool_address)}" is not an address`} — attempt not used`);
+          return {
+            role: "tool",
+            tool_call_id: toolCall.id,
+            content: JSON.stringify({
+              blocked: true,
+              reason: "pool_address must be the pool's address (base58, 32-44 characters, no spaces), not its name. Nothing was executed and the deploy attempt is not used. Call deploy_position again with the address given for that pool (in a candidate block: the value in parentheses after the name on the POOL line).",
+            }),
+          };
+        }
+        sawToolCall = true;
+        if (TX_TOOLS.has(functionName)) sawTxCall = true;
 
         // Block once-per-session tools from firing a second time
         if (ONCE_PER_SESSION.has(functionName) && firedOnce.has(functionName)) {
@@ -915,7 +939,6 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
         if (!permitted.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
         if (!TX_TOOLS.has(toolNameOf(toolCall))) return usedModel === GATEWAY_ROLE_ID ? limitReads(() => runToolCall(toolCall)) : runToolCall(toolCall);
-        sawTxCall = true;
         lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);
         return lastTx;
       }));
@@ -939,7 +962,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   log("agent", "Max steps reached without final answer");
   // A SCREENER that never got a permitted tool call through (only refusals, or none) made no
   // judgment on the candidates: a model failure, like the no-tool exits above.
-  const failed = agentType === "SCREENER" && !sawToolCall;
+  const failed = (agentType === "SCREENER" && !sawToolCall) || deployNeverTried();
   return { content: "Max steps reached. Review logs for partial progress.", userMessage: goal, ...(failed ? { noToolFallback: true } : {}) };
 }
 
