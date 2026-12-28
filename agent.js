@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
-import { executeTool, TX_TOOLS } from "./tools/executor.js";
+import { executeTool, STATE_TOOLS, TX_TOOLS } from "./tools/executor.js";
 import { getToolsForRole, permittedTools } from "./role-tools.js";
 import { sanitizeModelToolArgs, droppedArgsLogLine, cleanName } from "./tool-args.js";
 
@@ -110,7 +110,7 @@ const fallbackGateway = GATEWAY_ENV && createFallbackGateway({
   onNoCacheRefused,
   maskModel: hideGatewayId,
   timeoutMs: config.llm.fallbackTimeoutMs,
-  txTools: TX_TOOLS,
+  txTools: TX_TOOLS, stateTools: STATE_TOOLS,
   client: new OpenAI({
     baseURL: GATEWAY_ENV.baseUrl,
     apiKey: GATEWAY_ENV.apiKey,
@@ -142,7 +142,7 @@ if (fallbackGateway) {
 const createPrimaryGateway = (breaker) => createFallbackGateway({
   ...GATEWAY_ENV,
   timeoutMs: config.llm.gatewayTimeoutMs,
-  txTools: TX_TOOLS,
+  txTools: TX_TOOLS, stateTools: STATE_TOOLS,
   noCache: gatewayNoCache,
   onNoCacheRefused,
   maskModel: () => true,
@@ -739,7 +739,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       const fromClaude = isClaudeCliModel(usedModel);
       // Checked before any argument repair below. Claude's wrapper serialises the arguments itself
       // (actionToMessage), so they are always valid there; a gateway answer was checked already.
-      const callProblem = fromClaude ? null : toolCallProblem(response.choices[0], TX_TOOLS);
+      const callProblem = fromClaude ? null : toolCallProblem(response.choices[0], TX_TOOLS, STATE_TOOLS);
       if (callProblem) {
         log("agent", `Answer from ${publicModel(usedModel)} dropped, no tool executed: ${callProblem}`);
         msg.content = null;

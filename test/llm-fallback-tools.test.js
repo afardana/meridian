@@ -149,6 +149,28 @@ for (const [name, args] of Object.entries({ "cut arguments": CUT_CONVICTION, "si
   });
 }
 
+// A provider can close the object at the cut: valid JSON with the last fields missing.
+const READS = ["get_top_candidates", "get_pool_detail", "get_active_bin", "get_position_pnl", "simulate_pool", "predict_range_survival", "simulate_pnl_curve", "get_my_positions", "get_wallet_positions", "get_wallet_balance",
+  "get_recent_decisions", "list_smart_wallets", "check_smart_wallets_on_pool", "get_token_info", "get_token_holders", "get_token_narrative", "search_pools", "get_top_lpers", "study_top_lpers", "list_strategies", "get_strategy",
+  "list_lessons", "get_performance_history", "get_pool_memory", "list_blacklist", "list_blocked_deployers"];
+test("an answer cut off by the output cap changes nothing, whichever tool it names and whoever answered; reads run", async () => {
+  const { STATE_TOOLS, TX_TOOLS } = await import("../tools/executor.js");
+  const { tools } = await import("../tools/definitions.js");
+  assert.deepEqual([...TX_TOOLS, ...STATE_TOOLS, ...READS].sort(), tools.map((x) => x.function.name).sort(), "every tool is in exactly one list");
+  const run = (name, args, finish, over) => drive({ ...over(answer({ tool_calls: [call(name, args)] }, finish)), runs: [{ role: "GENERAL", goal: "please do it", ...(over.model ? { model: over.model } : {}), tools: { [name]: { result: { success: true } } } }] });
+  const gateway = (a) => ({ ...ON, primary: [a, say("done")], last: [say("done")] });
+  const last = (a) => ({ last: [a, say("done")] });
+  const plain = Object.assign((a) => ({ last: [a, say("done")] }), { model: "some/plain" });
+  for (const name of [...TX_TOOLS, ...STATE_TOOLS]) {
+    const outs = await Promise.all([gateway, last, plain].map((over) => run(name, { a: 1 }, "length", over)));
+    for (const o of outs) { assert.deepEqual(o.tools, [], name); assert.ok(o.logs.some((l) => l.includes(`${name} in an answer cut off by the output token cap`)), name); }
+  }
+  assert.deepEqual(starts(await run("update_config", { changes: { a: 1 } }, "tool_calls", gateway)), ["update_config"], "a whole answer runs");
+  for (const over of [gateway, last]) assert.deepEqual(starts(await run("get_pool_memory", { pool_address: "A" }, "length", over)), ["get_pool_memory"]);
+  const mixed = answer({ tool_calls: [call("get_pool_memory", { pool_address: "A" }), call("update_config", { changes: {} })] }, "length");
+  assert.deepEqual((await drive({ ...ON, primary: [mixed], last: [say("done")], runs: [{ role: "GENERAL", goal: "please do it", tools: {} }] })).tools, [], "beside a read: the whole answer is dropped");
+});
+
 test("read-only tools keep the argument repair", async () => {
   const o = await drive({ ...ON, primary: [calls(call("get_pool_memory", "{'pool_address':'A'}", "r1")), say("NO DEPLOY: a")], last: [say("never")], runs: [{ ...SCREEN, tools: {} }] });
   assert.deepEqual(starts(o), ["get_pool_memory"]);
