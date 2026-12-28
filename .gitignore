@@ -81,6 +81,8 @@ flow-readings.jsonl
 runup-pending.json
 runup-pending.json.corrupt-*
 .runup-pending.json.*.tmp
+# Journal of the position agent (db/agent-decision-store.js, json backend or pg fallback)
+agent-decisions.jsonl
 skim-ledger.json
 # Telegram-set skim destination + its hold (/skim address; never in user-config.json)
 skim-destination.json
