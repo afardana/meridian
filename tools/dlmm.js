@@ -479,11 +479,13 @@ async function sendAndConfirmWithRetry(conn, tx, signers, label, maxRetries, opt
  * feePromise, slot }. `feePromise` never rejects. Without it: { txHash, fee, slot } as before
  * (`slot` is new: the confirmation slot when the send path knows it, else null).
  */
-async function settledSend(conn, txHash, label, { deferFee = false, slot = null, keepTx = false } = {}) {
+async function settledSend(conn, txHash, label, { deferFee = false, slot = null, keepTx = false, boundRead = null } = {}) {
   if (keepTx && !deferFee) {
     // `keepTx` (straddle stages, 2026-12-18): the same fee read, also returning the transaction
     // it found (null when every attempt missed) — no extra request.
-    const { fee, tx } = await fetchTxFeeAndTx(conn, txHash);
+    // `boundRead` (run-up entry): the read may take only so long; the transaction is confirmed either way.
+    const read = fetchTxFeeAndTx(conn, txHash);
+    const { fee, tx } = boundRead ? await boundRead(read).catch(() => ({ fee: 5000, tx: null })) : await read;
     if (fee <= 5000) log("tx_gas", `${label}: fee lookup returned floor (${fee} lamports) — may be undercounted`);
     return { txHash, fee, slot, tx };
   }
@@ -594,7 +596,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         txHash = await sendAndConfirmTransaction(conn, tx, signers);
       }
       // Look up the actual fee paid (includes priority fee), with retries.
-      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot, keepTx: opts?.keepTx === true });
+      return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot, keepTx: opts?.keepTx === true, boundRead: opts?.boundRead });
     } catch (e) {
       // Capture the broadcast signature so the next attempt's guard can check
       // whether it landed before resubmitting. Expiry/timeout errors carry it on
@@ -1215,16 +1217,24 @@ async function settleRunupDeposit({ position, error, tx, runup }) {
   return { ...facts, outcome: r.outcome === "landed" ? "landed" : r.outcome === "unknown" ? "unknown" : "not_landed", definitive: r.definitive === true, slot: r.slot, signature: r.signature, why: r.why, height_bound: r.height_bound };
 }
 
+/** Fee and body of a landed run-up deposit, inside `bounded`; without an answer the books use the amounts sent. */
+async function runupTxRead(signature, bounded) {
+  const none = { fee: 5000, tx: null };
+  return signature ? Promise.resolve(bounded(fetchTxFeeAndTx(getConnection(), signature))).catch(() => none) : none;
+}
+
 /**
  * Track the position of a run-up entry whose deposit turned out to have landed later (runup-pending.js
  * record). A row the wallet discovery adopted meanwhile keeps its history and becomes the bot's.
  */
-export async function trackLandedRunup(rec, signature = null) {
+export async function trackLandedRunup(rec, signature = null, { bounded = (p) => p, wanted = () => true } = {}) {
   await ensureStateInitialized();
   const { deposit, buy, plan } = rec, t = deposit.track;
+  const got = await runupTxRead(signature, bounded);
+  // From here to the write nothing is awaited.
+  if (!wanted()) throw new Error("this pass was given up");
   const existing = getTrackedPosition(deposit.position);
   if (existing?.closed) return { position: deposit.position, already_closed: true };
-  const got = signature ? await fetchTxFeeAndTx(getConnection(), signature) : { fee: 5000, tx: null };
   const fields = runupTrackedFields({
     runup: { plan, buy }, amountYSol: deposit.amount_y,
     landed: runupLandedAmounts({
@@ -1700,7 +1710,7 @@ export async function deployPosition({
     if (runup) runupDeposit = { outcome: "unknown", why: "the deposit was being sent" }; // until proven otherwise
     let sent;
     try {
-      sent = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, runup ? gatedSigner(newPosition, runup.abandoned) : newPosition], "deploy:initAndAdd", runup ? 0 : undefined, runup ? { keepTx: true } : undefined);
+      sent = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, runup ? gatedSigner(newPosition, runup.abandoned) : newPosition], "deploy:initAndAdd", runup ? 0 : undefined, runup ? { keepTx: true, boundRead: runup.bounded } : undefined);
     } catch (sendError) {
       if (!runup) throw sendError;
       // A reported failure is not a failure: the position account and the signatures decide.
@@ -1709,7 +1719,7 @@ export async function deployPosition({
       log("deploy", `[RUNUP_ENTRY] the deposit landed although its send failed (${sendError.message}) — tracked as usual`);
       const signature = runupDeposit.signature ?? runupDeposit.signatures.at(-1) ?? null;
       sent = { txHash: signature, fee: 5000, tx: null, late: true };
-      if (signature) sent = { ...sent, ...(await fetchTxFeeAndTx(getConnection(), signature)) };
+      sent = { ...sent, ...(await runupTxRead(signature, runup.bounded)) };
     }
     if (runup) runupDeposit = { outcome: "landed", signature: sent.txHash, position: newPosition.publicKey.toString() };
     const { txHash, fee, tx: landedTx } = sent;
