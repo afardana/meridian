@@ -19,7 +19,7 @@
 import { straddleBaseShare } from "./straddle-range.js";
 import { buyTooSmall, runupFallbackStamp, runupShapeText } from "./runup-entry.js";
 import { isMintBeingSold, reserveMint } from "./mint-reservation.js";
-import { hasPendingMint, openPending } from "./runup-pending.js";
+import { hasPendingMint, isOpenOutcome, openPending } from "./runup-pending.js";
 import { noteSlot, withDeadline } from "./tx-settle.js";
 
 const READ_TRIES = 6, READ_INTERVAL_MS = 2000, READ_MS = 4000;
@@ -36,6 +36,8 @@ export const RECHECK_MS = 30_000;
 /** Resolver passes (one per management cycle) that may fail to sell before the tokens are left alone. */
 export const MAX_SELL_PASSES = 40;
 export const REPEAT_BLOCK_MS = 30 * 60_000;
+/** A record still open this long after its first message is told again, then at most this often. */
+export const REMIND_FIRST_MS = 30 * 60_000, REMIND_EVERY_MS = 2 * 3_600_000;
 const _undone = new Map(); // pool → when a run-up entry there last failed after its purchase
 
 const big = (v) => { try { return v == null ? null : BigInt(v); } catch { return null; } };
@@ -137,7 +139,7 @@ export async function deployRunupEntry({ args, plan: planned, d: deps }) {
     // ── Buy ──────────────────────────────────────────────────────────────────
     try {
       mark = openPending({
-        pair, pool: poolKey, mint, dec_x: dec, bin_step: pre.bin_step, sol_per_base: pre.sol_per_base, pre_raw: preRaw.toString(), pre_slot: Number(before.slot) || null,
+        at: new Date(d.now()).toISOString(), pair, pool: poolKey, mint, dec_x: dec, bin_step: pre.bin_step, sol_per_base: pre.sol_per_base, pre_raw: preRaw.toString(), pre_slot: Number(before.slot) || null,
         plan, buy: null, purchase: { sol: plan.buy_sol, signed: false, signature: null },
       });
     } catch (e) { return await ladder(`the purchase could not be recorded first (${text(e)})`); }
@@ -450,17 +452,33 @@ export async function resolvePending({ handles, d: deps }) {
       const kind = { tracked: "tracked", late: "late", none: "none", sold: "undone", gone: "gone", given_up: "given_up" }[r.outcome];
       if (kind) d.notify(kind, { pair, buy_sol: rec.purchase.sol, tokens: rec.buy?.tokens, error: "settled later", sol_back: r.sol_back, sell_error: r.sell_error });
       // A record nobody has heard of yet (the process was killed): say once that it is open.
-      else if (r.outcome === "open" && !rec.told) { soft(() => orphan.update({ told: true }), sayer(d, pair));
+      else if (r.outcome === "open" && !rec.told) { soft(() => orphan.update({ told: true, told_at: d.now() }), sayer(d, pair));
         d.notify(!rec.buy ? "unknown" : rec.deposit && !rec.deposit.not_landed ? "unresolved" : "stranded", { pair, buy_sol: rec.purchase.sol, tokens: rec.buy?.tokens, error: "interrupted", sell_error: r.why }); }
     }
+    for (const orphan of handles) remind(orphan, d);
   } finally { _resolving = false; }
   return out;
 }
+/** Say again that a record is still open: after 30 minutes, then every 2 hours, with the way out. */
+function remind(orphan, d) {
+  const { rec } = orphan, now = d.now();
+  if (!rec.told || !orphan.exists()) return;
+  const since = rec.told_at ?? (Date.parse(rec.at) || 0);
+  if (rec.reminded_at != null ? now - rec.reminded_at < REMIND_EVERY_MS : now - since < REMIND_FIRST_MS) return;
+  soft(() => orphan.update({ reminded_at: now }), sayer(d, pairOf(rec)));
+  d.notify("reminder", { pair: pairOf(rec), buy_sol: rec.purchase.sol, tokens: rec.buy?.tokens, id: rec.id, pool: rec.pool, mint: rec.mint, open: isOpenOutcome(rec),
+    minutes: Math.round((now - (Date.parse(rec.at) || now)) / 60_000), what: !rec.buy ? "purchase" : rec.deposit && !rec.deposit.not_landed ? "deposit" : rec.unwound ? "second look" : "sale" });
+}
 
 /** The Telegram line for a purchase that did not simply become a position. HTML; `esc` escapes text. */
-export function runupNoticeHtml(kind, { pair, buy_sol, sol_back = null, tokens = null, error = null, sell_error = null, problem = null, blocks = false }, esc = (s) => String(s)) {
+export function runupNoticeHtml(kind, { pair, buy_sol, sol_back = null, tokens = null, error = null, sell_error = null, problem = null, blocks = false, id = null, pool = null, mint = null, open = false, minutes = 0, what = null }, esc = (s) => String(s)) {
   if (kind === "damaged") {
     return `⚠️ <b>Run-up entry: the record file is damaged</b> — ${esc(problem)}. An unsettled purchase or position in it cannot be settled: check the wallet for tokens and Meteora for a position. A copy is kept beside it (runup-pending.json.corrupt-…).${blocks ? " Until the file is repaired or deleted (no restart needed) the bot opens NO new position; setting Run-up entry to shadow lifts that." : ""}`;
+  }
+  if (kind === "reminder") {
+    const state = { purchase: "whether the purchase happened is still not known", deposit: "whether the position was opened is still not known", sale: `${tokens ?? "the"} bought tokens are still waiting to be sold back` }[what] ?? "the deposit is still to be checked once more";
+    const block = open ? "Until it is settled the bot opens nothing in this pool or token" : "Until it is settled no run-up entry opens in this token and the bot refuses to swap it from chat";
+    return `⏳ <b>Run-up entry still open</b> — ${esc(pair)}, ${minutes} min: ${state} (◎${Number(buy_sol).toFixed(4)}). ${block}. Pool <code>${esc(pool)}</code>, token <code>${esc(mint)}</code>. The bot keeps trying. To forget it by hand (check the wallet and Meteora first): <code>/runup clear ${esc(id)}</code>`;
   }
   const why = error ? ` (${esc(String(error).slice(0, 160))})` : "", sol = `◎${Number(buy_sol).toFixed(4)}`;
   if (kind === "undone") {
