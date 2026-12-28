@@ -378,3 +378,56 @@ test("a note or a health alert goes to the management model while the agent take
   await mode("off");
   assert.equal(review(), false);
 });
+
+test("a due stop close that keeps failing: tried on, screening and the model step free after 5 min, one alert, then hourly", async () => {
+  const w = await deferredStop();
+  const H = I._agentHooksForTest;
+  h.closeFails = 1e9;
+  w.ready = false;
+  h.html.length = 0;
+  await advance(21_000, 1_000);
+  const t0 = Date.parse(w.row().agent_deferral.limit_hit_at);
+  assert.ok(closes().length >= 1);
+  const alerts = () => h.html.filter((x) => /Stop close still not done/.test(x));
+  while (Date.now() - t0 < 295_000) { await ticks(1); assert.equal(H.stopPending(), true); }
+  assert.equal(alerts().length, 0);
+  await advance(12_000, 1_000);
+  assert.equal(H.stopPending(), false);
+  assert.equal(H.stopPending({ stuck: true }), true, "a skim still waits");
+  assert.equal(alerts().length, 1);
+  assert.match(alerts()[0], new RegExp(`${w.row().pool_name}.*stop loss has been due for 5 min.*last error: other error`));
+  const tried = closes().length;
+  await advance(3_500_000, 5_000);
+  assert.equal(alerts().length, 1);
+  assert.ok(closes().length - tried > 300, "the close is still tried");
+  I._closeRunnerForTest.stop(); I.__startRuntime(); // a restart does not repeat it early
+  await advance(400_000, 5_000);
+  assert.equal(alerts().length, 2);
+  const v = open({ pnl: -23 });
+  assert.ok(v.row());
+  h.closeFails = 0;
+  await advance(10_000, 1_000);
+  assert.equal(w.row().closed, true);
+  assert.equal(H.stopPending({ stuck: true }), false);
+  await advance(3_700_000, 5_000);
+  assert.equal(alerts().length, 2);
+});
+
+test("a deferral that is running, or due since less than 5 min, still holds everything back; a softer rule never does", async () => {
+  await deferredStop(10);
+  const H = I._agentHooksForTest;
+  await ticks(70);
+  assert.equal(H.stopPending(), true, "granted for 10 min, not due");
+  reset(); await mode("on");
+  h.answer = defer(30);
+  const w = open({ pnl: 8 });
+  await ticks(4); w.pnl = 6; await ticks(3);
+  assert.equal(w.row().agent_deferral?.class, "soft");
+  assert.equal(H.stopPending({ stuck: true }), false);
+});
+
+test("error classes carry no text of the error", async () => {
+  const { closeErrorClass } = await import("../position-agent-gate.js");
+  for (const [text, cls] of [["429 Too Many Requests from https://x.example/?api-key=abc", "rate limit"], ["block height exceeded", "transaction expired"], ["Simulation failed: custom program error: 0x1", "transaction refused by the chain"],
+    ["fetch failed", "RPC not reachable"], ["Request timed out", "timeout"], ["insufficient lamports", "insufficient funds"], ["A close for Ag… is already in progress", "another close is in progress"], ["Position is On Hold; automatic", "refused: HOLD or hands-off"], ["boom 9xQeWvG8", "other error (see the log)"], [undefined, "other error (see the log)"]]) assert.equal(closeErrorClass(text), cls);
+});

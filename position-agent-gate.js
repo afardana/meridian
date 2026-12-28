@@ -38,6 +38,9 @@ export const AGENT_END_GRACE_MS = 6_000;
  * not count and a latched exit waits. A straddle takes 20 s to about 100 s; past this bound it counts as hung.
  */
 export const AGENT_RERANGE_MAX_MS = 180_000;
+/** A stop close due this long without closing the position no longer holds back screening and the model step; the operator is told, then hourly. */
+export const AGENT_STUCK_MS = 5 * 60_000;
+export const AGENT_STUCK_REPEAT_MS = 60 * 60_000;
 const UNEXPLAINED_PP = 5;
 const MIN_GRANT_MIN = 1;
 
@@ -225,6 +228,31 @@ const runningMinutes = (row, now) => (row?.agent_deferral && Number.isFinite(now
 export const reRangeRuns = (op, now) => !!op && op.endedAt == null && now - op.since < AGENT_RERANGE_MAX_MS;
 /** Silence and an unjudged end count from here at the earliest: `ms` after the re-range, or its bound while it runs. */
 export const reRangeHoldsUntil = (op, ms) => (!op ? 0 : op.endedAt == null ? op.since + AGENT_RERANGE_MAX_MS : op.endedAt + ms);
+
+/** When the stop close that waits on this position was due (ms), or null: nothing due, or no stop. */
+export function stopDueAt(row, now) {
+  const [w, d] = [row?.agent_window, row?.agent_deferral];
+  const at = d?.class === "stop" && d.limit_hit_at != null ? ms(d.limit_hit_at) : w?.class === "stop" ? ms(w.until) : NaN;
+  return at <= now ? at : null;
+}
+/** Patch that notes the operator was told now. */
+export const stuckTold = (row, now) => {
+  const key = row.agent_deferral?.limit_hit_at != null ? "agent_deferral" : "agent_window";
+  return { [key]: { ...row[key], stuck_told_at: iso(now) } };
+};
+export const stuckToldAt = (row) => { const t = ms((row?.agent_deferral ?? row?.agent_window)?.stuck_told_at); return Number.isFinite(t) ? t : null; };
+/** The kind of a close's error, in words of ours: the text itself may carry addresses or a provider's URL. */
+export function closeErrorClass(text) {
+  const t = String(text ?? "");
+  return /on hold|hands-off/i.test(t) ? "refused: HOLD or hands-off"
+    : /\b429\b|too many requests|rate.?limit/i.test(t) ? "rate limit"
+      : /insufficient/i.test(t) ? "insufficient funds"
+        : /block ?height|blockhash|expired/i.test(t) ? "transaction expired"
+          : /simulation|custom program error|InstructionError/i.test(t) ? "transaction refused by the chain"
+            : /already in progress/i.test(t) ? "another close is in progress"
+              : /timed? ?out|deadline|abort/i.test(t) ? "timeout"
+                : /rpc|fetch failed|ECONN|ENOTFOUND|network|socket/i.test(t) ? "RPC not reachable" : "other error (see the log)";
+}
 
 // ── Ending things ───────────────────────────────────────────────────────────
 /** Patch that ends the active deferral and books it. `end`: expired | recovered | floor | no_reading | unjudged | harder_rule | replaced | capital_change | operator | range_change | mode_off | agent_close | closed. */

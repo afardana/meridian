@@ -1900,8 +1900,8 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       if (ok) {
         _closeRetryState.delete(p.position);
       } else {
-        _agentHooks.closeFailed(p.position, act.family);
         const errorText = String(res?.error || res?.reason || "");
+        _agentHooks.closeFailed(p.position, act.family, errorText);
         const stuck = noteCloseResumeFailed(p.position, errorText); // half-finished close: when to try next (no-op otherwise)
         if (stuck) {
           sendHTML(`🚨 <b>Close still not finished</b> — ${tagPair(`<code>${escapeHTML(p.pair)}</code>`, heldNow)}\n${stuck.attempts} more tries since ${fmtWib(stuck.started_at, "datetime")}, ${stuck.landed} of ${stuck.total} transactions landed. Last error: ${escapeHTML(stuck.last_error)}. The bot keeps trying; /hold stops it.`).catch(() => {});
@@ -7360,7 +7360,7 @@ function skimInFlightReasons({ holdingCloseSlot = false } = {}) {
     managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive,
     closeInFlight: _commandCloseInFlight, holdingCloseSlot,
     positions, deferredSwapPending, positionsUnreadable,
-  }).concat(_agentHooks.stopPending() ? ["a stop loss is waiting for the position agent"] : []);
+  }).concat(_agentHooks.stopPending({ stuck: true }) ? ["a stop loss is waiting for the position agent"] : []);
 }
 
 /** SYNC claim for the pre-broadcast window: the close slot (no cycle / dashboard close starts) + no new poller tick. */
