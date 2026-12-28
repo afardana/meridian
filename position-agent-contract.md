@@ -168,7 +168,7 @@ fresh context, without mentioning the first answer. A second `close` with a diff
 `asked_at` ≥ the first `answered_at`, `answered_at` inside the window and an unchanged `agent_seq` runs. A `hold` (or anything else)
 in between erases the first look.
 
-Checked at execution, in this order: mode on · core installed · not draining · tracked and open · not hands-off ·
+Checked at execution, in this order: mode on · core installed · not draining · tracked and open · not hands-off · not `blocked` ·
 HOLD only with `positionAgentOnHold` · `agent_seq` equal · decision age (`answered_at` ≤ 15 s urgent, ≤ 60 s
 other) · no operation on the position in flight · 4 / h and 12 / day (closes) · then, inside one exclusive section,
 a fresh read: management-ready, not suspicious, no capital re-base or bot flow pending, PnL within 2 pp of
@@ -220,10 +220,10 @@ The heartbeat is the core's own timer. Movement kinds fire only on usable readin
   now: Date.now, log(category, line), isDraining(),
   notify(text),          // one Telegram line, escaped by the wiring
   submitAgentDecision,
-  listOpenPositions(),   // [{ position, pair, pool, held, hands_off, capital_sol, agent_seq }]
+  listOpenPositions(),   // [{ position, pair, pool, held, hands_off, blocked, capital_sol, agent_seq }]
   getView(position),     // null when closed; else a frozen copy:
                          // { agent_seq, row (tracked row), reading (last scan row), reading_at, ready, suspect,
-                         //   owner, held, hands_off, grace_min_left, rules: [...], deferral: {...}, pool: {...}|null, closes: [...] }
+                         //   owner, held, hands_off, blocked, grace_min_left, rules: [...], deferral: {...}, pool: {...}|null, closes: [...] }
                          // closes: ≤ 5 of this pool, newest first { pnl_pct, minutes_held, exit_family, closed_at }
                          // rules[]: { family, class, state: "live"|"paused"|"off", threshold_pct, value_pct, distance_pp, streak, note }
                          // deferral: { active: {family, until, floor_pnl_pct}|null, stop_left, soft_left: {family:n}, minutes_left }
@@ -233,6 +233,9 @@ The heartbeat is the core's own timer. Movement kinds fire only on usable readin
   ask({ system, user, label, timeoutMs, maxTokens, urgent, effort }), // Promise<{ text, model }>
 }
 ```
+
+`blocked` = why the position is left alone altogether (a half-finished close, an entry not settled yet), or null: no trigger,
+no question, no window, and the runner refuses. `ready` is false once the last reading is older than 60 s.
 
 `pool` = the last management cycle's pool row; a figure that is missing there is absent:
 
