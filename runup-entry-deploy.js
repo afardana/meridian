@@ -440,13 +440,14 @@ export async function resolvePending({ handles, d: deps }) {
     // Another record first each time: one whose reads use up the pass must not keep the others waiting.
     const from = _passes++ % handles.length;
     for (const orphan of [...handles.slice(from), ...handles.slice(0, from)]) {
+      if (!orphan.exists()) continue; // cleared by the operator while an earlier one was being settled
       const mark = passHandle(orphan);
       if (d.stopping() || d.left() < NEED_FOR_DEPOSIT_MS) break;
       const { rec } = mark, pair = pairOf(rec);
       if (isMintBeingSold(rec.mint)) continue; // another sale of the token is running: next cycle
       let r;
-      const release = reserveMint(rec.mint);
-      try { r = await bound(resolveOne(mark, d), d.left()); } catch (e) { r = { outcome: "open", why: text(e) }; } finally { mark.giveUp(); release(); }
+      const release = reserveMint(rec.mint), leave = orphan.enter();
+      try { r = await bound(resolveOne(mark, d), d.left()); } catch (e) { r = { outcome: "open", why: text(e) }; } finally { mark.giveUp(); release(); leave(); }
       out.push(r);
       d.log(r.outcome === "open" ? "deploy_warn" : "deploy", `[RUNUP_ENTRY] ${pair}: entry of ${rec.at} — ${r.outcome}${r.why ? ` (${r.why})` : ""}`);
       const kind = { tracked: "tracked", late: "late", none: "none", sold: "undone", gone: "gone", given_up: "given_up" }[r.outcome];

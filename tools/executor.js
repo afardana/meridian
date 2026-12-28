@@ -72,7 +72,7 @@ import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
-import { clearPending, hasPendingMint, isOpenOutcome, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
+import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
 import { settleTx, withDeadline } from "../tx-settle.js";
 import { PublicKey } from "@solana/web3.js";
@@ -2611,6 +2611,7 @@ export async function settlePendingRunupEntries() {
 export function runupPendingText(input = "") {
   const id = /^\s*clear\s+([0-9a-f]+)\s*$/i.exec(input)?.[1];
   if (id) {
+    if (isSettling(id.toLowerCase())) return "Not cleared: the bot is settling this entry right now and may be selling its tokens or tracking its position. Try again in a minute.";
     const rec = clearPending(id.toLowerCase());
     if (!rec) return "No unsettled run-up entry with that id (one that is running right now cannot be cleared).";
     log("executor", `[RUNUP_ENTRY] ${rec.pair}: record ${rec.id} cleared by the operator`);
@@ -2940,7 +2941,8 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
     }
 
     case "swap_token": {
-      if (isMintReserved(args.input_mint)) return { pass: false, reason: "These tokens were just bought for a run-up entry that is being deposited. Try again in a minute." };
+      // Also while a record is open: a sale of the wallet's balance would sell that entry's tokens.
+      if (isMintReserved(args.input_mint) || hasPendingMint(args.input_mint)) return { pass: false, reason: "These tokens were just bought for a run-up entry that is not finished. Try again in a minute; /runup in Telegram shows an entry that stays open." };
       // Basic check — prevent swapping when DRY_RUN is true
       // (handled inside swapToken itself, but belt-and-suspenders)
       return { pass: true };
