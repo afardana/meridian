@@ -3266,6 +3266,11 @@ export function positionOperationInFlight(position_address) {
   if (position_address == null) return null;
   try { return _positionOps.kindFor(normalizeMint(position_address)); } catch { return _positionOps.kindFor(String(position_address)); }
 }
+/** The bot's last re-range of this position (position-op-guard.js reRange), or null. Read only. */
+export function positionReRange(position_address) {
+  if (position_address == null) return null;
+  try { return _positionOps.reRange(normalizeMint(position_address)); } catch { return _positionOps.reRange(String(position_address)); }
+}
 /** Is a close of this position in flight right now (any caller)? Read only (trail-reread-enforce.js). */
 export function isPositionCloseInFlight(position_address) {
   return positionOperationInFlight(position_address) === "close";

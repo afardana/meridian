@@ -18,10 +18,13 @@ const NAMES = { close: "close", claim: "fee claim", rebalance: "rebalance", stra
 export const OP_WAIT_MS = Object.freeze({ close: 20_000, afterClaim: 10_000 });
 /** A holder this old is reported once. */
 export const OP_LONG_MS = 120_000;
+/** How long the end of a rebalance or straddle is remembered (the position agent's silence clock starts there). */
+const RERANGE_KEPT_MS = 10 * 60_000;
 
 export function createPositionOpGuard({ onStart = null, log = () => {}, now = Date.now } = {}) {
   const others = new Map();  // position → { kind, since, done } : its claim, rebalance or straddle
   const closing = new Map(); // position → since : a close that waits or runs
+  const reRanged = new Map(); // position → { kind, since, endedAt } : its last rebalance or straddle
   const short = (addr) => `${String(addr).slice(0, 8)}…`;
   const say = (text) => { try { log(text); } catch { /* log only */ } };
   const kindFor = (addr) => (closing.has(addr) ? "close" : others.get(addr)?.kind ?? null);
@@ -47,6 +50,8 @@ export function createPositionOpGuard({ onStart = null, log = () => {}, now = Da
   return {
     /** Kind of the operation in flight on this position (a waiting close counts), or null. */
     kindFor,
+    /** The rebalance or straddle of this position: { kind, since, endedAt } (endedAt null while it runs, also beside a close), or null. */
+    reRange: (addr) => reRanged.get(addr) ?? null,
     /** Run `work` as the position's operation of `kind`, or resolve to `refuse(message, otherKind)`. */
     async run(addr, kind, work, refuse) {
       if (closing.has(addr)) {
@@ -72,7 +77,12 @@ export function createPositionOpGuard({ onStart = null, log = () => {}, now = Da
       if (other) return refuse(`A ${NAMES[other] ?? other} of ${short(addr)} is in progress; ${NAMES[kind] ?? kind} refused, nothing was sent`, other);
       let release;
       others.set(addr, { kind, since: now(), done: new Promise((resolve) => { release = resolve; }) });
-      try { return await perform(addr, kind, work); } finally { others.delete(addr); release(); }
+      const own = kind === "claim" ? null : { kind, since: now(), endedAt: null };
+      if (own) {
+        for (const [a, r] of reRanged) if (r.endedAt != null && now() - r.endedAt > RERANGE_KEPT_MS) reRanged.delete(a);
+        reRanged.set(addr, own);
+      }
+      try { return await perform(addr, kind, work); } finally { others.delete(addr); if (own) own.endedAt = now(); release(); }
     },
   };
 }
