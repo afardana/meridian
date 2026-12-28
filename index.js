@@ -1962,7 +1962,7 @@ After evaluating, write a brief one-line result per position.
     `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.position_address ? actionPositions.find(p => p.position === input.position_address)?.pair : null;
-        await liveMessage?.toolStart(name, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name });
+        await liveMessage?.toolStart(name, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name, covers: false });
       },
       onToolFinish: async ({ name, args: input, result, success }) => {
         // An LLM-judged INSTRUCTION/REVIEW position can be closed by the model
@@ -1970,7 +1970,7 @@ After evaluating, write a brief one-line result per position.
         // a real (notifying) message rather than a silent bubble edit.
         if (STATE_CHANGING_TOOLS.has(name)) markStateChanged();
         const pair = input?.position_address ? actionPositions.find(p => p.position === input.position_address)?.pair : null;
-        await liveMessage?.toolFinish(name, result, success, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name });
+        await liveMessage?.toolFinish(name, result, success, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name, covers: false });
       },
     });
     if (content) lines.push(content);
@@ -3142,7 +3142,7 @@ IMPORTANT:
           if (input?.pool_address) {
             poolName = passing.find(c => c.pool?.pool === input.pool_address)?.pool?.name;
           }
-          await liveMessage?.toolStart(name, { poolName, amountSol: input?.amount_y || input?.amount_sol });
+          await liveMessage?.toolStart(name, { poolName, amountSol: input?.amount_y || input?.amount_sol, covers: false });
         },
         onToolFinish: async ({ name, args: input, result, success }) => {
           if (TX_TOOLS.has(name)) screenPollPhase("llm"); // Q1 shadow bookkeeping
@@ -3158,7 +3158,7 @@ IMPORTANT:
           if (input?.pool_address) {
             poolName = passing.find(c => c.pool?.pool === input.pool_address)?.pool?.name;
           }
-          await liveMessage?.toolFinish(name, result, success, { poolName, amountSol: input?.amount_y || input?.amount_sol });
+          await liveMessage?.toolFinish(name, result, success, { poolName, amountSol: input?.amount_y || input?.amount_sol, covers: false });
         },
       });
     screenPollPhase("other"); // Q1 shadow bookkeeping
@@ -3772,8 +3772,6 @@ export function startCronJobs() {
     if (isDraining()) return "the process is shutting down";
     if (_commandCloseInFlight) return "a dashboard close, limit-order close or skim holds the close slot";
     if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
-    const op = positionOperationInFlight(addr);
-    if (op) return `a ${op} of this position is in flight`;
     const skip = pollerSkipReason({ managementBusy: owned ? false : _managementBusy, screeningBusy: _screeningBusy, pollBusy: owned ? false : (_pnlPollBusy || _pnlPollTickActive), discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
     return skip ? `the poller would not run now (${skip})` : null;
   };
@@ -9191,11 +9189,11 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
       interactive: true,
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
-        await liveMessage?.toolStart(name, { pair, poolName: input?.pool_name, detail: input?.reason });
+        await liveMessage?.toolStart(name, { pair, poolName: input?.pool_name, covers: false });
       },
       onToolFinish: async ({ name, args: input, result, success }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
-        await liveMessage?.toolFinish(name, result, success, { pair, poolName: input?.pool_name, detail: input?.reason });
+        await liveMessage?.toolFinish(name, result, success, { pair, poolName: input?.pool_name, covers: false });
       },
     });
     appendHistory(text, content);

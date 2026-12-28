@@ -3258,8 +3258,9 @@ function logExitTelemetry(exitContext, phase, fields = {}) {
 // those racing on the same position would double-submit relay transactions and
 // double-count recordClose in the learning loop. One in-flight close per
 // position address, across all callers.
-// Since 2026-12-28 claims, rebalances and straddles take the same slot (position-op-guard.js).
-const _positionOps = createPositionOpGuard({ onStart: (addr) => noteAgentOperation(addr) }); // position agent: earlier decisions are void
+// Since 2026-12-28 claims, rebalances and straddles share the slot; a close waits for them at most 20 s and
+// then runs anyway (position-op-guard.js has the table).
+const _positionOps = createPositionOpGuard({ onStart: (addr) => noteAgentOperation(addr), log: (text) => log("position_op", text) }); // onStart: the position agent's earlier decisions are void
 /** The operation in flight on this position (close | claim | rebalance | straddle), or null. Read only. */
 export function positionOperationInFlight(position_address) {
   if (position_address == null) return null;
@@ -3306,9 +3307,7 @@ export { startHoldLimitBounceFollowerAfterClose as _startHoldLimitBounceFollower
 
 export async function closePosition(args) {
   const addr = normalizeMint(args.position_address);
-  return _positionOps.run(addr, "close", () => closePositionUnchecked(args), (error, kind) => (
-    kind === "close" ? { success: false, error } : { success: false, error, operation_in_flight: kind }
-  ));
+  return _positionOps.run(addr, "close", () => closePositionUnchecked(args), (error) => ({ success: false, error }));
 }
 
 async function closePositionUnchecked({ position_address, reason, urgent = false, exit_context = null, _operator_override = false, hold_override = null, skip_claim = false, skip_swap = false, onProgress = null, on_close_landed = null }) {
