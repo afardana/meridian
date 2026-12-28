@@ -250,7 +250,7 @@ function getJupiterApiKey() {
  * hypothetical quote (no balance check, no transaction); `slippageBps` only
  * when finite and positive (otherwise Jupiter's RTSE picks the tolerance).
  */
-export function buildJupiterOrderQuery({ inputMint, outputMint, amountRaw, taker = null, slippageBps = null }) {
+export function buildJupiterOrderQuery({ inputMint, outputMint, amountRaw, taker = null, slippageBps = null, excludeRouters = null }) {
   const search = new URLSearchParams({
     inputMint,
     outputMint,
@@ -260,6 +260,7 @@ export function buildJupiterOrderQuery({ inputMint, outputMint, amountRaw, taker
   if (Number.isFinite(slippageBps) && slippageBps > 0) {
     search.set("slippageBps", String(Math.round(slippageBps)));
   }
+  if (excludeRouters) search.set("excludeRouters", String(excludeRouters));
   return search;
 }
 
@@ -671,22 +672,21 @@ export async function fetchSwapTxOutcome(conn, signature, { wallet, outputMint, 
 }
 
 /**
- * The signature of a purchase that was seen only in the wallet (its answer was lost and the fee payer
- * was not us). One bounded look: the mint's own token accounts, their newest signatures at or after
- * `minSlot`. Exactly one successful transaction → it; anything else → why not. Never throws.
+ * Is `signature` in the history of the wallet's token accounts of `mint`? true / false, or null when
+ * the listing failed or does not reach back to `sinceSlot`. One bounded look, never throws.
  */
-export async function findPurchaseSignature(mint, { minSlot = null } = {}) {
+export async function tokenHistoryHas(mint, signature, sinceSlot = null) {
   try {
     const conn = getConnection();
     const { value } = await conn.getParsedTokenAccountsByOwner(getWallet().publicKey, { mint: new PublicKey(mint) }, "confirmed");
-    const found = new Set();
-    for (const { pubkey } of value.slice(0, 2)) {
-      for (const s of await conn.getSignaturesForAddress(pubkey, { limit: 10 }, "confirmed")) {
-        if (!s.err && (minSlot == null || s.slot > minSlot)) found.add(s.signature);
-      }
+    let complete = value.length > 0 && sinceSlot != null; // no account now: it may have been closed since
+    for (const { pubkey } of value) {
+      const list = await conn.getSignaturesForAddress(pubkey, { limit: 100 }, "confirmed");
+      if (list.some((s) => s.signature === signature)) return true;
+      if (list.length >= 100 && !(list.at(-1).slot < sinceSlot)) complete = false;
     }
-    return found.size === 1 ? { signature: [...found][0] } : { signature: null, reason: `${found.size} transactions on the token account since the purchase started` };
-  } catch (e) { return { signature: null, reason: `token account history unreadable (${e.message})` }; }
+    return complete ? false : null;
+  } catch { return null; }
 }
 
 /**
@@ -768,6 +768,8 @@ async function swapTokenInner({
   //   before_sign(order)    → a reason to refuse this order: nothing is signed or sent
   //   on_signed(signature)  between signing and sending (null when the fee payer is somebody else,
   //                         so the transaction's id is not ours to know); a throw stops the send
+  //   own_fee_payer         leave out the router whose market maker pays the fee (JupiterZ)
+  own_fee_payer = false,
   before_sign = null,
   on_signed = null,
 }) {
@@ -811,6 +813,7 @@ async function swapTokenInner({
       amountRaw: amountStr,
       taker: wallet.publicKey.toString(),
       slippageBps: slippage_bps,
+      ...(own_fee_payer === true ? { excludeRouters: "jupiterz" } : {}),
     });
     const orderUrl = `${JUPITER_SWAP_V2_API}/order?${search.toString()}`;
     const jupiterApiKey = getJupiterApiKey();

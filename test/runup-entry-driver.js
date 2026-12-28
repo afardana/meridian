@@ -78,8 +78,9 @@ globalThis.__RUNUP = {
     rec().push([buy ? "buy" : "sell", buy ? a.amount : String(a.amount_raw), a.slippage_bps ?? null]);
     return buy ? S.landBuy(a.amount) : S.landSell(BigInt(a.amount_raw), `SELLSIG${S.txs.size}`);
   },
-  sendAndConfirmWithRetry: async (_conn, tx, _signers, label, _retries, opts) => {
-    rec().push(["send", label]);
+  sendAndConfirmWithRetry: async (_conn, tx, signers, label, _retries, opts) => {
+    rec().push(["send", label]); S.signer = signers[1];
+    if (S.hangSend) return new Promise(() => {});
     tx.lastValidBlockHeight = S.slot + 150;
     if (S.sendError) { // default: signed and sent once, never lands
       S.beforeSendError?.(tx);
@@ -111,7 +112,9 @@ export function scenario(o = {}) {
     getMultipleAccountsInfo: async (keys) => keys.map((_, i) => (s.missingArray?.(i) ? null : { data: Buffer.alloc(0) })),
     getParsedAccountInfo: async () => ({ value: { data: { parsed: { info: { decimals: DEC, extensions: s.feeBps ? [{ extension: "transferFeeConfig", state: { newerTransferFee: { transferFeeBasisPoints: s.feeBps } } }] : [] } } } } }),
     getAccountInfoAndContext: async (k, c) => { const at = s.node(); if (at < (c?.minContextSlot ?? 0)) throw new Error("Minimum context slot has not been reached"); const b = s.accounts.get(k.toString()); return { context: { slot: at }, value: b != null && b <= at ? { data: Buffer.alloc(1) } : null }; },
-    getSignatureStatuses: async (sigs) => { const at = s.node(); return { context: { slot: at }, value: sigs.map((x) => { const t = s.txs.get(x); return t && t.slot <= at ? { slot: t.slot, err: t.err ?? null, confirmationStatus: "confirmed" } : null; }) }; },
+    // as a real node: without the history search a transaction is forgotten after 300 slots
+    getSignatureStatuses: async (sigs, c) => { if (c?.searchTransactionHistory && s.noHistory?.()) throw new Error("history down"); const at = s.node(), old = c?.searchTransactionHistory ? Infinity : 300; return { context: { slot: at }, value: sigs.map((x) => { const t = s.txs.get(x); return t && t.slot <= at && at - t.slot <= old ? { slot: t.slot, err: t.err ?? null, confirmationStatus: "confirmed" } : null; }) }; },
+    getSlot: async () => s.node(),
     getEpochInfo: async () => { const at = s.node(); return { blockHeight: at, absoluteSlot: at }; },
     getTransaction: async () => ({ meta: { err: null, fee: 7000 }, transaction: {} }),
     getParsedTokenAccountsByOwner: async () => { s.node(); return { value: [{ pubkey: "ATA" }] }; },

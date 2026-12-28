@@ -23,12 +23,14 @@ function load() {
   try { text = fs.readFileSync(FILE, "utf8"); } catch (e) {
     if (e.code !== "ENOENT") { _broken = `${path.basename(FILE)} cannot be read (${e.code || e.message})`; return []; }
   }
-  if (text == null) return (_list = []);
+  if (text == null) { _broken = null; return (_list = []); }
   try {
     const v = JSON.parse(text);
     if (!Array.isArray(v?.entries)) throw new Error("no entries list");
+    const usable = (e) => e?.id && e.mint && e.pool && e.purchase && /^\d+$/.test(e.pre_raw) && (!e.buy || /^\d+$/.test(e.buy.raw)) && (!e.deposit || e.deposit.position);
+    if (!v.entries.every(usable)) throw new Error("an entry lacks its fields");
     _broken = null;
-    return (_list = v.entries.filter((e) => e && typeof e === "object" && e.id));
+    return (_list = v.entries);
   } catch (e) { _broken = `${path.basename(FILE)} is damaged (${e.message})`; return []; }
 }
 const save = () => writeUserConfigAtomic(FILE, { entries: _list });
@@ -37,6 +39,18 @@ const save = () => writeUserConfigAtomic(FILE, { entries: _list });
 export function pendingProblem() { load(); return _broken; }
 /** Unsettled records; `{ orphans: true }` = only those no running entry owns. */
 export function pendingEntries({ orphans = false } = {}) { return load().filter((e) => !orphans || !_live.has(e.id)); }
+/**
+ * Does the record forbid any deploy into its token? Yes while a purchase or a deposit is not proven
+ * either way (a position may exist). Tokens that only wait to be sold back do not.
+ */
+export const isOpenOutcome = (e) => !e.buy || !!e.recheck_at || !!(e.deposit && !e.deposit.not_landed);
+/** The operator's way out of a record that cannot be settled (/runup clear). → the removed record | null */
+export function clearPending(id) {
+  const rec = pendingEntries({ orphans: true }).find((e) => e.id === id);
+  if (!rec) return null;
+  handle(rec).close();
+  return rec;
+}
 export const hasPendingMint = (mint) => pendingEntries().some((e) => e.mint === String(mint));
 
 function handle(rec) {
