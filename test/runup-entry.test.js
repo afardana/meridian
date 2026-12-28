@@ -575,10 +575,30 @@ t("tokens that cannot be sold: tried every cycle, told once, given up with a las
   assert.deepEqual(notices.map((x) => x[0]), ["stranded", "given_up"]); assert.equal(P.pendingEntries().length, 0);
 });
 
-t("a damaged record file: no new purchase, the ladder", async () => {
-  const file = path.join(process.env.MERIDIAN_DATA_DIR ?? ROOT, "runup-pending.json");
-  fs.writeFileSync(file, "{"); P._reloadPendingForTests();
-  try { const r = await go(); isLadder(r, /runup-pending\.json is damaged/); } finally { fs.rmSync(file); P._reloadPendingForTests(); }
+t("a damaged record file: told once, kept aside, no deploy at all in enforce; shadow and off deploy as always", async () => {
+  const file = path.join(process.env.MERIDIAN_DATA_DIR ?? ROOT, "runup-pending.json"), dir = path.dirname(file);
+  const copies = () => fs.readdirSync(dir).filter((f) => f.startsWith("runup-pending.json.corrupt-"));
+  // a purchase is open, then the file is damaged and the bot restarts
+  await go({ buy: (a) => { a.on_signed("BUYSIG"); CUR.landBuy(a.amount); CUR.fail = () => true; return { success: false, error: "x" }; } }); CUR.fail = () => false;
+  const text = `${fs.readFileSync(file, "utf8").slice(0, -9)}`; fs.writeFileSync(file, text); P._reloadPendingForTests(); for (const f of copies()) fs.rmSync(path.join(dir, f));
+  try {
+    notices = [];
+    for (let i = 0; i < 3; i++) assert.deepEqual(await pass(), []);
+    for (const [o, a] of [[{}, {}], [{ change: 1 }, {}], [{ change: 1 }, { conviction: "low" }]]) {
+      CUR = scenario(o); const r = await T.run(CUR, a);
+      assert.match(r.res.reason, /^No deploys while runup-pending\.json is damaged/); assert.deepEqual([r.builds.length, r.log.filter(([k]) => k === "buy").length], [0, 0]);
+    }
+    assert.deepEqual(notices.map((x) => x[0]), ["damaged"]); assert.match(notices[0][1], /opens NO new position/);
+    assert.equal(fs.readFileSync(file, "utf8"), text, "never overwritten"); assert.deepEqual(copies().map((f) => fs.readFileSync(path.join(dir, f), "utf8")), [text]);
+    assert.throws(() => P.pendingHandle({ id: "x" }).close(), /damaged/); assert.equal(fs.readFileSync(file, "utf8"), text);
+    for (const mode of ["shadow", "off"]) {
+      config.screening.runupEntryMode = mode; CUR = scenario(); const r = await T.run(CUR); assert.equal(r.res.success, true, mode); assert.equal(r.builds[0].x, "0");
+      for (const p of state.getTrackedPositions(true)) state.recordClose(p.position, "test");
+    }
+    // deleted: everything is back; damaged again: told again
+    fs.rmSync(file); config.screening.runupEntryMode = "enforce"; assert.equal(P.pendingProblem(), null);
+    P._reloadPendingForTests(); fs.writeFileSync(file, "{"); await pass(); assert.deepEqual(notices.map((x) => x[0]), ["damaged", "damaged"]);
+  } finally { fs.rmSync(file, { force: true }); for (const f of copies()) fs.rmSync(path.join(dir, f)); P._reloadPendingForTests(); }
 });
 
 t("one run-up entry per pool in 30 minutes after a failed one; the ladder is not blocked", async () => {

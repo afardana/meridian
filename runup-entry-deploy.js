@@ -458,7 +458,10 @@ export async function resolvePending({ handles, d: deps }) {
 }
 
 /** The Telegram line for a purchase that did not simply become a position. HTML; `esc` escapes text. */
-export function runupNoticeHtml(kind, { pair, buy_sol, sol_back = null, tokens = null, error = null, sell_error = null }, esc = (s) => String(s)) {
+export function runupNoticeHtml(kind, { pair, buy_sol, sol_back = null, tokens = null, error = null, sell_error = null, problem = null, blocks = false }, esc = (s) => String(s)) {
+  if (kind === "damaged") {
+    return `⚠️ <b>Run-up entry: the record file is damaged</b> — ${esc(problem)}. An unsettled purchase or position in it cannot be settled: check the wallet for tokens and Meteora for a position. A copy is kept beside it (runup-pending.json.corrupt-…).${blocks ? " Until the file is repaired or deleted (no restart needed) the bot opens NO new position; setting Run-up entry to shadow lifts that." : ""}`;
+  }
   const why = error ? ` (${esc(String(error).slice(0, 160))})` : "", sol = `◎${Number(buy_sol).toFixed(4)}`;
   if (kind === "undone") {
     const cost = sol_back != null ? ` for ◎${sol_back.toFixed(4)} (cost ◎${(buy_sol - sol_back).toFixed(4)})` : "";

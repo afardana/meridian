@@ -14,7 +14,7 @@ import { dataPath } from "./repo-root.js";
 import { writeUserConfigAtomic } from "./user-config-io.js"; // the generic atomic + fsync JSON write
 
 const FILE = dataPath("runup-pending.json");
-let _list = null, _broken = null;
+let _list = null, _broken = null, _told = false;
 const _live = new Set(); // records a running entry of THIS process owns
 
 function load() {
@@ -31,12 +31,26 @@ function load() {
     if (!v.entries.every(usable)) throw new Error("an entry lacks its fields");
     _broken = null;
     return (_list = v.entries);
-  } catch (e) { _broken = `${path.basename(FILE)} is damaged (${e.message})`; return []; }
+  } catch (e) { _broken = `${path.basename(FILE)} is damaged (${e.message})`; keepAside(text); return []; }
 }
-const save = () => writeUserConfigAtomic(FILE, { entries: _list });
+/** A damaged file stays where it is (that is what blocks) and a copy is kept, once per content. */
+function keepAside(text) {
+  try {
+    const dir = path.dirname(FILE), head = `${path.basename(FILE)}.corrupt-`;
+    if (fs.readdirSync(dir).some((f) => f.startsWith(head) && fs.readFileSync(path.join(dir, f), "utf8") === text)) return;
+    fs.writeFileSync(path.join(dir, `${head}${Date.now()}`), text, { mode: 0o600 });
+  } catch { /* the original is still there */ }
+}
+/** Never over a file that could not be read. */
+function save() {
+  if (!_list) throw new Error(_broken || `${path.basename(FILE)} is not loaded`);
+  writeUserConfigAtomic(FILE, { entries: _list });
+}
 
 /** Why no new purchase may start (the file is unreadable), or null. */
-export function pendingProblem() { load(); return _broken; }
+export function pendingProblem() { load(); if (!_broken) _told = false; return _broken; }
+/** The problem, once per time it appears (for the one Telegram line), else null. */
+export function newPendingProblem() { const p = pendingProblem(); if (!p || _told) return null; _told = true; return p; }
 /** Unsettled records; `{ orphans: true }` = only those no running entry owns. */
 export function pendingEntries({ orphans = false } = {}) { return load().filter((e) => !orphans || !_live.has(e.id)); }
 /**
@@ -58,7 +72,7 @@ function handle(rec) {
     rec,
     /** Merge and write. Throws when it cannot be written (before a send: then nothing is sent). */
     update(patch) { Object.assign(rec, patch); save(); },
-    close() { _list = load().filter((e) => e.id !== rec.id); _live.delete(rec.id); save(); },
+    close() { _live.delete(rec.id); load(); if (_list) _list = _list.filter((e) => e.id !== rec.id); save(); },
     /** The entry returned: whatever is still open is an orphan from now on. */
     release() { _live.delete(rec.id); },
   };
@@ -73,4 +87,4 @@ export function openPending(fields) {
 }
 export const pendingHandle = (rec) => handle(rec);
 /** Tests: forget the memory, as a new process would. */
-export function _reloadPendingForTests() { _list = null; _broken = null; _live.clear(); }
+export function _reloadPendingForTests() { _list = null; _broken = null; _told = false; _live.clear(); }

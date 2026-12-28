@@ -72,7 +72,7 @@ import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
-import { clearPending, hasPendingMint, isOpenOutcome, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
+import { clearPending, hasPendingMint, isOpenOutcome, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
 import { settleTx, withDeadline } from "../tx-settle.js";
 import { PublicKey } from "@solana/web3.js";
@@ -2590,13 +2590,18 @@ function runupMintBusy(mint, pool) {
   const recent = getTrackedPositions(false).some((p) => p.closed && (p.pool === pool || (p.base_mint ?? p.asset_profile?.token_x_mint) === mint) && Date.now() - Date.parse(p.closed_at) < 60_000);
   return recent ? "a position in this token closed less than a minute ago" : null;
 }
+/** One Telegram line when the record file is found damaged (again only after it was readable in between). */
+function tellPendingProblem() {
+  const problem = newPendingProblem();
+  if (problem) runupDeps().notify("damaged", { problem, blocks: runupEntryConfig(config.screening, config.management).mode === "enforce" });
+}
 /**
  * Settle run-up purchases an earlier entry (or a killed process) left open: at start-up and at the top
  * of every management cycle (index.js). Nothing is read when there is none. Never throws.
  */
 export async function settlePendingRunupEntries() {
   try {
-    if (pendingProblem()) { log("executor_warn", `[RUNUP_ENTRY] ${pendingProblem()} — purchases left open cannot be settled; no new run-up entry starts`); return []; }
+    if (pendingProblem()) { log("executor_warn", `[RUNUP_ENTRY] ${pendingProblem()} — purchases left open cannot be settled; no new run-up entry starts`); tellPendingProblem(); return []; }
     const open = pendingEntries({ orphans: true });
     if (!open.length || process.env.DRY_RUN === "true") return [];
     return await withActivity("runup_settle", () => resolvePending({ handles: open.map(pendingHandle), d: runupDeps() }));
@@ -2886,6 +2891,11 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         }
       }
 
+      // The records cannot be read: an open purchase or position could be in any token (enforce writes them).
+      if (runupEntryConfig(config.screening, config.management).mode === "enforce" && pendingProblem()) {
+        tellPendingProblem();
+        return { pass: false, reason: `No deploys while ${pendingProblem()}: an unsettled run-up entry may be in it. Repair or delete runup-pending.json in the bot's data folder (no restart needed), or set runupEntryMode to shadow.` };
+      }
       // An earlier run-up entry whose purchase or deposit is not settled: its position may exist.
       const open = pendingEntries().find((e) => isOpenOutcome(e) && (e.pool === args.pool_address || e.mint === poolThresholds.baseMint));
       if (open) return { pass: false, reason: `An earlier run-up entry in this token (${open.at}) is not settled yet: its position may exist. The bot settles it in the next management cycles (/runup shows it).` };
