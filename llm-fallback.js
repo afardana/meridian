@@ -315,17 +315,18 @@ export function toolNameOf(toolCall) {
  * transaction tool needs a valid JSON object, whatever finish_reason says. When the output cap ended
  * the answer, a transaction tool is refused even with valid arguments: a provider can close the object
  * at the cut (seen on the gateway: a deploy call at max_tokens 12 came back as valid JSON), and an
- * optional field such as `conviction` is then silently missing. Other tools may be repaired by the
- * caller, unless the output cap cut the answer off.
+ * optional field such as `conviction` is then silently missing. The same goes for `stateTools`, the
+ * tools that change settings, lists or files without a transaction: half of an update_config must not
+ * be applied. Reads still run, and other tools may be repaired by the caller unless the cap cut them.
  */
-export function toolCallProblem(choice, txTools = new Set()) {
+export function toolCallProblem(choice, txTools = new Set(), stateTools = new Set()) {
   const calls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
   for (const tc of calls) {
     let args;
     try { args = JSON.parse(tc?.function?.arguments); } catch { args = undefined; }
     if (args === undefined && choice.finish_reason === "length") return "tool call cut off by the output token cap";
     const name = typeof tc?.function?.name === "string" ? toolNameOf(tc) : "";
-    if (txTools.has(name) && choice.finish_reason === "length") return `${name} in an answer cut off by the output token cap`;
+    if ((txTools.has(name) || stateTools.has(name)) && choice.finish_reason === "length") return `${name} in an answer cut off by the output token cap`;
     if (txTools.has(name) && (!args || typeof args !== "object" || Array.isArray(args))) return `invalid arguments for ${name}`;
   }
   return null;
@@ -335,7 +336,7 @@ export function toolCallProblem(choice, txTools = new Set()) {
  * The assistant message of a usable answer in standard fields; throws a reason error otherwise.
  * Reasoning fields are never the answer: a reply that has only those is an empty one.
  */
-export function usableMessage(response, txTools) {
+export function usableMessage(response, txTools, stateTools) {
   const msg = response?.choices?.[0]?.message;
   if (!msg) {
     const code = Number(response?.error?.code);
@@ -345,7 +346,7 @@ export function usableMessage(response, txTools) {
   const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
   if (calls.some((tc) => typeof tc?.function?.name !== "string" || !tc.function.name)) throw reasonError("malformed tool call in the answer", { gatewayAnswered: true });
   const choice = response.choices[0];
-  const problem = toolCallProblem(choice, txTools);
+  const problem = toolCallProblem(choice, txTools, stateTools);
   if (problem) throw reasonError(problem, { gatewayAnswered: true });
   const content = (typeof msg.content === "string" ? msg.content.trim() && msg.content : msg.content) || null;
   if (!content && !calls.length) {
@@ -371,6 +372,7 @@ function refusesCacheField(error, params) {
  * @param client       { chat: { completions: { create(params, { signal, timeout }) } } }
  * @param connectCheck (baseUrl) => Promise
  * @param txTools      names of the tools that send transactions (see toolCallProblem)
+ * @param stateTools   names of the tools that change something else
  * attempt(request) takes and settles its own breaker ticket and never throws:
  * { ok: true, message, usage } | { ok: false, reason, detail, outage } (`skipped` = breaker open).
  * request.optional: extra body fields; one the gateway refuses by name is dropped and remembered.
@@ -384,7 +386,7 @@ function refusesCacheField(error, params) {
  */
 export function createFallbackGateway({
   baseUrl, apiKey, client, timeoutMs = FALLBACK_TIMEOUT_DEFAULT_MS,
-  connectCheck = tcpConnectCheck, breaker = createBreaker(), txTools = new Set(),
+  connectCheck = tcpConnectCheck, breaker = createBreaker(), txTools = new Set(), stateTools = new Set(),
   noCache = () => false, normalize = (r) => r, maskModel = () => false, strictRefusals = false, onFieldRefused = null, onNoCacheRefused = null,
 }) {
   const noRequired = new Set(); // models that refused tool_choice=required
@@ -409,7 +411,7 @@ export function createFallbackGateway({
         const response = await client.chat.completions.create(params, { signal, timeout: timeoutMs });
         // Learned only now, from a request that lacked nothing but the field.
         if (dropCache && !cacheRefused) { cacheRefused = true; onNoCacheRefused?.(); }
-        const message = usableMessage(normalize(response), txTools);
+        const message = usableMessage(normalize(response), txTools, stateTools);
         if (toolChoice === "required" && choice === "auto") noRequired.add(model);
         if (toolChoice && !choice) noToolChoice.add(model);
         return { message, usage: response.usage };

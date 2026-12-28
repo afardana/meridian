@@ -2148,6 +2148,16 @@ async function sweepWalletDustInner({ skipMint = () => false } = {}) {
 // D2: the tools that send transactions. A call counts as in flight for its whole run — a close
 // includes its after-close swap — and none is started once shutdown has begun.
 export const TX_TOOLS = new Set(["deploy_position", "claim_fees", "close_position", "rebalance_position", "swap_token"]);
+/**
+ * The other tools a model can call that change something: settings, notes, lessons, lists, the code. A model
+ * answer cut off by the output cap runs none of them (llm-fallback.js toolCallProblem). A tool in neither set is a
+ * read; test/llm-fallback-tools.test.js fails when a new tool is in none of the three lists.
+ */
+export const STATE_TOOLS = new Set([
+  "update_config", "self_update", "set_position_note", "add_pool_note", "add_smart_wallet", "remove_smart_wallet",
+  "add_lesson", "pin_lesson", "unpin_lesson", "clear_lessons", "add_strategy", "set_active_strategy", "remove_strategy",
+  "add_to_blacklist", "remove_from_blacklist", "block_deployer", "unblock_deployer",
+]);
 
 export async function executeTool(name, args = {}, opts = {}) {
   const tool = String(name || "").replace(/<.*$/, "").trim();
