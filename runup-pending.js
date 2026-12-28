@@ -70,6 +70,7 @@ export const hasPendingMint = (mint) => pendingEntries().some((e) => e.mint === 
 function handle(rec) {
   return {
     rec,
+    exists: () => load().includes(rec),
     /** Merge and write. Throws when it cannot be written (before a send: then nothing is sent). */
     update(patch) { Object.assign(rec, patch); save(); },
     close() { _live.delete(rec.id); load(); if (_list) _list = _list.filter((e) => e.id !== rec.id); save(); },

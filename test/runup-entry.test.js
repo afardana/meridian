@@ -566,13 +566,24 @@ t("shutting down while the outcome is open: no 45 s wait, the record stays for t
   assert.equal(P.pendingEntries().length, 0, "it never landed: nothing to undo");
 });
 
-t("tokens that cannot be sold: tried every cycle, told once, given up with a last word", async () => {
+t("tokens that cannot be sold: tried every cycle, told, reminded, given up with a last word", async () => {
   const r = await go({ sendError: new Error("boom"), sell: () => ({ success: false, error: "Swap V2 order failed: no route" }) });
   assert.deepEqual(r.notices.map((x) => x[0]), ["stranded"]);
   const { beginMintSale } = await import("../mint-reservation.js"), end = beginMintSale(MINT);
   assert.deepEqual(await pass(), [], "not beside another sale of the token"); end();
   for (let i = 0; i < D.MAX_SELL_PASSES + 2; i++) await pass();
-  assert.deepEqual(notices.map((x) => x[0]), ["stranded", "given_up"]); assert.equal(P.pendingEntries().length, 0);
+  assert.deepEqual(notices.map((x) => x[0]), ["stranded", "reminder", "given_up"]); assert.equal(P.pendingEntries().length, 0);
+  assert.match(notices[1][1], /waiting to be sold back.*no run-up entry opens in this token/);
+});
+
+t("a record that stays open is said again: after 30 minutes, then every 2 hours", async () => {
+  await go({ buy: (a) => { a.on_signed("LOST"); return { success: false, error: "x" }; }, noHistory: () => true });
+  const [{ id }] = P.pendingEntries(), at = []; let n = notices.length;
+  for (let i = 1; i <= 200; i++) { await pass(); if (notices.length > n) { at.push(i * 3); n = notices.length; } if (i === 90) P._reloadPendingForTests(); } // 10 h, one restart
+  assert.deepEqual(notices.map((x) => x[0]), ["unknown", ...Array(5).fill("reminder")]);
+  assert.ok(at[0] >= 30 && at[0] <= 36, `first after ${at[0]} min`); at.slice(1).forEach((m, i) => assert.ok(m - at[i] >= 117 && m - at[i] <= 126, `then ${m - at[i]} min`));
+  for (const part of ["X-SOL", POOL, MINT, "opens nothing in this pool or token", `/runup clear ${id}`]) assert.ok(notices[1][1].includes(part), part);
+  assert.equal(P.pendingEntries().length, 1);
 });
 
 t("a damaged record file: told once, kept aside, no deploy at all in enforce; shadow and off deploy as always", async () => {
