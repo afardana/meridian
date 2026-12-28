@@ -58,11 +58,11 @@ export function agentFamilyClass(family) {
 const HOLD_ACTIONS = new Set(["HOLD_TAKE_PROFIT", "HOLD_THIN_LIMIT"]);
 
 // ── Settings ────────────────────────────────────────────────────────────────
-/** key → [default, min, max, whole number]. Operator only; never in update_config. */
+/** key → [default, min, max, whole number, value of a stored non-number (else the default)]. Operator only; never in update_config. */
 export const AGENT_NUMBER_KEYS = Object.freeze({
   positionAgentStopWindowSec: [5, 0, 10, false],
   positionAgentSoftWindowSec: [12, 0, 30, false],
-  positionAgentStopDeferMaxMin: [10, 0, 30, false],
+  positionAgentStopDeferMaxMin: [10, 0, 30, false, 0], // stored but not a number → 0: whoever wrote a word here wanted no stop deferral
   positionAgentStopDeferMaxLossPp: [4, 0.5, 10, false],
   positionAgentStopDeferMaxCount: [1, 0, 3, true],
   positionAgentStopDeferMaxOpen: [1, 1, 5, true],
@@ -96,11 +96,11 @@ const asNumber = (raw) => (typeof raw === "number" ? raw : typeof raw === "strin
 export function positionAgentConfig(mgmt, problems = null) {
   const m = mgmt || {};
   const n = {};
-  for (const [key, [def, min, max, whole]] of Object.entries(AGENT_NUMBER_KEYS)) {
+  for (const [key, [def, min, max, whole, bad = null]] of Object.entries(AGENT_NUMBER_KEYS)) {
     const raw = m[key];
-    if (raw == null) { n[key] = def; continue; }
+    if (raw === undefined || (raw === null && bad === null)) { n[key] = def; continue; }
     const v = asNumber(raw);
-    if (!Number.isFinite(v)) { problems?.push(`${key} ${JSON.stringify(raw)} is not a number — using ${def}`); n[key] = def; continue; }
+    if (!Number.isFinite(v)) { problems?.push(`${key} ${JSON.stringify(raw)} is not a number — using ${bad ?? def}`); n[key] = bad ?? def; continue; }
     const c = Math.min(max, Math.max(min, whole ? Math.floor(v) : v));
     if (c !== v) problems?.push(`${key} ${v} — using ${c} (allowed ${min}–${max})`);
     n[key] = c;
