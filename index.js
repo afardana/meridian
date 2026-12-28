@@ -4293,7 +4293,7 @@ export function startCronJobs() {
   // Thin-pool hold limit on the cost basis of what is left after a partial withdrawal
   // (state.recordAvgCostBasisOnSettle decides when; text only, fire-and-forget).
   setCloseDroppedNotifier((d) => {
-    sendHTML(`ℹ️ <b>Half-finished close stopped</b> — ${tagPair(`<code>${escapeHTML(d.pair)}</code>`, ownerOf({ position: d.position }))}\n${escapeHTML(d.why)}: ${d.landed} of ${d.total} transactions had landed. The rest of the position stays open; the SOL and tokens already withdrawn stay in the wallet, the tokens unsold until the next claim or close. A transaction being sent right now may still land.`).catch(() => {});
+    sendHTML(`ℹ️ <b>Half-finished close stopped</b> — ${tagPair(`<code>${escapeHTML(d.pair)}</code>`, ownerOf({ position: d.position }))}\n${escapeHTML(d.why)}: ${d.landed} of ${d.total} transactions had landed. The transaction being sent may still land; no further one is sent. The rest of the position stays open; the SOL and tokens already withdrawn stay in the wallet, the tokens unsold until the next claim or close.`).catch(() => {});
   });
   setAvgCostBasisNotifier((info) => {
     sendHTML(avgCostBasisAlertText({ ...info, owner: ownerOf({ position: info.position_address }) })).catch(() => {});

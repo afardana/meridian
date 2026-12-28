@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as web3 from "@solana/web3.js";
 import BN from "bn.js";
-import { loadBot, createPosition, MINT } from "./wide-close-harness.js";
+import { loadBot, createPosition, MINT, POOL } from "./wide-close-harness.js";
 
 const bot = await loadBot({ closeWideInOneTx: true, solMode: true, trailingTriggerPct: 2, trailingDropPct: 1, stopLossPct: -15, adoptedProfitGraceMinutes: 0 });
 const { S, config } = bot;
@@ -104,13 +104,63 @@ test("HOLD: an authorised close is finished through the guards, a newer HOLD or 
     assert.equal(await resume(s), null);
     pos.closed = true;
   }
-  // HOLD set while the close is being sent: the same, although more of it lands afterwards.
-  const live = createPosition(bot, { lower: 0, upper: 249, send: ["ok", "ok", expired] });
-  const real = globalThis.__WC.sendAndConfirmWithRetry;
-  globalThis.__WC.sendAndConfirmWithRetry = async (...a) => { if (live.sent.length === 1) S.setPositionHold(live.position, true, "stop"); return real(...a); };
-  assert.equal((await close(live)).success, false);
-  assert.equal(S.getTrackedPosition(live.position).close_in_progress ?? null, null);
-  assert.equal(await resume(live), null);
+});
+
+test("stopped while it is being sent: the transaction in flight may land, no further one is sent, one line", async () => {
+  const dropped = [];
+  S.setCloseDroppedNotifier((d) => dropped.push([d.landed, d.total]));
+  const hold = (p) => S.setPositionHold(p, true, "stop");
+  const run = async ({ during, act = hold, send = [], args = {}, prepare = () => {} }) => {
+    const sim = createPosition(bot, { lower: 0, upper: 209, send }); // three transactions
+    const pos = S.getTrackedPosition(sim.position);
+    prepare(pos);
+    const real = globalThis.__WC.sendAndConfirmWithRetry;
+    globalThis.__WC.sendAndConfirmWithRetry = async (...a) => { if (sim.sent.length === during - 1) act(sim.position); return real(...a); };
+    dropped.length = 0;
+    const res = await close(sim, args);
+    assert.equal(await resume(sim), null, "not resumed");
+    return [sim, pos, res];
+  };
+  const handsOff = (p) => { hold(p); S.setPositionHandsOff(p, new Date(Date.now() + 3_600_000).toISOString()); };
+  const holdUnhold = (p) => { hold(p); S.setPositionHold(p, false); };
+  for (const [during, act, line] of [[1, hold, [1, 3]], [2, hold, [1, 3]], [1, handsOff, [1, 3]], [2, handsOff, [1, 3]], [2, holdUnhold, [1, 3]]]) {
+    const [sim, pos, res] = await run({ during, act });
+    assert.deepEqual([sim.sent.length, sim.closed, pos.closed, pos.close_in_progress ?? null], [during, false, false, null]);
+    assert.match(res.error, new RegExp(`${during} of 3 close transactions landed; the operator stopped the close`));
+    assert.deepEqual(dropped, [line]);
+    pos.closed = true;
+  }
+  // Stopped while transaction 2 is sent, and that one fails.
+  let [sim, pos, res] = await run({ during: 2, send: ["ok", expired] });
+  assert.match(res.error, /expired.*1 of 3 .*operator stopped/); assert.equal(sim.sent.length, 2); assert.equal(dropped.length, 1);
+  pos.closed = true;
+  // The flow guard that started the close is disarmed.
+  const guard = (p) => { p.hold_mode = true; p.hold_set_at = new Date(Date.now() - 60_000).toISOString(); p.flow_guard = { armed_at: p.hold_set_at, confirmed_at: new Date().toISOString() }; };
+  [sim, pos, res] = await run({ during: 2, act: (p) => S.setFlowGuard(p, null), prepare: guard, args: { hold_override: "flow_guard" } });
+  assert.deepEqual([sim.sent.length, pos.closed, dropped.length], [2, false, 1]); assert.match(res.error, /2 of 3 .*operator stopped/);
+  pos.closed = true;
+  // During the last one it lands: closed, and nothing claims otherwise.
+  [sim, pos, res] = await run({ during: 3 });
+  assert.deepEqual([res.success, pos.closed, sim.sent.length], [true, true, 3]);
+  // The merged close did not land and HOLD came meanwhile: the separate ones are not sent.
+  config.tx.closeWideInOneTx = true;
+  [sim, pos, res] = await run({ during: 1, send: [withSigs(Object.assign(new Error("block height exceeded"), { name: "TransactionExpiredBlockheightExceededError" }))] });
+  config.tx.closeWideInOneTx = false;
+  assert.deepEqual([res.success, sim.sent.length, dropped.length], [false, 1, 0]);
+  pos.closed = true;
+  S.setCloseDroppedNotifier(null);
+});
+
+test("bookkeeping fails after the whole close landed, or the position is untracked: the plain error", async () => {
+  const sim = createPosition(bot, { lower: 0, upper: 139 });
+  const pos = S.getTrackedPosition(sim.position);
+  Object.defineProperty(pos, "deployed_at", { configurable: true, enumerable: false, get() { if (pos.closed) throw new Error("bookkeeping"); return new Date().toISOString(); } });
+  const res = await close(sim);
+  Object.defineProperty(pos, "deployed_at", { value: new Date().toISOString(), enumerable: true, writable: true, configurable: true });
+  assert.deepEqual([res.success, res.error, pos.closed, sim.sent.length], [false, "bookkeeping", true, 2]);
+  const lost = createPosition(bot, { lower: 0, upper: 139, send: ["ok", expired], track: false });
+  seed({ position: lost.position, pool: POOL });
+  assert.equal((await close(lost)).error, expired.message); assert.equal(lost.sent.length, 2);
 });
 
 test("the account is gone although the last send threw: recorded with the stored reason", async () => {
@@ -275,6 +325,13 @@ test("straddle compute: a shrinking account is judged by the bins stage C touche
     const sim = await units({ err: null, unitsConsumed: Math.floor(W.rebalanceUnitsModel(from, to) * share) }, { from, to, x });
     assert.equal(sim.ok, true, `${from} → ${to}, ${share}: the model passes it, the simulation must too`);
   }
+});
+
+test("straddle compute: the same width with one-sided stage A must also fit the 1.4M maximum at the measured factor", async () => {
+  const at = async (cu, o) => (await units({ err: null, unitsConsumed: cu }, { x: 0, ...o })).ok;
+  assert.deepEqual([await at(1_076_000), await at(1_085_000), await at(1_076_000, { from: 126, to: 120 }), await at(1_190_000, { from: 126, to: 120 })], [true, false, true, true]);
+  assert.equal(await at(1_190_000, { x: 1 }), true, "both sides measured: nothing to add");
+  assert.match((await units({ err: null, unitsConsumed: 1_150_000 }, { x: 0 })).why, /at worst 1495k of 1400k/);
 });
 
 test("straddle compute: one more try after a hiccup", async () => {

@@ -292,9 +292,9 @@ test("compute: a wide account whose stage A or C needs too much is refused befor
     assert.equal(res.success, ok, `${-431 - lower + 1} bins at ${cu}: ${res.error}`);
     if (!ok) { assert.equal(res.pre_check, true); assert.match(res.error, /too many bins for one transaction/); assert.equal(sim.sent.length + sim.swaps.length, 0); }
   }
-  // No figure (RPC down): kept and put off three times in a row, then the model lets 120 pass and refuses 150.
+  // No figure (RPC down): kept and put off three times in a row, then the model lets 110 pass and refuses 120 (SOL only: stage C could need the whole 1.4M) and 150.
   const { straddleFailureNextStep } = await import("../harvest-straddle.js");
-  for (const [lower, ok] of [[-550, true], [-580, false]]) {
+  for (const [lower, ok] of [[-540, true], [-550, false], [-580, false]]) {
     const sim = await own(lower);
     for (let i = 1; i <= 3; i++) {
       const res = await rule(sim);

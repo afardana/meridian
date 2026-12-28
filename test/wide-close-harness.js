@@ -64,7 +64,7 @@ export async function loadBot(userConfig) {
  * One open position whose bins all hold liquidity. `send`: per send "ok" (default), an Error (nothing
  * lands) or { landed: true, error }. `row`: what the last position scan said (the pre-close cache).
  */
-export function createPosition(bot, { lower, upper, send = [], row = null, simulate = null, tracked = {} }) {
+export function createPosition(bot, { lower, upper, send = [], row = null, simulate = null, tracked = {}, track = true }) {
   const position = web3.Keypair.generate().publicKey.toBase58();
   const conn = {
     commitment: "confirmed",
@@ -112,8 +112,9 @@ export function createPosition(bot, { lower, upper, send = [], row = null, simul
       return { txHash: `tx${sim.sent.length}`, fee: 5000, slot: 900 };
     },
   };
+  sim.row = row;
+  if (!track) return sim;
   bot.S.trackPosition({ position, pool: POOL, pool_name: "WR-SOL", strategy: "spot", bin_range: { min: lower, max: upper, bins_below: upper - lower, bins_above: 0 }, amount_sol: 2, base_mint: MINT, bin_step: 100, active_bin: upper });
   Object.assign(bot.S.getTrackedPosition(position), { deployed_at: new Date(Date.now() - 3 * 3_600_000).toISOString(), ...tracked });
-  sim.row = row;
   return sim;
 }

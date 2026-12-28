@@ -4063,8 +4063,7 @@ let _closeDroppedNotifier = null;
 export function setCloseDroppedNotifier(fn) { _closeDroppedNotifier = typeof fn === "function" ? fn : null; }
 
 /** The operator stopped a half-finished close: what is left stays open, what was withdrawn stays in the wallet. */
-function dropCloseInProgress(pos, position_address, why) {
-  const marker = pos.close_in_progress;
+function dropCloseInProgress(pos, position_address, why, marker = pos.close_in_progress) {
   if (!marker) return;
   clearCloseInProgress(pos);
   log("state", `[CLOSE_RESUME] ${pos.pool_name || position_address}: ${why} — the half-finished close (${marker.landed} of ${marker.total}) is dropped, the position is kept with what is left`);
@@ -4081,14 +4080,29 @@ export function dropRevokedCloseResume(position_address, flowGuardArmed) {
 }
 
 /**
- * Transaction `landed` of `total` of a close landed and more are to come. Saved before the next send.
- * Not written when the operator set HOLD or hands-off after this close call began (`callStartedMs`).
+ * Did the operator stop this close call? HOLD or hands-off set since it began (`callStartedMs`), or the
+ * marker it had (`hadMarker`) is gone. A closed or untracked position was not stopped.
  */
-export function noteCloseProgress(position_address, { callStartedMs = NaN, ...fields }) {
+export function closeStoppedByOperator(position_address, { callStartedMs, hadMarker = false }) {
+  const row = peekTrackedPosition(position_address);
+  if (!row || row.closed) return false;
+  if (hadMarker && !row.close_in_progress) return true;
+  return [row.hold_mode === true && row.hold_set_at, row.hands_off_set_at].some((at) => at && Date.parse(at) >= callStartedMs);
+}
+
+/**
+ * Transaction `landed` of `total` of a close landed and more are to come. Saved before the next send.
+ * → true: written; false: the operator stopped the close, nothing written, and told here unless the
+ * dropped marker already did; undefined: closed or untracked position.
+ */
+export function noteCloseProgress(position_address, { callStartedMs = NaN, hadMarker = false, ...fields }) {
   const state = load();
   const pos = posAt(state, position_address);
-  if (!pos || pos.closed) return;
-  if ([pos.hold_mode === true && pos.hold_set_at, pos.hands_off_set_at].some((at) => at && Date.parse(at) >= callStartedMs)) return false;
+  if (!pos || pos.closed) return undefined;
+  if (closeStoppedByOperator(position_address, { callStartedMs, hadMarker })) {
+    if (!hadMarker) dropCloseInProgress(pos, position_address, "HOLD or hands-off set", fields);
+    return false;
+  }
   pos.close_in_progress = closeProgressMarker(pos.close_in_progress, fields);
   save(state);
   return true;
