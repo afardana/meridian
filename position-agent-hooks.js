@@ -21,7 +21,8 @@ const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null 
 
 /**
  * deps: mgmt(), getRow(addr) (read-only), openRows(), updateFields(addr, fn), ensureSeq(addr), levels(row) → { levels, stopLossPct },
- *   stopTripped(), screeningPausesPoller(), graceMinLeft(row), handsOff(row), bootId, now, log(cat, line),
+ *   stopTripped(), screeningPausesPoller(), graceMinLeft(row), handsOff(row),
+ *   unsettled(row) (a half-finished close or an unresolved entry: text or null), bootId, now, log(cat, line),
  *   armWindow(addr, episode, until), onDeferral(event), urgentReady() (the model for urgent questions answers now)
  */
 export function createAgentHooks(deps) {
@@ -42,7 +43,7 @@ export function createAgentHooks(deps) {
   const running = () => { if (!core) return null; const c = cfg(); return c.mode === "off" ? null : c; };
   const memOf = (addr) => { let m = mem.get(addr); if (!m) mem.set(addr, m = { ring: [] }); return m; };
   const urgentAvailable = () => { try { return core.urgentAvailable?.() !== false && deps.urgentReady?.() !== false; } catch { return false; } };
-  const mayActOn = (row, c) => !!row && !row.closed && !deps.handsOff(row) && (row.hold_mode !== true || c.onHold);
+  const mayActOn = (row, c) => !!row && !row.closed && !deps.handsOff(row) && !deps.unsettled?.(row) && (row.hold_mode !== true || c.onHold);
 
   /** The row's decision counter. Mode shadow writes nothing to a row: a position without one reads 0. */
   const seqOf = (addr) => (cfg().mode === "on" ? deps.ensureSeq(addr) : deps.getRow(addr)?.agent_seq ?? 0);
@@ -62,7 +63,7 @@ export function createAgentHooks(deps) {
 
   function trigger(p, kind, extra = {}) {
     const row = deps.getRow(p.position);
-    if (!row || row.closed || deps.handsOff(row)) return;
+    if (!row || row.closed || deps.handsOff(row) || deps.unsettled?.(row)) return;
     const seq = seqOf(p.position);
     const m = memOf(p.position);
     core.notifyAgentTrigger({
@@ -161,6 +162,7 @@ export function createAgentHooks(deps) {
   function onReading(p, exit, { suspect = false, held = false } = {}) {
     const c = running();
     if (!c) return exit;
+    if (held && p.pnl_management_ready === false) { onUnready(p); return exit; } // on HOLD no caller sorts these out
     return guard(exit, () => {
       const row = deps.getRow(p.position);
       const m = memOf(p.position);

@@ -123,6 +123,7 @@ function harness(o = {}) {
       if (!o.closeFails) flags.closed = true;
       return o.closeFails ? "X-SOL: close FAILED — rpc" : "X-SOL: closed";
     },
+    ...(o.agent ? { agentGate: (p, exit, ctx) => { calls.push(`agent:${p.pnl_pct}:${exit.family}:${ctx.startedAt}`); return o.agent; } } : {}),
     isClosed: () => flags.closed,
     clearPriceHistory: () => calls.push("clear"),
     noteEnforce: (addr, firstAt, fields) => calls.push(`note:${JSON.stringify(fields)}`),
@@ -161,6 +162,21 @@ test("agreeing re-read → fires once through the normal close path", async () =
   const again = await h.enf.onResult("X", agreeingEp().first_at, agreeingEp());
   assert.equal(again.fired, false);
   assert.equal(h.calls.filter((c) => c === "execute").length, 1);
+});
+
+test("position agent: an agreeing re-read passes its gate; \"wait\" leaves the close to the window, the streak untouched", async () => {
+  const wait = harness({ agent: "wait" });
+  wait.breach();
+  assert.equal((await wait.enf.onResult("X", agreeingEp().first_at, agreeingEp())).fired, false);
+  assert.ok(wait.calls.includes("agent:1.3:trailing_tp:2026-12-17T01:00:00.001Z"));
+  assert.ok(!wait.calls.includes("execute") && !wait.calls.includes("claim:consume"));
+  const act = harness({ agent: "act" });
+  act.breach();
+  assert.equal((await act.enf.onResult("X", agreeingEp().first_at, agreeingEp())).fired, true);
+  const gone = harness({ agent: "wait", ownedBlocker: () => "a close of this position is already in flight" });
+  gone.breach();
+  assert.equal((await gone.enf.onResult("X", agreeingEp().first_at, agreeingEp())).fired, false);
+  assert.ok(!gone.calls.some((c) => c.startsWith("agent:")), "not asked when the close could not run anyway");
 });
 
 test("two answers at once → one close", async () => {

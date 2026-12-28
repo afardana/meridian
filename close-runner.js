@@ -28,7 +28,7 @@ const clip = (v, n) => Array.from(String(v ?? "").replace(/\s+/g, " ").trim()).s
 
 /**
  * deps: mgmt(), hooks (position-agent-hooks.js), getRow(addr), updateFields(addr, fn), getBook(), saveBook(b),
- *   isDraining(), handsOff(row), operationInFlight(addr), busyElsewhere(addr) (a straddle decision or a close back-off),
+ *   isDraining(), handsOff(row), unsettled(row), operationInFlight(addr), busyElsewhere(addr) (a straddle decision or a close back-off),
  *   waitBlocker(), processBlocker(addr, { owned }), runExclusive(check, work), readRow(addr),
  *   buildExitAction(p, exit, extra), execute(p, action) → report, clearHistory(addr), finalizeExit(exit),
  *   onEvent(event), now, sleep, setTimer, clearTimer, log
@@ -55,7 +55,8 @@ export function createCloseRunner(deps) {
     if (row.closed) return "position closed";
     if (deps.handsOff(row)) return "hands-off";
     if (row.hold_mode === true && !cfg().onHold) return "on HOLD (positionAgentOnHold=false)";
-    if (row.close_in_progress) return "a close of this position is half-finished";
+    const unsettled = deps.unsettled?.(row);
+    if (unsettled) return unsettled;
     if (seq != null && row.agent_seq !== seq) return "the position changed since the question";
     return null;
   }

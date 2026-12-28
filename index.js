@@ -709,6 +709,15 @@ export { _straddleDecider as _straddleDeciderForTest };
 const _agentBootId = randomBytes(4).toString("hex"); // a window of an earlier process is not this one's
 let _agentRuntime = null;
 let _agentModeSeen = "off";
+// Run-up entries whose purchase is not settled yet (runup-pending.js); a tree without that file has none.
+let _entryPending = () => false;
+import("./runup-pending.js").then((m) => { if (typeof m.hasPendingMint === "function") _entryPending = m.hasPendingMint; }, () => {});
+/** Why the position agent stays off a position altogether (no question, window or close), or null. */
+function agentUnsettled(row) {
+  if (row.close_in_progress) return "a close of this position is half-finished";
+  try { return row.base_mint && _entryPending(row.base_mint) ? "the entry in this token is not settled" : null; } catch { return "the entry records can not be read"; }
+}
+const AGENT_READING_MAX_AGE_MS = 60_000; // older than this, the figures are not shown to the model
 const agentPairHtml = (p) => tagPair(`<code>${escapeHTML(p.pair || String(p.position).slice(0, 8))}</code>`, ownerOf(p));
 function onAgentEvent(e) {
   if (e.type === "granted") log("position_agent", `[AGENT_DEFER] ${e.p.pair}: ${familyLabel(e.deferral.family)} deferred ${e.deferral.minutes} min at ${e.deferral.grant_pnl_pct}%, loss limit ${e.deferral.floor_pnl_pct}%${e.clamped ? ` (${e.clamped})` : ""}`);
@@ -722,13 +731,13 @@ const _agentHooks = createAgentHooks({
   stopTripped: () => _closeRunner.stopTripped(),
   // A running screening cycle pauses the poller unless screeningPollerMode is enforce: a loss limit would go unwatched.
   screeningPausesPoller: () => _screeningBusy && _screeningCycleMode !== "enforce",
-  graceMinLeft: (row) => profitGraceRemainingMin(row, config.management), handsOff: (row) => handsOffActive(row),
+  graceMinLeft: (row) => profitGraceRemainingMin(row, config.management), handsOff: (row) => handsOffActive(row), unsettled: agentUnsettled,
   urgentReady: () => gatewayAnswersFor("MANAGER", config.llm.managementModel),
   bootId: _agentBootId, log, armWindow: (addr, episode, until) => _closeRunner.armWindow(addr, episode, until), onDeferral: onAgentEvent,
 });
 const _closeRunner = createCloseRunner({
   mgmt: () => config.management, hooks: _agentHooks, getRow: (addr) => peekTrackedPosition(addr), updateFields: updateAgentFields,
-  getBook: getAgentBook, saveBook: saveAgentBook, isDraining, handsOff: (row) => handsOffActive(row),
+  getBook: getAgentBook, saveBook: saveAgentBook, isDraining, handsOff: (row) => handsOffActive(row), unsettled: agentUnsettled,
   operationInFlight: (addr) => positionOperationInFlight(addr),
   busyElsewhere: (addr) => {
     if (_straddleDecider.isPending(addr)) return "a harvest of this position is being decided";
@@ -758,7 +767,7 @@ export function positionAgentCoreDeps() {
     now: Date.now, log, isDraining,
     notify: (text) => { sendHTML(`🧠 ${escapeHTML(text)}`).catch(() => {}); },
     submitAgentDecision: (decision) => _closeRunner.submit(decision),
-    listOpenPositions: () => getTrackedPositions(true).map((r) => ({ position: r.position, pair: r.pool_name, pool: r.pool, held: r.hold_mode === true, hands_off: handsOff(r), capital_sol: r.amount_sol ?? null, agent_seq: r.agent_seq ?? 0 })),
+    listOpenPositions: () => getTrackedPositions(true).map((r) => ({ position: r.position, pair: r.pool_name, pool: r.pool, held: r.hold_mode === true, hands_off: handsOff(r), blocked: agentUnsettled(r), capital_sol: r.amount_sol ?? null, agent_seq: r.agent_seq ?? 0 })),
     getView: (position) => agentView(position),
     tickRing: (position, n) => _agentHooks.ring(position, n),
     tickPath: (position, { sinceMs } = {}) => getPositionTickPath(position, sinceMs ? { from: sinceMs } : {}).catch(() => []),
@@ -798,8 +807,8 @@ function agentView(position) {
   const d = row.agent_deferral;
   const stopOk = deferralBlocked({ ...row, agent_deferral: undefined }, "stop_loss", { ...cfg, mode: "on" }, { ...ctx, now: Date.now() }) == null; // shadow asks what "on" would ask
   return Object.freeze({
-    agent_seq: row.agent_seq ?? 0, row, reading, reading_at: last?.at ?? null, ready: last?.reading?.ready === true, suspect: last?.reading?.suspect === true,
-    owner: ownerTag(row).owner, held: row.hold_mode === true, hands_off: handsOffActive(row), grace_min_left: graceMinLeft, rules,
+    agent_seq: row.agent_seq ?? 0, row, reading, reading_at: last?.at ?? null, ready: last?.reading?.ready === true && Date.now() - last.at <= AGENT_READING_MAX_AGE_MS, suspect: last?.reading?.suspect === true,
+    owner: ownerTag(row).owner, held: row.hold_mode === true, hands_off: handsOffActive(row), blocked: agentUnsettled(row), grace_min_left: graceMinLeft, rules,
     deferral: {
       active: d ? { family: d.family, until: d.until, floor_pnl_pct: d.floor_pnl_pct } : null,
       stop_left: stopOk ? Math.max(0, cfg.stop.maxCount - (b.stop_count || 0)) : 0,

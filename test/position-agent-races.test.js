@@ -8,13 +8,13 @@ import { startDraining, _resetTxActivityForTests } from "../tx-activity.js";
 
 const rng = (seed) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const SEEDS = Number(process.env.AGENT_RACE_SEEDS || 36);
-const seen = { agent: 0, held: 0, limit: 0, window: 0, operator: 0, failed: 0, deferrals: 0 };
+const seen = { agent: 0, held: 0, limit: 0, window: 0, operator: 0, failed: 0, deferrals: 0, reread: 0, half: 0 };
 
 for (const part of [0, 1, 2]) test(`races, part ${part + 1}: one close at most, never on hands-off, never on a changed counter, no stamp left`, async () => {
   for (let seed = part + 1; seed <= SEEDS; seed += 3) {
     const R = rng(seed * 7919);
     _resetTxActivityForTests();
-    reset({ holdTakeProfitMode: R() < 0.5 ? "enforce" : "off", holdTakeProfitPct: 12, takeProfitPct: 25 });
+    reset({ trailRereadShadowMode: "enforce", holdTakeProfitMode: R() < 0.5 ? "enforce" : "off", holdTakeProfitPct: 12, takeProfitPct: 25 });
     await mode("on");
     h.closeMs = [0, 1000, 8000, 20000][Math.floor(R() * 4)];
     const book = [open({ pnl: 3 }), open({ pnl: 8, held: true }), open({ pnl: -15 })];
@@ -40,7 +40,8 @@ for (const part of [0, 1, 2]) test(`races, part ${part + 1}: one close at most, 
         else if (e < 0.21) await mode("on");
         else if (e < 0.225) { I._closeRunnerForTest.stop(); for (const x of book) I._agentHooksForTest.forget(x.position); } // the memory of a restart
         else if (e < 0.24) h.closeFails = 1;
-        else if (e < 0.243 && step > 60) { startDraining(); drainedAt = Date.now(); }
+        else if (e < 0.248) { S.noteCloseProgress(w.position, { callStartedMs: Date.now(), landed: 1, total: 2, reason: "Stop loss: half-finished" }); if (w.row().close_in_progress) seen.half++; }
+        else if (e < 0.251 && step > 60) { startDraining(); drainedAt = Date.now(); }
       }
       running.push(R() < 0.12 ? I.__manage(h.rows()) : tick());
       await advance(5000, 500);
@@ -69,8 +70,9 @@ for (const part of [0, 1, 2]) test(`races, part ${part + 1}: one close at most, 
         seen.held++;
       }
       if (agent) assert.ok(t.at <= drainedAt, `seed ${seed}: agent close after draining began`);
-      if (agent) { seen.agent++; assert.equal(t.overlap || t.alreadyClosed || t.handsOff, false, `seed ${seed}: agent close on ${JSON.stringify(t)}`); }
+      if (agent) { seen.agent++; assert.equal(t.overlap || t.alreadyClosed || t.handsOff || t.half, false, `seed ${seed}: agent close on ${JSON.stringify(t)}`); }
       if (/loss limit/.test(t.args.reason)) seen.limit++;
+      if (/independent re-read/.test(t.args.reason)) seen.reread++;
       if (/in time/.test(t.args.reason)) seen.window++;
       if (!t.done) seen.failed++;
       seen.deferrals += t.record?.agent?.deferrals?.length ?? 0;
