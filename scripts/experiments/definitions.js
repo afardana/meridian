@@ -431,6 +431,22 @@ export const EXPERIMENTS = Object.freeze([
     rule: "report at 20 two-sided run-up entries or 21 days after the first: keep needs Σ net > 0 and a mean net per entry not more than 0.75 % of capital under the modelled SOL-only ladder on the same entries; otherwise a proposal to switch to shadow (operator decision, never automatic).",
     tagField: "runup_entry",
   },
+  {
+    id: "position-agent",
+    title: "Position agent (defers rule closes, closes on its own)",
+    configKey: "positionAgentMode",
+    codeDefault: "off",
+    modeKind: "mode",
+    grader: "report_position_agent",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's switch, never the grader's
+    kind: "report",
+    shadowSince: "2026-12-28",
+    registeredAt: "2026-12-28",
+    ruleSource: "docs/experiments/position-agent.md, Pass rule (2026-12-28)",
+    rule: "report at 20 deferrals or 14 days after the first decision in mode on, each part judged on its own; the operator decides, never automatic.",
+    tagField: "agent",
+  },
 ]);
 
 // Shadows that write nothing gradable into the perf records (or nothing with an outcome).

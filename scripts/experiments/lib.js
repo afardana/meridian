@@ -17,6 +17,7 @@
 //
 // Verdicts: met | not_met | drop | insufficient | report_only | already_enforced.
 
+import { gradePositionAgent } from "./position-agent-grade.js";
 import { modeFor, RULE_MODE_SPECS } from "../../rule-mode.js";
 import { summarizeMaxHoldCf, maxHoldCfRecords, maxHoldConfig, MAX_HOLD_EVOLVE } from "../../max-hold.js";
 import { exitFamilyOf } from "../../exit-family.js";
@@ -1433,6 +1434,7 @@ function reportRunupEntry(def, records, { now = Date.now() } = {}) {
 }
 
 const REPORTERS = {
+  report_position_agent: (def, records, { now }) => gradePositionAgent({ records, now }),
   report_runup_entry: reportRunupEntry,
   report_straddle_llm: reportStraddleLlm,
   report_degen_lane: reportDegenLane,
@@ -1497,7 +1499,7 @@ export function gradeExperiment(def, records, { cfg = {}, now = Date.now() } = {
   if (excluded) base.excluded = excluded;
   if (REPORTERS[def.grader]) {
     const metrics = REPORTERS[def.grader](def, recs, { cfg, now });
-    const enforced = m.mode === "enforce";
+    const enforced = m.mode === "enforce" || m.mode === "on"; // "on": the position agent's live mode
     const carrying = recs.filter((r) => hasField(r, def.tagField));
     return {
       ...base,
