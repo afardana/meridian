@@ -669,9 +669,9 @@ t("\"it never landed\" needs a second look and every other source to agree", asy
   }
 });
 
-/** A clock on which an answer that never comes costs its deadline (the reads themselves are instant). */
+/** A clock on which an answer that never comes costs its deadline (the reads themselves are instant; a longer deadline waits longer, so an inner one ends first). */
 const hanging = async (fn) => {
-  const race = async (p, ms) => { const done = await Promise.race([p.then((v) => ({ v }), (e) => ({ e })), new Promise((r) => setTimeout(r, 25))]); if (done) { if (done.e) throw done.e; return done.v; } CUR.advance(ms / 200); throw new Error("no answer"); };
+  const race = async (p, ms) => { const end = CUR.slot + ms / 200, done = await Promise.race([p.then((v) => ({ v }), (e) => ({ e })), new Promise((r) => setTimeout(r, 20 + ms / 300))]); if (done) { if (done.e) throw done.e; return done.v; } CUR.advance(Math.max(0, end - CUR.slot)); throw new Error("no answer"); };
   executor._setRunupDepsForTests({ ...DEPS, race });
   try { return await fn(); } finally { executor._setRunupDepsForTests(DEPS); }
 };
@@ -697,6 +697,53 @@ t("an entry never holds the cycle longer than a minute, whatever hangs", async (
       assert.ok((CUR.slot - from) / 5 <= D.RESOLVE_MS / 1000 + 5, `${name}, one resolver call: ${(CUR.slot - from) / 5} s`);
     }
   });
+});
+
+/** A deposit that landed while its send failed and the RPC was down: the record is left open. */
+const landedOpen = async () => {
+  await go({ sendError: new Error("timeout"), beforeSendError: (tx) => { CUR.landDeposit(tx); CUR.fail = () => true; } });
+  CUR.fail = () => false; const [e] = P.pendingEntries(); assert.ok(e.deposit.position); return e.deposit.position;
+};
+t("resolver: whichever read hangs, the pass returns in its time and the next one runs", async () => {
+  const slow = (k) => (s) => { s.conn[k] = NEVER; };
+  await hanging(async () => {
+    // the deposit landed: a transaction that cannot be read does not keep it from being tracked
+    const pos = await landedOpen(); CUR.conn.getTransaction = NEVER;
+    const from = CUR.slot, [r] = await executor.settlePendingRunupEntries();
+    assert.equal(r.outcome, "tracked"); assert.ok((CUR.slot - from) / 5 <= 10); assert.equal(state.getTrackedPosition(pos).entry_shape, "runup_two_sided");
+    assert.equal(P.pendingEntries().length, 0); closeAll();
+    // the same in the deploy call itself, after a send that failed and landed
+    const inCall = await go({ sendError: new Error("timeout"), beforeSendError: (tx) => { CUR.landDeposit(tx); CUR.conn.getTransaction = NEVER; } });
+    assert.equal(inCall.res.success, true); assert.equal(inCall.row.entry_shape, "runup_two_sided"); assert.equal(P.pendingEntries().length, 0); closeAll();
+    // every other read in turn, for a landed deposit and for tokens waiting to be sold
+    for (const k of ["getSignatureStatuses", "getAccountInfoAndContext", "getSlot", "getEpochInfo", "getParsedTokenAccountsByOwner", "getSignaturesForAddress"]) {
+      const p = await landedOpen(); slow(k)(CUR);
+      for (let i = 0; i < 2; i++) { const t0 = CUR.slot; await executor.settlePendingRunupEntries(); assert.ok((CUR.slot - t0) / 5 <= D.RESOLVE_MS / 1000 + 5, k); }
+      assert.ok(state.getTrackedPosition(p) || P.pendingEntries().length === 1, `${k}: tracked or still open`); closeAll();
+    }
+    for (const k of ["readBalance", "swap", "buyOutcome", "historyHas"]) {
+      await go({ buy: (a) => { a.on_signed("BUYSIG"); CUR.landBuy(a.amount); CUR.fail = () => true; return { success: false, error: "x" }; } }); CUR.fail = () => false;
+      if (k === "historyHas") { CUR.txs.clear(); CUR.base += 1n; CUR.mark(); }
+      const undo = globalThis.__RUNUP, orig = { ...undo };
+      if (k === "readBalance") undo.readWalletMintBalance = NEVER; if (k === "swap") undo.swapToken = NEVER; if (k === "buyOutcome") undo.fetchSwapTxOutcome = NEVER; if (k === "historyHas") CUR.conn.getSignaturesForAddress = NEVER;
+      try { for (let i = 0; i < 3; i++) { CUR.advance(900); const t0 = CUR.slot; assert.equal((await executor.settlePendingRunupEntries())[0].outcome, "open", k); assert.ok((CUR.slot - t0) / 5 <= D.RESOLVE_MS / 1000 + 5, k); } } finally { Object.assign(undo, orig); }
+      assert.equal(P.pendingEntries().length, 1, k); assert.equal(CUR.sold ?? 0n, 0n); closeAll();
+    }
+  });
+});
+
+t("resolver: a step without any deadline is given up with the pass, and can do nothing later", async () => {
+  await landedOpen();
+  let answer; const bound = (p, ms) => { assert.ok(ms <= D.RESOLVE_MS); return Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("no answer in 45 s")), 20))]); };
+  const Dl = await T.imp("tools/dlmm.js");
+  executor._setRunupDepsForTests({ ...DEPS, bound, trackLanded: (rec, sig, o) => Dl.trackLandedRunup(rec, sig, { ...o, bounded: () => new Promise((r) => { answer = r; }) }) });
+  try {
+    assert.match((await executor.settlePendingRunupEntries())[0].why, /no answer/);
+    const S = await import("../mint-reservation.js"); assert.equal(S.isMintReserved(MINT), false, "the token is free again");
+    answer({ fee: 1, tx: null }); await new Promise((r) => setTimeout(r, 10));
+    assert.equal(state.getTrackedPositions(true).length, 0, "the late answer tracks nothing"); assert.equal(P.pendingEntries().length, 1);
+  } finally { executor._setRunupDepsForTests(DEPS); }
+  assert.equal((await executor.settlePendingRunupEntries())[0].outcome, "tracked", "the next pass is not blocked");
 });
 
 t("given up before it was signed: neither the purchase nor the deposit can be sent late", async () => {
