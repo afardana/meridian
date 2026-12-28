@@ -378,6 +378,8 @@ const _liveCoverage = new Map(); // "tool|id" -> expiresAt
 const LIVE_COVERAGE_TTL_MS = 15 * 60_000;
 function noteLiveCoverage(name, context) {
   const ctx = typeof context === "string" ? { pair: context } : (context || {});
+  // A model's tool line names the position but announces nothing: the deploy / close / swap message is still sent.
+  if (ctx.covers === false) return;
   const keySuffix = typeof ctx.key === "string" && ctx.key.includes(":") ? ctx.key.split(":").slice(1).join(":") : null;
   for (const id of [ctx.pair, ctx.poolName, ctx.position, keySuffix]) {
     if (id) _liveCoverage.set(`${name}|${String(id).toLowerCase()}`, Date.now() + LIVE_COVERAGE_TTL_MS);
