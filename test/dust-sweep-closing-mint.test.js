@@ -1,0 +1,57 @@
+// S4 (2026-12-28): a latched exit of the position agent runs beside a management cycle, so its close can overlap
+// the cycle's dust sweep. Driven on the real executor, closePosition and sweeper (test/wide-close-harness.js).
+import { loadBot, createPosition, MINT } from "./wide-close-harness.js";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+const bot = await loadBot({ solMode: true, stopLossPct: -15, dustSweepEnabled: true });
+const { executeTool, sweepWalletDust } = bot.executor;
+const { isMintClosing } = await import("../mint-reservation.js");
+const { getAllPerformance } = bot.lessons;
+const until = async (ok) => { for (let i = 0; i < 2_000 && !ok(); i++) await new Promise((r) => setImmediate(r)); assert.ok(ok()); };
+
+/** The sweep starts when the close has landed and is booked, before its own swap (the closed-PnL read hangs there). */
+async function overlap(sweepArgs) {
+  const sim = createPosition(bot, { lower: 0, upper: 9 }); // $10 of base tokens come back
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const offline = globalThis.fetch;
+  globalThis.fetch = async () => { if (sim.closed) await gate; throw new Error("offline"); };
+  try {
+    const close = executeTool("close_position", { position_address: sim.position, reason: "Stop loss: PnL -16% <= -15%", urgent: true });
+    await until(() => bot.S.getTrackedPosition(sim.position).closed === true);
+    assert.equal(isMintClosing(MINT), true);
+    const swept = await sweepWalletDust(...sweepArgs);
+    const bySweeper = sim.swaps.length;
+    release();
+    const res = await close;
+    assert.equal(res.success, true);
+    assert.equal(isMintClosing(MINT), false);
+    return { swept: swept.swept.length, bySweeper, swaps: sim.swaps.length, record: getAllPerformance().filter((r) => r.position === sim.position).at(-1), result: res };
+  } finally { globalThis.fetch = offline; }
+}
+
+test("without the check the sweeper takes the remainder and the record has no exit swap; with it the close sells it", async () => {
+  const bad = await overlap([]);
+  assert.deepEqual([bad.swept, bad.bySweeper, bad.swaps], [1, 1, 1]);
+  assert.equal(bad.record.exit_swap ?? null, null);
+  const good = await overlap([{ skipMint: isMintClosing }]);
+  assert.deepEqual([good.swept, good.bySweeper, good.swaps], [0, 0, 1]);
+  assert.ok(good.record.exit_swap);
+});
+
+test("the next sweep sells what a finished close left; a close that throws leaves no mark", async () => {
+  const sim = createPosition(bot, { lower: 0, upper: 9 });
+  await executeTool("close_position", { position_address: sim.position, reason: "x", skip_swap: true });
+  assert.equal(sim.base, 10);
+  assert.equal((await sweepWalletDust({ skipMint: isMintClosing })).swept.length, 1);
+  const bad = createPosition(bot, { lower: 0, upper: 9, send: Array(9).fill(new Error("boom")) });
+  await executeTool("close_position", { position_address: bad.position, reason: "x" });
+  assert.equal(isMintClosing(MINT), false);
+});
+
+test("index.js: the check is on only while the agent is on", () => {
+  const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  assert.match(src, /await sweepWalletDust\(\.\.\.\(_agentHooks\.gates\(\) \? \[\{ skipMint: isMintClosing \}\] : \[\]\)\);/);
+});

@@ -352,7 +352,7 @@ test("readers of _managementBusy still see what they need (source-level where in
 
   // 2. the dust sweep (sends transactions, deferred exit swaps included) stays under the flag
   const tx = fnBody(IDX, "async function runPostCloseTxMaintenance(");
-  assert.match(tx, /_mgmtCycleCount\+\+;\s+if \(config\.management\.dustSweepEnabled && \(closedCount > 0 \|\| _mgmtCycleCount % 10 === 1\)\) \{\s+_managementPhase = "dust_sweep";[^\n]*\n\s+try \{ await sweepWalletDust\(\); \}/);
+  assert.match(tx, /_mgmtCycleCount\+\+;\s+if \(config\.management\.dustSweepEnabled && \(closedCount > 0 \|\| _mgmtCycleCount % 10 === 1\)\) \{\s+_managementPhase = "dust_sweep";[^\n]*\n\s+try \{ await sweepWalletDust\([^;\n]*\); \}/);
   const rd = fnBody(IDX, "async function runPostCloseReadMaintenance(");
   for (const sends of ["sweepWalletDust", "executeTool(", "swapToken", "_mgmtCycleCount", "sendAndConfirm"]) assert.ok(!rd.includes(sends), `read maintenance contains ${sends}`);
   for (const step of ["runPostCloseProbes()", "runMaxHoldCfCapture()", "runCloseAudits()", "runCloseAuditGroups()"]) assert.ok(rd.includes(step), `read maintenance lost ${step}`);
@@ -558,7 +558,7 @@ test("poll gap wiring in index.js: where it measures, the cause labels, the gett
   // tracker + getter + cause phases
   assert.match(IDX, /const _pollGap = createPollGapTracker\(\{ pollMs: 5000, log: \(line\) => log\("pnl_poll_gap", line\) \}\);\nexport function getPnlPollGapStats\(\) \{ return _pollGap\.stats\(\); \}/);
   assert.match(IDX, /_pollGap\.configure\(\{ pollMs: pnlPollMs \}\);/);
-  assert.match(IDX, /_managementPhase = "dust_sweep";[^\n]*\n\s+try \{ await sweepWalletDust\(\); \}\n[^\n]*\n\s+finally \{ _managementPhase = null; \}/);
+  assert.match(IDX, /_managementPhase = "dust_sweep";[^\n]*\n\s+try \{ await sweepWalletDust\([^;\n]*\); \}\n[^\n]*\n\s+finally \{ _managementPhase = null; \}/);
   assert.match(IDX, /_managementFlag\.take\("health_check"\);\n\s+try \{\n\s+_managementPhase = "health_check";/);
   // the poller: refusal → cause (phase refines the management flag), idle, failed / stale read, read start
   assert.match(IDX, /_pollGap\.noteRefused\(pollSkip === "management_cycle" && _managementPhase \? _managementPhase : pollSkip\);/);
