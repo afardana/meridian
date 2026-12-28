@@ -16,9 +16,17 @@ export const REMOVED = {
     "; persisted as entry_price_change_pct so the ANTI-LVR threshold can be backtested — weigh a large positive value against the ANTI-LVR rule: bins_above=0 means a continued move earns nothing",
   ],
 };
+// The entry-TVL paragraph of 2026-07-27 (statistics later data did not confirm), reworded 2026-12-28: [old, new].
+export const REWORDED = [
+  ["ENTRY TVL — the strongest outcome discriminator in our own closed-position history (280 closes, measured 2026-07-27). Disaster rate (a close at or below −10%) by entry TVL:\n    <30k   11.8%   avg PnL −0.60%      30–60k   8.9%   avg PnL −0.83%\n    60–100k 14.8%  avg PnL −2.13%  ← worst band in the entire dataset (worst single close −59.7%)\n    100–200k  0%   avg PnL +1.02%      >=200k   0%   avg PnL +1.78%\n  This is a STEP at 100k, not a gradient — there is no \"moderately safe\" middle. The screening floor (minTvl) normally blocks everything below it, so most candidates you see are already in the safe zone; among those, mildly prefer deeper pools (>=200k) as a tiebreaker only.\n",
+    "ENTRY TVL: the screening floor (minTvl) normally blocks thinner pools before you see them. A pool's TVL above the floor does not rank candidates.\n"],
+  [`NOT "the band is safe". It is still the 8–15%-disaster-rate territory above. Require`, `NOT "safe". Require`],
+  ["is the SAME thinness that drives the disaster rate, not", "comes from the thinness itself, not"],
+];
 /** An older tree's text as it reads today; `json: true` for text inside a JSON string. */
 export function withoutChaseRule(text, { json = false } = {}) {
   let out = text;
   for (const s of REMOVED.prompt) out = out.replaceAll(json ? JSON.stringify(s).slice(1, -1) : s, "");
+  for (const [a, b] of REWORDED) out = out.replaceAll(json ? JSON.stringify(a).slice(1, -1) : a, json ? JSON.stringify(b).slice(1, -1) : b);
   return out;
 }

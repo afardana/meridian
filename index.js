@@ -44,7 +44,7 @@ import { flowGuardMode, parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRef
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
-import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -1725,11 +1725,11 @@ RULES:
 
 After evaluating, write a brief one-line result per position.
     `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
-      onToolStart: async ({ name, input }) => {
+      onToolStart: async ({ name, args: input }) => {
         const pair = input?.position_address ? actionPositions.find(p => p.position === input.position_address)?.pair : null;
         await liveMessage?.toolStart(name, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name });
       },
-      onToolFinish: async ({ name, input, result, success }) => {
+      onToolFinish: async ({ name, args: input, result, success }) => {
         // An LLM-judged INSTRUCTION/REVIEW position can be closed by the model
         // itself — treat that as state-changing too, so the cycle finalizes with
         // a real (notifying) message rather than a silent bubble edit.
@@ -2962,7 +2962,7 @@ IMPORTANT:
         defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
         // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
         ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
-        onToolStart: async ({ name, input }) => {
+        onToolStart: async ({ name, args: input }) => {
           if (TX_TOOLS.has(name)) screenPollPhase("deploy"); // Q1 shadow bookkeeping
           if (name === "deploy_position") deployAttempted = true;
           let poolName = null;
@@ -2971,7 +2971,7 @@ IMPORTANT:
           }
           await liveMessage?.toolStart(name, { poolName, amountSol: input?.amount_y || input?.amount_sol });
         },
-        onToolFinish: async ({ name, input, result, success }) => {
+        onToolFinish: async ({ name, args: input, result, success }) => {
           if (TX_TOOLS.has(name)) screenPollPhase("llm"); // Q1 shadow bookkeeping
           if (name === "deploy_position") {
             deployAttempted = true;
@@ -3599,6 +3599,8 @@ export function startCronJobs() {
     if (isDraining()) return "the process is shutting down";
     if (_commandCloseInFlight) return "a dashboard close, limit-order close or skim holds the close slot";
     if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+    const op = positionOperationInFlight(addr);
+    if (op) return `a ${op} of this position is in flight`;
     const skip = pollerSkipReason({ managementBusy: owned ? false : _managementBusy, screeningBusy: _screeningBusy, pollBusy: owned ? false : (_pnlPollBusy || _pnlPollTickActive), discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
     return skip ? `the poller would not run now (${skip})` : null;
   };
@@ -9139,11 +9141,11 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
     liveMessage = await createLiveMessage("🤖 Live Update", `Request: ${skimSafeLogText(text).slice(0, 240)}`, true);
     const { content } = await agentLoop(text, config.llm.maxSteps, sessionHistory, agentRole, agentModel, null, {
       interactive: true,
-      onToolStart: async ({ name, input }) => {
+      onToolStart: async ({ name, args: input }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
         await liveMessage?.toolStart(name, { pair, poolName: input?.pool_name, detail: input?.reason });
       },
-      onToolFinish: async ({ name, input, result, success }) => {
+      onToolFinish: async ({ name, args: input, result, success }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
         await liveMessage?.toolFinish(name, result, success, { pair, poolName: input?.pool_name, detail: input?.reason });
       },
