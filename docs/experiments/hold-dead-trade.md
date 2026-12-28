@@ -84,3 +84,39 @@ distinct poller readings) −14.74 %, final −70.87 %; FasV3rVV (◎3.83) fire 
 The other five (CONCENTRIC ×3, TA 7KamAJ, TWO BjQh) never had vol/TVL ≤ 0.25 while ≤ −10 % (min 0.65 … 1.99).
 Not covered: the doubled-deposit rescale check (no capital_rebase on either record); exit cost ×3 not computed.
 This was done with ad-hoc SQL, not the `v/` engine (same definitions; a re-run through `v/` is still owed).
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — forward replay with the `v/` engine: **met as written, at exactly the minimum sample** (operator decision)
+31 holds started ≥ 2026-12-07 and closed (30 operator, 1 bot). Run with `v/engine.py` + `h4b.py` on a fresh export of the
+whole forward window, which settles the `v/` re-run owed since 12-14. **12 fires / 12, 8 pools / 6.**
+
+| fire (UTC) | position | PnL at fire | final | capital ◎ | Δ◎ |
+|---|---|---|---|---|---|
+| 12-13 09:30 | BEAT HRzGPzAX | −14.74 | −70.87 | 2.000 | +1.098 |
+| 12-13 15:24 | CALYPSO F3tfnHiE | −15.36 | −33.56 | 4.000 | +0.720 |
+| 12-13 19:30 | BEAT FasV3rVV | −31.12 | −52.47 | 3.828 | +0.813 |
+| 12-15 21:21 | TWO 5D9KYKCU (bot) | −10.56 | −61.59 | 5.997 | +3.041 |
+| 12-16 06:27 | TWO E92PfnsJ | −12.90 | −71.56 | 2.000 | +1.168 |
+| 12-19 14:12 | STEVE 4B9zcn4W | −21.84 | −25.82 | 1.000 | +0.042 |
+| 12-21 03:51 | FROGBOY 3knJJCWH | −17.80 | −4.02 | 2.998 | −0.446 |
+| 12-25 09:06 | SKYNET FChxBnCx | −10.64 | −13.98 | 6.000 | +0.187 |
+| 12-25 16:36 | TWO HJJTTvfU | −11.41 | −8.08 | 1.999 | −0.067 |
+| 12-26 01:24 | 2099 XMVj6iFH | −65.33 | −77.71 | 5.886 | +0.721 |
+| 12-26 01:24 | 2099 8gWwhb4R | −51.83 | −49.06 | 2.526 | −0.073 |
+| 12-26 11:51 | FMM Cx4HAcr7 | −61.24 | −68.41 | 7.480 | +0.536 |
+
+1. Σ Δ◎ = +7.739; exit cost ×3: +7.176 → PASS.
+2. Without the largest (TWO 5D9KYKCU): +4.698; without the best pool (TWO): +3.597 → PASS.
+3. Better / worse 9 / 3 (need ≥ 1.5 ×) → PASS.
+4. Worst −0.446 vs ½ Σ = 3.870 → PASS.
+5. Halves by fire time +6.88 / +0.86 → PASS.
+6. No fire closed at ≥ +5 % (winners cut 0) → PASS.
+
+**Verdict: met → a PROPOSAL only** (an alert or a log-only shadow on held positions first). Nothing changed.
+- Rescaled: the two 2099-SOL positions ran on diluted deposits until 12-26 01:23:30Z; earlier ticks were multiplied by deposits ÷
+  capital (11.943 / 5.886 and 9.592 / 2.526). Without both: 10 fires, Σ +7.091, 8 / 2 (would be under the sample minimum).
+- 2099 8gWwhb4R was booked from the cache fallback at −49.06 % while its last ticks read ≈ −60 %; graded on the record.
+- Weak points: n is the bare minimum; the TWO pool is 54 % of Σ; the gain is concentrated in the first half.
+- Context, not part of the rule: the same replay WITHOUT the turnover condition (PnL ≤ −10 % on 2 snapshots) gives 21 fires,
+  Σ +11.99, 14 / 7. The sample does not show that "stopped trading" adds anything to "≥ 10 % under water on HOLD".
+- Not covered: holds still open; the bot outage 12-24 09:28Z – 12-25 08:30Z (no readings).
+- Co-fires: 10 of the 12 also fire in `hold-sell-pressure-1h`.

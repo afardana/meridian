@@ -84,3 +84,17 @@ each flow reading. Fires (2 consecutive readings with 1h sell/buy ≥ 1.3 and Pn
 −70.87 %, +◎1.268), BEAT-SOL FasV3rVV 15:33 UTC 12-13 (1.37, −11.94 %; final −52.47 %, +◎1.551). Σ Δ gross
 ≈ +◎1.57 before exit costs; better 2 / worse 1. Not covered: exit costs, the `v/` engine (ad-hoc SQL, same
 definitions); flow readings exist only for positions the shadow covered.
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — forward replay with the `v/` engine: **not_met** (sample reached)
+Same 31 holds, `v/engine.py` + `h9.py` (L = 0) on the whole forward window. **15 fires / 15, 8 pools / 6.** Per fire Δ◎: BEAT HRzGPzAX
++1.263, TWO 3F6rxwZL −1.252, CALYPSO F3tfnHiE +1.169, BEAT FasV3rVV +1.733, TWO 5D9KYKCU (bot) +3.438, TWO E92PfnsJ +1.168,
+STEVE 4B9zcn4W +0.114, GPRO BW3eyjgw −0.025, GPRO 8WE3o1Vm −0.238, GPRO 2PYkS2Sb −0.422, SKYNET FChxBnCx +0.187, TWO HJJTTvfU
+−0.035, JELLYT 8YiDbPSD +0.588, 2099 XMVj6iFH +0.127, 2099 8gWwhb4R −0.238.
+1. Σ +7.576; cost ×3 +7.001 → PASS. 2. Without the largest +4.138; without the best pool (TWO) +4.257 → PASS.
+3. 9 / 6 → PASS, exactly 1.5 ×. 4. Worst −1.252 vs ½ Σ 3.788 → PASS.
+5. Halves +7.63 / −0.06 → **FAIL** (7 / 8 split; three GPRO fires share one minute, so this one depends on the tie order).
+6. Winners cut 1.252 vs ⅓ of the positives 3.262 → PASS.
+7. Placebo (first PnL ≤ 0 on 2 readings, same 15 positions): Σ +13.874 > +7.576 → **FAIL**, by a wide margin.
+**Verdict: not_met.** Waiting for the sell signal did worse than closing at the first break-even or loss reading: the sell condition
+adds nothing. Goes to the rejected list; `decisions.json` is left to the daily loop. The two 2099-SOL tick series were rescaled as
+stated in `hold-dead-trade.md`. Not covered: holds still open, and the outage 12-24 09:28Z – 12-25 08:30Z.

@@ -196,3 +196,23 @@ against this doc's policies: the record's `pnl_pct` at the first qualifying read
 (the registered −B − 2 pp allowance stays the comparison); `would_fire_count` > 1 marks a crossing that recovered and
 came back. Note for the grading: the shadow takes ONE qualifying reading; the enforce path needs two distinct
 valuations on the poller — the "two valuations ≤ −B" sensitivity is the closer model of what enforce would do.
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — re-graded with 8 newer records: **the 12-14 `met` no longer holds** (checks 3 and 5 fail)
+Eight records with `grace_stop_paused` since 12-14, tick-checked. Not counted: Pilly 8kL2efxX (−15.46 is one management reading;
+the poller's minimum was −11.57). Counted: Pilly E7mo3Le1 (worst −18.28 in the grace, then HOLD; no fire), LEAR 3poXStJP (−18.56, no
+fire) and five fires. Population 20, fires at B = 20: 12.
+
+| new fire | amt ◎ | first | worst in grace | final | Δ B20 − paused ◎ |
+|---|---|---|---|---|---|
+| Grinch FRN4EoPz | 3.750 | −16.15 | −20.45 | +10.08 | −1.203 |
+| Qavvi 75LSUEa2 | 3.999 | −18.44 | −22.17 | −0.14 | −0.874 |
+| GPRO 2PYkS2Sb | 2.999 | −16.98 | −23.31 | +1.56 | −0.707 |
+| 2099 7DLFZoqa | 0.300 | −23.84 | −23.84 | +2.03 | −0.072 |
+| FMM Cx4HAcr7 | 7.480 | −25.78 | −29.65 | −68.41 | +3.471 |
+
+1. 20 records, 12 fires → PASS. 2. Σ (B20 − paused) = +◎1.836 → PASS.
+3. Without the largest (FMM): **−◎1.635 → FAIL**. 4. Σ (B20 − active-15) = +◎1.341 → PASS.
+5. Recoveries cut 5 of 12 (Grinch, Qavvi, GPRO, 2099, TWO 4bLu), more than 1 in 3 → **FAIL**. 6. Allowance 4 pp: +◎1.194 → PASS.
+**Verdict on all records: not_met.** Four of the five new fires would have cut a position that came back; the total rests on FMM.
+Context: B = 25 has 4 fires, Σ +◎3.203, +◎0.105 without FMM. The operator already keeps the backstop log-only (12-20); nothing changes.
+Data note: the production stop line was −22.5 for 2099 7DLFZoqa and FMM (−15 before), so their first held-back reading is deeper.
