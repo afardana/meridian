@@ -612,6 +612,20 @@ t("a damaged record file: told once, kept aside, no deploy at all in enforce; sh
   } finally { fs.rmSync(file, { force: true }); for (const f of copies()) fs.rmSync(path.join(dir, f)); P._reloadPendingForTests(); }
 });
 
+t("the sale: never more than the wallet still holds, never more than was bought", async () => {
+  // 60 % of the token is sold by hand between the deposit's failure and the sale: the rest is sold, not the bought amount
+  const r = await go({ sendError: new Error("Simulation failed: x"), beforeSendError: () => { CUR.slot += 1; CUR.base = (CUR.base * 4n) / 10n; CUR.mark(); CUR.left = CUR.base; } });
+  assert.deepEqual(r.log.filter(([k]) => k === "sell").map((x) => x[1]), [String(CUR.left)]); assert.equal(r.res.runup_unwind.sold, true); assert.equal(CUR.base, 0n); assert.ok(CUR.left < CUR.bought);
+  closeAll();
+  const more = await go({ base: 7_000_000n, sendError: new Error("Simulation failed: x") });
+  assert.deepEqual(more.log.filter(([k]) => k === "sell").map((x) => x[1]), [String(CUR.bought)]); assert.equal(CUR.base, 7_000_000n);
+});
+
+t("the deposit is sent once; a plain deploy keeps its usual retries", async () => {
+  const r = await go(); assert.equal(r.res.entry_shape, "runup_two_sided"); assert.equal(CUR.sendRetries, 0); closeAll();
+  isLadder(await go({ impact: 9 }), /impact/); assert.equal(CUR.sendRetries, undefined);
+});
+
 t("one run-up entry per pool in 30 minutes after a failed one; the ladder is not blocked", async () => {
   await go({ sendError: new Error("Simulation failed: boom") });
   CUR = scenario({ slot: CUR.slot + 100 }); const again = await T.run(CUR);
@@ -810,7 +824,7 @@ t("/runup clear: refused while a pass works on the record; done between passes i
   const open = () => go({ buy: (a) => { a.on_signed("BUYSIG"); CUR.landBuy(a.amount); CUR.fail = () => true; return { success: false, error: "x" }; } }).then(() => { CUR.fail = () => false; return P.pendingEntries()[0].id; });
   // during the pass: refused, and the pass sells as it would have
   let id = await open(), said; const get = CUR.conn.getSignatureStatuses;
-  CUR.conn.getSignatureStatuses = async (...a) => { said ??= executor.runupPendingText(` clear ${id}`); return get(...a); };
+  CUR.conn.getSignatureStatuses = async (...a) => { said ??= executor.runupPendingText(` clear ${id}`); assert.equal(P.clearPending(id), null); return get(...a); };
   assert.equal((await pass())[0].outcome, "sold"); assert.match(said, /^Not cleared: the bot is settling this entry right now/); assert.equal(CUR.sold, CUR.bought); assert.equal(P.isSettling(id), false);
   closeAll();
   // between two passes: cleared, and nothing is sold or tracked afterwards
