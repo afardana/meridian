@@ -178,7 +178,7 @@ export function createPositionAgent(deps = {}) {
         const s = stateOf(p.position);
         s.pair = p.pair ?? s.pair; s.capital = Number(p.capital_sol) || 0;
         if (!(cfg.heartbeatMin > 0)) continue;
-        if (p.hands_off || (p.held && cfg.onHold === false) || s.standard || s.inflight || s.second) continue;
+        if (p.hands_off || p.blocked || (p.held && cfg.onHold === false) || s.standard || s.inflight || s.second) continue;
         if (now() - (s.look?.at ?? s.seenAt) >= cfg.heartbeatMin * 60_000) queueStandard(s, "heartbeat");
       }
     } catch (e) { ports.log(`[AGENT] heartbeat: ${untrustedText(e?.message, 120)}`); }
@@ -274,6 +274,7 @@ export function createPositionAgent(deps = {}) {
   function notNow(view, cfg) {
     if (!view) return "closed";
     if (view.hands_off) return "hands-off";
+    if (view.blocked) return view.blocked; // half-finished close, unresolved entry
     if (view.held && cfg.onHold === false) return "on HOLD (positionAgentOnHold=false)";
     if (view.ready !== true || view.suspect === true || view.reading?.pnl_pct == null) return "no usable reading";
     return null;

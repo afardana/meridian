@@ -24,7 +24,7 @@ export function createPollerPositionStep(deps) {
     if (operatorHold) {
       // Hold branch (hold-observer.js): record-only trackers + the thin-pool hold limit.
       let holdLimitExit = observeHeldPosition(p, heldRow, { source: "poller", confirmTicks, deps: holdObserverDeps() });
-      holdLimitExit = p.pnl_management_ready === false ? holdLimitExit : _agentHooks.onReading(p, holdLimitExit, { held: true });
+      holdLimitExit = _agentHooks.onReading(p, holdLimitExit, { held: true });
       if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
       if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: holdLimitExit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!holdLimitExit, fired: !!holdLimitExit });
       if (holdLimitExit) {
@@ -247,7 +247,7 @@ export function createManagementExitStep(deps) {
       // Hold branch (hold-observer.js): record-only trackers, the thin-pool hold limit (its second
       // caller; the 5 s poller is the first), the give-back alert and the downside shadow.
       let holdLimitExit = observeHeldPosition(p, heldRow, { source: "management", cfg: config.management, deps: holdObserverDeps() });
-      holdLimitExit = valuationUnsafe ? holdLimitExit : _agentHooks.onReading(p, holdLimitExit, { held: true });
+      holdLimitExit = _agentHooks.onReading(p, holdLimitExit, { held: true });
       if (holdLimitExit?.agent_latched && !holdLimitExit.hold_override) holdLimitExit = null; // the poller closes it within seconds, with the agent's own HOLD stamp
       if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
       if (holdLimitExit) {

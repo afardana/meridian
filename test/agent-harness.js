@@ -22,7 +22,7 @@ globalThis.fetch = async () => { throw new Error("offline"); };
 
 const swap = (s, a, b) => { if (!s.includes(a)) throw new Error(`hook: ${a}`); return s.replace(a, b); };
 const edits = {
-  [url("index.js")]: (s) => `${swap(s, "function agentCompletion(", "function agentCompletion(...a) { return globalThis.__h.ask(...a); }\nfunction __agentCompletion(")}
+  [url("index.js")]: (s) => `${swap(swap(s, "read: () => readPositionValuationIsolated(", "read: () => globalThis.__h.reread("), "function agentCompletion(", "function agentCompletion(...a) { return globalThis.__h.ask(...a); }\nfunction __agentCompletion(")}
 export function __startRuntime() {
   _agentRuntime = {
     waitBlocker: () => (_pnlPollTickActive ? "a poller tick is running" : null),
@@ -34,6 +34,7 @@ export function __startRuntime() {
       try { _pnlPollTickActive = true; return { ran: true, result: await work() }; } finally { release(); _pnlPollTickActive = false; }
     },
   };
+  _trailRereadRuntime = _agentRuntime; // the re-read's close takes the same flags
   syncAgentMode({ boot: true });
 }
 export async function __tick(rows) {
@@ -68,6 +69,13 @@ export const h = globalThis.__h = {
   logs: [], html: [], asks: [], tools: [], inFlight: new Map(), closeMs: 0, closeFails: 0, up: true,
   answer: () => ({ error: new Error("no provider") }),
   gatewayUp: () => h.up,
+  /** The trailing re-read (trailRereadShadowMode): the current figure after `rereadMs`. */
+  rereadMs: 1500,
+  async reread(addr) {
+    const w = h.world.get(addr);
+    await new Promise((r) => setTimeout(r, h.rereadMs));
+    return { status: "ok", reason: null, pnl_pct: w.pnl, quality: "valid", active_bin: w.bin, slot: 2, slot_max: 2, endpoint: "y" };
+  },
   world: new Map(),
   rows: () => [...h.world.values()].filter((w) => !S.peekTrackedPosition(w.position)?.closed).map((w) => rowOf(w)),
   async ask(o) {
@@ -82,7 +90,7 @@ export const h = globalThis.__h = {
     const pos = args.position_address;
     const t = S.getTrackedPosition(pos);
     const at = Date.now();
-    const rec = { tool, args, at, held: t.hold_mode === true, seq: t.agent_seq ?? null, stamp: t.agent_stamp ? { ...t.agent_stamp } : null, overlap: h.inFlight.has(pos), alreadyClosed: t.closed === true, handsOff: handsOffActive(t) };
+    const rec = { tool, args, at, held: t.hold_mode === true, seq: t.agent_seq ?? null, stamp: t.agent_stamp ? { ...t.agent_stamp } : null, overlap: h.inFlight.has(pos), alreadyClosed: t.closed === true, handsOff: handsOffActive(t), half: !!t.close_in_progress };
     h.tools.push(rec);
     if (tool !== "close_position") return { success: true };
     // The executor's HOLD guard, with the real authorisation.
