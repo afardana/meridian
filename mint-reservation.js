@@ -6,7 +6,7 @@
 //   - an entry does not start while a sale of the mint is running (it stays the SOL-only ladder);
 //   - a sale that starts while an entry holds the mint waits for it (waitForMint, bounded).
 
-const _reserved = new Map(), _selling = new Map();
+const _reserved = new Map(), _selling = new Map(), _closing = new Map();
 function hold(map, key) {
   map.set(key, (map.get(key) || 0) + 1);
   let held = true;
@@ -23,6 +23,10 @@ export const isMintReserved = (mint) => _reserved.has(String(mint));
 /** An exit / claim / dust sale of the mint is running. → end() */
 export const beginMintSale = (mint) => hold(_selling, String(mint));
 export const isMintBeingSold = (mint) => _selling.has(String(mint));
+
+/** A close of a position in this token runs, its after-close swap included. → end() */
+export const beginMintClose = (mint) => hold(_closing, String(mint));
+export const isMintClosing = (mint) => _closing.has(String(mint));
 
 export const MINT_WAIT_MS = 60_000;
 /** Wait until no entry holds the mint, at most maxMs. → ms waited */

@@ -31,7 +31,7 @@ import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor
 import { canonicalShape } from "../bin-shape.js";
 import { isValidTvlLiquidityValue, TVL_LIQUIDITY_NUMERIC_KEYS } from "../tvl-floor-liquidity.js";
 import { minDeployAmountSol, stripCallerDeployTags, applyLowConvictionSize } from "../deploy-sizing.js";
-import { setPositionInstruction, getTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, flushState, PROFIT_GRACE_STOP_LOSS_MODES, stampOpenTvlLanes } from "../state.js";
+import { setPositionInstruction, getTrackedPosition, peekTrackedPosition, getTrackedPositions, getDeferredExitSwaps, recordDeferredExitSwap, clearDeferredExitSwap, flushState, PROFIT_GRACE_STOP_LOSS_MODES, stampOpenTvlLanes } from "../state.js";
 import { simulatePnlCurve } from "../pnl-curve.js";
 import { simulatePool } from "../pool-simulator.js";
 import { predictRangeSurvival, binsToRangePct } from "../range-survival.js";
@@ -73,7 +73,7 @@ import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployR
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
-import { beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
+import { beginMintClose, beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
 import { settleTx, withDeadline } from "../tx-settle.js";
 import { PublicKey } from "@solana/web3.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
@@ -2049,7 +2049,9 @@ export async function sweepWalletDust(...args) {
   return withActivity("dust_sweep", () => sweepWalletDustInner(...args));
 }
 
-async function sweepWalletDustInner() {
+// skipMint(mint): left for the next sweep. The position agent's latched closes can run beside this sweep: between
+// a close and its own swap the returned tokens look like dust, and the close would find nothing left to sell.
+async function sweepWalletDustInner({ skipMint = () => false } = {}) {
   const out = { swept: [], skipped_large: [], reclaimed_atas: 0 };
   try {
     if (!config.management.dustSweepEnabled) return out;
@@ -2070,6 +2072,7 @@ async function sweepWalletDustInner() {
     for (const t of balances.tokens) {
       if (!t.mint || t.mint === SOL_MINT || t.symbol === "SOL") continue;
       if (t.mint === config.tokens?.USDC) continue;
+      if (skipMint(t.mint)) continue;
       if (isMintReserved(t.mint) || hasPendingMint(t.mint)) continue; // bought for a run-up entry that is being deposited right now
       // Skip mints belonging to an OPEN position — a wallet balance there is normally
       // claimed-fee residue. EXCEPTION: balances the exit-swap guard explicitly
@@ -2116,7 +2119,7 @@ async function sweepWalletDustInner() {
       const { listEmptyTokenAccounts, closeEmptyTokenAccount } = await import("./wallet.js");
       const empties = await listEmptyTokenAccounts();
       const candidates = empties.filter(
-        (e) => e.mint && !isMintReserved(e.mint) && !hasPendingMint(e.mint) && e.mint !== SOL_MINT && e.mint !== config.tokens?.USDC && !openMints.has(e.mint)
+        (e) => e.mint && !skipMint(e.mint) && !isMintReserved(e.mint) && !hasPendingMint(e.mint) && e.mint !== SOL_MINT && e.mint !== config.tokens?.USDC && !openMints.has(e.mint)
       );
       const batch = candidates.slice(0, 5);
       let reclaimedLamports = 0;
@@ -2153,7 +2156,10 @@ export async function executeTool(name, args = {}, opts = {}) {
     try { log("executor_warn", `${tool} refused: the bot is shutting down (no new transaction is started)`); } catch { /* logging must not throw here */ }
     return { error: "The bot is shutting down: no new transaction is started", tool };
   }
-  return withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts));
+  const mint = tool === "close_position" ? peekTrackedPosition(args?.position_address)?.base_mint : null;
+  if (!mint) return withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts));
+  const closed = beginMintClose(mint); // mint-reservation.js: the after-close swap is part of the call
+  try { return await withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts)); } finally { closed(); }
 }
 
 // defaultRange (call context, never an argument): the caller left a deploy's range to the bot.

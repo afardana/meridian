@@ -135,6 +135,7 @@ import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
 import { poolChoiceLine, tokenBestScore, tokenScoreText } from "./same-token-pool.js";
+import { isMintClosing } from "./mint-reservation.js";
 import { runupCandidateLine, runupEntryConfig, runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
 import { botHolderExcess, botHolderLimitFor, degenBotHolderLimit, degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
@@ -1628,7 +1629,7 @@ async function runPostCloseTxMaintenance({ closedCount = 0 } = {}) {
   _mgmtCycleCount++;
   if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
     _managementPhase = "dust_sweep"; // poll-gap cause label only
-    try { await sweepWalletDust(); }
+    try { await sweepWalletDust(...(_agentHooks.gates() ? [{ skipMint: isMintClosing }] : [])); }
     catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
     finally { _managementPhase = null; }
   }
