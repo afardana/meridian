@@ -374,7 +374,7 @@ export function createPositionAgent(deps = {}) {
       note(s, { ...base, answeredAt, ...who, why: parsed.why, outcome: "unusable" });
       if (++unusable >= AGENT_LIMITS.unusableInARow) {
         unusable = 0;
-        pause(T.selfPauseMs, `${AGENT_LIMITS.unusableInARow} unusable answers in a row`, `🧠 Position agent paused for ${Math.round(T.selfPauseMs / 60_000)} min: ${AGENT_LIMITS.unusableInARow} unusable answers in a row (last: ${parsed.why}). The fixed rules act as usual.`);
+        pause(T.selfPauseMs, `${AGENT_LIMITS.unusableInARow} unusable answers in a row`, `Position agent paused for ${Math.round(T.selfPauseMs / 60_000)} min: ${AGENT_LIMITS.unusableInARow} unusable answers in a row (last: ${parsed.why}). The fixed rules act as usual.`);
       }
       return null;
     }
