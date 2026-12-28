@@ -20,38 +20,44 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const url = (f) => pathToFileURL(path.join(ROOT, f)).href;
 globalThis.fetch = async () => { throw new Error("offline"); };
 
-const swap = (s, a, b) => { if (!s.includes(a)) throw new Error(`hook: ${a}`); return s.replace(a, b); };
+const swap = (s, a, b) => { if (!s.includes(a)) throw new Error(`hook: ${a}`); return s.replace(a, () => b); };
+/** The exclusive sections of startCronJobs, as they are written in index.js. */
+const between = (s, from, to) => { const i = s.indexOf(from), j = s.indexOf(to, i); if (i < 0 || j < 0) throw new Error(`cut: ${from}`); return s.slice(i, j + to.length); };
 const edits = {
   [url("index.js")]: (s) => `${swap(swap(s, "read: () => readPositionValuationIsolated(", "read: () => globalThis.__h.reread("), "function agentCompletion(", "function agentCompletion(...a) { return globalThis.__h.ask(...a); }\nfunction __agentCompletion(")}
+let _pnlPollBusy = false, _pnlDiscoveryBusy = false, _pnlDiscoveryPending = false;
+const queuePnlDiscovery = () => {};
 export function __startRuntime() {
-  _agentRuntime = {
-    waitBlocker: () => (_pnlPollTickActive ? "a poller tick is running" : null),
-    processBlocker: (addr, { owned = false } = {}) => (isDraining() ? "the process is shutting down" : globalThis.__h.inFlight.has(addr) ? "in flight" : !owned && _managementBusy ? "management" : null),
-    runExclusive: async (check, work) => {
-      const blocker = check();
-      if (blocker || _managementBusy || _pnlPollTickActive) return { ran: false, reason: blocker || "held" };
-      const release = _managementFlag.take("agent_close");
-      try { _pnlPollTickActive = true; return { ran: true, result: await work() }; } finally { release(); _pnlPollTickActive = false; }
-    },
-  };
-  _trailRereadRuntime = _agentRuntime; // the re-read's close takes the same flags
-  syncAgentMode({ boot: true });
+${between(s, "  const trailRereadProcessBlocker =", "runExclusive: runTrailRereadExclusive,\n  };")}
 }
+/** Flags other parts of the bot hold: a screening cycle, a dashboard close, a skim, a discovery read. */
+export function __set(o) {
+  if ("screening" in o) _screeningBusy = o.screening;
+  if ("screeningMode" in o) _screeningCycleMode = o.screeningMode;
+  if ("command" in o) _commandCloseInFlight = o.command;
+  if ("skim" in o) _skimSendInFlight = o.skim;
+  if ("discovery" in o) _pnlDiscoveryBusy = o.discovery;
+}
+export const __flags = () => ({ management: _managementBusy, poll: _pnlPollBusy, tick: _pnlPollTickActive });
 export async function __tick(rows) {
-  if (_pnlPollTickActive || _managementBusy) return "skipped";
   syncAgentMode();
-  _pnlPollTickActive = true;
-  try { for (const p of rows) if (await pollerPositionStep(p, { confirmTicks: 2, screenFirstTick: false, tickReadSlots: { slot: 1, slotMax: 1, endpoint: "x" } }) === "stop") break; } finally { _pnlPollTickActive = false; }
+  const skip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
+  if (skip) return "skipped:" + skip;
+  _pnlPollBusy = _pnlPollTickActive = true;
+  try { for (const p of rows) if (await pollerPositionStep(p, { confirmTicks: 2, screenFirstTick: false, tickReadSlots: { slot: 1, slotMax: 1, endpoint: "x" } }) === "stop") break; } finally { _pnlPollBusy = _pnlPollTickActive = false; }
 }
-export async function __manage(rows) {
+/** The management cycle's part that acts; alsoMs: it keeps the flag this much longer (another close, a dust sweep). */
+export async function __manage(rows, alsoMs = 0) {
   if (_managementBusy) return "skipped";
   const release = _managementFlag.take("management_cycle");
   try {
+    if (_agentHooks.running()) await _closeRunner.runDue(getTrackedPositions(true));
     const exitMap = new Map();
     for (const p of rows) await managementExitStep(p, { exitMap, tvlFloorCfg: { mode: "off" }, tvlLiqReads: null, positionData: rows, flowInputs: null });
     const map = new Map();
     for (const p of rows) map.set(p.position, exitMap.has(p.position) ? await buildExitAction(p, exitMap.get(p.position)) : { action: "STAY" });
     await executeManagementActions(rows, map);
+    if (alsoMs) await new Promise((r) => setTimeout(r, alsoMs));
   } finally { release(); }
 }
 export { setAgentMode as __setAgentMode, agentStatus as __agentStatus, handleAgentTextCommand as __text, agentView as __view, syncAgentMode as __sync };
@@ -92,10 +98,18 @@ export const h = globalThis.__h = {
     const at = Date.now();
     const rec = { tool, args, at, held: t.hold_mode === true, seq: t.agent_seq ?? null, stamp: t.agent_stamp ? { ...t.agent_stamp } : null, overlap: h.inFlight.has(pos), alreadyClosed: t.closed === true, handsOff: handsOffActive(t), half: !!t.close_in_progress };
     h.tools.push(rec);
+    if (tool === "claim_fees") {
+      if (rec.overlap) return { success: false, error: "refused" };
+      h.inFlight.set(pos, "claim");
+      S.noteAgentOperation(pos);
+      try { if (h.claimMs) await new Promise((r) => setTimeout(r, h.claimMs)); rec.done = true; return { success: true }; } finally { h.inFlight.delete(pos); }
+    }
     if (tool !== "close_position") return { success: true };
     // The executor's HOLD guard, with the real authorisation.
     if (t.hold_mode === true && args.operator !== true && !holdOverrideActive(t, config.management, args.hold_override)) { rec.blocked = true; return { success: false, blocked: true, reason: "On Hold" }; }
-    if (rec.overlap || t.closed) return { success: false, error: "already in progress" };
+    // position-op-guard.js: a close waits for a claim, at most 20 s.
+    for (const t0 = Date.now(); h.inFlight.get(pos) === "claim" && Date.now() - t0 < 20_000;) await new Promise((r) => setTimeout(r, 250));
+    if (h.inFlight.get(pos) === "close" || t.closed) return { success: false, error: "already in progress" };
     h.inFlight.set(pos, "close");
     S.noteAgentOperation(pos);
     try {
@@ -137,9 +151,9 @@ export function open({ pnl = 0, held = false, capital = 1 } = {}) {
 }
 function rowOf(w) {
   return {
-    position: w.position, pool: w.pool, pair: S.peekTrackedPosition(w.position).pool_name, pnl_pct: w.pnl, pnl_basis: "sol", pnl_quality: "valid", pnl_management_ready: w.ready !== false, pnl_pct_reported: w.pnl,
+    position: w.position, pool: w.pool, pair: S.peekTrackedPosition(w.position).pool_name, pnl_pct: w.pnl, pnl_basis: "sol", pnl_quality: "valid", pnl_management_ready: w.ready !== false, pnl_pct_reported: w.reported === undefined ? w.pnl : w.reported,
     active_bin: w.bin, lower_bin: -69, upper_bin: 0, bin_step: 100, in_range: true, net_deposit_sol: w.net, net_deposit_usd: w.net * 150, deposit_sol: w.net, total_value_sol: w.net * (1 + w.pnl / 100) + (w.tick % 2) * 1e-9,
-    total_value_usd: w.net, total_value_true_usd: 150, unclaimed_fees_usd: 0, fee_per_tvl_24h: 20, fee_y_amount_raw: 0, fee_x_amount_raw: 0, pnl_sol_rule: (w.net * w.pnl) / 100, age_minutes: 60,
+    total_value_usd: w.net, total_value_true_usd: 150, unclaimed_fees_usd: w.fees ?? 0, fee_per_tvl_24h: 20, fee_y_amount_raw: w.fees ?? 0, fee_x_amount_raw: 0, pnl_sol_rule: (w.net * w.pnl) / 100, age_minutes: 60,
   };
 }
 /** One poller tick over every open position; each reading is a new valuation (the PnL moves by a hair). */
@@ -147,11 +161,23 @@ export async function tick() { for (const w of h.world.values()) { w.tick++; w.p
 /** `n` ticks, 5 s apart, timers running in between. */
 export async function ticks(n) { for (let i = 0; i < n; i++) { await tick(); await flush(); await advance(5_000); } }
 
+/** 16 min of quiet readings, so that a reading counts as proven (reading-proof.js); nothing is asked meanwhile. */
+export async function settle() {
+  const { up, answer } = h;
+  h.answer = () => ({ action: "hold", reason: "quiet" });
+  for (let i = 0; i < 33; i++) { await tick(); await flush(); mock.timers.tick(30_000); await flush(); }
+  await advance(5_000, 1_000);
+  await tick(); await flush();
+  Object.assign(h, { up, answer });
+  h.asks.length = 0;
+}
+
 export function reset(over = {}) {
   for (const w of h.world.values()) if (!w.row().closed) S.recordClose(w.position, "test over");
   h.world.clear();
-  Object.assign(h, { closeMs: 0, closeFails: 0, up: true, answer: () => ({ error: new Error("no provider") }) });
+  Object.assign(h, { closeMs: 0, closeFails: 0, claimMs: 0, up: true, answer: () => ({ error: new Error("no provider") }) });
   h.inFlight.clear();
+  I.__set({ screening: false, screeningMode: "off", command: false, skim: false, discovery: false });
   for (const k of ["logs", "html", "asks", "tools"]) h[k].length = 0;
   S.saveAgentBook({});
   Object.assign(config.management, {

@@ -3,14 +3,17 @@
  *
  * `submit(decision)` believes nothing it is told: mode, draining, the row, HOLD and hands-off, the decision
  * counter, the decision's age, the limits and the two-look rule are checked here, again inside the exclusive
- * section, and a close is judged once more on a fresh read. Anything not clean → nothing happens and the
- * fixed rules go on. It also ends windows (timer, or an answer) with the rule's own latched exit.
+ * section, and a close is judged once more on a fresh read, which must also be proven (reading-proof.js).
+ * Anything not clean → nothing happens and the fixed rules go on.
  *
- * One close at a time and never beside the poller, a management cycle or another operation on the
- * position: the check and the take of the flags are one synchronous step (index.js runAgentExclusive).
- * All dependencies are injected.
+ * It also runs the exits the rules latched: a window that ends (timer, or an answer), and a deferral that
+ * reached its limit, saw no trusted reading for 20 s (stop) / 60 s (softer rule), or ran out unjudged. Its own
+ * timers see to that, not the poller. Such a rule exit waits only for a poller tick or a close of the same
+ * position, not for a management or screening cycle (runLatched), and goes before anything the agent wants
+ * for itself. An agent close waits for every flag; an agent claim takes none (it never pauses the poller).
+ * Check and take of the flags are one synchronous step (index.js). All dependencies are injected.
  */
-import { endWindow, familyLabel, historyOf, latchedExit, positionAgentConfig, recordDecision, tripwireNext, AGENT_REASON_MAX } from "./position-agent-gate.js";
+import { dueExit, endDeferral, endWindow, familyLabel, historyOf, latchedExit, makeCloseDue, positionAgentConfig, recordDecision, tripwireNext, AGENT_END_GRACE_MS, AGENT_REASON_MAX, AGENT_SILENCE_MS } from "./position-agent-gate.js";
 
 export const AGENT_RUNNER = Object.freeze({
   lookMinMs: 45_000, lookMaxMs: 90_000, // second look: asked this long after the first answer
@@ -18,6 +21,7 @@ export const AGENT_RUNNER = Object.freeze({
   ageUrgentMs: 15_000, ageMs: 60_000,
   waitUrgentMs: 3_000, waitMs: 20_000, stepMs: 100,
   claimEveryMs: 60 * 60_000,
+  retryMs: 5_000, // a latched close that failed is tried again this long later
 });
 export const AGENT_DECISIONS = Object.freeze(["let_rule_act", "defer", "hold", "close", "claim", "note"]);
 const HOUR = 3_600_000;
@@ -29,7 +33,8 @@ const clip = (v, n) => Array.from(String(v ?? "").replace(/\s+/g, " ").trim()).s
 /**
  * deps: mgmt(), hooks (position-agent-hooks.js), getRow(addr), updateFields(addr, fn), getBook(), saveBook(b),
  *   isDraining(), handsOff(row), unsettled(row), operationInFlight(addr), busyElsewhere(addr) (a straddle decision or a close back-off),
- *   waitBlocker(), processBlocker(addr, { owned }), runExclusive(check, work), readRow(addr),
+ *   waitBlocker(), processBlocker(addr, { owned }), runExclusive(check, work), latchedBlocker(addr), runLatched(check, work),
+ *   claimWorthIt(p) (the bot's own claim minimum), bootId, readRow(addr),
  *   buildExitAction(p, exit, extra), execute(p, action) → report, clearHistory(addr), finalizeExit(exit),
  *   onEvent(event), now, sleep, setTimer, clearTimer, log
  */
@@ -37,7 +42,10 @@ export function createCloseRunner(deps) {
   const { now = Date.now, log = () => {}, hooks, onEvent = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = deps;
   const sleep = deps.sleep || ((ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }));
   const looks = new Map();  // position → the first "close" answer waiting for its second look
-  const timers = new Map(); // position → { episode, timer }
+  const timers = new Map(); // position → { episode, timer } : open windows
+  const watches = new Map(); // position → { id, since, next, timer } : deferrals
+  const due = new Map();    // position → promise of the latched exit being run
+  let generation = 0;       // stop() ends every loop of the generation before it
   const busy = new Set();   // positions with an execution under way here
   const cfg = () => positionAgentConfig(deps.mgmt());
   const line = (text) => { try { log("position_agent", `[AGENT] ${text}`); } catch { /* log only */ } };
@@ -104,9 +112,9 @@ export function createCloseRunner(deps) {
     for (;;) {
       const gone = check();
       if (gone) return { ran: false, reason: gone };
-      const wait = deps.waitBlocker() || deps.processBlocker(addr);
+      const wait = (due.size ? "a rule's exit goes first" : null) || deps.waitBlocker() || deps.processBlocker(addr);
       if (!wait) {
-        const res = await deps.runExclusive(() => deps.processBlocker(addr) || check(), work);
+        const res = await deps.runExclusive(() => (due.size ? "a rule's exit goes first" : null) || deps.processBlocker(addr) || check(), work);
         if (res?.ran) return res;
       }
       if (now() - t0 >= waitMs) return { ran: false, reason: wait || "the flags were taken", busy: true };
@@ -124,7 +132,40 @@ export function createCloseRunner(deps) {
     });
   }
 
-  // ── Windows ───────────────────────────────────────────────────────────────
+  // ── Exits the rules latched ───────────────────────────────────────────────
+  /**
+   * Runs a latched exit as soon as no poller tick and no close of this position runs, however long that takes;
+   * ends without it only when `claim()` finds nothing left to run. One at a time per position.
+   */
+  function runDueExit(addr, claim) {
+    const running = due.get(addr);
+    if (running) return running;
+    const mine = generation;
+    const check = () => (mine !== generation ? "stopped" : deps.isDraining() ? "shutting down" : cfg().mode !== "on" ? "mode changed" : null);
+    const loop = async () => {
+      for (;;) {
+        const gone = check() || (claim({ peek: true }) ? null : "nothing left to run");
+        if (gone) return { ran: false, reason: gone };
+        if (!deps.latchedBlocker(addr)) {
+          const res = await deps.runLatched(() => check() || deps.latchedBlocker(addr) || (claim({ peek: true }) ? null : "nothing left to run"), async () => {
+            const { exit, id } = claim({ peek: false }); // in this synchronous step: the poller finds nothing to run any more
+            const last = hooks.lastRow(addr)?.row;
+            const p = last ? { ...last } : { position: addr, pool: deps.getRow(addr).pool, pair: pairOf(addr) };
+            log("position_agent", `[AGENT_DEFER] ${p.pair}: closing — ${exit.reason}`);
+            return runClose(p, exit, id, { exit_context: exit.agent_exit_context });
+          });
+          if (res?.ran) return res;
+        }
+        await sleep(AGENT_RUNNER.stepMs);
+      }
+    };
+    const done = loop()
+      .catch((e) => { line(`${pairOf(addr)}: closing for the rule failed (${e?.message || e})`); return { ran: false, reason: "error" }; })
+      .finally(() => { if (due.get(addr) === done) due.delete(addr); });
+    due.set(addr, done);
+    return done;
+  }
+
   function disarm(addr) { const t = timers.get(addr); if (t) { clearTimer(t.timer); timers.delete(addr); } }
   function armWindow(addr, episode, until) {
     disarm(addr);
@@ -133,28 +174,56 @@ export function createCloseRunner(deps) {
     timers.set(addr, { episode, timer });
   }
 
-  /** The window ends: the rule's latched exit runs now. When nothing is free, the next poller tick does it. */
-  async function finishWindow(addr, episode, { timeout = false } = {}) {
+  /** The window ends: the rule's latched exit runs now. */
+  function finishWindow(addr, episode, { timeout = false } = {}) {
+    return runDueExit(addr, ({ peek }) => {
+      const w = deps.getRow(addr)?.agent_window;
+      if (w?.episode !== episode) return null;
+      if (peek) return true;
+      deps.updateFields(addr, (row) => endWindow(row, now(), { timeout }));
+      disarm(addr);
+      return { id: episode, exit: latchedExit(w, timeout ? "no answer from the position agent in time" : "the position agent let the rule act") };
+    });
+  }
+
+  function unwatch(addr) { const w = watches.get(addr); if (w) { clearTimer(w.timer); watches.delete(addr); } }
+  /** Start (or move) the timer of this position's deferral. */
+  function watchDeferral(addr) {
+    const d = deps.getRow(addr)?.agent_deferral;
+    const old = watches.get(addr);
+    unwatch(addr);
+    if (!d) return;
+    const w = old?.id === d.id ? old : { id: d.id, since: now(), next: 0 };
+    if (d.limit_hit_at != null) w.next = Math.max(w.next, msOf(d.limit_hit_at) + 1_000); // the tick that saw it closes by itself
+    const at = d.limit_hit_at != null ? w.next : Math.min(silentAt(addr, w, d), msOf(d.until) + AGENT_END_GRACE_MS);
+    w.timer = setTimer(() => { watches.delete(addr); void onWatch(addr, w); }, Math.max(0, at - now()));
+    w.timer?.unref?.();
+    watches.set(addr, w);
+  }
+  const silentAt = (addr, w, d) => Math.max(w.since, hooks.trustedAt(addr) ?? 0) + AGENT_SILENCE_MS[d.class];
+  async function onWatch(addr, w) {
     try {
-      const open = () => { const w = deps.getRow(addr)?.agent_window; return w?.episode === episode ? w : null; };
-      const check = () => (deps.isDraining() ? "shutting down" : cfg().mode !== "on" ? "mode changed" : open() ? null : "the window is gone");
-      const res = await exclusively(addr, check, async () => {
-        const w = open(); // claimed in this synchronous step: the poller finds no window any more
-        deps.updateFields(addr, (row) => endWindow(row, now(), { timeout }));
-        disarm(addr);
-        const last = hooks.lastRow(addr)?.row;
-        const row = deps.getRow(addr);
-        const p = last ? { ...last } : { position: addr, pool: row.pool, pair: pairOf(addr) };
-        const exit = latchedExit(w, timeout ? "no answer from the position agent in time" : "the position agent let the rule act");
-        log("position_agent", `[AGENT_DEFER] ${p.pair}: closing — ${exit.reason}`);
-        return runClose(p, exit, episode, { exit_context: exit.agent_exit_context });
-      }, AGENT_RUNNER.waitUrgentMs);
-      if (!res.ran && res.busy && open()) deps.updateFields(addr, (row) => ({ agent_window: { ...row.agent_window, until: iso(now()) } }));
-      return res;
-    } catch (e) {
-      line(`${pairOf(addr)}: ending the window failed (${e?.message || e}) — the next poller tick closes`);
-      return { ran: false, reason: "error" };
-    }
+      const row = deps.getRow(addr);
+      let d = row?.agent_deferral;
+      if (!d || d.id !== w.id || row.closed || row.close_in_progress /* close-resume.js finishes it */ || cfg().mode !== "on" || deps.isDraining()) return;
+      if (d.limit_hit_at == null) {
+        const silent = now() >= silentAt(addr, w, d);
+        if (!silent && now() < msOf(d.until) + AGENT_END_GRACE_MS) { watches.set(addr, w); return watchDeferral(addr); }
+        const end = silent ? "no_reading" : "unjudged";
+        const closes = silent || d.class === "stop";
+        deps.updateFields(addr, (r) => (closes ? makeCloseDue(r, end, now()) : endDeferral(r, end, now())));
+        event({ type: "ended", p: { position: addr, pair: pairOf(addr) }, end, deferral: d, pnl: null });
+        if (!closes) { hooks.noteDeferral(addr, null); return; }
+        d = deps.getRow(addr).agent_deferral;
+      }
+      await runDueExit(addr, ({ peek }) => {
+        const x = deps.getRow(addr)?.agent_deferral;
+        if (x?.id !== w.id || x.limit_hit_at == null || deps.getRow(addr).closed) return null;
+        return peek ? true : { id: x.id, exit: dueExit(x) };
+      });
+      const left = deps.getRow(addr);
+      if (left && !left.closed && left.agent_deferral?.id === w.id) { w.next = now() + AGENT_RUNNER.retryMs; watches.set(addr, w); watchDeferral(addr); }
+    } catch (e) { line(`${pairOf(addr)}: watching the deferral failed (${e?.message || e})`); }
   }
 
   // ── Decisions ─────────────────────────────────────────────────────────────
@@ -189,13 +258,14 @@ export function createCloseRunner(deps) {
   async function answerBreach(d, no) {
     const row = deps.getRow(d.position);
     const w = row.agent_window;
-    const reading = hooks.freshReading(d.position) || (w?.episode === d.episode && w.pnl_pct != null ? { pnl_pct: w.pnl_pct, trusted: true } : null);
+    const reading = hooks.freshReading(d.position); // null: nothing is granted on a figure nobody has just seen
     const res = recordDecision(row, d, reading, cfg(), now(), hooks.context(d.position, row));
     if (res.patch) deps.updateFields(d.position, () => res.patch);
     if (res.accepted) noteDecision(d, d.action);
     if (res.effect === "deferred") {
       disarm(d.position);
       hooks.noteDeferral(d.position, res.deferral);
+      watchDeferral(d.position);
       event({ type: "granted", p: { position: d.position, pair: pairOf(d.position) }, deferral: res.deferral, clamped: res.clamped });
       return { accepted: true, executed: true, clamped: res.clamped ?? null };
     }
@@ -207,20 +277,33 @@ export function createCloseRunner(deps) {
     return res.accepted ? { accepted: true, executed: false, clamped: res.clamped ?? null } : no(res.why);
   }
 
+  /** Why the agent may not claim this position's fees now, or null. */
+  function claimBlocker(addr, seq) {
+    const row = deps.getRow(addr);
+    const seen = hooks.lastRow(addr);
+    if (row?.agent_window || row?.agent_deferral || (Number(row?.pending_exit_count) > 0 && row.pending_exit_action)) return "a rule is about to close this position";
+    if (!seen || now() - seen.at > AGENT_RUNNER.waitMs) return "no fresh reading";
+    if (!deps.claimWorthIt(seen.row)) return "the unclaimed fees are under the bot's own claim minimum";
+    const proof = hooks.proof(addr);
+    return actionBlocker(addr, seq) || (proof.ok ? null : `the reading is not proven (${proof.why})`);
+  }
+  /**
+   * Holds no flag: the poller goes on with every position while the claim is sent, and a close of this one
+   * waits for it at most 20 s (position-op-guard.js).
+   */
   async function claim(d, no) {
-    const row = deps.getRow(d.position);
-    if (now() - (msOf(row.agent_claimed_at) || 0) < AGENT_RUNNER.claimEveryMs) return no("claimed less than an hour ago");
-    if (busy.has(d.position)) return no("already acting on this position");
-    busy.add(d.position);
+    const addr = d.position;
+    if (now() - (msOf(deps.getRow(addr).agent_claimed_at) || 0) < AGENT_RUNNER.claimEveryMs) return no("claimed less than an hour ago");
+    if (busy.has(addr)) return no("already acting on this position");
+    const blocked = (due.size ? "a rule's exit goes first" : null) || deps.processBlocker(addr) || claimBlocker(addr, d.agent_seq);
+    if (blocked) return no(blocked);
+    busy.add(addr);
     try {
-      const res = await exclusively(d.position, () => actionBlocker(d.position, d.agent_seq), async () => {
-        const p = hooks.lastRow(d.position)?.row ?? { position: d.position, pool: row.pool, pair: pairOf(d.position) };
-        noteDecision(d, "claim");
-        deps.updateFields(d.position, (r) => ({ agent_claimed_at: iso(now()), agent_seq: r.agent_seq + 1 }));
-        return deps.execute(p, { action: "CLAIM" });
-      }, AGENT_RUNNER.waitMs);
-      return res.ran ? { accepted: true, executed: true } : no(res.reason);
-    } finally { busy.delete(d.position); }
+      noteDecision(d, "claim");
+      deps.updateFields(addr, (r) => ({ agent_claimed_at: iso(now()), agent_seq: r.agent_seq + 1 }));
+      await deps.execute({ ...hooks.lastRow(addr).row }, { action: "CLAIM" });
+      return { accepted: true, executed: true };
+    } finally { busy.delete(addr); }
   }
 
   async function close(d, no) {
@@ -230,6 +313,8 @@ export function createCloseRunner(deps) {
     const row = deps.getRow(addr);
     if (row.agent_window || row.agent_deferral?.limit_hit_at) return no("a rule is closing this position");
     const t = now();
+    const proven = hooks.proof(addr);
+    if (!proven.ok) { looks.delete(addr); return no(`the reading is not proven (${proven.why})`); }
     const limit = closesLeft(t);
     if (limit) { event({ type: "limit", p: { position: addr, pair: pairOf(addr) }, why: limit }); return no(limit); }
 
@@ -250,10 +335,12 @@ export function createCloseRunner(deps) {
       let refused = null;
       const res = await exclusively(addr, () => actionBlocker(addr, d.agent_seq) || (now() - msOf(d.answered_at) > AGENT_RUNNER.ageMs ? "answer too old" : null), async () => {
         const p = await deps.readRow(addr).catch(() => null);
-        const pnl = num(p?.pnl_pct);
+        const proof = hooks.proof(addr, p, { note: true });
+        const pnl = proof.pnl; // the figure the model was shown: plain, or on the cost basis after a partial withdrawal
         // After the await, before anything is written: every check again, on the fresh reading.
         refused = actionBlocker(addr, d.agent_seq) || deps.processBlocker(addr, { owned: true }) || closesLeft(now())
           || (!p || pnl == null || p.pnl_management_ready === false || p.pnl_pct_suspicious === true || p.flow_pending || deps.getRow(addr).capital_rebase_pending ? "the fresh reading is not usable" : null)
+          || (proof.ok ? null : `the fresh reading is not proven (${proof.why})`)
           || (Math.abs(pnl - shown) > AGENT_RUNNER.driftPp ? `PnL moved from ${shown.toFixed(2)}% to ${pnl.toFixed(2)}% since the question` : null);
         if (refused) return null;
         const book = deps.getBook();
@@ -261,7 +348,8 @@ export function createCloseRunner(deps) {
         noteDecision(d, "close", { pnl_pct: pnl });
         deps.updateFields(addr, (r) => ({ agent_seq: r.agent_seq + 1, agent_history: { ...historyOf(r), closes: historyOf(r).closes + 1 } }));
         // The model's words never enter the close reason: bookkeeping reads reasons (they are in agent_last and Telegram).
-        const exit = deps.finalizeExit({ action: "AGENT_CLOSE", rule: "agent", confirm_ticks: 1, reason: `Position agent: closed at ${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}%` });
+        const { plain } = proof;
+        const exit = deps.finalizeExit({ action: "AGENT_CLOSE", rule: "agent", confirm_ticks: 1, reason: `Position agent: closed at ${plain >= 0 ? "+" : ""}${plain.toFixed(2)}%` });
         line(`${p.pair}: closing at ${pnl.toFixed(2)}% on two agreeing looks — ${clip(d.reason, AGENT_REASON_MAX)} (positionAgentMode=on)`);
         event({ type: "close", p, held: deps.getRow(addr).hold_mode === true, reason: clip(d.reason, AGENT_REASON_MAX) });
         return runClose(p, exit, d.decision_id, {});
@@ -280,7 +368,24 @@ export function createCloseRunner(deps) {
   }
 
   return {
-    submit, armWindow, finishWindow, withStamp,
+    submit, armWindow, finishWindow, withStamp, watchDeferral,
+    /** After a start: the timers of what the rows still carry. */
+    resume(rows) {
+      for (const row of rows) {
+        const w = row.agent_window;
+        if (w && w.boot_id !== deps.bootId) deps.updateFields(row.position, (r) => endWindow(r, now())); // an earlier process: the rule confirms again
+        else if (w) armWindow(row.position, w.episode, msOf(w.until));
+        if (row.agent_deferral) watchDeferral(row.position);
+      }
+    },
+    /** Latched exits that are due or running, to the end (the management cycle calls it before anything else). */
+    async runDue(rows) {
+      for (const row of rows) {
+        if (row.agent_window && now() >= msOf(row.agent_window.until)) void finishWindow(row.position, row.agent_window.episode, { timeout: true });
+        else if (row.agent_deferral?.limit_hit_at != null && !due.has(row.position)) { const w = watches.get(row.position) ?? { id: row.agent_deferral.id, since: now(), next: 0 }; unwatch(row.position); void onWatch(row.position, w); }
+      }
+      await Promise.all([...due.values()]);
+    },
     /** A closed position's record: tripwire 1. */
     notePerformance(entry) {
       if (!entry?.agent?.deferrals?.length) return;
@@ -295,8 +400,9 @@ export function createCloseRunner(deps) {
     resetTripwire() { const { tripwire: _old, ...rest } = deps.getBook(); deps.saveBook(rest); }, // eslint-disable-line no-unused-vars
     closesToday: () => (deps.getBook().closes || []).filter((x) => now() - x < 24 * HOUR).length,
     windowsOpen: () => timers.size,
+    watching: () => watches.size,
     /** Scheduler stop: no timer fires any more; what is in the rows is judged by the next poller tick or start. */
-    stop() { for (const addr of [...timers.keys()]) disarm(addr); looks.clear(); },
-    forget(addr) { looks.delete(addr); disarm(addr); },
+    stop() { generation++; for (const addr of [...timers.keys()]) disarm(addr); for (const addr of [...watches.keys()]) unwatch(addr); looks.clear(); },
+    forget(addr) { looks.delete(addr); disarm(addr); unwatch(addr); },
   };
 }

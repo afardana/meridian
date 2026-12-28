@@ -1,5 +1,5 @@
 // The integrated position agent end to end (plan 20): test/agent-harness.js runs the real index.js wiring.
-import { h, I, S, K, config, open, tick, ticks, advance, flush, reset, closes, mode, T0, holdOverrideActive } from "./agent-harness.js";
+import { h, I, S, K, config, open, tick, ticks, advance, flush, reset, closes, mode, settle, T0, holdOverrideActive } from "./agent-harness.js";
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -90,8 +90,8 @@ test("a deferral that runs out closes when the rule still applies, keeps the pos
 test("discretionary close of a HELD position: two agreeing looks, one close, through the position_agent stamp", async () => {
   await mode("on");
   const w = open({ pnl: 6, held: true });
+  await settle();
   h.answer = () => ({ action: "close", reason: "volume is gone, stop loss likely" });
-  await ticks(2);
   S.setPositionInstruction(w.position, "watch it"); // wakes a look
   await ticks(4);
   assert.equal(h.asks.length, 1);
@@ -217,8 +217,9 @@ test("a deferral on a trailing exit ends when the operator tops up, and the rule
 
 test("limits: closes per hour across the book; tripwire after five stops that ended worse than the rule", async () => {
   await mode("on");
-  S.saveAgentBook({ closes: [1, 2, 3, 4].map((i) => Date.now() - i * 60_000) });
   const w = open({ pnl: 6 });
+  await settle();
+  S.saveAgentBook({ closes: [1, 2, 3, 4].map((i) => Date.now() - i * 60_000) });
   h.answer = () => ({ action: "close", reason: "x" });
   await ticks(2);
   const seq = S.ensureAgentSeq(w.position), now = Date.now();

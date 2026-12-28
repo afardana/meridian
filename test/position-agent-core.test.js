@@ -25,7 +25,8 @@ function harness(t, { cfg = {}, n = 1, ask = () => '{"action":"hold","reason":"q
     getView: (a) => {
       const p = h.positions.get(a);
       return p && { agent_seq: p.seq, row: { pool: `Pool${a}`, amount_sol: p.capital }, reading: { position: a, pool: `Pool${a}`, pair: `${a}-SOL`, pnl_pct: p.pnl, active_bin: p.bin, lower_bin: -588, upper_bin: -519, bin_step: 100, in_range: true, fee_x_amount_raw: 0, fee_y_amount_raw: p.fees ?? 0 },
-        reading_at: Math.floor(Date.now() / h.readingEvery) * h.readingEvery, ready: p.ready, suspect: p.suspect, owner: "bot", held: p.held, hands_off: p.hands_off, grace_min_left: 0, rules: [], deferral: p.deferral ?? { active: null, stop_left: 1, soft_left: {}, minutes_left: 90 }, pool: null };
+        reading_at: Math.floor(Date.now() / h.readingEvery) * h.readingEvery, ready: p.ready, suspect: p.suspect, owner: "bot", held: p.held, hands_off: p.hands_off, grace_min_left: 0, rules: [], deferral: { levels: { stop_loss: -22.5 }, stop_loss_pct: -22.5, ...(p.deferral ?? { active: null, stop_left: 1, soft_left: {}, minutes_left: 90 }) }, pool: null,
+        proof: p.proof ?? { ok: true, why: null, pnl: p.pnl, plain: p.pnl, explained: true }, claim_worth_it: (p.fees ?? 0) > 0 };
     },
     tickRing: () => [], candles: async () => [],
     ask: (o) => {
@@ -413,15 +414,63 @@ test("why rows come from the journal, else from memory", async (t) => {
   assert.deepEqual(await h.agent.recentDecisions("unknown"), []);
 });
 
-test("defer bounds: never wider than the config, refused without room", () => {
+test("defer bounds: what the gate grants on that reading, refused without room", () => {
   const c = config();
-  const view = (pnl, deferral = {}) => ({ reading: { pnl_pct: pnl }, deferral });
+  const view = (pnl, deferral = {}) => ({ reading: { pnl_pct: pnl }, deferral: { levels: { stop_loss: -22.5 }, stop_loss_pct: -22.5, ...deferral } });
   const stop = { family: "stop_loss", class: "stop", threshold_pct: -22.5 };
   assert.equal(deferBounds(view(-22.6), stop, c).minFloorPnlPct, -26.5); // threshold − 4, not reading − 4
   assert.equal(deferBounds(view(-26.2), stop, c), null); // 0.3 pp of room
   assert.equal(deferBounds(view(3), { family: "trailing_tp", class: "soft", threshold_pct: 3.1 }, c).minFloorPnlPct, 0);
   assert.equal(deferBounds(view(3, { minutes_left: 4 }), { family: "trailing_tp", class: "soft" }, c).maxMinutes, 4);
+  assert.equal(deferBounds(view(-20.5), { family: "trailing_tp", class: "soft" }, c).minFloorPnlPct, -22.5); // never under the stop
+  assert.equal(deferBounds(view(-19, { levels: { young_stop: -18, stop_loss: -20 }, stop_loss_pct: -20 }), { family: "young_stop", class: "stop" }, c).minFloorPnlPct, -20); // the next deeper stop
+  assert.equal(deferBounds(view(4, { floors: { soft: 2.5, stop: null } }), { family: "trailing_tp", class: "soft" }, c).minFloorPnlPct, 2.5); // an earlier limit stays
   for (const x of [deferBounds(view(null), stop, c), deferBounds(view(-22.6, { minutes_left: 0 }), stop, c), deferBounds(view(-22.6), { ...stop, class: "x" }, c), deferBounds(view(-22.6), stop, config({ stop: { maxMin: 0, maxLossPp: 4, maxCount: 1 } }))]) assert.equal(x, null);
+});
+
+test("the bounds offered are exactly what the gate grants, over random rows and settings", async () => {
+  const G = await import("../position-agent-gate.js");
+  let seed = 7; const R = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; };
+  let granted = 0, refused = 0;
+  for (let i = 0; i < 4000; i++) {
+    const cfg = G.positionAgentConfig({ positionAgentMode: "on", positionAgentStopDeferMaxLossPp: 0.5 + R() * 6, positionAgentSoftDeferMaxLossPp: 0.5 + R() * 6 });
+    const stopLossPct = R() < 0.1 ? null : -10 - R() * 20;
+    const levels = { ...(stopLossPct != null ? { stop_loss: stopLossPct } : {}), ...(R() < 0.4 ? { young_stop: -5 - R() * 25 } : {}), ...(R() < 0.3 ? { hold_limit: -20 - R() * 15 } : {}) };
+    const [family, cls] = R() < 0.5 ? [Object.keys(levels)[Math.floor(R() * Object.keys(levels).length)] ?? "stop_loss", "stop"] : ["trailing_tp", "soft"];
+    const pnl = Math.round((cls === "stop" ? (levels[family] ?? -20) - R() * 5 : R() * 30 - 25) * 100) / 100;
+    const now = 1_800_000_000_000, started = now - R() * 20 * 60_000;
+    const floors = { stop: null, soft: R() < 0.3 ? pnl - R() * 4 : null };
+    const running = R() < 0.3 && cls === "soft" ? { id: "d", family, class: cls, started_at: new Date(started).toISOString(), until: new Date(now + 60_000).toISOString(), floor_pnl_pct: pnl - 1, grant_pnl_pct: pnl, exit: {} } : undefined;
+    const row = { agent_seq: 1, agent_deferral: running, agent_budget: { stop_count: 0, soft_count: {}, minutes_used: R() * 95, floors } };
+    const left = cfg.maxTotalMin - row.agent_budget.minutes_used - (running ? (now - started) / 60_000 : 0);
+    const b = deferBounds({ reading: { pnl_pct: pnl }, deferral: { levels, stop_loss_pct: stopLossPct, floors, stop_left: 1, soft_left: { trailing_tp: 1 }, minutes_left: Math.max(0, left) } }, { family, class: cls }, cfg);
+    const g = G.grantDeferral(row, { family, exit: { action: "X", family } }, { decision_id: "x", minutes: 999, floor_pnl_pct: -99 }, { pnl_pct: pnl, trusted: true }, cfg, now, { levels, stopLossPct });
+    if (left >= 1) assert.equal(!!b, g.granted, JSON.stringify({ i, b, why: g.why }));
+    if (!g.granted) { refused++; continue; }
+    granted++;
+    assert.equal(b.minFloorPnlPct, g.deferral.floor_pnl_pct, `${i}`);
+    assert.ok(Math.abs(b.maxMinutes - g.deferral.minutes) <= 0.011, `${i}: ${b.maxMinutes} ${g.deferral.minutes}`);
+  }
+  assert.ok(granted > 1000 && refused > 200, `${granted} ${refused}`);
+});
+
+test("a look at a reading that is not proven: told so, close and claim not offered; the judged figure after a withdrawal", async (t) => {
+  const h = harness(t, { ask: () => HOLD });
+  const p = h.positions.get("Position1");
+  p.fees = 0.5;
+  for (const [proof, want] of [[{ ok: false, why: "settling", pnl: 1, plain: 1, explained: null }, ["hold", "note"]], [{ ok: true, why: null, pnl: -9, plain: -27, explained: true }, ["hold", "close", "claim", "note"]]]) {
+    p.proof = proof; p.pnl = proof.plain;
+    h.asks.length = 0;
+    h.fire("operator_change");
+    await h.advance(200_000, 1000);
+    const { data } = h.asks[0];
+    assert.deepEqual(data.you_may.actions, want);
+    assert.equal(data.reading_proof, proof.ok ? "ok" : "settling");
+    assert.equal(data.pnl_move_explained_by_price, proof.explained);
+    assert.equal(data.money.pnl_pct, proof.pnl);
+    assert.equal(data.money.pnl_pct_on_remaining_capital, proof.pnl === proof.plain ? undefined : proof.plain);
+    assert.equal(h.submits.at(-1).pnl_shown_pct, proof.pnl);
+  }
 });
 
 test("provider names: whatever follows gateway is never stored or shown", () => {
@@ -432,7 +481,7 @@ test("provider names: whatever follows gateway is never stored or shown", () => 
 });
 
 // ── Source guards ──
-const FILES = { "untrusted-text.js": ["./market-pnl.js"], "position-agent-schema.js": ["./untrusted-text.js"], "position-agent-context.js": ["node:crypto", "./untrusted-text.js"], "position-agent-ports.js": [], "position-agent.js": ["node:crypto", "./position-agent-ports.js", "./position-agent-context.js", "./position-agent-schema.js", "./straddle-decision.js", "./untrusted-text.js", "./db/agent-decision-store.js"], "db/agent-decision-store.js": ["node:fs", "./pool.js", "../repo-root.js"] };
+const FILES = { "untrusted-text.js": ["./market-pnl.js"], "position-agent-schema.js": ["./untrusted-text.js"], "position-agent-context.js": ["node:crypto", "./untrusted-text.js"], "position-agent-ports.js": ["./position-agent-gate.js"], "position-agent.js": ["node:crypto", "./position-agent-ports.js", "./position-agent-context.js", "./position-agent-schema.js", "./straddle-decision.js", "./untrusted-text.js", "./db/agent-decision-store.js"], "db/agent-decision-store.js": ["node:fs", "./pool.js", "../repo-root.js"] };
 const src = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 
 test("guard: the modules import only what they are meant to (nothing that can act, no config, no state)", () => {

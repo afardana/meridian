@@ -1,7 +1,7 @@
 // Random interleavings on the integrated agent (test/agent-harness.js): agent closes, windows, deferrals, poller
 // ticks, management cycles, operator closes, HOLD, hands-off, top-ups, mode switches, restarts and shutdown, with
 // closes that take up to 20 s and sometimes fail. Checked after every step.
-import { h, I, S, config, open, tick, advance, flush, reset, mode, holdOverrideActive } from "./agent-harness.js";
+import { h, I, S, config, open, tick, advance, flush, reset, mode, settle, holdOverrideActive } from "./agent-harness.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startDraining, _resetTxActivityForTests } from "../tx-activity.js";
@@ -16,6 +16,7 @@ for (const part of [0, 1, 2]) test(`races, part ${part + 1}: one close at most, 
     _resetTxActivityForTests();
     reset({ trailRereadShadowMode: "enforce", holdTakeProfitMode: R() < 0.5 ? "enforce" : "off", holdTakeProfitPct: 12, takeProfitPct: 25 });
     await mode("on");
+
     h.closeMs = [0, 1000, 8000, 20000][Math.floor(R() * 4)];
     const book = [open({ pnl: 3 }), open({ pnl: 8, held: true }), open({ pnl: -15 })];
     h.answer = (o, data) => {
@@ -25,6 +26,7 @@ for (const part of [0, 1, 2]) test(`races, part ${part + 1}: one close at most, 
       const may = data.you_may.actions;
       return { after, json: { action: may.includes("close") && R() < 0.7 ? "close" : R() < 0.5 ? "hold" : "note", reason: "x" } };
     };
+    await settle(); // a close of the agent's own needs a quarter of an hour of explained readings
     const running = [];
     let drainedAt = Infinity;
     for (let step = 0; step < 90; step++) {

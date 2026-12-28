@@ -10,7 +10,8 @@
  *   window    the rule confirmed and there is no answer yet: the confirmed exit is latched
  *             (`agent_window`) and runs when the window ends, whatever the price did meanwhile
  *   deferral  a granted delay (`agent_deferral`) with an end time and a loss limit. The limit is a stop of
- *             its own: one trusted reading at or under it closes with the latched exit
+ *             its own: one trusted reading at or under it closes with the latched exit. So does silence:
+ *             a deferral nobody can judge ends and closes (close-runner.js watches it with its own timer)
  *
  * Every function takes the tracked row and returns values; none mutates it. `patch` holds the fields to
  * assign to the row (undefined = delete). The contract with the agent core: position-agent-contract.md.
@@ -28,6 +29,10 @@ export const AGENT_FAST_FALL_PP_PER_SEC = 0.25;
 export const AGENT_ANSWER_MAX_AGE_MS = 120_000;
 /** A limit reached by a drop the price move does not explain must still stand this long later. */
 export const AGENT_LIMIT_RECHECK_MS = 5_000;
+/** No trusted reading for this long ends a deferral and closes with its latched exit, whatever the readings say. */
+export const AGENT_SILENCE_MS = Object.freeze({ stop: 20_000, soft: 60_000 });
+/** The next reading decides at the end of a deferral; without one within this time the timer does. */
+export const AGENT_END_GRACE_MS = 6_000;
 const UNEXPLAINED_PP = 5;
 const MIN_GRANT_MIN = 1;
 
@@ -198,6 +203,7 @@ export function deferralBlocked(row, family, cfg, ctx = {}) {
   if (row?.hold_mode === true && !cfg.onHold) return "positionAgentOnHold=false";
   const b = budgetOf(row);
   if (b.limit_hit) return "a deferral of this position already ended at its loss limit";
+  if (row?.agent_deferral?.limit_hit_at) return "the deferred close is running";
   if (!(cfg[cls].maxMin > 0)) return `${cls} deferrals are switched off`;
   if ((cls === "stop" ? b.stop_count : fin(b.soft_count[family]) ?? 0) >= cfg[cls].maxCount) return "no deferral left for this rule";
   if (cfg.maxTotalMin - b.minutes_used - runningMinutes(row, ctx.now) < MIN_GRANT_MIN) return "no deferral minutes left";
@@ -211,10 +217,11 @@ export function deferralBlocked(row, family, cfg, ctx = {}) {
 const runningMinutes = (row, now) => (row?.agent_deferral && Number.isFinite(now) ? Math.max(0, (now - ms(row.agent_deferral.started_at)) / 60_000) : 0);
 
 // ── Ending things ───────────────────────────────────────────────────────────
-/** Patch that ends the active deferral and books it. `end`: expired | recovered | floor | harder_rule | replaced | capital_change | operator | range_change | mode_off | agent_close | closed. */
+/** Patch that ends the active deferral and books it. `end`: expired | recovered | floor | no_reading | unjudged | harder_rule | replaced | capital_change | operator | range_change | mode_off | agent_close | closed. */
 export function endDeferral(row, end, now, endPnl = null) {
   const d = row?.agent_deferral;
   if (!d) return {};
+  if (d.limit_hit_at != null) return { agent_deferral: undefined }; // booked when its close became due
   const minutes = Math.max(0, (Math.min(now, Math.max(ms(d.until), ms(d.started_at))) - ms(d.started_at)) / 60_000) || 0;
   const b = budgetOf(row);
   b.minutes_used = r2(b.minutes_used + minutes);
@@ -226,6 +233,23 @@ export function endDeferral(row, end, now, endPnl = null) {
   }].slice(-AGENT_DEFERRALS_KEPT);
   return { agent_deferral: undefined, agent_budget: b, agent_history: h };
 }
+
+/**
+ * Patch that ends the deferral and makes its latched close due (`end`: floor | no_reading | unjudged). The
+ * mark stays on the row until the position is closed: every later reading, and the runner's timer, closes.
+ */
+export function makeCloseDue(row, end, now, pnl = null) {
+  const d = row?.agent_deferral;
+  if (!d || d.limit_hit_at != null) return {};
+  return { ...endDeferral(row, end, now, pnl), agent_deferral: { ...d, limit_hit_at: iso(now), due_why: end } };
+}
+const DUE_NOTE = {
+  floor: (d, pnl) => `deferred by the position agent, loss limit ${d.floor_pnl_pct}% reached${pnl == null ? "" : ` at ${r2(pnl)}%`}`,
+  no_reading: () => "deferred by the position agent, ended without a usable reading",
+  unjudged: () => "deferred by the position agent, time is up without a usable reading",
+};
+/** The exit of a deferral whose close is due. */
+export const dueExit = (d, pnl = null) => latchedExit(d, (DUE_NOTE[d.due_why] ?? DUE_NOTE.floor)(d, pnl));
 
 /** Patch that ends the window. `timeout` = nobody answered. */
 export function endWindow(row, now, { timeout = false } = {}) {
@@ -381,7 +405,8 @@ export function recordDecision(row, decision, reading, cfg, now, ctx = {}) {
  *   wait          a window is open: no exit now
  *   defer-active  this rule is deferred: no exit now
  *   expired       close now with the returned exit (a window ran out, or a deferral ended and its rule still signals)
- *   floor-hit     close now with the returned exit (the deferral's loss limit); repeats until the position is closed
+ *   floor-hit     close now with the returned exit (the deferral's loss limit, or its end without a usable
+ *                 reading); repeats until the position is closed
  * `ended` = { end, deferral } when a deferral ended on this call.
  */
 export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
@@ -414,12 +439,8 @@ export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
     }
     if (hit) {
       const first = d.limit_hit_at == null;
-      if (first) {
-        const booked = endDeferral(r, "floor", now, pnl);
-        add({ ...booked, agent_deferral: { ...r.agent_deferral, limit_hit_at: iso(now) } });
-      }
-      const at = pnl == null ? "" : ` at ${r2(pnl)}%`;
-      return out({ verdict: "floor-hit", exit: latchedExit(d, `deferred by the position agent, loss limit ${d.floor_pnl_pct}% reached${at}`) }, first ? { ended: { end: "floor", deferral: d, pnl } } : {});
+      if (first) add(makeCloseDue(r, "floor", now, pnl));
+      return out({ verdict: "floor-hit", exit: dueExit(r.agent_deferral, pnl) }, first ? { ended: { end: "floor", deferral: d, pnl } } : {});
     }
   }
 
@@ -445,7 +466,15 @@ export function gateVerdict(row, exit, reading, cfg, now, ctx = {}) {
       return out({ verdict: "act", exit }, { ended: { end: "harder_rule", deferral: d, pnl } });
     }
     if (now >= ms(d.until)) {
-      if (!usable(reading) && !same) return out(none); // the rule could not be judged on this reading: decided on the next usable one
+      if (!usable(reading) && !same) {
+        // Nobody can say whether the rule still applies: a stop closes, a softer rule decides on its next reading.
+        if (d.class === "stop") {
+          add(makeCloseDue(r, "unjudged", now));
+          return out({ verdict: "floor-hit", exit: dueExit(r.agent_deferral) }, { ended: { end: "unjudged", deferral: d, pnl: null } });
+        }
+        add(endDeferral(r, "unjudged", now));
+        return out(none, { ended: { end: "unjudged", deferral: d, pnl: null } });
+      }
       const end = same ? "expired" : "recovered";
       add(endDeferral(r, end, now, pnl));
       const ended = { ended: { end, deferral: d, pnl } };

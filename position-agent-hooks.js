@@ -9,6 +9,7 @@
 import {
   agentFamilyClass, askQuestion, deferralBlocked, deferralReminder, familyLabel, gateVerdict, grantDeferral, openWindow, positionAgentConfig, signed, storedAnswer,
 } from "./position-agent-gate.js";
+import { createReadingProof } from "./reading-proof.js";
 
 const RING_MAX = 720; // one hour of 5 s readings
 const LAST_READING_MAX_AGE_MS = 20_000;
@@ -23,10 +24,12 @@ const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null 
  * deps: mgmt(), getRow(addr) (read-only), openRows(), updateFields(addr, fn), ensureSeq(addr), levels(row) → { levels, stopLossPct },
  *   stopTripped(), screeningPausesPoller(), graceMinLeft(row), handsOff(row),
  *   unsettled(row) (a half-finished close or an unresolved entry: text or null), bootId, now, log(cat, line),
- *   armWindow(addr, episode, until), onDeferral(event), urgentReady() (the model for urgent questions answers now)
+ *   armWindow(addr, episode, until), watchDeferral(addr) (the runner's own timers), onDeferral(event),
+ *   urgentReady() (the model for urgent questions answers now), txActivityAt(addr) (tools/pnl.js positionTxActivityAt)
  */
 export function createAgentHooks(deps) {
   const { now = Date.now, log = () => {} } = deps;
+  const proof = createReadingProof({ now, txActivityAt: deps.txActivityAt });
   let core = null;
   const mem = new Map(); // position → what the last readings showed (memory only)
   let lastError = 0;
@@ -143,6 +146,7 @@ export function createAgentHooks(deps) {
     if (res.patch) deps.updateFields(p.position, () => res.patch);
     if (res.ended) memOf(p.position).deferral = null;
     if (res.ended) deps.onDeferral({ type: "ended", p, end: res.ended.end, deferral: res.ended.deferral, pnl: res.ended.pnl });
+    if (res.ended && res.verdict === "floor-hit") deps.watchDeferral?.(p.position); // due now: the runner sees to it as well
     return res;
   }
 
@@ -168,6 +172,8 @@ export function createAgentHooks(deps) {
       const m = memOf(p.position);
       const trusted = p.pnl_management_ready !== false && !suspect && p.pnl_pct_suspicious !== true && !row?.capital_rebase_pending && num(p.pnl_pct) != null;
       let out = exit;
+      if (trusted) { m.trustedAt = now(); if (m.failed && exit?.family !== m.failed) m.failed = null; }
+      proof.note(p, row);
       endedElsewhere(p, row, m);
       if (row && c.mode === "on" && (row.agent_window || row.agent_deferral)) {
         const res = settle(p, gateVerdict(row, exit, readingOf(p, trusted), c, now(), context(p, row)));
@@ -187,7 +193,7 @@ export function createAgentHooks(deps) {
   /** A reading no rule may use. */
   function onUnready(p) {
     const c = running();
-    if (c) guard(null, () => observe(p, deps.getRow(p.position), c, { ready: false, suspect: false }));
+    if (c) guard(null, () => { proof.note(p, deps.getRow(p.position)); observe(p, deps.getRow(p.position), c, { ready: false, suspect: false }); });
   }
 
   function remind(p, c) {
@@ -215,7 +221,7 @@ export function createAgentHooks(deps) {
 
   function ask(p, exit, episode, c, kind = "rule_breach") {
     const row = deps.getRow(p.position);
-    if (!mayActOn(row, c) || !urgentAvailable()) return false;
+    if (!mayActOn(row, c) || !urgentAvailable() || mem.get(p.position)?.failed === exit.family) return false;
     seqOf(p.position);
     const live = deps.getRow(p.position);
     const ctx = context(p, live);
@@ -245,7 +251,7 @@ export function createAgentHooks(deps) {
     if (!c || c.mode !== "on" || !exit || exit.agent_latched || !agentFamilyClass(exit.family)) return "act";
     return guard("act", () => {
       let row = deps.getRow(p.position);
-      if (!mayActOn(row, c)) return "act";
+      if (!mayActOn(row, c) || mem.get(p.position)?.failed === exit.family) return "act"; // a close that failed is tried again without a new wait
       const t = now();
       const q = row.agent_question;
       const episode = held ? memOf(p.position).holdEpisode : startedAt ? episodeOf(exit, startedAt) : q?.family === exit.family && t - Date.parse(q.asked_at) < 180_000 ? q.episode : `${exit.family}:cycle:${t}`;
@@ -259,6 +265,7 @@ export function createAgentHooks(deps) {
         deps.updateFields(p.position, () => (g.granted ? g.patch : { agent_question: undefined }));
         if (!g.granted) { log("position_agent", `[AGENT_DEFER] ${p.pair}: ${familyLabel(exit.family)} not deferred — ${g.why}`); return "act"; }
         memOf(p.position).deferral = g.deferral;
+        deps.watchDeferral?.(p.position);
         deps.onDeferral({ type: "granted", p, deferral: g.deferral, clamped: g.clamped });
         return "wait";
       }
@@ -280,6 +287,8 @@ export function createAgentHooks(deps) {
     installed: () => core != null,
     core: () => core,
     running: () => running() != null,
+    /** Mode "on" with a core: a rule's exit may still be deferred. */
+    gates: () => running()?.mode === "on",
     onReading, onUnready, onSignal, onConfirmed,
     /** True when `kind` was handed to the agent and the cycle must not ask its own model. Mode "on" only. */
     takesReview(p, detail) {
@@ -296,10 +305,22 @@ export function createAgentHooks(deps) {
     lastRow: (addr) => (mem.get(addr)?.row ? { row: mem.get(addr).row, at: mem.get(addr).rowAt, reading: mem.get(addr).reading } : null),
     ring: (addr, n = 60) => (mem.get(addr)?.ring ?? []).slice(-Math.max(1, n)).map((r) => ({ ...r })),
     context: (addr, row) => context({ position: addr }, row),
+    /** Time of the last trusted reading, or null. */
+    trustedAt: (addr) => mem.get(addr)?.trustedAt ?? null,
+    /** reading-proof.js on a reading (default: the last one seen). `note` first when it is a read of the runner's own. */
+    proof(addr, p = null, { note = false } = {}) {
+      const row = deps.getRow(addr);
+      if (note) proof.note(p, row);
+      return proof.check(p ?? mem.get(addr)?.row ?? null, row);
+    },
+    /** A rule's close was sent and did not close the position: no further question or wait for that rule until it lets go. */
+    closeFailed(addr, family) { if (running()?.mode === "on" && agentFamilyClass(family)) memOf(addr).failed = family; },
+    /** A stop waits for the agent (a window or a deferral) on some position. Mode "on" only. */
+    stopPending: () => guard(false, () => running()?.mode === "on" && deps.openRows().some((r) => r.agent_window?.class === "stop" || r.agent_deferral?.class === "stop")),
     /** The agent looked at the position: movement counts from here. */
     looked(addr) { const m = mem.get(addr); if (m?.last) m.ref = { pnl: m.last.pnl_pct, bin: m.last.active_bin }; },
     /** The runner granted a deferral between two readings. */
     noteDeferral(addr, deferral) { memOf(addr).deferral = deferral; },
-    forget: (addr) => { mem.delete(addr); },
+    forget: (addr) => { mem.delete(addr); proof.forget(addr); },
   };
 }

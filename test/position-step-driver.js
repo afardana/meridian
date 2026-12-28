@@ -91,7 +91,7 @@ config.screening.smartExodusAlertEnabled = false;
 if (cfg.agent) config.management.positionAgentMode = cfg.agent;
 
 let asked = 0;
-globalThis.__ask = async (o) => { asked++; return { text: JSON.stringify(o.urgent ? { action: "defer", minutes: 9, floor_pnl_pct: -26.5, reason: "x" } : { action: "close", reason: "x" }), model: "gateway/default" }; };
+globalThis.__ask = async (o) => { asked++; return { text: JSON.stringify(o.urgent ? { action: "defer", minutes: 9, floor_pnl_pct: -26.5, reason: "x" } : { action: JSON.parse(o.user.slice(o.user.indexOf("\n") + 1)).you_may.actions.includes("close") ? "close" : "hold", reason: "x" }), model: "gateway/default" }; };
 if (cfg.agent) I.__startAgent();
 
 const rng = (seed) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };

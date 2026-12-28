@@ -16,7 +16,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { createAgentPorts, contextInputs, deferBounds, promptLimits, publicProvider, toDecision, toMs } from "./position-agent-ports.js";
-import { buildStandardQuestion, buildUrgentQuestion, unclaimedFeesSol } from "./position-agent-context.js";
+import { buildStandardQuestion, buildUrgentQuestion } from "./position-agent-context.js";
 import { parseAgentAnswer } from "./position-agent-schema.js";
 import { summarizeCandles } from "./straddle-decision.js";
 import { untrustedText } from "./untrusted-text.js";
@@ -252,7 +252,7 @@ export function createPositionAgent(deps = {}) {
       if (!q.sent) { const i = asked.indexOf(startedAt); if (i >= 0) asked.splice(i, 1); } // never became a question
       wake(now());
     };
-    q.cancel = (why) => { if (q.stopped) return; q.stopped = why; q.abort.abort(); if (s.inflight === q) s.inflight = null; end({ stopped: why }); };
+    q.cancel = (why) => { if (q.stopped) return; q.stopped = why; q.abort.abort(why); if (s.inflight === q) s.inflight = null; end({ stopped: why }); };
     q.shorten = (at) => { if (!q.stopped && at < q.deadline) { q.deadline = at; arm(); } };
     q.race = (p) => Promise.race([Promise.resolve(p).then((value) => ({ value }), (error) => ({ error })), ended]);
     s.inflight = q;
@@ -325,11 +325,13 @@ export function createPositionAgent(deps = {}) {
     const c = contextInputs(view);
     const blocked = s.noCloseUntilMove && !movedSince(s.noCloseUntilMove, view.reading, cfg);
     if (!blocked) s.noCloseUntilMove = null;
-    const allowed = ["hold", ...(blocked ? [] : ["close"]), ...(unclaimedFeesSol(c.p) > 0 ? ["claim"] : []), "note"];
+    // Without a proven reading (reading-proof.js) the runner refuses both: they are not offered either.
+    const proven = view.proof?.ok === true;
+    const allowed = ["hold", ...(proven && !blocked ? ["close"] : []), ...(proven && view.claim_worth_it === true ? ["claim"] : []), "note"];
     const askedAt = now();
     const question = buildStandardQuestion({
       p: c.p, tracked: c.tracked, triggers: kinds, allowed, readings: ports.readings(s.addr, 400), limits: promptLimits(cfg), nonce: randomUUID(), now: askedAt,
-      ctx: { rules: c.rules, graceMinLeft: c.graceMinLeft, pool: c.pool, closes: c.closes, flow: c.flow, deferral: c.deferral, candles: summarize(parts.value?.candles), decisions: second ? [] : s.recent },
+      ctx: { proof: c.proof, rules: c.rules, graceMinLeft: c.graceMinLeft, pool: c.pool, closes: c.closes, flow: c.flow, deferral: c.deferral, candles: summarize(parts.value?.candles), decisions: second ? [] : s.recent },
     });
     s.lastStandardAt = askedAt;
     const base = { lane: "standard", kinds, family: null, episode: null, askedAt, view, question, cfg, look: second ? 2 : 1 };

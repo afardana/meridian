@@ -485,6 +485,8 @@ function emitTxUnindexedEvents(events, mode) {
     } catch { /* logging / record only */ }
   }
 }
+/** When the guard last saw a transaction on the position (ms; now while it is still settling), or null. Read only (reading-proof.js). */
+export function positionTxActivityAt(address) { return _txGuard.activityAt(address, Date.now()); }
 export function resetTxUnindexedGuardForTests() { _txGuard.reset(); _latestSigTxFailed.clear(); }
 // C3 (efficiency review, 2026-12-01): after a failed /pnl refresh the next try waits this long,
 // and the last good records are served while their signatures still match, up to this age.
