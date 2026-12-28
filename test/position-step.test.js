@@ -37,5 +37,5 @@ test("position agent in shadow, asking and answering all the time: exits, tool c
     assert.equal(D.firstDifference(D.withoutAgentLog(x), D.withoutAgentLog(y)), null, `books ${b.join(",")}`);
     asked += y.reduce((n, r) => n + r.asked, 0);
   }
-  assert.ok(asked > 20, `${asked} questions`);
+  assert.ok(asked > 60, `${asked} questions`);
 });

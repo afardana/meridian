@@ -382,6 +382,17 @@ test("a trigger costs no model, view or context work in the caller", async (t) =
   assert.equal(h.asks.length, 0); // closed meanwhile
 });
 
+test("the clock jumps forward while a later look is scheduled: an urgent question still goes out at once", async (t) => {
+  let jump = 0;
+  const h = harness(t, { ask: () => ({ after: 100, text: LET }), deps: { now: () => Date.now() + jump } });
+  h.fire("operator_change"); // debounced: its timer is due in 3 s
+  await h.advance(100, 10);
+  jump = 60_000;
+  h.breach();
+  await h.advance(20, 1);
+  assert.equal(h.asks.filter((a) => a.urgent).length, 1);
+});
+
 test("stop leaves no timer behind and start works again", async (t) => {
   const h = harness(t, { n: 2, ask: () => ({ after: Infinity }) });
   h.fire("adopted"); await h.advance(3_500);

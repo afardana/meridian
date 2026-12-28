@@ -110,7 +110,11 @@ export function createPositionAgent(deps = {}) {
 
   /** One timer for the next thing that is due. */
   function wake(at) {
-    if (!running || at >= wakeAt) return;
+    if (!running) return;
+    if (at >= wakeAt) {
+      if (wakeAt > now()) return;
+      at = wakeAt; // overdue (the clock was moved forward): set again, for now
+    }
     cancelTimer(wakeTimer);
     wakeAt = at;
     wakeTimer = later(at - now(), () => { wakeTimer = null; wakeAt = Infinity; try { pump(); } catch (e) { ports.log(`[AGENT] scheduler: ${untrustedText(e?.message, 120)}`); } });
