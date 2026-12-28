@@ -7,7 +7,7 @@
  * every call returns its input at once and nothing is read, written or logged.
  */
 import {
-  agentFamilyClass, askQuestion, deferralBlocked, deferralReminder, familyLabel, gateVerdict, grantDeferral, openWindow, positionAgentConfig, reRangeRuns, signed, storedAnswer,
+  agentFamilyClass, askQuestion, closeErrorClass, deferralBlocked, deferralReminder, familyLabel, gateVerdict, grantDeferral, openWindow, positionAgentConfig, reRangeRuns, signed, stopDueAt, storedAnswer, AGENT_STUCK_MS,
 } from "./position-agent-gate.js";
 import { createReadingProof } from "./reading-proof.js";
 
@@ -328,9 +328,19 @@ export function createAgentHooks(deps) {
       return proof.check(p ?? mem.get(addr)?.row ?? null, row);
     },
     /** A rule's close was sent and did not close the position: no further question or wait for that rule until it lets go. */
-    closeFailed(addr, family) { if (running()?.mode === "on" && agentFamilyClass(family)) memOf(addr).failed = family; },
-    /** A stop waits for the agent (a window or a deferral) on some position. Mode "on" only. */
-    stopPending: () => guard(false, () => running()?.mode === "on" && deps.openRows().some((r) => r.agent_window?.class === "stop" || r.agent_deferral?.class === "stop")),
+    closeFailed(addr, family, error = "") {
+      if (running()?.mode !== "on" || !agentFamilyClass(family)) return;
+      Object.assign(memOf(addr), { failed: family, closeError: closeErrorClass(error) });
+    },
+    /** The kind of the last error of a rule's close on this position, or null. */
+    closeError: (addr) => mem.get(addr)?.closeError ?? null,
+    /**
+     * A stop waits for the agent (a window or a deferral) on some position. Mode "on" only. A close that was due
+     * AGENT_STUCK_MS ago and still did not complete counts only with `stuck` (skims): it is tried on, but must
+     * not hold back the bot.
+     */
+    stopPending: ({ stuck = false } = {}) => guard(false, () => running()?.mode === "on" && deps.openRows().some((r) => (r.agent_window?.class === "stop" || r.agent_deferral?.class === "stop")
+      && (stuck || !(now() - (stopDueAt(r, now()) ?? now()) >= AGENT_STUCK_MS)))),
     /** The agent looked at the position: movement counts from here. */
     looked(addr) { const m = mem.get(addr); if (m?.last) m.ref = { pnl: m.last.pnl_pct, bin: m.last.active_bin }; },
     /** The runner granted a deferral between two readings. */

@@ -13,7 +13,7 @@
  * for itself. An agent close waits for every flag; an agent claim takes none (it never pauses the poller).
  * Check and take of the flags are one synchronous step (index.js). All dependencies are injected.
  */
-import { dueExit, endDeferral, endWindow, familyLabel, historyOf, latchedExit, makeCloseDue, positionAgentConfig, recordDecision, reRangeHoldsUntil, reRangeRuns, tripwireNext, AGENT_END_GRACE_MS, AGENT_REASON_MAX, AGENT_SILENCE_MS } from "./position-agent-gate.js";
+import { dueExit, endDeferral, endWindow, familyLabel, historyOf, latchedExit, makeCloseDue, positionAgentConfig, recordDecision, reRangeHoldsUntil, reRangeRuns, stopDueAt, stuckTold, stuckToldAt, tripwireNext, AGENT_END_GRACE_MS, AGENT_REASON_MAX, AGENT_SILENCE_MS, AGENT_STUCK_MS, AGENT_STUCK_REPEAT_MS } from "./position-agent-gate.js";
 
 export const AGENT_RUNNER = Object.freeze({
   lookMinMs: 45_000, lookMaxMs: 90_000, // second look: asked this long after the first answer
@@ -45,6 +45,7 @@ export function createCloseRunner(deps) {
   const looks = new Map();  // position → the first "close" answer waiting for its second look
   const timers = new Map(); // position → { episode, timer } : open windows
   const watches = new Map(); // position → { id, since, next, timer } : deferrals
+  const stuck = new Map();  // position → timer : a stop close that is due and may not complete
   const due = new Map();    // position → promise of the latched exit being run
   let generation = 0;       // stop() ends every loop of the generation before it
   const busy = new Set();   // positions with an execution under way here
@@ -161,11 +162,38 @@ export function createCloseRunner(deps) {
       }
     };
     const done = loop()
-      .catch((e) => { line(`${pairOf(addr)}: closing for the rule failed (${e?.message || e})`); return { ran: false, reason: "error" }; })
+      .catch((e) => { line(`${pairOf(addr)}: closing for the rule failed (${e?.message || e})`); hooks.closeFailed(addr, deps.getRow(addr)?.agent_deferral?.family, e?.message || e); return { ran: false, reason: "error" }; })
       .finally(() => { if (due.get(addr) === done) due.delete(addr); });
     due.set(addr, done);
     return done;
   }
+
+  /** A stop close that is due: if it has not closed the position after 5 min, tell the operator, then hourly. The close itself is tried on meanwhile. */
+  function watchStuck(addr) {
+    if (stuck.has(addr)) return;
+    const arm = (at) => {
+      const timer = setTimer(() => {
+        stuck.delete(addr);
+        try {
+          const t = now(), row = deps.getRow(addr);
+          const since = row && !row.closed && cfg().mode === "on" && !deps.isDraining() ? stopDueAt(row, t) : null;
+          if (since == null) return;
+          const next = Math.max(since + AGENT_STUCK_MS, (stuckToldAt(row) ?? -Infinity) + AGENT_STUCK_REPEAT_MS);
+          if (t < next) return arm(next);
+          if (row.close_in_progress) return arm(t + AGENT_STUCK_MS); // close-resume.js has its own message
+          const error = hooks.closeError(addr);
+          deps.updateFields(addr, (r) => stuckTold(r, t));
+          line(`${pairOf(addr)}: the stop close due since ${iso(since)} has not completed (last error: ${error ?? "none reported"}) — still tried, screening and the model step go on`);
+          event({ type: "stuck", p: { position: addr, pair: pairOf(addr) }, family: (row.agent_deferral ?? row.agent_window).family, minutes: Math.round((t - since) / 60_000), error });
+          arm(t + AGENT_STUCK_REPEAT_MS);
+        } catch (e) { line(`${pairOf(addr)}: watching the due close failed (${e?.message || e})`); }
+      }, Math.max(0, at - now()));
+      timer?.unref?.();
+      stuck.set(addr, timer);
+    };
+    arm(now() + AGENT_STUCK_MS);
+  }
+  function unstick(addr) { const t = stuck.get(addr); if (t) { clearTimer(t); stuck.delete(addr); } }
 
   function disarm(addr) { const t = timers.get(addr); if (t) { clearTimer(t.timer); timers.delete(addr); } }
   function armWindow(addr, episode, until) {
@@ -173,6 +201,7 @@ export function createCloseRunner(deps) {
     const timer = setTimer(() => { timers.delete(addr); void finishWindow(addr, episode, { timeout: true }); }, Math.max(0, until - now()));
     timer?.unref?.();
     timers.set(addr, { episode, timer });
+    if (deps.getRow(addr)?.agent_window?.class === "stop") watchStuck(addr);
   }
 
   /** The window ends: the rule's latched exit runs now. */
@@ -194,6 +223,7 @@ export function createCloseRunner(deps) {
     const old = watches.get(addr);
     unwatch(addr);
     if (!d) return;
+    if (stopDueAt(deps.getRow(addr), now()) != null) watchStuck(addr);
     const w = old?.id === d.id ? old : { id: d.id, since: now(), next: 0 };
     if (d.limit_hit_at != null) w.next = Math.max(w.next, msOf(d.limit_hit_at) + 1_000); // the tick that saw it closes by itself
     let at = d.limit_hit_at != null ? w.next : Math.min(silentAt(addr, w, d), unjudgedAt(addr, d));
@@ -221,6 +251,7 @@ export function createCloseRunner(deps) {
         event({ type: "ended", p: { position: addr, pair: pairOf(addr) }, end, deferral: d, pnl: null });
         if (!closes) { hooks.noteDeferral(addr, null); return; }
         d = deps.getRow(addr).agent_deferral;
+        if (d.class === "stop") watchStuck(addr);
       }
       await runDueExit(addr, ({ peek }) => {
         const x = deps.getRow(addr)?.agent_deferral;
@@ -409,7 +440,7 @@ export function createCloseRunner(deps) {
     windowsOpen: () => timers.size,
     watching: () => watches.size,
     /** Scheduler stop: no timer fires any more; what is in the rows is judged by the next poller tick or start. */
-    stop() { generation++; for (const addr of [...timers.keys()]) disarm(addr); for (const addr of [...watches.keys()]) unwatch(addr); looks.clear(); },
-    forget(addr) { looks.delete(addr); disarm(addr); unwatch(addr); },
+    stop() { generation++; for (const addr of [...timers.keys()]) disarm(addr); for (const addr of [...watches.keys()]) unwatch(addr); for (const addr of [...stuck.keys()]) unstick(addr); looks.clear(); },
+    forget(addr) { looks.delete(addr); disarm(addr); unwatch(addr); unstick(addr); },
   };
 }

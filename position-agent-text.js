@@ -21,6 +21,7 @@ export function agentEventHtml(e, pairHtml, esc) {
   }
   if (e.type === "close") return `🧠 <b>Position agent closes</b> ${pairHtml} at ${signed(e.p.pnl_pct)}%${e.held ? " (HOLD)" : ""} — ${esc(e.reason || "no reason given")}`;
   if (e.type === "tripwire") return `⚠️ <b>Position agent: stop deferrals switched themselves off</b>\n${e.book.worse} of ${e.book.scored} deferred stops closed worse than the rule would have. Stops act at once again; /agent reset allows them once more.`;
+  if (e.type === "stuck") return `🚨 <b>Stop close still not done</b> — ${pairHtml}: ${esc(familyLabel(e.family))} has been due for ${e.minutes} min and the close has not completed (last error: ${esc(e.error ?? "none reported")}). The bot keeps trying; screening goes on. Close it yourself if this lasts.`;
   if (e.type === "limit") return `⚠️ <b>Position agent</b> wanted to close ${pairHtml}: ${esc(e.why)} reached, nothing done`;
   return null;
 }
