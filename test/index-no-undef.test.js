@@ -23,7 +23,7 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 // declared inside its try; deployPosition's sizing fallback called a getWalletBalances it never
 // imported). All of them are clean now; a new undefined name in any of them fails here.
 const FILES = [
-  "index.js", "tools/transfer.js", "skim-flow.js", "skim-policy.js", "skim-destination.js", "fresh-lane.js", "fresh-lane-paper.js", "db/lane-paper-store.js", "scripts/experiments/fresh_lane_sim.js",
+  "index.js", "position-step.js", "position-agent.js", "position-agent-gate.js", "position-agent-hooks.js", "close-runner.js", "position-agent-config.js", "position-agent-text.js", "tools/transfer.js", "skim-flow.js", "skim-policy.js", "skim-destination.js", "fresh-lane.js", "fresh-lane-paper.js", "db/lane-paper-store.js", "scripts/experiments/fresh_lane_sim.js",
   "tools/dlmm.js", "tools/executor.js", "tools/wallet.js", "tools/pnl.js", "state.js", "lessons.js",
 ];
 

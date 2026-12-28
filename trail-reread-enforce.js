@@ -52,7 +52,7 @@ export function rereadDeclineWhy(ep) {
 export function createTrailRereadEnforcer(deps = {}) {
   const {
     mode, waitBlocker, processBlocker, claimState, runExclusive,
-    applyExitGates, buildExitAction, executeManagementActions, isClosed, clearPriceHistory, noteEnforce,
+    applyExitGates, buildExitAction, executeManagementActions, isClosed, agentGate = null, clearPriceHistory, noteEnforce,
     log = () => {},
     sleep = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); if (typeof t?.unref === "function") t.unref(); }),
     now = Date.now,
@@ -139,6 +139,12 @@ export function createTrailRereadEnforcer(deps = {}) {
         const exit0 = { ...ctx.exit, current_pnl_pct: reread, reason: trailRereadEnforceReason(ctx.exit.reason, reread), confirmed_by: "reread" };
         const gated = await applyExitGates(pFire, exit0);
         if (!gated) return { declined: "the close-efficiency gate deferred the close" };
+        // Position agent: a confirmed trailing close may wait for its answer (the poller goes on from there).
+        if (agentGate) {
+          const still = processBlocker(addr, { owned: true }) || claimState(addr, { ...claim, consume: false });
+          if (still) return { declined: still };
+        }
+        if (agentGate?.(pFire, gated, ctx) === "wait") return { declined: "the position agent was asked (or deferred it)" };
         // Again after the await, then the live streak is consumed in ONE synchronous state write.
         const why = processBlocker(addr, { owned: true }) || claimState(addr, { ...claim, consume: true });
         if (why) return { declined: why };

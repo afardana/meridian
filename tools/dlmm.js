@@ -1,5 +1,6 @@
 import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { createPositionOpGuard } from "../position-op-guard.js"; // one wallet operation per position
+import { noteAgentOperation } from "../state.js";
 import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
 import { exitFeeFloorSettings, selectExitFee, buildLbPairIndexTable, exitFeePoolKey, exitFeeFloorShadowLine, providerFeeEstimate } from "../exit-fee-floor.js"; // exit fee floor (efficiency S4)
 import { exitSwapEarlyEnabled, earlyExitSwapDecision, earlyDeclinedLine, settleSleepMs, closedPnlHoldMs, runPostLanding, verifyPositionClosed, cacheFallbackRow } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
@@ -3258,7 +3259,7 @@ function logExitTelemetry(exitContext, phase, fields = {}) {
 // double-count recordClose in the learning loop. One in-flight close per
 // position address, across all callers.
 // Since 2026-12-28 claims, rebalances and straddles take the same slot (position-op-guard.js).
-const _positionOps = createPositionOpGuard();
+const _positionOps = createPositionOpGuard({ onStart: (addr) => noteAgentOperation(addr) }); // position agent: earlier decisions are void
 /** The operation in flight on this position (close | claim | rebalance | straddle), or null. Read only. */
 export function positionOperationInFlight(position_address) {
   if (position_address == null) return null;

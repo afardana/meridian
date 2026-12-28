@@ -105,18 +105,19 @@ test("answers: stored before the confirmation, used at it, void after a seq chan
   assert.equal(G.storedAnswer(r, "e2", T0 + 9000), null);
   assert.equal(G.storedAnswer({ ...r, agent_seq: 2 }, "e1", T0 + 9000), null);
   assert.equal(G.storedAnswer(r, "e1", T0 + 3000 + 120_001), null);
-  assert.equal(G.recordDecision(r, { action: "hold", episode: "e1", decision_id: "x" }, read(3), on(), T0, ctx()).patch.agent_question.answer.action, "act");
+  assert.equal(G.recordDecision(r, { action: "let_rule_act", episode: "e1", decision_id: "x" }, read(3), on(), T0, ctx()).patch.agent_question.answer.action, "act");
   assert.deepEqual(G.recordDecision(row(), defer(), read(3), on(), T0, ctx()), { accepted: false, why: "no rule breached", effect: "none" });
 });
 
-test("window answered: defer grants at once, hold / close ends it as the rule's close, a refused grant closes", () => {
+test("window answered: defer grants at once, let_rule_act ends it as the rule's close, a refused grant closes", () => {
   const r = apply(row(), G.openWindow(row(), EXITS.stop, read(-22.6), on(), T0, ctx()).patch);
   const g = G.recordDecision(r, defer({ minutes: 60, floor_pnl_pct: -40 }), read(-22.8), on(), T0 + 2000, ctx());
   assert.equal(g.effect, "deferred");
   assert.equal(g.deferral.floor_pnl_pct, -26.5);
   assert.equal(g.deferral.minutes, 10);
   assert.match(g.clamped, /minutes 60 → 10, loss limit -40% → -26.5%/);
-  for (const action of ["hold", "close"]) assert.equal(G.recordDecision(r, { action, episode: "e1", decision_id: "x" }, read(-22.8), on(), T0, ctx()).effect, "act");
+  assert.equal(G.recordDecision(r, { action: "let_rule_act", episode: "e1", decision_id: "x" }, read(-22.8), on(), T0, ctx()).effect, "act");
+  for (const action of ["hold", "close", "claim", "note"]) assert.equal(G.recordDecision(r, { action, episode: "e1", decision_id: "x" }, read(-22.8), on(), T0, ctx()).accepted, false, "only two answers exist at a breach");
   const no = G.recordDecision(r, defer(), read(-26.2), on(), T0 + 2000, ctx());
   assert.equal(no.accepted, false);
   assert.equal(no.effect, "act");

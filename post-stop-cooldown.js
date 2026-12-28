@@ -32,6 +32,9 @@ export const POST_STOP_DEFAULT_HOURS = 24;
 export const POST_STOP_MIN_HOURS = 1;
 export const POST_STOP_MAX_HOURS = 72;
 
+/** A close the position agent decided counts as a stop from this loss on (2026-12-28): the screener must not buy back what it just left. */
+export const AGENT_LOSS_PCT = -5;
+
 const HOUR_MS = 3600_000;
 
 export function isStopClassFamily(family) {
@@ -77,7 +80,7 @@ export function postStopBlockingClose(records, poolAddress, nowMs = Date.now(), 
     if (!Number.isFinite(at) || at > nowMs || nowMs - at >= windowMs) continue;
     let family = null;
     try { family = familyOf(r); } catch { family = null; }
-    if (!isStopClassFamily(family)) continue;
+    if (!isStopClassFamily(family) && !(family === "agent" && r.pnl_pct != null && Number(r.pnl_pct) <= AGENT_LOSS_PCT)) continue;
     if (!best || at > best.closedAtMs) best = { closedAtMs: at, family };
   }
   if (!best) return null;

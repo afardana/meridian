@@ -80,7 +80,7 @@ test("index.js: no command handler compares the token with !== / ===; each check
   const handlers = [...idx.matchAll(/async function (handleCommand\w+)\(req, res\) \{/g)].map((m) => m[1]);
   const tokenHandlers = handlers.filter((h) => h !== "handleCommandRequest");
   assert.deepEqual(tokenHandlers.sort(), [
-    "handleCommandClose", "handleCommandCloseLimitOrder", "handleCommandReleaseGrace",
+    "handleCommandAgent", "handleCommandClose", "handleCommandCloseLimitOrder", "handleCommandReleaseGrace",
     "handleCommandSetFlowGuard", "handleCommandSetHandsOff", "handleCommandSetHold",
     "handleCommandSetThinLimitExempt", "handleCommandSettings", "handleCommandSettingsChange",
   ]);
@@ -92,7 +92,7 @@ test("index.js: no command handler compares the token with !== / ===; each check
     assert.ok(empty > 0 && check > empty, `${h}: 503 on an empty token, then the constant-time check`);
     assert.match(body.slice(check, check + 160), /commandJson\(res, 401, \{ success: false, error: "Unauthorized" \}\)/, `${h}: 401`);
   }
-  assert.equal((idx.match(/commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)/g) || []).length, 9);
+  assert.equal((idx.match(/commandTokenMatches\(req\.headers\["x-meridian-token"\], COMMAND_TOKEN\)/g) || []).length, 10);
   assert.match(idx, /_commandServer = http\.createServer\(handleCommandRequest\);/);
 });
 

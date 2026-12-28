@@ -40,8 +40,13 @@ function loopBody(src, head, close, marks) {
   throw new Error(`loop not found: ${head}`);
 }
 const replaced = (s, from, to) => { if (!s.includes(from)) throw new Error(`hook: ${from}`); return s.replace(from, to); };
+// Trees that have the position agent, run with cfg.agent: its core is started and a fake model answers at once.
+const AGENT_HOOK = `
+export function __startAgent() { _agentRuntime = { waitBlocker: () => null, processBlocker: () => null, runExclusive: async (check, work) => (check() ? { ran: false } : { ran: true, result: await work() }) }; syncAgentMode({ boot: true }); }
+`;
+const withAgent = (s) => (cfg.agent ? replaced(replaced(s, "function agentCompletion(", "function agentCompletion(...a) { return globalThis.__ask(...a); }\nfunction __agentCompletion("), "const _agentHooks = ", "globalThis.__gatewayUp = () => true;\nconst _agentHooks = ").replace(/gatewayAnswersFor\(/g, "globalThis.__gatewayUp(") : s);
 const edits = {
-  [url("index.js")]: (s) => `${s}
+  [url("index.js")]: (s) => `${withAgent(s)}
 export async function __poll(result, { confirmTicks, screenFirstTick, tickReadSlots }) {
   for (const p of result.positions) {
 ${loopBody(s, "      for (const p of result.positions) {", "      }", ["notePollerActiveBin(", "pollerPositionStep("])}
@@ -56,7 +61,7 @@ ${loopBody(s, "    for (const p of positionData) {", "    }", ["checkTvlFloorExi
 }
 export { buildExitAction as __build, executeManagementActions as __execute };
 export const __intercept = (p, exit, extra) => _straddleDecider.intercept(p, exit, extra);
-`,
+${cfg.agent ? AGENT_HOOK : ""}`,
   [url("telegram.js")]: (s) => replaced(s, "export async function sendHTML(", "export async function sendHTML(...a) { globalThis.__out.push([\"html\", a[0]]); }\nasync function __sendHTML("),
   [url("tools/executor.js")]: (s) => replaced(s, "export async function executeTool(", "export async function executeTool(...a) { return globalThis.__tool(...a); }\nasync function __executeTool("),
   [url("logger.js")]: (s) => replaced(s, "fs.appendFileSync(logFile, line + \"\\n\");", "").replace("console.error(line);", "globalThis.__out.push([\"log\", category, message]);"),
@@ -84,6 +89,10 @@ Object.assign(config.management, {
 });
 config.screening.smartExodusAlertEnabled = false;
 if (cfg.agent) config.management.positionAgentMode = cfg.agent;
+
+let asked = 0;
+globalThis.__ask = async (o) => { asked++; return { text: JSON.stringify(o.urgent ? { action: "defer", minutes: 9, floor_pnl_pct: -26.5, reason: "x" } : { action: "close", reason: "x" }), model: "gateway/default" }; };
+if (cfg.agent) I.__startAgent();
 
 const rng = (seed) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const world = cfg.from === 0 ? {} : JSON.parse(fs.readFileSync(cfg.world, "utf8"));
@@ -187,9 +196,10 @@ for (const book of cfg.books) {
     } else {
       await I.__poll({ positions: rows }, { confirmTicks: 2, screenFirstTick: false, tickReadSlots: { slot: step, slotMax: step, endpoint: "x" } });
     }
+    if (cfg.agent) await new Promise((r) => setTimeout(r, 1)); // questions run between two ticks
     for (const w of live) __out.push(["row", structuredClone(S.getTrackedPosition(w.position))]);
   }
 }
 fs.writeFileSync(cfg.world, JSON.stringify(world));
-fs.writeFileSync(cfg.out, JSON.stringify({ out: __out, records }));
+fs.writeFileSync(cfg.out, JSON.stringify({ out: __out, records, asked }));
 process.exit(0);

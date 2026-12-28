@@ -543,7 +543,7 @@ test("source guard: only index.js imports the tracker / store; the tracker impor
   const idx = fs.readFileSync(path.join(root, "index.js"), "utf8");
   assert.match(idx, /_postCloseTrackTimer = startPostCloseTrackTimer\(postCloseTracker\(\), \(\) => config\.management\.postCloseTrackPollSec\)/);
   assert.match(idx, /\["post-close track timer", \(\) => \{ if \(_postCloseTrackTimer\)/);
-  assert.match(idx, /\["capture stores", \(\) => Promise\.all\(\[_freshLaneStore\?\.flush\(\), _postCloseStore\?\.flush\(\)\]\), 3000\]/);
+  assert.match(idx, /\["capture stores", \(\) => Promise\.all\(\[_freshLaneStore\?\.flush\(\), _postCloseStore\?\.flush\(\), _agentHooks\.core\(\)\?\.flush\?\.\(\)\]\), 3000\]/);
   assert.match(idx, /rateGate: _discoveryRateGate,\n[\s\S]*rateGate: _discoveryRateGate,/);
   assert.match(idx, /readExitBin: \(position, closedAtMs, opts\) => _postCloseStore\?\.readExitBin\(position, closedAtMs, opts\)/);
 });

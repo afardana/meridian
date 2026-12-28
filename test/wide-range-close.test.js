@@ -7,6 +7,7 @@ import fs from "node:fs";
 import * as web3 from "@solana/web3.js";
 import BN from "bn.js";
 import { loadBot, createPosition, MINT, POOL } from "./wide-close-harness.js";
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 
 const bot = await loadBot({ closeWideInOneTx: true, solMode: true, trailingTriggerPct: 2, trailingDropPct: 1, stopLossPct: -15, adoptedProfitGraceMinutes: 0 });
 const { S, config } = bot;
@@ -423,7 +424,7 @@ test("the model covers every measured rebalance", () => {
 // ── wiring in index.js (cannot be run with fakes) ──────────────────────────────────────────
 
 test("index.js: both loops finish a half-finished close before any rule looks at the position", () => {
-  const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const src = indexSource();
   const poll = src.slice(src.indexOf("_pollGap.noteRead(pollReadStartedAt)"));
   assert.match(poll, /resumeCloses = true;[^\n]*\n\s+if \(!result\.positions\.length\) return;/, "also when nothing was read");
   assert.match(poll, /\} finally \{\n(?:\s+\/\/[^\n]*\n)+\s+if \(resumeCloses\) await finishHalfClosed\(\)\.catch\([^\n]*\n[\s\S]{0,200}_pnlPollBusy = false;/, "last in the tick");
