@@ -102,9 +102,10 @@ export function buildCloseResumeExit(marker) {
  * Send a close: the merged transaction when there is one, else the SDK's in order.
  * A merged send that failed falls back to the SDK's in the same call, but only when `notLanded(error)`
  * proves it did not land; otherwise the error stands and nothing else is sent.
- * `onPartial(k, n)` runs after each landed transaction that is not the last.
+ * `onPartial(k, n)` runs after each landed transaction that is not the last. `stopped()` is asked before
+ * every transaction after the first send: true = the operator stopped the close, nothing more is sent.
  */
-export async function runCloseTxs({ txs, merged = null, sendOne, notLanded, onPartial, log = () => {} }) {
+export async function runCloseTxs({ txs, merged = null, sendOne, notLanded, onPartial, stopped = () => false, log = () => {} }) {
   if (merged) {
     try { return void (await sendOne(merged)); } catch (e) {
       const proof = await notLanded(e);
@@ -116,6 +117,7 @@ export async function runCloseTxs({ txs, merged = null, sendOne, notLanded, onPa
     }
   }
   for (let i = 0; i < txs.length; i++) {
+    if ((i > 0 || merged) && stopped()) throw new Error("close not continued");
     await sendOne(txs[i]);
     if (i < txs.length - 1) onPartial(i + 1, txs.length);
   }

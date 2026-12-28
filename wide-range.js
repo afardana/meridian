@@ -93,6 +93,8 @@ export const rebalanceUnitsModel = (withdrawBins, depositBins) =>
  * The second covers an account that shrinks (stage A withdraws bins stage C never sees). Without a
  * figure for stage A both stages are the model: within the pools the model covers, that is never
  * less than the simulated path gives.
+ * Unless the account shrinks, stage A × the factor (+ the bins grown) must also stay inside the
+ * transaction's own maximum: in a dear pool the model can be too low for stage C.
  * `resp` = the SDK's stage-A simulation. → { ok, stageA, stageC, source, unavailable, why }. Never throws.
  */
 export async function straddleUnitsCheck({ web3, BN, connection, pool, resp, user, fromBins, toBins, timeouts = [WIDE_RANGE.straddleCheckMs, WIDE_RANGE.straddleRecheckMs] }) {
@@ -125,12 +127,12 @@ export async function straddleUnitsCheck({ web3, BN, connection, pool, resp, use
   const s = resp?.simulationResult ?? {};
   const has = (v) => Number(v?.toString?.() ?? 0) > 0;
   const bothSides = has(s.amountXDeposited) && has(s.amountYDeposited);
-  const stageC = unavailable ? modelC : Math.round(Math.min(
-    stageA * (bothSides ? 1 : W.straddleBothSidesFactor) + Math.max(0, toBins - fromBins) * 4150 * W.straddleModelMargin,
-    modelC * Math.max(1, stageA / modelA)));
+  const fromA = Math.round(stageA * (bothSides ? 1 : W.straddleBothSidesFactor) + Math.max(0, toBins - fromBins) * 4150 * W.straddleModelMargin);
+  const stageC = unavailable ? modelC : Math.round(Math.min(fromA, modelC * Math.max(1, stageA / modelA)));
   const need = Math.max(stageA, stageC);
-  const text = `stage A ${Math.round(stageA / 1000)}k, stage C ≈ ${Math.round(stageC / 1000)}k compute units for ${fromBins} → ${toBins} bins, ${source}${note}`;
-  return { ok: need <= W.straddleMaxUnits, stageA, stageC, source, unavailable, why: `${text}; limit ${W.straddleMaxUnits / 1000}k` };
+  const worst = toBins < fromBins ? 0 : fromA;
+  const text = `stage A ${Math.round(stageA / 1000)}k, stage C ≈ ${Math.round(stageC / 1000)}k compute units for ${fromBins} → ${toBins} bins, ${source}${note}${worst > W.maxUnits ? `; at worst ${Math.round(worst / 1000)}k of ${W.maxUnits / 1000}k` : ""}`;
+  return { ok: need <= W.straddleMaxUnits && worst <= W.maxUnits, stageA, stageC, source, unavailable, why: `${text}; limit ${W.straddleMaxUnits / 1000}k` };
 }
 
 /** Upper bin ids of the increase_position_length2 steps from the first 70 bins to `maxBinId`. */
