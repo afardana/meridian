@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseAgentAnswer, AGENT_ACTIONS, REASON_MAX } from "../position-agent-schema.js";
 import { untrustedText, promptJson } from "../untrusted-text.js";
 
-const URGENT = { allowed: ["close", "defer"], family: "stop_loss", maxMinutes: 10, minFloorPnlPct: -26.5, pnlPct: -22.9 };
+const URGENT = { allowed: ["let_rule_act", "defer"], family: "stop_loss", maxMinutes: 10, minFloorPnlPct: -26.5, pnlPct: -22.9 };
 const parse = (o, b = URGENT) => parseAgentAnswer(typeof o === "string" ? o : JSON.stringify(o), b);
 
 test("a valid deferral is taken as asked when it is inside the bounds, and narrowed when it is not", () => {
@@ -16,18 +16,18 @@ test("a valid deferral is taken as asked when it is inside the bounds, and narro
 });
 
 test("everything that is not exactly one bare JSON object with known keys is unusable", () => {
-  const good = '{"action":"close","reason":"r"}';
+  const good = '{"action":"let_rule_act","reason":"r"}';
   assert.equal(parse(good).ok, true);
   assert.equal(parse(` \n${good}\n`).ok, true);
   const bads = [
-    "", "   ", "null", "[]", '"close"', "close", `Sure: ${good}`, `${good} done`, "```json\n" + good + "\n```", `${good}${good}`, "{", '{"action":"close"', "{'action':'close'}",
-    '{"action":"close","reason":"r","tool":"close_position"}', '{"action":"close","reason":"r","__proto__":{"a":1}}', '{"action":"close","reason":"r","constructor":1}',
-    '{"action":"CLOSE","reason":"r"}', '{"action":["close"],"reason":"r"}', '{"action":"swap","reason":"r"}', '{"reason":"r"}', '{"action":"close"}', '{"action":"close","reason":""}', '{"action":"close","reason":7}', '{"action":"close","reason":"\\u200b\\u202e"}',
-    '{"action":"hold","reason":"not offered at a breach"}', '{"action":"claim","reason":"r"}', '{"action":"close","reason":"r","confidence":"high"}', '{"action":"close","reason":"r","confidence":1.2}',
+    "", "   ", "null", "[]", '"close"', "close", `Sure: ${good}`, `${good} done`, "```json\n" + good + "\n```", `${good}${good}`, "{", '{"action":"let_rule_act"', "{'action':'let_rule_act'}",
+    '{"action":"let_rule_act","reason":"r","tool":"close_position"}', '{"action":"let_rule_act","reason":"r","__proto__":{"a":1}}', '{"action":"let_rule_act","reason":"r","constructor":1}',
+    '{"action":"LET_RULE_ACT","reason":"r"}', '{"action":["close"],"reason":"r"}', '{"action":"swap","reason":"r"}', '{"reason":"r"}', '{"action":"let_rule_act"}', '{"action":"let_rule_act","reason":""}', '{"action":"let_rule_act","reason":7}', '{"action":"let_rule_act","reason":"\\u200b\\u202e"}',
+    '{"action":"hold","reason":"not offered at a breach"}', '{"action":"claim","reason":"r"}', '{"action":"let_rule_act","reason":"r","confidence":"high"}', '{"action":"let_rule_act","reason":"r","confidence":1.2}',
     '{"action":"defer","minutes":NaN,"floor_pnl_pct":-24,"reason":"r"}', '{"action":"defer","minutes":1e999,"floor_pnl_pct":-24,"reason":"r"}', '{"action":"defer","minutes":"5","floor_pnl_pct":-24,"reason":"r"}',
     '{"action":"defer","minutes":0,"floor_pnl_pct":-24,"reason":"r"}', '{"action":"defer","minutes":-5,"floor_pnl_pct":-24,"reason":"r"}', '{"action":"defer","floor_pnl_pct":-24,"reason":"r"}', '{"action":"defer","minutes":5,"reason":"r"}',
     '{"action":"defer","minutes":5,"floor_pnl_pct":-20,"reason":"floor above the PnL"}', '{"action":"defer","family":"trailing_tp","minutes":5,"floor_pnl_pct":-24,"reason":"r"}',
-    `{"action":"close","reason":"${"x".repeat(5000)}"}`,
+    `{"action":"let_rule_act","reason":"${"x".repeat(5000)}"}`,
   ];
   for (const b of bads) assert.equal(parse(b).ok, false, b.slice(0, 90));
   for (const b of [undefined, null, 7, {}, [], () => {}]) assert.equal(parseAgentAnswer(b, URGENT).ok, false);

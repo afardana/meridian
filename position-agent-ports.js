@@ -61,7 +61,7 @@ export function deferBounds(view, exit, cfg) {
   const floor = Math.max(pnl - loss, exit.class === "stop" && level != null ? level - loss : -Infinity);
   const minFloorPnlPct = Math.ceil(floor * 100 - 1e-6) / 100 + 0; // + 0: never −0
   if (pnl - minFloorPnlPct < MIN_FLOOR_ROOM_PP) return null;
-  return { allowed: ["close", "defer"], family: exit.family, maxMinutes, minFloorPnlPct, pnlPct: pnl };
+  return { allowed: ["let_rule_act", "defer"], family: exit.family, maxMinutes, minFloorPnlPct, pnlPct: pnl };
 }
 
 /** The view split into what the context builder takes. */
@@ -75,12 +75,12 @@ export function contextInputs(view) {
   };
 }
 
-/** Contract §5. `reason` 200 characters; a rule breach answered with "close" means "let the rule act" = hold. */
+/** Contract §5. `reason` 200 characters. A breach is answered with let_rule_act or defer, a look with the other four. */
 export function toDecision({ id, position, view, answer, lane, trigger = null, model, askedAt, answeredAt, look = null }) {
   const breach = lane === "urgent";
   return {
     decision_id: id, position, agent_seq: view.agent_seq,
-    action: breach && answer.action === "close" ? "hold" : answer.action,
+    action: answer.action,
     family: breach ? trigger?.exit?.family ?? null : null,
     episode: breach ? trigger?.episode ?? null : null,
     ...(answer.action === "defer" ? { minutes: answer.minutes, floor_pnl_pct: answer.floor_pnl_pct } : {}),

@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS agent_decisions (
   provider         text,                       -- gateway | claude | last-resort
   model            text,                       -- public name only
   outcome          text        NOT NULL,       -- answered | unusable | late | dropped | failed | not_asked
-  action           text,                       -- hold | defer | close | claim | note (urgent: close = let the rule close)
+  action           text,                       -- at a rule breach let_rule_act | defer; else hold | close | claim | note
   family           text,                       -- the breached rule
   minutes          double precision,           -- defer: as submitted (the gate may grant less)
   floor_pnl_pct    double precision,

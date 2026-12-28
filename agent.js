@@ -202,6 +202,12 @@ function askPrimaryGateway({ route, role, messages, tools, toolChoice, maxTokens
   });
 }
 
+/** Is a role's model the gateway and does its breaker let a request through now? */
+export function gatewayAnswersFor(role, model) {
+  const route = resolveRoute({ model: normalizeLlmModel(model) || DEFAULT_MODEL, role, llm: config.llm, hasEnv: !!GATEWAY_ENV, lastResortModel: FALLBACK_LLM_MODEL });
+  return route.kind === "gateway" && primaryGateway?.available() === true;
+}
+
 const DEFAULT_MODEL = process.env.LLM_MODEL || DEFAULT_LLM_MODEL;
 
 const MUTATING_TOOL_INTENTS = /\b(deploy|open position|add liquidity|lp into|invest in|close|exit|withdraw|remove liquidity|claim|harvest|collect|swap|convert|sell|exchange|block|unblock|blacklist|add smart wallet|remove smart wallet|add wallet|remove wallet|pin|unpin|clear lesson|add lesson|set active strategy|remove strategy|add strategy|set |change |update |self.?update|pull latest|git pull|update yourself)\b/i;
@@ -342,8 +348,15 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
  * answered step writes one [LLM_USAGE] line with step=`label`.
  * → { text, model } ; throws when no provider gave a usable text in time.
  */
-export async function singleCompletion({ role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600 }) {
-  const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
+export async function singleCompletion({
+  role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600,
+  // Position agent (2026-12-28), a gateway/… role only: the gateway's share of the time (default half), no provider
+  // after it, another reasoning effort, and the name its [LLM_USAGE] lines carry.
+  gatewayMs = null, gatewayOnly = false, effort = undefined, usageRole = role,
+}) {
+  let route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
+  if (gatewayOnly && route.kind !== "gateway") throw new Error("the gateway model is not in use for this role");
+  if (effort !== undefined && route.kind === "gateway") route = { ...route, effort };
   const activeModel = route.model;
   const viaRouter = route.kind === "gateway";
   const deadline = Date.now() + timeoutMs;
@@ -373,7 +386,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
     }
     const text = textOf(response?.choices?.[0]?.message);
     recordProviderSuccess({ role, model: publicModel(usedModel), viaFallback, router: viaRouter });
-    recordLlmUsage({ role, step: label, provider, model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
+    recordLlmUsage({ role: usageRole, step: label, provider, model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
     return { text, model: publicModel(usedModel) };
   };
 
@@ -381,14 +394,15 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
     const t0 = Date.now();
     let timer;
     // A gateway cut off by this caller's budget settles its own attempt later, by its own deadline.
-    const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, reason: "too late", detail: "" }), Math.round(timeoutMs / 2)); });
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, reason: "too late", detail: "" }), gatewayMs ?? Math.round(timeoutMs / 2)); });
     const gw = await Promise.race([askPrimaryGateway({ route, role, messages, maxTokens }), late]).finally(() => clearTimeout(timer));
     let why = gw.ok ? null : failureLine(gw, t0);
     if (gw.ok) {
       recordGatewayAnswer({ role });
-      recordLlmUsage({ role, step: label, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars });
+      recordLlmUsage({ role: usageRole, step: label, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars });
       try { return { text: textOf(gw.message), model: GATEWAY_ROLE_ID }; } catch (e) { why = e.message; }
     }
+    if (gatewayOnly) throw new Error(gw.reason === "too late" ? "timed out" : `gateway model failed ${why}`);
     if (!gw.skipped) log("agent", `[LLM_ROUTER] ${label}: gateway model failed ${why}; using ${route.claudeModel}`);
     const cliMs = Math.min(Math.round((left() * 2) / 3), claudeFallbackTimeoutMs());
     const t1 = Date.now();
@@ -396,7 +410,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
       const { text, usage } = await runClaudeCliDetailed(route.claudeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
       if (!text) throw new Error("Empty response from Claude CLI");
       recordClaudeSuccess({ role, model: route.claudeModel, router: true });
-      recordLlmUsage({ role, step: label, provider: "claude-fallback", model: route.claudeModel, usage, wallMs: Date.now() - t1, promptChars });
+      recordLlmUsage({ role: usageRole, step: label, provider: "claude-fallback", model: route.claudeModel, usage, wallMs: Date.now() - t1, promptChars });
       return { text, model: route.claudeModel };
     } catch (cliErr) {
       const ownDeadline = /timed out after/i.test(String(cliErr?.message)) && cliMs < (config.llm?.claudeCliTimeoutMs ?? 240000);
@@ -418,7 +432,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
     const { text, usage } = await runClaudeCliDetailed(activeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
     if (!text) throw new Error("Empty response from Claude CLI");
     recordClaudeSuccess({ role, model: activeModel });
-    recordLlmUsage({ role, step: label, provider: "claude-cli", model: activeModel, usage, wallMs: Date.now() - t0, promptChars });
+    recordLlmUsage({ role: usageRole, step: label, provider: "claude-cli", model: activeModel, usage, wallMs: Date.now() - t0, promptChars });
     claudeText = text;
   } catch (cliErr) {
     // Our own short deadline is not evidence that Claude is down: it raises no alert.
@@ -440,7 +454,7 @@ export async function singleCompletion({ role = "MANAGER", model = null, system,
     if (gw.ok) {
       const text = textOf(gw.message);
       recordProviderSuccess({ role, model: gwName(gwModel), viaFallback: true });
-      recordLlmUsage({ role, step: label, provider: "fallback-primary", model: gwName(gwModel), usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
+      recordLlmUsage({ role: usageRole, step: label, provider: "fallback-primary", model: gwName(gwModel), usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
       return { text, model: gwName(gwModel) };
     }
     log("agent", `[LLM_FALLBACK] ${label}: ${gwName(gwModel)} failed: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}; using ${lastResort}`);

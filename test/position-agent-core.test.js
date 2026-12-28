@@ -62,6 +62,7 @@ function harness(t, { cfg = {}, n = 1, ask = () => '{"action":"hold","reason":"q
 }
 const DEFER = '{"action":"defer","minutes":5,"floor_pnl_pct":-25,"reason":"buyers are back"}';
 const CLOSE = '{"action":"close","reason":"liquidity is leaving"}';
+const LET = '{"action":"let_rule_act","reason":"still falling"}';
 const HOLD = '{"action":"hold","reason":"quiet"}';
 
 test("a breach is asked at once and the deferral reaches the runner in the contract's shape", async (t) => {
@@ -73,7 +74,7 @@ test("a breach is asked at once and the deferral reaches the runner in the contr
   assert.equal(h.asks[0].at, T0 + 1);
   assert.equal(h.asks[0].urgent, true); assert.equal(h.asks[0].effort, "none"); assert.equal(h.asks[0].noCache, true); assert.equal(h.asks[0].role, "MANAGER");
   assert.equal(h.asks[0].timeoutMs, 9_499); // stop window 5 s + earliest confirmation 5 s − 0.5 s
-  assert.deepEqual(h.asks[0].data.you_may, { actions: ["close", "defer"], max_minutes: 10, lowest_floor_pnl_pct: -26.5 });
+  assert.deepEqual(h.asks[0].data.you_may, { actions: ["let_rule_act", "defer"], max_minutes: 10, lowest_floor_pnl_pct: -26.5 });
   const { decision_id, at, ...d } = h.submits[0];
   assert.match(decision_id, /^pa-[0-9a-f-]{36}$/);
   assert.deepEqual(d, { position: "Position1", agent_seq: 1, action: "defer", family: "stop_loss", episode: "e1", minutes: 5, floor_pnl_pct: -25, reason: "buyers are back", model: "gateway/default", asked_at: T0 + 1, answered_at: T0 + 2_001, pnl_shown_pct: -22.8, lane: "urgent" });
@@ -82,13 +83,15 @@ test("a breach is asked at once and the deferral reaches the runner in the contr
   assert.match(r.context_hash, /^[0-9a-f]{16}$/);
 });
 
-test("'close' at a breach means: let the rule act (submitted as hold)", async (t) => {
-  const h = harness(t, { ask: () => CLOSE });
+test("let_rule_act at a breach is submitted and journalled under that name; close is not an answer there", async (t) => {
+  const h = harness(t, { ask: () => (h.asks.length === 1 ? LET : CLOSE) });
   h.positions.get("Position1").pnl = -22.8;
   h.breach();
   await h.advance(500);
-  assert.equal(h.submits[0].action, "hold");
-  assert.equal(h.rows[0].action, "close");
+  h.breach("e2");
+  await h.advance(500);
+  assert.deepEqual(h.submits.map((x) => x.action), ["let_rule_act"]);
+  assert.deepEqual(h.rows.map((r) => [r.action, r.outcome]), [["let_rule_act", "answered"], [null, "unusable"]]);
 });
 
 test("one question per breach: repeats and the confirmed window of the same episode ask nothing, the window only sharpens the deadline", async (t) => {
@@ -248,7 +251,7 @@ test("limits: at most 4 calls at once, 2 of them standard; 30 questions in 10 mi
 });
 
 test("limits: a flapping breach is asked at most 12 times in 10 min per position", async (t) => {
-  const h = harness(t, { ask: () => CLOSE });
+  const h = harness(t, { ask: () => LET });
   h.positions.get("Position1").pnl = -22.8;
   for (let i = 0; i < 40; i++) { h.breach(`e${i}`); await h.advance(1_000); }
   assert.equal(h.asks.length, AGENT_LIMITS.urgentPerPosition);
