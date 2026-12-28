@@ -169,7 +169,7 @@ export function runupEntryStamp(plan, buy, { depositedTokens, leftoverTokens, en
     ...base(plan),
     // impact: what landed against the active-bin price; the order's own figure beside it
     bought_tokens: buy.tokens, buy_sol: buy.sol, buy_impact_pct: r(buy.impact_pct, 3), buy_order_impact_pct: r(buy.order_impact_pct, 3),
-    buy_tx: buy.tx ?? null, ...(buy.tx ? {} : { buy_tx_missing: buy.tx_missing ?? "unknown" }),
+    buy_tx: buy.tx ?? null,
     deposited_tokens: depositedTokens, leftover_tokens: leftoverTokens, deposit_price_sol: solPerBase, amounts_source: source,
     entry_cost_sol: r(entryCostSol, 6), fallback: null,
   };

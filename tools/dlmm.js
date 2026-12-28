@@ -1187,6 +1187,12 @@ export async function runupPreflight({ pool_address, bins_below, bins_above }) {
   return { ok: true, base_mint, active_bin, bin_step, dec_x, fee_bps: transferFeeBpsFromParsedMint(parsed), sol_per_base };
 }
 
+/** The position's signer, which refuses once the entry has been given up: then nothing can be sent late. */
+const gatedSigner = (keypair, abandoned) => ({
+  publicKey: keypair.publicKey,
+  get secretKey() { if (abandoned?.()) throw new Error("run-up entry given up — not signed"); return keypair.secretKey; },
+});
+
 /**
  * Did the deposit of a run-up entry land although its send failed? The position account by its key and
  * every signature, on the primary RPC, by the proof of tx-settle.js. → { outcome: "landed" |
@@ -1206,7 +1212,7 @@ async function settleRunupDeposit({ position, error, tx, runup }) {
     signatures, complete, neverSent: facts.never_sent, lastValidBlockHeight: facts.last_valid_block_height,
     account: position.toString(), minSlot: runup.min_slot ?? null,
   });
-  return { ...facts, outcome: r.outcome === "landed" ? "landed" : r.outcome === "unknown" ? "unknown" : "not_landed", slot: r.slot, signature: r.signature, why: r.why, height_bound: r.height_bound };
+  return { ...facts, outcome: r.outcome === "landed" ? "landed" : r.outcome === "unknown" ? "unknown" : "not_landed", definitive: r.definitive === true, slot: r.slot, signature: r.signature, why: r.why, height_bound: r.height_bound };
 }
 
 /**
@@ -1694,7 +1700,7 @@ export async function deployPosition({
     if (runup) runupDeposit = { outcome: "unknown", why: "the deposit was being sent" }; // until proven otherwise
     let sent;
     try {
-      sent = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, newPosition], "deploy:initAndAdd", undefined, runup ? { keepTx: true } : undefined);
+      sent = await sendAndConfirmWithRetry(getConnection(), tx, [wallet, runup ? gatedSigner(newPosition, runup.abandoned) : newPosition], "deploy:initAndAdd", runup ? 0 : undefined, runup ? { keepTx: true } : undefined);
     } catch (sendError) {
       if (!runup) throw sendError;
       // A reported failure is not a failure: the position account and the signatures decide.

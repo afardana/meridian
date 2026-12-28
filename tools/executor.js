@@ -17,7 +17,7 @@ import {
   straddleBuyPreCheck,
   requestPositionDiscovery,
 } from "./dlmm.js";
-import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, findPurchaseSignature } from "./wallet.js";
+import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, tokenHistoryHas } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens, STRICT_EXIT_SWAP_LABELS, resolveExitSwapToken } from "../exit-swap-wait.js";
 import { getSolPriceUsd, isSolPriceStale } from "../sol-price.js";
@@ -72,9 +72,9 @@ import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
-import { hasPendingMint, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
+import { clearPending, hasPendingMint, isOpenOutcome, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
-import { settleTx } from "../tx-settle.js";
+import { settleTx, withDeadline } from "../tx-settle.js";
 import { PublicKey } from "@solana/web3.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
 import { MAX_HOLD_MODES, nearestGridMinutes } from "../max-hold.js";
@@ -2556,7 +2556,7 @@ async function deployWithRunup(deploy, args, plan) {
 /** Everything the run-up entry does to the outside (runup-entry-deploy.js), for the entry and the resolver. */
 function runupDeps(deploy = null) {
   const deps = {
-    deploy, log, sleep, now: Date.now, stopping: isDraining,
+    deploy, log, sleep, now: Date.now, race: withDeadline, stopping: isDraining,
     solMint: config.tokens.SOL,
     headroomBps: Math.min(500, Math.max(0, Number(config.management.harvestStraddleHeadroomBps ?? 100))),
     preflight: runupPreflight,
@@ -2566,9 +2566,9 @@ function runupDeps(deploy = null) {
     swap: swapToken,
     readBalance: readWalletMintBalance,
     // The primary RPC, where the bot's own transactions are sent.
-    settle: ({ account, ...o }) => settleTx({ conn: getConnection(), ...o, account: account ? new PublicKey(account) : null, sleep: deps.sleep, stopping: deps.stopping }),
-    buyOutcome: (signature, mint) => fetchSwapTxOutcome(getConnection(), signature, { wallet: getWallet().publicKey.toString(), outputMint: mint }),
-    findPurchase: findPurchaseSignature,
+    settle: ({ account, ...o }) => settleTx({ conn: getConnection(), ...o, account: account ? new PublicKey(account) : null, sleep: deps.sleep, stopping: deps.stopping, race: deps.race }),
+    buyOutcome: (signature, mint) => fetchSwapTxOutcome(getConnection(), signature, { wallet: getWallet().publicKey.toString(), outputMint: mint, attempts: 1 }),
+    historyHas: tokenHistoryHas,
     mintBusy: runupMintBusy,
     isTracked: (position) => !!getTrackedPosition(position),
     trackLanded: trackLandedRunup,
@@ -2601,6 +2601,23 @@ export async function settlePendingRunupEntries() {
     if (!open.length || process.env.DRY_RUN === "true") return [];
     return await withActivity("runup_settle", () => resolvePending({ handles: open.map(pendingHandle), d: runupDeps() }));
   } catch (e) { log("executor_warn", `[RUNUP_ENTRY] settling failed: ${e.message}`); return []; }
+}
+/** Telegram /runup: the unsettled records in words; `clear <id>` forgets one. The operator's only (index.js). */
+export function runupPendingText(input = "") {
+  const id = /^\s*clear\s+([0-9a-f]+)\s*$/i.exec(input)?.[1];
+  if (id) {
+    const rec = clearPending(id.toLowerCase());
+    if (!rec) return "No unsettled run-up entry with that id (one that is running right now cannot be cleared).";
+    log("executor", `[RUNUP_ENTRY] ${rec.pair}: record ${rec.id} cleared by the operator`);
+    return `Cleared: ${rec.pair} (${rec.at}). The bot forgets this entry: it sells nothing and tracks nothing for it. Check the wallet for the token, and Meteora for a position${rec.deposit?.position ? ` ${rec.deposit.position}` : ""}.`;
+  }
+  if (pendingProblem()) return `${pendingProblem()} — unsettled run-up entries cannot be read. Delete or repair runup-pending.json in the bot's data folder; no restart is needed.`;
+  const list = pendingEntries();
+  if (!list.length) return "No unsettled run-up entry.";
+  return [...list.map((e) => {
+    const state = !e.buy ? "purchase not settled" : e.deposit && !e.deposit.not_landed ? "deposit not settled" : e.recheck_at ? "sold back or being sold; the deposit is checked once more" : `tokens to be sold back (${e.sell_passes ?? 0} tries)`;
+    return `${e.id} · ${e.pair} · ${e.at} · ◎${e.purchase?.sol} · ${state}${isOpenOutcome(e) ? " · no deploys into this token" : ""}`;
+  }), "", "The bot retries every management cycle. To forget one by hand: /runup clear <id>"].join("\n");
 }
 let _runupDepsForTests = null;
 export function _setRunupDepsForTests(deps) {
@@ -2869,9 +2886,9 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         }
       }
 
-      // An earlier run-up deposit whose outcome is still open may have opened a position nobody tracks yet.
-      const openDeposit = pendingEntries().find((e) => e.deposit && !e.deposit.not_landed && (e.pool === args.pool_address || e.mint === poolThresholds.baseMint));
-      if (openDeposit) return { pass: false, reason: `An earlier run-up entry in this token (${openDeposit.at}) is not settled yet: its position may exist. Try again after the next management cycle.` };
+      // An earlier run-up entry whose purchase or deposit is not settled: its position may exist.
+      const open = pendingEntries().find((e) => isOpenOutcome(e) && (e.pool === args.pool_address || e.mint === poolThresholds.baseMint));
+      if (open) return { pass: false, reason: `An earlier run-up entry in this token (${open.at}) is not settled yet: its position may exist. The bot settles it in the next management cycles (/runup shows it).` };
 
       // Run-up entry (runup-entry.js): decided last, on the final size. The range is the executor's
       // own; a caller asking for bins above the price was refused earlier.

@@ -8,8 +8,11 @@
 //   purchase did not land                → the SOL-only ladder, exactly as without it
 //   deposit landed                       → the position is tracked, nothing is sold
 //   deposit provably did not land        → what THIS entry bought is sold back, nothing else
-//   not provable                         → nothing is sold; Telegram; the record in runup-pending.js
+//   not provable (or no time left)      → nothing is sold; Telegram; the record in runup-pending.js
 //                                          stays and the next management cycle settles it
+//
+// An entry holds the screening section (and the PnL poller) while it runs, so it has ENTRY_MS in all;
+// every read and every wait has its own deadline inside that. What does not fit is left to the record.
 //
 // Whenever money moved and no position came out of it, one Telegram line says so.
 
@@ -17,9 +20,19 @@ import { straddleBaseShare } from "./straddle-range.js";
 import { buyTooSmall, runupFallbackStamp, runupShapeText } from "./runup-entry.js";
 import { isMintBeingSold, reserveMint } from "./mint-reservation.js";
 import { hasPendingMint, openPending } from "./runup-pending.js";
+import { noteSlot } from "./tx-settle.js";
 
-const READ_TRIES = 6, READ_INTERVAL_MS = 2000;
+const READ_TRIES = 6, READ_INTERVAL_MS = 2000, READ_MS = 4000;
 const SELL_TRIES = 3, SELL_INTERVAL_MS = 3000;
+/** The whole entry, from its first read to its answer. */
+export const ENTRY_MS = 60_000;
+/** One resolver call (all records together) inside a management cycle. */
+export const RESOLVE_MS = 45_000;
+const PASS_ROUNDS = 10; // of one proof in one resolver pass (enough for a few failed reads)
+const SWAP_MS = 25_000, PREFLIGHT_MS = 10_000;
+const NEED_FOR_BUY_MS = 45_000, NEED_FOR_DEPOSIT_MS = 20_000, NEED_FOR_SALE_MS = 10_000;
+/** An "expired" that is not definitive is checked again this much later before it is believed. */
+export const RECHECK_MS = 30_000;
 /** Resolver passes (one per management cycle) that may fail to sell before the tokens are left alone. */
 export const MAX_SELL_PASSES = 40;
 export const REPEAT_BLOCK_MS = 30 * 60_000;
@@ -53,14 +66,33 @@ const pairOf = (rec) => rec.pair || String(rec.pool).slice(0, 8);
 const sayer = (d, pair) => (m, level = "deploy") => d.log(level, `[RUNUP_ENTRY] ${pair}: ${m}`);
 /** A pending record that cannot be written must not stop what already happened on chain. */
 function soft(fn, say) { try { fn(); } catch (e) { say(`pending record not written: ${text(e)}`, "deploy_error"); } }
+/** The deps with a clock: `left()` ms remain, reads and proofs stop there. */
+function timed(d, ms) {
+  const end = d.now() + ms, left = () => end - d.now();
+  return {
+    ...d, left,
+    settle: (o) => d.settle({ ...o, left }),
+    readBalance: async (mint, o) => { const r = await d.race(d.readBalance(mint, o), Math.min(READ_MS, left())); noteSlot(r?.slot); return r; },
+  };
+}
+/**
+ * One swap whose answer is waited for at most `ms` (Jupiter's /execute has no deadline of its own).
+ * Given up before it was signed, it can no longer be signed; after that the chain says what happened.
+ */
+async function swapOnce(d, args, ms) {
+  let dead = false;
+  const p = Promise.resolve().then(() => d.swap({ ...args, own_fee_payer: true, on_signed: (sig) => { if (dead) throw new Error("given up"); args.on_signed(sig); } }));
+  try { return await d.race(p, ms); } catch (e) { dead = true; return { success: false, error: text(e) }; }
+}
 
 /**
  * d = { deploy(args, internal), preflight, quote(sol, mint), swap(args), readBalance(mint, opts), settle(opts),
- *       buyOutcome(signature, mint), findPurchase(mint, opts), trackLanded(rec, signature), mintBusy(mint, pool),
+ *       buyOutcome(signature, mint), historyHas(mint, signature, slot), trackLanded(rec, signature), mintBusy(mint, pool),
  *       preCheck (straddleBuyPreCheck), notify(kind, info), discover(reason), flush(), stopping(), now(),
- *       log, sleep, solMint, headroomBps }
+ *       race(promise, ms), log, sleep, solMint, headroomBps }
  */
-export async function deployRunupEntry({ args, plan: planned, d }) {
+export async function deployRunupEntry({ args, plan: planned, d: deps }) {
+  const d = timed(deps, ENTRY_MS);
   const pair = args.pool_name || String(args.pool_address).slice(0, 8), poolKey = String(args.pool_address);
   const say = sayer(d, pair);
   const ladder = (why, extra) => {
@@ -76,7 +108,7 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
 
   // ── Refusals that cost nothing ─────────────────────────────────────────────
   let pre;
-  try { pre = await d.preflight({ pool_address: args.pool_address, bins_below: plan.bins_below, bins_above: plan.bins_above }); }
+  try { pre = await d.race(d.preflight({ pool_address: args.pool_address, bins_below: plan.bins_below, bins_above: plan.bins_above }), PREFLIGHT_MS); }
   catch (e) { pre = { ok: false, reason: text(e) }; }
   if (!pre?.ok) return ladder(pre?.reason || "pre-check failed");
   const share = straddleBaseShare(plan.bins_below, plan.bins_above, pre.bin_step);
@@ -100,6 +132,7 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
       getQuote: (sol) => d.quote(sol, mint),
     });
     if (!check.ok) return await ladder(check.reason, { impactPct: check.impactPct });
+    if (d.left() < NEED_FOR_BUY_MS) return await ladder("the checks took too long");
 
     // ── Buy ──────────────────────────────────────────────────────────────────
     try {
@@ -111,7 +144,7 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
     say(`opening ${runupShapeText(plan)}: buying ◎${plan.buy_sol} of the token (quoted impact ${check.impactPct.toFixed(2)}% ≤ ${plan.max_impact_pct}%), ◎${(plan.total_sol - plan.buy_sol).toFixed(6)} stays SOL`);
     let signed = false, signature = null, orderImpact = null, orderRaw = null, sw;
     try {
-      sw = await d.swap({
+      sw = await swapOnce(d, {
         input_mint: d.solMint, output_mint: mint, amount: plan.buy_sol, slippage_bps: 300,
         // The order that would be signed, not the quote before it, has to meet the cap.
         before_sign: ({ out_amount }) => {
@@ -119,31 +152,33 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
           if (orderImpact == null) return "the order names no output amount";
           return orderImpact > plan.max_impact_pct ? `the order's impact is ${orderImpact.toFixed(2)}% against the active-bin price, over the ${plan.max_impact_pct}% cap` : null;
         },
-        on_signed: (sig) => { mark.update({ purchase: { ...mark.rec.purchase, signed: true, signature: sig, order_raw: orderRaw?.toString() ?? null, order_impact_pct: orderImpact } }); signed = true; signature = sig; },
-      });
+        on_signed: (sig) => {
+          if (!sig) throw new Error("the transaction's id is not ours to know (another fee payer)");
+          mark.update({ purchase: { ...mark.rec.purchase, signed: true, signature: sig, order_impact_pct: orderImpact } }); signed = true; signature = sig;
+        },
+      }, SWAP_MS);
     } catch (e) { sw = { success: false, error: text(e) }; }
     const answeredOk = !!sw && !sw.error && sw.success !== false && !!sw.tx;
-    if (answeredOk) signature = sw.tx;
     if (!answeredOk && !signed) {
       soft(() => mark.close(), say); mark = null;
       return await ladder(`buy failed: ${text(sw?.error || "no transaction returned")}`, { impactPct: orderImpact });
     }
-    if (answeredOk) soft(() => mark.update({ purchase: { ...mark.rec.purchase, signed: true, signature } }), say);
-    else say(`buy answered "${text(sw?.error)}" — reading the chain before anything else is opened`, "deploy_warn");
+    if (!answeredOk) say(`buy answered "${text(sw?.error)}" — reading the chain before anything else is opened`, "deploy_warn");
 
-    const got = await settlePurchase({ d, rec: mark.rec, say, answer: answeredOk ? sw : null });
-    if (got.outcome === "none") {
+    const got = await settlePurchase({ d, rec: mark.rec, answer: answeredOk ? sw : null });
+    if (got.outcome === "none") { // confirmed on chain with an error
       soft(() => mark.close(), say); mark = null;
       return await ladder(`buy failed: ${text(sw?.error)}`, { impactPct: orderImpact });
     }
     if (got.outcome !== "bought") {
       soft(() => mark.update({ height_bound: got.height_bound ?? null, told: true }), say);
       _undone.set(poolKey, d.now());
-      const error = `Run-up entry stopped: ${answeredOk ? `the purchase confirmed (${signature}) but its tokens could not be read` : `the purchase answered "${text(sw?.error)}" and its outcome could not be established`} (${got.why}) — nothing was deposited; it is settled in the next management cycle`;
+      const error = `Run-up entry stopped: the purchase (${signature}) ${answeredOk ? "was confirmed but could not be read" : `answered "${text(sw?.error)}" and its outcome is not known yet`} (${got.why}) — nothing was deposited. The bot settles it in the next management cycles; no deploy into this token until then`;
       say(error, "deploy_error");
       d.notify("unknown", { pair, buy_sol: plan.buy_sol, tx: signature, error: got.why });
       return { success: false, error };
     }
+    if (!answeredOk) say(`the purchase landed after all (${signature})`);
     const buy = got.buy;
     soft(() => mark.update({ buy }), say);
     const xRaw = depositRaw(buy.raw, d.headroomBps, pre.fee_bps);
@@ -152,19 +187,22 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
     // ── Deposit ──────────────────────────────────────────────────────────────
     const { downside_pct: _d, upside_pct: _u, amount_sol: _a, amount_x: _x, ...rest } = args;
     const amountY = Math.round((plan.total_sol - plan.buy_sol) * 1e9) / 1e9;
-    let result, attempted = false;
+    const handle = mark; // a deposit given up here can still answer later
+    let result, attempted = false, abandoned = false;
     try {
       if (!(xRaw > 0n)) throw new Error("nothing left to deposit after the headroom");
-      result = await d.deploy(
+      if (d.left() < NEED_FOR_DEPOSIT_MS) throw new Error("the purchase took too long to deposit now");
+      result = await d.race(d.deploy(
         { ...rest, amount_y: amountY, bins_below: plan.bins_below, bins_above: plan.bins_above, strategy: "spot", shape: "spot" },
         { runup: {
           plan, buy, amount_x_raw: xRaw.toString(), dec_x: dec, ref_bin: pre.active_bin, min_slot: buy.slot, settle: d.settle,
+          abandoned: () => abandoned, // given up: the deposit can no longer be signed
           // throws when it cannot be written: then the deposit is not sent
-          onDeposit: (x) => { mark.update({ deposit: { ...x, amount_x_raw: xRaw.toString(), at: new Date(d.now()).toISOString() } }); attempted = true; },
-          onDepositFailed: (facts) => mark.update({ deposit: { ...mark.rec.deposit, ...facts } }),
+          onDeposit: (x) => { if (abandoned) throw new Error("given up"); mark.update({ deposit: { ...x, amount_x_raw: xRaw.toString(), at: new Date(d.now()).toISOString() } }); attempted = true; },
+          onDepositFailed: (facts) => handle.update({ deposit: { ...handle.rec.deposit, ...facts } }),
         } },
-      );
-    } catch (e) { result = { success: false, error: text(e) }; }
+      ), d.left());
+    } catch (e) { abandoned = true; result = { success: false, error: text(e) }; }
     if (result?.success !== false && !result?.error) {
       await d.flush();
       soft(() => mark.close(), say); mark = null;
@@ -173,7 +211,7 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
 
     // ── The deposit reported a failure ───────────────────────────────────────
     const why = text(result?.error);
-    const dep = attempted ? (result?.runup_deposit ?? { outcome: "unknown", why }) : { outcome: "not_landed" };
+    const dep = attempted ? (result?.runup_deposit ?? { outcome: "unknown", why }) : { outcome: "not_landed", definitive: true };
     const { runup_deposit: _facts, ...answer } = result ?? {};
     if (dep.outcome === "landed") {
       say(`the deposit landed but tracking it failed (${why})`, "deploy_error");
@@ -191,10 +229,12 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
       d.notify("unresolved", { pair, buy_sol: buy.sol, tx: buy.tx, error: why });
       return { ...answer, success: false, error: `${why} — whether the deposit landed is unknown: a position may exist. Nothing was sold back; the bot settles it in the next management cycle. Do not deploy again.` };
     }
+    if (!dep.definitive) soft(() => mark.update({ recheck_at: d.now() + RECHECK_MS }), say);
     say(`deposit failed (${why}) and did not land — selling the bought tokens back`, "deploy_warn");
     if (attempted) soft(() => mark.update({ deposit: { ...mark.rec.deposit, not_landed: true, slot: dep.slot ?? null } }), say);
     const back = await sellBack({ d, mark, say, floorSlot: dep.slot ?? null });
-    if (back.done) { soft(() => mark.close(), say); mark = null; } else soft(() => mark.update({ told: true }), say);
+    // Not definitive: the record stays until the second look at the deposit (resolveOne).
+    if (back.done && dep.definitive) { soft(() => mark.close(), say); mark = null; } else soft(() => mark.update({ told: true, unwound: back.done }), say);
     d.notify(noticeOf(back), { pair, buy_sol: buy.sol, sol_back: back.sol, tokens: buy.tokens, tx: back.tx, error: why, sell_error: back.error });
     const end = back.sold ? `was sold back${back.sol != null ? ` for ◎${back.sol.toFixed(6)}` : ""}`
       : back.done ? "is no longer in the wallet (another sale of the same token took it)"
@@ -209,98 +249,95 @@ export async function deployRunupEntry({ args, plan: planned, d }) {
 const noticeOf = (back) => (back.sold ? "undone" : back.done ? "gone" : "stranded");
 
 /**
- * What became of the purchase in `rec`. `answer` = Jupiter's positive answer, when there was one.
- * → { outcome: "bought", buy } | { outcome: "none" } | { outcome: "unknown", why, height_bound }
+ * What became of the purchase in `rec` (always our own signature: another fee payer is refused before
+ * signing). `answer` = Jupiter's positive answer, when there was one.
+ * → { outcome: "bought", buy } | { outcome: "none" } | { outcome: "expired", slot } | { outcome: "unknown", why, height_bound }
  */
-async function settlePurchase({ d, rec, say, answer = null, rounds }) {
-  const p = rec.purchase, dec = rec.dec_x, preRaw = BigInt(rec.pre_raw);
-  const s = await d.settle({ signatures: [p.signature], minSlot: rec.pre_slot, heightBound: rec.height_bound, rounds: answer ? READ_TRIES : rounds });
-  if (s.outcome === "failed" || (s.outcome === "expired" && p.signature)) return { outcome: "none" };
-  // Confirmed by Jupiter and the status not readable yet: the purchase stands, its slot is still unknown.
-  if (s.outcome === "unknown" && !answer) return { outcome: "unknown", why: s.why, height_bound: s.height_bound };
-
-  let signature = s.signature ?? p.signature, landed = landedRaw(answer), gas = Number(answer?.gas_cost_sol) || 0, missing = null;
-  let slot = s.outcome === "landed" ? s.slot : null;
-  if (landed == null && signature) {
-    const o = await Promise.resolve(d.buyOutcome(signature, rec.mint)).catch(() => null);
-    landed = big(o?.landed?.amount_raw); gas ||= (Number(o?.fee_lamports) || 0) / 1e9;
+async function settlePurchase({ d, rec, answer = null, rounds }) {
+  const p = rec.purchase;
+  const s = await d.settle({ signatures: [p.signature], minSlot: rec.pre_slot, heightBound: rec.height_bound, rounds: answer ? 2 : rounds });
+  if (s.outcome === "failed") return { outcome: "none" };
+  if (s.outcome === "expired") return { outcome: "expired", slot: s.slot, why: "it does not seem to have landed", height_bound: s.height_bound };
+  if (s.outcome !== "landed" && !answer) return { outcome: "unknown", why: s.why, height_bound: s.height_bound };
+  // How much: the transaction's own figure, nothing else. A difference of wallet readings would count
+  // tokens the operator bought or sold by hand meanwhile.
+  let raw = landedRaw(answer), gas = Number(answer?.gas_cost_sol) || 0;
+  for (let i = 0; raw == null && i < 3 && d.left() > 0; i++) {
+    if (i > 0) await d.sleep(READ_INTERVAL_MS);
+    const o = await d.race(d.buyOutcome(p.signature, rec.mint), Math.min(READ_MS, d.left())).catch(() => null);
+    raw = big(o?.landed?.amount_raw); gas ||= (Number(o?.fee_lamports) || 0) / 1e9;
   }
-  // With no signature of ours the expiry slot is the bound: at or after it the wallet is the answer.
-  const floor = slot ?? (s.outcome === "expired" ? s.slot : null);
-  let raw = null, empty = false;
-  for (let i = 0; i < READ_TRIES; i++) {
-    const now = await d.readBalance(rec.mint, { minContextSlot: floor ?? rec.pre_slot, ...(signature && floor == null ? { afterSignature: signature } : {}) }).catch(() => null);
-    const v = rawOf(now);
-    if (v != null && v > preRaw) { raw = v - preRaw; slot ??= Number(now.slot) || null; break; }
-    if (v != null && floor != null) { empty = true; if (!signature) break; } // conclusive: nothing arrived
-    if (i < READ_TRIES - 1) await d.sleep(READ_INTERVAL_MS);
-  }
-  if (raw == null && !signature && empty) return { outcome: "none" };
-  // The transaction's own figure bounds the wallet's difference; without it the order's amount does.
-  const cap = landed ?? big(p.order_raw);
-  if (raw == null) raw = landed; else if (cap != null) raw = min(raw, cap);
-  if (raw == null) return { outcome: "unknown", why: "the bought tokens could not be read", height_bound: s.height_bound };
-  if (!signature) {
-    const f = await Promise.resolve(d.findPurchase(rec.mint, { minSlot: rec.pre_slot })).catch((e) => ({ signature: null, reason: text(e) }));
-    signature = f.signature; missing = f.reason ?? null;
-    say(signature ? `the purchase landed after all (${signature})` : `the purchase landed after all; its signature was not found (${missing})`);
-  } else if (!answer) say(`the purchase landed after all (${signature})`);
+  if (!(raw > 0n)) return { outcome: "unknown", why: "it landed, but its transaction could not be read yet", height_bound: s.height_bound };
   return { outcome: "bought", buy: {
-    tokens: human(raw, dec), raw: raw.toString(), sol: p.sol, slot, tx: signature ?? null, tx_missing: missing, gas_sol: gas,
-    impact_pct: buyImpactPct(landed ?? raw, dec, p.sol, rec.sol_per_base) ?? p.order_impact_pct ?? null, order_impact_pct: p.order_impact_pct ?? null,
+    tokens: human(raw, rec.dec_x), raw: raw.toString(), sol: p.sol, slot: s.outcome === "landed" ? s.slot : null, tx: p.signature, gas_sol: gas,
+    impact_pct: buyImpactPct(raw, rec.dec_x, p.sol, rec.sol_per_base) ?? p.order_impact_pct ?? null, order_impact_pct: p.order_impact_pct ?? null,
   } };
 }
 
 /**
- * Sell what the purchase in `mark` added to the wallet. Every read is pinned at or after the purchase
- * (an older answer is "not yet", never "nothing there"), every sale is settled before the next one.
+ * Before "the purchase never landed" is believed: the transaction itself is asked for once, and the
+ * wallet at or after the expiry slot. A balance that did not move is the answer; one that did (the
+ * operator traded by hand) is explained by the token account's history. → null | why it is not certain
+ */
+async function purchaseDoubt({ d, rec, slot }) {
+  const { signature } = rec.purchase;
+  const o = await d.race(d.buyOutcome(signature, rec.mint), READ_MS).catch(() => null);
+  if (o?.fee_lamports != null) return "its transaction exists after all";
+  const v = rawOf(await d.readBalance(rec.mint, { minContextSlot: slot }).catch(() => null));
+  if (v == null) return "the wallet could not be read";
+  if (v === BigInt(rec.pre_raw)) return null;
+  const has = await d.race(d.historyHas(rec.mint, signature, rec.pre_slot), 2 * READ_MS).catch(() => null);
+  return has === false ? null : has ? "the token account's history shows it" : "the token balance changed and its history could not be read";
+}
+
+/**
+ * Sell what the purchase in `mark` bought: at most that amount, never more than the wallet holds. The
+ * balance is read at or after the purchase (an older answer is "not yet", never "nothing there"), and a
+ * sale whose answer was lost is settled before another one is sent.
  * → { sold, done, sol, tx, error }; done = nothing of the purchase is left to sell.
  */
 async function sellBack({ d, mark, say, floorSlot = null, tries = SELL_TRIES }) {
-  const { rec } = mark, { mint, buy } = rec, preRaw = BigInt(rec.pre_raw), boughtRaw = BigInt(buy.raw);
-  let slot = Math.max(buy.slot ?? 0, floorSlot ?? 0) || null, pinned = buy.slot != null, sent = false, error = "not tried", sale = rec.sale ?? null;
+  const { rec } = mark, { mint, buy } = rec, boughtRaw = BigInt(buy.raw);
+  let slot = Math.max(buy.slot ?? 0, floorSlot ?? 0) || null, pinned = buy.slot != null, error = "no time left in this cycle", sale = rec.sale ?? null;
   const fin = (o) => ({ sold: false, done: false, sol: null, tx: null, error: null, ...o });
   const settleSale = async () => {
-    const s = await d.settle({ signatures: [sale.signature], minSlot: slot, heightBound: sale.height_bound, rounds: tries === 1 ? 3 : undefined });
-    if (s.outcome === "unknown") {
-      soft(() => mark.update({ sale: { ...sale, height_bound: s.height_bound ?? null } }), say);
-      return fin({ error: `a sale was sent and its outcome is not known yet (${s.why})` });
-    }
+    const s = await d.settle({ signatures: [sale.signature], minSlot: slot, heightBound: sale.height_bound, rounds: tries === 1 ? PASS_ROUNDS : undefined });
     if (s.outcome === "landed") return fin({ sold: true, done: true, tx: sale.signature });
-    if (s.slot) { slot = Math.max(slot ?? 0, s.slot); pinned = true; } // did not land, or (no signature of ours) the wallet at this slot tells
-    sent ||= !sale.signature;
-    sale = null; soft(() => mark.update({ sale: null }), say);
-    return null;
+    const again = s.outcome === "expired" && sale.expired_at && d.now() - sale.expired_at >= RECHECK_MS;
+    if (s.outcome === "failed" || again) { // it did not happen
+      if (s.slot) { slot = Math.max(slot ?? 0, s.slot); pinned = true; }
+      sale = null; soft(() => mark.update({ sale: null }), say);
+      return null;
+    }
+    sale = { ...sale, height_bound: s.height_bound ?? null, expired_at: sale.expired_at ?? (s.outcome === "expired" ? d.now() : null) };
+    soft(() => mark.update({ sale }), say);
+    return fin({ error: `a sale was sent and its outcome is not known yet (${s.why || "it is checked once more"})` });
   };
   if (sale) { const r = await settleSale(); if (r) return r; }
 
-  for (let i = 0; i < tries; i++) {
+  for (let i = 0; i < tries && d.left() >= NEED_FOR_SALE_MS; i++) {
     if (i > 0) await d.sleep(SELL_INTERVAL_MS);
     if (i > 0 && d.stopping()) return fin({ error: "the bot is shutting down" });
-    if (!pinned && buy.tx) {
+    if (!pinned) {
       const s = await d.settle({ signatures: [buy.tx], rounds: 1 });
       if (s.outcome === "landed" && s.slot) { slot = Math.max(slot ?? 0, s.slot); pinned = true; }
     }
     let raw = null;
-    for (let k = 0; k < READ_TRIES && raw == null; k++) {
+    for (let k = 0; pinned && raw == null && k < READ_TRIES && d.left() > 0; k++) {
       if (k > 0) await d.sleep(READ_INTERVAL_MS);
-      const now = await d.readBalance(mint, { minContextSlot: slot }).catch(() => null);
-      const v = rawOf(now);
-      if (v != null && ((pinned && (now.slot == null || now.slot >= slot)) || v > preRaw)) raw = v;
+      raw = rawOf(await d.readBalance(mint, { minContextSlot: slot }).catch(() => null)); // an older answer is "behind" → null
     }
-    let amount = boughtRaw;
-    if (raw != null) {
-      const held = raw > preRaw ? raw - preRaw : 0n;
-      if (held * 10n < boughtRaw) return fin({ sold: sent, done: true }); // sold by the sale before, or by somebody else
-      amount = min(held, boughtRaw);
-    } else if (preRaw > 0n) { error = "the wallet could not be read"; continue; } // never risk tokens held before
-    let sw;
-    try {
-      sw = await d.swap({
-        input_mint: mint, output_mint: d.solMint, amount_raw: amount.toString(),
-        on_signed: (signature) => { sale = { signature, at: new Date(d.now()).toISOString() }; soft(() => mark.update({ sale }), say); },
-      });
-    } catch (e) { sw = { success: false, error: text(e) }; }
+    if (raw == null) { error = "the wallet could not be read at or after the purchase"; continue; }
+    if (raw * 10n < boughtRaw) return fin({ done: true }); // another sale of the token took it
+    if (d.left() < NEED_FOR_SALE_MS) { error = "no time left in this cycle"; break; }
+    const sw = await swapOnce(d, {
+      input_mint: mint, output_mint: d.solMint, amount_raw: min(raw, boughtRaw).toString(),
+      on_signed: (signature) => {
+        if (!signature) throw new Error("the transaction's id is not ours to know (another fee payer)");
+        const next = { signature, at: new Date(d.now()).toISOString() };
+        mark.update({ sale: next }); sale = next; // not recorded = not sent
+      },
+    }, Math.min(SWAP_MS, d.left()));
     if (sw && !sw.error && sw.success !== false && sw.tx) {
       const out = Number(sw.amount_out_source === "tx_meta" ? sw.amount_out_landed : sw.amount_out);
       const sol = Number.isFinite(out) && out > 0 ? out / 1e9 : null;
@@ -311,52 +348,67 @@ async function sellBack({ d, mark, say, floorSlot = null, tries = SELL_TRIES }) 
     say(`sell-back attempt ${i + 1}/${tries} failed: ${error}`, "deploy_warn");
     if (sale) { const r = await settleSale(); if (r) return r; }
   }
-  // A sale without a signature of ours may have been the last attempt: the wallet decides.
-  if (sent && slot) {
-    const v = rawOf(await d.readBalance(mint, { minContextSlot: slot }).catch(() => null));
-    if (v != null && (v > preRaw ? v - preRaw : 0n) * 10n < boughtRaw) return fin({ sold: true, done: true });
-  }
   say(`the bought tokens are still in the wallet (${error})`, "deploy_error");
   return fin({ error });
 }
 
-/** One pass over one unsettled record. → { outcome: "tracked"|"none"|"sold"|"gone"|"open"|"given_up", … } */
+/** One pass over one unsettled record. → { outcome: "tracked"|"late"|"none"|"sold"|"gone"|"closed"|"open"|"given_up", … } */
 async function resolveOne(mark, d) {
   const { rec } = mark, pair = pairOf(rec), say = sayer(d, pair);
   const close = (outcome, o) => { mark.close(); return { outcome, ...o }; };
   if (!rec.buy) {
-    if (!rec.purchase.signed) return close("none"); // killed before it was signed
-    const got = await settlePurchase({ d, rec, say, rounds: 4 });
-    if (got.outcome === "none") { say("the interrupted purchase never landed — nothing to undo"); return close("none"); }
+    if (!rec.purchase.signed) return close(rec.told ? "none" : "closed"); // never signed: never sent
+    const got = await settlePurchase({ d, rec, rounds: PASS_ROUNDS });
+    if (got.outcome === "none") return close("none");
+    if (got.outcome === "expired") {
+      const doubt = await purchaseDoubt({ d, rec, slot: got.slot });
+      if (!doubt && rec.expired_at && d.now() - rec.expired_at >= RECHECK_MS) return close("none");
+      mark.update({ height_bound: got.height_bound ?? null, expired_at: rec.expired_at ?? d.now() });
+      return { outcome: "open", why: doubt || "it does not seem to have landed; checked once more" };
+    }
     if (got.outcome !== "bought") { mark.update({ height_bound: got.height_bound ?? null }); return { outcome: "open", why: got.why }; }
     mark.update({ buy: got.buy });
   }
   const dep = rec.deposit;
+  const settleDeposit = () => d.settle({
+    signatures: dep.signatures ?? [], complete: dep.complete === true, neverSent: dep.never_sent === true, lastValidBlockHeight: dep.last_valid_block_height ?? null,
+    heightBound: rec.deposit.height_bound ?? null, account: dep.position, minSlot: rec.buy.slot ?? rec.pre_slot, rounds: PASS_ROUNDS,
+  });
+  const track = async (signature, outcome = "tracked") => {
+    const row = await d.trackLanded(rec, signature);
+    await d.flush();
+    say(`the interrupted deposit landed: position ${row.position} is tracked`);
+    return close(outcome, row);
+  };
   let floorSlot = dep?.slot ?? null;
   if (dep && !dep.not_landed) {
-    let signature = dep.signature ?? null;
-    if (!dep.landed && !d.isTracked(dep.position)) {
-      const s = await d.settle({
-        signatures: dep.signatures ?? [], complete: dep.complete === true, neverSent: dep.never_sent === true, lastValidBlockHeight: dep.last_valid_block_height ?? null,
-        heightBound: dep.height_bound ?? null, account: dep.position, minSlot: rec.buy.slot ?? rec.pre_slot, rounds: 4,
-      });
-      if (s.outcome === "unknown") { mark.update({ deposit: { ...dep, height_bound: s.height_bound ?? null } }); return { outcome: "open", why: s.why }; }
-      if (s.outcome === "landed") { signature = s.signature; mark.update({ deposit: { ...dep, landed: true, signature } }); }
-      else { floorSlot = s.slot; mark.update({ deposit: { ...dep, not_landed: true, slot: s.slot ?? null } }); }
-    }
-    if (!rec.deposit.not_landed) {
-      const row = await d.trackLanded(rec, signature);
-      await d.flush();
-      say(`the interrupted deposit landed: position ${row.position} is tracked`);
-      return close("tracked", row);
-    }
+    if (dep.landed || d.isTracked(dep.position)) return track(dep.signature ?? null);
+    const s = await settleDeposit();
+    if (s.outcome === "landed") { mark.update({ deposit: { ...rec.deposit, landed: true, signature: s.signature } }); return track(s.signature); }
+    if (s.outcome === "unknown") { mark.update({ deposit: { ...rec.deposit, height_bound: s.height_bound ?? null } }); return { outcome: "open", why: s.why }; }
+    floorSlot = s.slot;
+    mark.update({ deposit: { ...rec.deposit, not_landed: true, slot: s.slot ?? null, height_bound: s.height_bound ?? null }, recheck_at: s.definitive ? null : d.now() + RECHECK_MS });
+  } else if (rec.recheck_at && d.now() >= rec.recheck_at) {
+    // The second look at a deposit that seemed to have expired.
+    const s = d.isTracked(dep.position) ? { outcome: "landed", signature: null } : await settleDeposit();
+    if (s.outcome === "landed") { say("the deposit landed after it had been given up", "deploy_error"); return track(s.signature, "late"); }
+    if (s.outcome === "unknown") return { outcome: "open", why: s.why };
+    mark.update({ recheck_at: null });
   }
-  const back = await sellBack({ d, mark, say, floorSlot, tries: 1 });
-  const info = { sol_back: back.sol, tx: back.tx, sell_error: back.error };
-  if (back.done) return close(back.sold ? "sold" : "gone", info);
-  const passes = (rec.sell_passes ?? 0) + 1;
-  mark.update({ sell_passes: passes });
-  return passes >= MAX_SELL_PASSES && !rec.sale ? close("given_up", info) : { outcome: "open", why: back.error, ...info };
+  if (!rec.unwound) {
+    const back = await sellBack({ d, mark, say, floorSlot, tries: 1 });
+    const info = { sol_back: back.sol, tx: back.tx, sell_error: back.error };
+    if (!back.done) {
+      const passes = (rec.sell_passes ?? 0) + 1;
+      mark.update({ sell_passes: passes });
+      return passes >= MAX_SELL_PASSES && !rec.sale && !rec.recheck_at ? close("given_up", info) : { outcome: "open", why: back.error, ...info };
+    }
+    const outcome = back.sold ? "sold" : "gone";
+    if (!rec.recheck_at) return close(outcome, info);
+    mark.update({ unwound: true, told: true });
+    return { outcome, ...info };
+  }
+  return rec.recheck_at ? { outcome: "open", why: "the deposit is checked once more" } : close("closed");
 }
 
 let _resolving = false;
@@ -364,13 +416,13 @@ let _resolving = false;
  * Settle what earlier entries left open (start-up and the top of every management cycle). `handles` =
  * the orphaned records. Never throws; each record that ends gets one Telegram line.
  */
-export async function resolvePending({ handles, d }) {
+export async function resolvePending({ handles, d: deps }) {
   if (_resolving || !handles.length) return [];
   _resolving = true;
-  const out = [];
+  const out = [], d = timed(deps, RESOLVE_MS);
   try {
     for (const mark of handles) {
-      if (d.stopping()) break;
+      if (d.stopping() || d.left() < NEED_FOR_DEPOSIT_MS) break;
       const { rec } = mark, pair = pairOf(rec);
       if (isMintBeingSold(rec.mint)) continue; // another sale of the token is running: next cycle
       let r;
@@ -378,10 +430,10 @@ export async function resolvePending({ handles, d }) {
       try { r = await resolveOne(mark, d); } catch (e) { r = { outcome: "open", why: text(e) }; } finally { release(); }
       out.push(r);
       d.log(r.outcome === "open" ? "deploy_warn" : "deploy", `[RUNUP_ENTRY] ${pair}: entry of ${rec.at} — ${r.outcome}${r.why ? ` (${r.why})` : ""}`);
-      const kind = { tracked: "tracked", sold: "undone", gone: "gone", given_up: "given_up" }[r.outcome];
+      const kind = { tracked: "tracked", late: "late", none: "none", sold: "undone", gone: "gone", given_up: "given_up" }[r.outcome];
       if (kind) d.notify(kind, { pair, buy_sol: rec.purchase.sol, tokens: rec.buy?.tokens, error: "settled later", sol_back: r.sol_back, sell_error: r.sell_error });
       // A record nobody has heard of yet (the process was killed): say once that it is open.
-      else if (r.outcome === "open" && !rec.told) { soft(() => mark.update({ told: true }), sayer(d, pair)); 
+      else if (r.outcome === "open" && !rec.told) { soft(() => mark.update({ told: true }), sayer(d, pair));
         d.notify(!rec.buy ? "unknown" : rec.deposit && !rec.deposit.not_landed ? "unresolved" : "stranded", { pair, buy_sol: rec.purchase.sol, tokens: rec.buy?.tokens, error: "interrupted", sell_error: r.why }); }
     }
   } finally { _resolving = false; }
@@ -404,11 +456,13 @@ export function runupNoticeHtml(kind, { pair, buy_sol, sol_back = null, tokens =
   if (kind === "gone") {
     return `ℹ️ <b>Run-up entry undone</b> — ${esc(pair)}: the deposit did not land${why}, and the bought tokens (${sol}) are not in the wallet any more: another sale of the same token took them. Nothing was opened.`;
   }
+  if (kind === "none") return `✅ <b>Run-up entry settled</b> — ${esc(pair)}: the purchase (${sol}) never happened: nothing was bought and nothing is left in the wallet. Deploys into this token are allowed again.`;
+  if (kind === "late") return `⚠️ <b>Run-up entry: the deposit landed after all</b> — ${esc(pair)}: an earlier message said nothing was opened. The position exists and is tracked as the bot's; check it.`;
   if (kind === "tracked") return `✅ <b>Run-up entry settled</b> — ${esc(pair)}: the deposit had landed; the position is tracked as the bot's.`;
   if (kind === "unresolved") {
-    return `⚠️ <b>Run-up entry not settled</b> — ${esc(pair)}: ${sol} was used to buy the token${why} and it is not known yet whether the position was opened. Nothing was sold. The bot checks again every management cycle and reports the result.`;
+    return `⚠️ <b>Run-up entry not settled</b> — ${esc(pair)}: ${sol} was used to buy the token${why} and it is not known yet whether the position was opened. Nothing was sold. The bot checks again every management cycle and reports the result; until then it deploys nothing into this token (/runup shows it).`;
   }
-  return `⚠️ <b>Run-up entry stopped</b> — ${esc(pair)}: ${sol} was sent to buy the token and the result is not known yet${why}. Nothing was deposited. The bot checks again every management cycle, sells the tokens back if they arrived, and reports it.`;
+  return `⚠️ <b>Run-up entry stopped</b> — ${esc(pair)}: ${sol} was sent to buy the token and the result is not known yet${why}. Nothing was deposited. The bot checks again every management cycle, sells the tokens back if they arrived, and reports it; until then it deploys nothing into this token (/runup shows it).`;
 }
 /** Tests: forget the per-pool block. */
 export function _clearUndoneForTests() { _undone.clear(); }

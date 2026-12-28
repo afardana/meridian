@@ -60,7 +60,7 @@ import { formatPoolSimLine } from "./pool-simulator.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
-import { configKeySaves, executeTool, registerCronRestarter, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { configKeySaves, executeTool, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -7692,6 +7692,7 @@ function formatHelpText() {
     "📊 <b>Portfolio &amp; Monitoring</b>",
     "• <code>/manage</code> — Interactive position control buttons",
     "• <code>/orders</code> — Meteora limit orders: cancel / withdraw (menu)",
+    "• <code>/runup</code> — Run-up entries that are not settled yet",
     "• <code>/positions</code> — List open positions &amp; status",
     "• <code>/status</code> — Wallet + positions snapshot",
     "• <code>/wallet</code> — Balance, sizing &amp; baseline metrics",
@@ -8389,6 +8390,10 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
   }
   if (text === "/orders") {
     await showOrdersMenu().catch((e) => sendHTML(`❌ <b>Orders error:</b> <code>${escapeHTML(e.message)}</code>`).catch(() => {}));
+    return;
+  }
+  if (/^\/runup(\s|$)/i.test(text)) { // unsettled run-up entries; "clear <id>" forgets one (operator only, no tool)
+    await sendMessage(runupPendingText(text.slice("/runup".length))).catch(() => {});
     return;
   }
   if (text === "/burn") {
