@@ -124,3 +124,5 @@ n/a (log only; set `jupiterBuildShadowMode=off` to stop the extra request).
 
 ### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — 0 / 50
 No record carries `exit_swap.build_shadow`; `jupiterBuildShadowMode` is off in prod, so n stays 0.
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — 0 / 50 (no record carries an ok build-shadow quote)

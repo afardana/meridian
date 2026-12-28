@@ -68,3 +68,5 @@ row with owner bot that only inherited its parent's stamp, possibly from an oper
 - 2026-12-27 22:48 WIB: `degenLaneMode` set to enforce in production by the operator. Operator
   positions under $15,000 entry TVL are tagged degen from this change on; in the lanes block,
   unstamped operator records under $15,000 now derive to degen instead of "unknown". Still 0 / 20.
+- 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export): 4 / 20 bot degen closes (all Hedwig-SOL, all trailing take-profit), Σ `pnl_sol_net` +◎0.088, +◎0.039
+  without the best, none at −10 % or worse. No bot normal-lane close since the lane went live, so check 3 has no answer yet. Not due.

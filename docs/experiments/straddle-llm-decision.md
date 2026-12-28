@@ -59,3 +59,4 @@ Bot and operator positions both count; rebalance legs carry no decision of their
 - The model sees the trend rule's verdict, so the two are not independent.
 
 ## Grading log
+- 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export): 0 / 20 decisions recorded; `harvestStraddleDecisionMode` reads `llm` in production.

@@ -42,3 +42,7 @@ Enforce is not built; none defined.
 - would_hold: CHOO-SOL peak 2.01, fired 0.43 %, m60 −1.4 %; BAGSPAY-SOL peak 2.72, fired 1.22 %,
   m60 +6.1 %. Check 1: 1/2 = 0.50 (FAIL at this n). Tail risk Σ 31.65 pp ≈ ◎0.314.
 - would_hold Σ net ◎−0.0141; same Σ net (8) recorded in the JSON.
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — **insufficient**; report date 2026-12-31 falls this week
+18 / 30 straddled trailing closes, none added in the last 7 days. Three would_hold cases, 1 of 3 with a positive +60 min probe (need
+≥ 2/3). The second check stays not computable even at 30. The operator decides on 12-31: extend, or close as insufficient.

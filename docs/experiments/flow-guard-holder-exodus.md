@@ -62,3 +62,14 @@ Registered from the by-condition cut of the closed `flow-guard` experiment. 0 fo
 
 ### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — recount 5 / 10, 3 pools / 5
 Pinu ×2 (−◎0.0005, −◎0.215), CALYPSO +◎0.162, CONCENTRIC ×2 (+◎0.009, +◎1.713); Σ +◎1.667, lower 2 / 5.
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — **not_met** (sample reached: 18 / 10 records, 11 / 5 pools)
+Recounted from the export by the registered method. The scoreboard has no counter for this row, so it did not flag it.
+(a) closed lower than at the would-fire: 9 / 18 = 50 % (need ≥ 66.7 %) → **FAIL**.
+(b) Σ Δ◎ = −6.569 → PASS. (c) without the largest: 8 / 17 = 47 %, Σ −3.460 → **FAIL** (share).
+(d) halves +2.570 / −9.138 → **FAIL**.
+On the first 10 records by close time: 3 / 10 lower, Σ +2.963 → also not met, so the verdict does not depend on when it is read.
+With the two 2099-SOL would-fire readings rescaled to the capital basis: still 9 / 18, Σ −4.275.
+**Verdict: not_met** → rejected list; default arming on holder exodus is not proposed. The guard stays a per-position tool.
+The later losses are large (GPRO BW3eyjgw −2.379, 2099 XMVj6iFH −3.108, FMM Cx4HAcr7 −3.091), but half the would-fires recovered.
+`decisions.json` is left to the daily loop.

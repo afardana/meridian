@@ -112,3 +112,5 @@ The operator set `tvlFloorExitUsd` to 5000 in prod on 2026-12-06 07:06 WIB (was 
 ### 2026-12-14 14:45 WIB (weekly re-evaluation, 1,776-record export) — recount 5 / 10
 KRUSTY +◎0.086, BUFFETT +◎0.097, TERMINUS +◎0.409, EET FM34tCS1 −◎0.801 (ended −55.95 %), CONCENTRIC 3fRd2xMG
 +◎0.356; Σ +◎0.146; 2 ended ≤ −30 % (BUFFETT −30.56 %, EET −55.95 %). No change since 12-13.
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — recount 5 / 10 (unchanged since 12-14; the TVL minimum is $1,000 now)

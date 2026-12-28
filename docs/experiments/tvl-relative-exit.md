@@ -210,3 +210,17 @@ before. Admitting pool-level lane data: 2 caught, 1 unknown (BUFFETT). Accepting
 gives a failed case. Weaknesses: the post-close path includes our own exit swap and the operator's later re-opens
 (Fortnite2); cycle phase and on-chain agreement are assumed; PnL is a bin scaling that ignores fees; BUFFETT is
 unobserved 03:48–03:57Z. **Verdict unchanged (insufficient) until the operator rules on which reading applies.**
+
+### 2026-12-28 09:30 WIB (weekly re-evaluation, 1,994-record export) — **not_met on the pooled population: check 3 fails, confirmed on ticks**
+31 disagreements, day 31. Hand grade of the cases added since 12-18:
+- **Check 1 — PASS.** One new gradeable case (BAWK 4Ca6YPQr, closed 58 min after old-ready, 0.22 vs 0.22 %): 12 / 16 at or above, Σ +87.41 pp.
+- **Check 2 — still open.** Six cases ≤ −30 %: 2099 8gWwhb4R caught (both rules in the same cycle), five unknown (the three of 12-18 plus
+  GPRO BW3eyjgw and 2099 XMVj6iFH, closed by the old rule in the cycle it became ready).
+- **Check 3 — FAIL** (at most 1 allowed). Fortnite2 9jwRof7U 16.87 → 29.15 %, and GPRO 2PYkS2Sb −12.24 → +1.56 %. The GPRO case is real on
+  ticks: −12.24 at 08:12:21Z, +0.86 at 09:08:56Z, high +2.82 at 09:15:21Z. The grader's third case, 2099 8gWwhb4R (−60.06 → −49.06), is a
+  booking difference (cache fallback), not a recovery; the check fails without it.
+Check 3 fails whichever reading of the Confound rule applies to check 2, so that open question no longer decides the verdict.
+Periods, as the 12-06 note requires: one check-3 case on the $10,000 bar and one after it (the bar was lowered several times, $1,000 now).
+Split by period each has one, within the limit; the registered rule is written on the whole population, and that is what is graded.
+The grader still prints `insufficient` because checks 1 and 2 need hand grading. Closing it (`decisions.json`) is for the operator or the
+daily loop.
