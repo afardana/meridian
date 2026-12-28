@@ -16,6 +16,7 @@ import { writeUserConfigAtomic } from "./user-config-io.js"; // the generic atom
 const FILE = dataPath("runup-pending.json");
 let _list = null, _broken = null, _told = false;
 const _live = new Set(); // records a running entry of THIS process owns
+const _settling = new Set(); // records a resolver pass is working on right now
 
 function load() {
   if (_list) return _list;
@@ -58,8 +59,13 @@ export function pendingEntries({ orphans = false } = {}) { return load().filter(
  * either way (a position may exist). Tokens that only wait to be sold back do not.
  */
 export const isOpenOutcome = (e) => !e.buy || !!e.recheck_at || !!(e.deposit && !e.deposit.not_landed);
-/** The operator's way out of a record that cannot be settled (/runup clear). → the removed record | null */
+export const isSettling = (id) => _settling.has(id);
+/**
+ * The operator's way out of a record that cannot be settled (/runup clear). → the removed record | null.
+ * Not while a resolver pass works on it: that pass may be about to sell or track.
+ */
 export function clearPending(id) {
+  if (isSettling(id)) return null;
   const rec = pendingEntries({ orphans: true }).find((e) => e.id === id);
   if (!rec) return null;
   handle(rec).close();
@@ -71,8 +77,10 @@ function handle(rec) {
   return {
     rec,
     exists: () => load().includes(rec),
-    /** Merge and write. Throws when it cannot be written (before a send: then nothing is sent). */
-    update(patch) { Object.assign(rec, patch); save(); },
+    /** A resolver pass takes the record. → leave() */
+    enter() { _settling.add(rec.id); return () => _settling.delete(rec.id); },
+    /** Merge and write. Throws when it cannot be written or the record is gone (before a send: then nothing is sent). */
+    update(patch) { if (!load().includes(rec)) throw new Error(_broken || "the record is gone"); Object.assign(rec, patch); save(); },
     close() { _live.delete(rec.id); load(); if (_list) _list = _list.filter((e) => e.id !== rec.id); save(); },
     /** The entry returned: whatever is still open is an orphan from now on. */
     release() { _live.delete(rec.id); },
@@ -88,4 +96,4 @@ export function openPending(fields) {
 }
 export const pendingHandle = (rec) => handle(rec);
 /** Tests: forget the memory, as a new process would. */
-export function _reloadPendingForTests() { _list = null; _broken = null; _told = false; _live.clear(); }
+export function _reloadPendingForTests() { _list = null; _broken = null; _told = false; _live.clear(); _settling.clear(); }

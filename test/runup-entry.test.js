@@ -636,6 +636,12 @@ t("a sale of the same token and an entry never overlap", async () => {
   // the model's own swap is refused meanwhile
   const release = S.reserveMint(MINT);
   try { assert.match((await executor.executeTool("swap_token", { input_mint: MINT, output_mint: SOL, amount: 1 })).reason, /just bought for a run-up entry/); } finally { release(); }
+  // and as long as a record of the token is open; not after it
+  await go({ sendError: new Error("boom"), sell: () => ({ success: false, error: "no route" }) }); assert.equal(S.isMintReserved(MINT), false); assert.equal(P.pendingEntries().length, 1);
+  const swap = (mint) => executor.executeTool("swap_token", { input_mint: mint, output_mint: SOL, amount: 1 });
+  let n = CUR.log.length; assert.match((await swap(MINT)).reason, /just bought for a run-up entry/); assert.equal(CUR.log.length, n);
+  assert.equal((await swap("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")).reason, undefined, "another token is not concerned");
+  P.clearPending(P.pendingEntries()[0].id); n = CUR.log.length; assert.equal((await swap(MINT)).reason, undefined); assert.ok(CUR.log.length > n);
 });
 
 // ── Second review (of 9f4f500) ───────────────────────────────────────────────
@@ -798,6 +804,26 @@ t("records: a repaired file is read again; an open one can be cleared by the ope
   assert.match(executor.runupPendingText(" clear ffff"), /No unsettled/); assert.match(executor.runupPendingText(` clear ${id}`), /^Cleared: X-SOL/); assert.equal(P.pendingEntries().length, 0);
   const idx = read("index.js"); assert.match(idx, /runupPendingText\(text\.slice/);
   assert.ok(!read("tools/definitions.js").includes("runupPendingText"));
+});
+
+t("/runup clear: refused while a pass works on the record; done between passes it is final", async () => {
+  const open = () => go({ buy: (a) => { a.on_signed("BUYSIG"); CUR.landBuy(a.amount); CUR.fail = () => true; return { success: false, error: "x" }; } }).then(() => { CUR.fail = () => false; return P.pendingEntries()[0].id; });
+  // during the pass: refused, and the pass sells as it would have
+  let id = await open(), said; const get = CUR.conn.getSignatureStatuses;
+  CUR.conn.getSignatureStatuses = async (...a) => { said ??= executor.runupPendingText(` clear ${id}`); return get(...a); };
+  assert.equal((await pass())[0].outcome, "sold"); assert.match(said, /^Not cleared: the bot is settling this entry right now/); assert.equal(CUR.sold, CUR.bought); assert.equal(P.isSettling(id), false);
+  closeAll();
+  // between two passes: cleared, and nothing is sold or tracked afterwards
+  id = await open(); assert.match(executor.runupPendingText(` clear ${id}`), /^Cleared/);
+  assert.deepEqual(await pass(), []); assert.equal(CUR.sold ?? 0n, 0n); assert.equal(CUR.base, CUR.bought);
+  closeAll();
+  // two records, the second cleared while the first is being settled (either order): it is left alone
+  id = await open(); const first = P.pendingEntries()[0], other = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const h = P.openPending({ ...structuredClone(first), id: "abcdef", mint: other, purchase: { ...first.purchase, signature: "OTHER" } }); h.release();
+  let cleared = null; const get2 = CUR.conn.getSignatureStatuses;
+  CUR.conn.getSignatureStatuses = async (...a) => { if (!cleared) { cleared = P.isSettling("abcdef") ? id : "abcdef"; assert.match(executor.runupPendingText(` clear ${cleared}`), /^Cleared/); } return get2(...a); };
+  const out = await pass(); assert.equal(out.length, 1, "only the one that was being settled"); assert.ok(!P.pendingEntries().some((e) => e.id === cleared));
+  assert.throws(() => P.pendingHandle(first.id === cleared ? first : h.rec).update({ sale: {} }), /gone/);
 });
 
 t("a stale record is settled in every mode, and only what it names is sold", async () => {
