@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import * as D from "./position-step-diff.js";
 
-const BASE_COMMIT = "be70052"; // the last commit with the inline loops
+const BASE_COMMIT = "6543ab2"; // the last commit with the inline loops
 // 42 books of up to 9 positions each (≈ 300 position lives); POSITION_STEP_BOOKS=240 for a long run.
 const BOOKS = Number(process.env.POSITION_STEP_BOOKS || 42);
 after(D.cleanup);
