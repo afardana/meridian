@@ -1629,7 +1629,7 @@ async function runPostCloseTxMaintenance({ closedCount = 0 } = {}) {
   _mgmtCycleCount++;
   if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
     _managementPhase = "dust_sweep"; // poll-gap cause label only
-    try { await sweepWalletDust(...(_agentHooks.gates() ? [{ skipMint: isMintClosing }] : [])); }
+    try { await sweepWalletDust({ skipMint: isMintClosing }); }
     catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
     finally { _managementPhase = null; }
   }
