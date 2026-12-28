@@ -174,6 +174,15 @@ other) · no operation on the position in flight · 4 / h and 12 / day (closes) 
 a fresh read: management-ready, not suspicious, no capital re-base or bot flow pending, PnL within 2 pp of
 `pnl_shown_pct` (not at a breach). `why` is one short machine-readable word or phrase; treat unknown values as final.
 
+### Fix round 2026-12-28 (after the first review)
+
+- `getView()` also returns `proof` (reading-proof.js: `{ ok, why, pnl, plain, explained }`), `claim_worth_it`, and in `deferral`: `levels`,
+  `stop_loss_pct`, `floors` (what the grant computes the limit from; `minutes_left` counts a running deferral).
+- `close` / `claim` are refused at every look without `proof.ok`; `pnl_shown_pct` of a look is `proof.pnl`.
+- `candles()` may resolve to null (unknown). `ask()` gets `signal`; its abort reason `"late"` counts against the agent's own breaker.
+- Part A runs latched exits by its own timers; `ended_by` gains `no_reading` and `unjudged`.
+- A defer answer without a reading younger than 20 s is refused and the rule acts.
+
 ## 6. HOLD and reasons
 
 `hold_override: "position_agent"` (hold-override.js). Stamp `agent_stamp`, written ONLY by the runner, synchronously
