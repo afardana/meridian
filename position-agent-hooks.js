@@ -301,11 +301,14 @@ export function createAgentHooks(deps) {
     /** Mode "on" with a core: a rule's exit may still be deferred. */
     gates: () => running()?.mode === "on",
     onReading, onUnready, onSignal, onConfirmed,
-    /** True when `kind` was handed to the agent and the cycle must not ask its own model. Mode "on" only. */
+    /**
+     * True when the review was handed to the agent and the cycle must not ask its own model. Mode "on" only, and
+     * only while the core takes questions: paused (no provider, unusable answers) the management model judges as usual.
+     */
     takesReview(p, detail) {
       const c = running();
       if (!c || c.mode !== "on") return false;
-      return guard(false, () => { if (!mayActOn(deps.getRow(p.position), c)) return false; trigger(p, "review", { detail }); return true; });
+      return guard(false, () => { if (!mayActOn(deps.getRow(p.position), c) || core.urgentAvailable?.() === false) return false; trigger(p, "review", { detail }); return true; });
     },
     /** Latest usable reading for a grant, else null. */
     freshReading(addr) {

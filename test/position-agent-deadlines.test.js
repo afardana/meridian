@@ -354,3 +354,27 @@ test("a window that ends during a straddle waits for it; none opens during one; 
   done();
   await advance(1_000);
 });
+
+test("a note or a health alert goes to the management model while the agent takes no questions", async () => {
+  await mode("on");
+  const w = open({ pnl: 3 });
+  await ticks(2);
+  const H = I._agentHooksForTest;
+  const review = () => H.takesReview(h.rows()[0], { source: "instruction", text: "close at 5 %" });
+  assert.equal(review(), true);
+  h.html.length = 0;
+  h.answer = () => ({ json: { action: "nonsense" } }); // five unusable answers in a row: a pause of 10 min
+  for (let i = 0; i < 40 && H.core().status().available; i++) { w.pnl += i % 2 ? -4 : 4; w.bin += i % 2 ? -5 : 5; await ticks(1); await advance(180_000, 5_000); }
+  assert.equal(H.core().status().available, false);
+  assert.equal(review(), false);
+  const said = h.html.filter((x) => /Position agent paused/.test(x));
+  assert.equal(said.length, 1);
+  assert.match(said[0], /^🧠 Position agent paused for 10 min/);
+  await advance(601_000, 5_000);
+  assert.equal(review(), true);
+  h.answer = () => ({ error: new Error("no provider") }); // nobody answers: a pause of 2 min
+  for (let i = 0; i < 60 && H.core().status().available; i++) await ticks(1);
+  assert.equal(review(), false);
+  await mode("off");
+  assert.equal(review(), false);
+});
