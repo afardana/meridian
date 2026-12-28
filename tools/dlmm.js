@@ -1,4 +1,5 @@
 import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { createPositionOpGuard } from "../position-op-guard.js"; // one wallet operation per position
 import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
 import { exitFeeFloorSettings, selectExitFee, buildLbPairIndexTable, exitFeePoolKey, exitFeeFloorShadowLine, providerFeeEstimate } from "../exit-fee-floor.js"; // exit fee floor (efficiency S4)
 import { exitSwapEarlyEnabled, earlyExitSwapDecision, earlyDeclinedLine, settleSleepMs, closedPnlHoldMs, runPostLanding, verifyPositionClosed, cacheFallbackRow } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
@@ -3151,7 +3152,12 @@ async function valueClaimableFees(pool, processed, position_address) {
 }
 
 // ─── Claim Fees ────────────────────────────────────────────────
-export async function claimFees({ position_address }) {
+export async function claimFees(args) {
+  const addr = normalizeMint(args.position_address);
+  return _positionOps.run(addr, "claim", () => claimFeesUnchecked(args), (error, kind) => ({ success: false, error, operation_in_flight: kind }));
+}
+
+async function claimFeesUnchecked({ position_address }) {
   position_address = normalizeMint(position_address);
   if (process.env.DRY_RUN === "true") {
     return { dry_run: true, would_claim: position_address, message: "DRY RUN — no transaction sent" };
@@ -3251,11 +3257,16 @@ function logExitTelemetry(exitContext, phase, fields = {}) {
 // those racing on the same position would double-submit relay transactions and
 // double-count recordClose in the learning loop. One in-flight close per
 // position address, across all callers.
-const _closesInFlight = new Set();
+// Since 2026-12-28 claims, rebalances and straddles take the same slot (position-op-guard.js).
+const _positionOps = createPositionOpGuard();
+/** The operation in flight on this position (close | claim | rebalance | straddle), or null. Read only. */
+export function positionOperationInFlight(position_address) {
+  if (position_address == null) return null;
+  try { return _positionOps.kindFor(normalizeMint(position_address)); } catch { return _positionOps.kindFor(String(position_address)); }
+}
 /** Is a close of this position in flight right now (any caller)? Read only (trail-reread-enforce.js). */
 export function isPositionCloseInFlight(position_address) {
-  if (position_address == null) return false;
-  try { return _closesInFlight.has(normalizeMint(position_address)); } catch { return _closesInFlight.has(String(position_address)); }
+  return positionOperationInFlight(position_address) === "close";
 }
 
 /**
@@ -3294,15 +3305,9 @@ export { startHoldLimitBounceFollowerAfterClose as _startHoldLimitBounceFollower
 
 export async function closePosition(args) {
   const addr = normalizeMint(args.position_address);
-  if (_closesInFlight.has(addr)) {
-    return { success: false, error: `A close for ${addr.slice(0, 8)}… is already in progress` };
-  }
-  _closesInFlight.add(addr);
-  try {
-    return await closePositionUnchecked(args);
-  } finally {
-    _closesInFlight.delete(addr);
-  }
+  return _positionOps.run(addr, "close", () => closePositionUnchecked(args), (error, kind) => (
+    kind === "close" ? { success: false, error } : { success: false, error, operation_in_flight: kind }
+  ));
 }
 
 async function closePositionUnchecked({ position_address, reason, urgent = false, exit_context = null, _operator_override = false, hold_override = null, skip_claim = false, skip_swap = false, onProgress = null, on_close_landed = null }) {
@@ -4000,7 +4005,21 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
  * 4. Initializes a new position account and deposits the tokens in the target strategy (e.g. Curve or Spot).
  * 5. Updates state tracking, carrying over fee totals and incrementing rebalance_count.
  */
-export async function rebalancePosition({
+export async function rebalancePosition(args) {
+  const inPlace = !!args.straddle && args.in_place !== false;
+  return _positionOps.run(normalizeMint(args.position_address), inPlace ? "straddle" : "rebalance", () => rebalancePositionUnchecked(args), (error, kind) => rebalanceRefused(args, !!args.straddle, error, kind));
+}
+
+/** Refused because another operation runs on the position. The shape of a straddle that sent nothing: the caller keeps the position (straddleFailureNextStep). */
+function rebalanceRefused(args, straddle, error, kind) {
+  log("rebalance_warn", `${normalizeMint(args.position_address).slice(0, 8)}: ${error}`);
+  return {
+    success: false, rebalanced: false, error, operation_in_flight: kind, position: normalizeMint(args.position_address),
+    in_place: straddle, position_intact: true, closed_leg: false, changed: false, stage: "init",
+  };
+}
+
+async function rebalancePositionUnchecked({
   position_address,
   target_strategy = "curve",
   bins_below = 35,
@@ -4026,7 +4045,7 @@ export async function rebalancePosition({
   target_strategy = shapeArg.shape;
   const tracked = getTrackedPosition(position_address);
   if (straddle && in_place !== false) {
-    return straddlePositionInPlace({ position_address, target_strategy, straddle_ratio, straddle_max_impact_pct, straddle_bins_below, straddle_bins_above, reason, _operator_override });
+    return straddlePositionInPlaceUnchecked({ position_address, target_strategy, straddle_ratio, straddle_max_impact_pct, straddle_bins_below, straddle_bins_above, reason, _operator_override });
   }
   if (tracked?.hold_mode === true && _operator_override !== true) {
     const blockReason = "Position is On Hold; automatic rebalances are disabled. Use /unhold or /rebalance to override.";
@@ -4574,7 +4593,11 @@ export { handleRebalanceFailure as _handleRebalanceFailureForTest, StraddleAbort
  *      two-sided spot|curve range, same account, one lifecycle in our state and in
  *      Meteora's PnL.
  */
-export async function straddlePositionInPlace({
+export async function straddlePositionInPlace(args) {
+  return _positionOps.run(normalizeMint(args.position_address), "straddle", () => straddlePositionInPlaceUnchecked(args), (error, kind) => rebalanceRefused(args, true, error, kind));
+}
+
+async function straddlePositionInPlaceUnchecked({
   position_address,
   target_strategy = "spot",
   straddle_ratio = 0.5,

@@ -182,7 +182,7 @@ const rebalanceBody = () => {
 };
 const inPlaceBody = () => {
   const src = fs.readFileSync(path.join(ROOT, "tools/dlmm.js"), "utf8");
-  const start = src.indexOf("async function straddlePositionInPlace(");
+  const start = src.indexOf("async function straddlePositionInPlaceUnchecked(");
   assert.ok(start > 0);
   return src.slice(start, src.indexOf("\n}\n", start));
 };
