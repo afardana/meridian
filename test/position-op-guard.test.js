@@ -139,4 +139,25 @@ test("the in-place straddle inside rebalancePosition uses the slot its caller to
   assert.doesNotMatch(src, /_closesInFlight/);
 });
 
-
+test("the guard reports a position's last re-range: running, ended, after a throw, beside a close; never a claim", async () => {
+  let t = 1_000;
+  const g = createPositionOpGuard({ now: () => t });
+  assert.equal(g.reRange("P"), null);
+  await g.run("P", "claim", async () => {}, () => assert.fail());
+  assert.equal(g.reRange("P"), null);
+  const h = held();
+  const straddle = g.run("P", "straddle", () => h.p, () => assert.fail());
+  assert.deepEqual(g.reRange("P"), { kind: "straddle", since: 1_000, endedAt: null });
+  const close = g.run("P", "close", async () => "closed", () => assert.fail());
+  assert.equal(g.kindFor("P"), "close");
+  assert.equal(g.reRange("P").endedAt, null, "still running beside the waiting close");
+  t = 5_000; h.done();
+  await straddle; await close;
+  assert.equal(g.reRange("P").endedAt, 5_000);
+  await assert.rejects(g.run("P", "rebalance", async () => { t = 6_000; throw new Error("x"); }, () => {}), /x/);
+  assert.deepEqual(g.reRange("P"), { kind: "rebalance", since: 5_000, endedAt: 6_000 });
+  t += 11 * 60_000;
+  await g.run("Q", "straddle", async () => {}, () => assert.fail());
+  assert.equal(g.reRange("P"), null, "forgotten after a while");
+  assert.equal(dlmm.positionReRange("nothing"), null);
+});

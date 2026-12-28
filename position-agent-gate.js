@@ -33,6 +33,11 @@ export const AGENT_LIMIT_RECHECK_MS = 5_000;
 export const AGENT_SILENCE_MS = Object.freeze({ stop: 20_000, soft: 60_000 });
 /** The next reading decides at the end of a deferral; without one within this time the timer does. */
 export const AGENT_END_GRACE_MS = 6_000;
+/**
+ * While the bot itself re-ranges a position (straddle, rebalance) no reading of it can be trusted: silence does
+ * not count and a latched exit waits. A straddle takes 20 s to about 100 s; past this bound it counts as hung.
+ */
+export const AGENT_RERANGE_MAX_MS = 180_000;
 const UNEXPLAINED_PP = 5;
 const MIN_GRANT_MIN = 1;
 
@@ -216,6 +221,11 @@ export function deferralBlocked(row, family, cfg, ctx = {}) {
 }
 const runningMinutes = (row, now) => (row?.agent_deferral && Number.isFinite(now) ? Math.max(0, (now - ms(row.agent_deferral.started_at)) / 60_000) : 0);
 
+/** `op` = { since, endedAt } of the position's last re-range, or null. True while it runs, at most AGENT_RERANGE_MAX_MS. */
+export const reRangeRuns = (op, now) => !!op && op.endedAt == null && now - op.since < AGENT_RERANGE_MAX_MS;
+/** Silence and an unjudged end count from here at the earliest: `ms` after the re-range, or its bound while it runs. */
+export const reRangeHoldsUntil = (op, ms) => (!op ? 0 : op.endedAt == null ? op.since + AGENT_RERANGE_MAX_MS : op.endedAt + ms);
+
 // ── Ending things ───────────────────────────────────────────────────────────
 /** Patch that ends the active deferral and books it. `end`: expired | recovered | floor | no_reading | unjudged | harder_rule | replaced | capital_change | operator | range_change | mode_off | agent_close | closed. */
 export function endDeferral(row, end, now, endPnl = null) {
@@ -336,6 +346,7 @@ export function openWindow(row, exit, reading, cfg, now, ctx = {}) {
   if (!cls) return no("this rule can not be deferred");
   if (HOLD_ACTIONS.has(exit.action)) return no("a HOLD rule gets no window");
   if (row.agent_window) return no("a window is already open");
+  if (ctx.reRanging) return no("the bot is re-ranging the position"); // the latched exit would wait for that as well
   if (ctx.urgentAvailable === false) return no("the agent can not answer now");
   const blocked = deferralBlocked(row, exit.family, cfg, { ...ctx, now });
   if (blocked) return no(blocked);

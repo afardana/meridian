@@ -46,7 +46,7 @@ import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetache
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
 import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
 import { createAgentCandles } from "./candle-cache.js";
-import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -111,7 +111,7 @@ import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from ".
 import { parseShape } from "./bin-shape.js";
 import { createPollerPositionStep, createManagementExitStep } from "./position-step.js";
 // ── Position agent (plan 20, 2026-12-28) ──
-import { positionAgentConfig, deferralSuffix, deferralBlocked, familyLabel, agentRowField } from "./position-agent-gate.js";
+import { positionAgentConfig, deferralSuffix, deferralBlocked, familyLabel, agentRowField, reRangeRuns } from "./position-agent-gate.js";
 import { createAgentHooks } from "./position-agent-hooks.js";
 import { createCloseRunner } from "./close-runner.js";
 import { applyPositionAgentMode, parseAgentBody } from "./position-agent-config.js";
@@ -735,13 +735,13 @@ const _agentHooks = createAgentHooks({
   screeningPausesPoller: () => _screeningBusy && _screeningCycleMode !== "enforce",
   graceMinLeft: (row) => profitGraceRemainingMin(row, config.management), handsOff: (row) => handsOffActive(row), unsettled: agentUnsettled,
   urgentReady: () => gatewayAnswersFor("MANAGER", config.llm.managementModel),
-  txActivityAt: positionTxActivityAt,
+  txActivityAt: positionTxActivityAt, reRange: (addr) => positionReRange(addr),
   bootId: _agentBootId, log, armWindow: (addr, episode, until) => _closeRunner.armWindow(addr, episode, until), watchDeferral: (addr) => _closeRunner.watchDeferral(addr), onDeferral: onAgentEvent,
 });
 const _closeRunner = createCloseRunner({
   mgmt: () => config.management, hooks: _agentHooks, getRow: (addr) => peekTrackedPosition(addr), updateFields: updateAgentFields,
   getBook: getAgentBook, saveBook: saveAgentBook, isDraining, handsOff: (row) => handsOffActive(row), unsettled: agentUnsettled,
-  operationInFlight: (addr) => positionOperationInFlight(addr),
+  operationInFlight: (addr) => positionOperationInFlight(addr), reRange: (addr) => positionReRange(addr),
   busyElsewhere: (addr) => {
     if (_straddleDecider.isPending(addr)) return "a harvest of this position is being decided";
     const retry = _closeRetryState.get(addr);
@@ -3868,10 +3868,13 @@ export function startCronJobs() {
     }
   };
   // An exit a fixed rule confirmed and the agent only delayed (close-runner.js runDueExit). It does not wait for a
-  // management or screening cycle: both could last minutes, and a dashboard close runs beside them too.
+  // management or screening cycle: both could last minutes, and a dashboard close runs beside them too. It does
+  // wait for the bot's own straddle or rebalance of this position, at most AGENT_RERANGE_MAX_MS from its start;
+  // past that the close goes on and waits its 20 s in position-op-guard.js like any other.
   const agentLatchedBlocker = (addr) => {
     if (isDraining()) return "the process is shutting down";
     if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+    if (reRangeRuns(positionReRange(addr), Date.now())) return "the bot is re-ranging this position";
     if (_pnlPollBusy || _pnlPollTickActive) return "a poller tick is running";
     return _skimSendInFlight ? "a skim is being sent" : null;
   };

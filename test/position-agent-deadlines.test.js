@@ -250,3 +250,107 @@ test("index.js: the management cycle runs what is due first and gives up its mod
   assert.match(src, /_opportunityPollBusy \|\| _agentHooks\.stopPending\(\)\) return;/);
   assert.ok(config && S);
 });
+
+// ── The bot's own straddle or rebalance of the position ─────────────────────
+const inPlace = (w) => () => S.recordInPlaceStraddle(w.position, { bin_range: { min: -40, max: 29 }, strategy: "spot" });
+
+test("a straddle of 100 s on a position with a deferred close: nothing is sent meanwhile, the rule decides again after it", async () => {
+  for (const [cls, minutes] of [["stop", 999], ["stop", 1], ["soft", 30]]) for (const kind of ["straddle", "rebalance"]) {
+    reset();
+    let w;
+    if (cls === "stop") w = await deferredStop(minutes);
+    else { h.answer = defer(minutes); await mode("on"); w = open({ pnl: 8 }); await ticks(4); w.pnl = 6; await ticks(3); assert.equal(w.row().agent_deferral?.class, "soft"); }
+    const end = h.startStraddle(w.position, kind);
+    w.ready = false; // a flow of ours is pending: nobody may use a reading
+    for (let s = 0; s < 100; s += 5) { await ticks(1); assert.equal(closes().length, 0, `${cls} ${minutes} ${kind} at ${s} s`); }
+    end(inPlace(w));
+    assert.equal(w.row().agent_deferral, undefined);
+    assert.equal(w.row().agent_history.deferrals.at(-1).ended_by, "range_change");
+    w.ready = true; w.pnl = 1;
+    await ticks(20);
+    assert.equal(closes().length, 0, "the first trusted readings after it say the rule is over");
+    assert.equal(I._closeRunnerForTest.watching(), 0);
+  }
+});
+
+test("a straddle inside a management cycle: the silence clock of the deferral stands still as well", async () => {
+  const { harvestStraddleGraceMinutes: grace } = config.management;
+  config.management.harvestStraddleGraceMinutes = 0; // its profit grace would pause the stop
+  const w = await deferredStop();
+  const end = h.startStraddle(w.position);
+  void I.__manage([], 100_000);
+  await advance(99_000, 1_000);
+  assert.equal(closes().length, 0);
+  end(inPlace(w));
+  await advance(2_000);
+  w.pnl = -23; // still under the stop: the rule confirms again and closes by itself
+  for (let i = 0; i < 12 && !w.row().closed; i++) await ticks(1);
+  assert.equal(w.row().closed, true);
+  assert.equal(closes().filter((x) => x.done).length, 1);
+  config.management.harvestStraddleGraceMinutes = grace;
+});
+
+test("a straddle that failed and moved nothing: the clock starts at its end", async () => {
+  const w = await deferredStop();
+  const end = h.startStraddle(w.position);
+  w.ready = false;
+  await advance(60_000, 1_000);
+  end();
+  const t0 = Date.now();
+  await advance(19_000, 500);
+  assert.equal(closes().length, 0);
+  await advance(3_000, 500);
+  assert.equal(w.row().closed, true);
+  assert.ok(closes()[0].at - t0 <= 21_500, `${closes()[0].at - t0}`);
+});
+
+test("a straddle that hangs hides no stop: sent 180 s after its start, landed after the guard's 20 s", async () => {
+  for (const due of [false, true]) {
+    reset();
+    const w = await deferredStop();
+    const t0 = Date.now();
+    h.startStraddle(w.position);
+    if (due) { w.pnl = -27; w.bin = -4; await ticks(1); assert.ok(w.row().agent_deferral.limit_hit_at, "the limit itself was reached on a trusted reading"); }
+    else w.ready = false;
+    while (Date.now() - t0 < 170_000) { await ticks(1); assert.equal(closes().length, 0); }
+    await advance(16_000, 500);
+    assert.equal(closes().length, 1);
+    assert.ok(closes()[0].at - t0 >= 179_000 && closes()[0].at - t0 <= 187_000, `${closes()[0].at - t0}`);
+    await advance(21_000, 500);
+    assert.equal(w.row().closed, true);
+    h.inFlight.clear();
+  }
+});
+
+test("a window that ends during a straddle waits for it; none opens during one; a rule nobody can defer passes", async () => {
+  await mode("on");
+  h.answer = silent;
+  const w = open({ pnl: -10 });
+  await ticks(4);
+  w.pnl = -22.6;
+  for (let i = 0; i < 6 && !w.row().agent_window; i++) { await tick(); await flush(); if (!w.row().agent_window) await advance(5_000); }
+  assert.ok(w.row().agent_window);
+  const end = h.startStraddle(w.position);
+  await ticks(6);
+  assert.equal(closes().length, 0);
+  const H = I._agentHooksForTest;
+  const row = h.rows()[0];
+  assert.equal(H.onReading(row, { action: "TVL_FLOOR", family: "tvl_floor", reason: "x" })?.family, "tvl_floor");
+  void I.__manage([]); // runDue does not hold the cycle for it
+  await advance(500);
+  assert.equal(I.__flags().management, false);
+  end(inPlace(w));
+  assert.equal(w.row().agent_window, undefined);
+
+  reset(); await mode("on");
+  h.answer = silent;
+  const v = open({ pnl: -10 });
+  await ticks(4);
+  const done = h.startStraddle(v.position);
+  v.pnl = -22.6;
+  for (let i = 0; i < 3; i++) { void tick(); await flush(); await advance(5_000); } // the close waits its 20 s inside a tick
+  assert.equal(v.row().agent_history?.windows?.count ?? 0, 0);
+  assert.equal(closes().length, 1, "the rule's close as without the agent");
+  done();
+  await advance(1_000);
+});

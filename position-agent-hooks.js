@@ -7,7 +7,7 @@
  * every call returns its input at once and nothing is read, written or logged.
  */
 import {
-  agentFamilyClass, askQuestion, deferralBlocked, deferralReminder, familyLabel, gateVerdict, grantDeferral, openWindow, positionAgentConfig, signed, storedAnswer,
+  agentFamilyClass, askQuestion, deferralBlocked, deferralReminder, familyLabel, gateVerdict, grantDeferral, openWindow, positionAgentConfig, reRangeRuns, signed, storedAnswer,
 } from "./position-agent-gate.js";
 import { createReadingProof } from "./reading-proof.js";
 
@@ -25,6 +25,7 @@ const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null 
  *   stopTripped(), screeningPausesPoller(), graceMinLeft(row), handsOff(row),
  *   unsettled(row) (a half-finished close or an unresolved entry: text or null), bootId, now, log(cat, line),
  *   armWindow(addr, episode, until), watchDeferral(addr) (the runner's own timers), onDeferral(event),
+ *   reRange(addr) → { since, endedAt } | null (the bot's own straddle / rebalance of it),
  *   urgentReady() (the model for urgent questions answers now), txActivityAt(addr) (tools/pnl.js positionTxActivityAt)
  */
 export function createAgentHooks(deps) {
@@ -60,7 +61,7 @@ export function createAgentHooks(deps) {
     return {
       bootId: deps.bootId, levels, stopLossPct, urgentAvailable: urgentAvailable(), stopTripped: deps.stopTripped(),
       stopOpenElsewhere: deps.openRows().filter((r) => r.position !== p.position && r.agent_deferral?.class === "stop").length,
-      screeningPausesPoller: deps.screeningPausesPoller(), lastReading: m.last ?? null, fallPpPerSec: fall, ...extra,
+      screeningPausesPoller: deps.screeningPausesPoller(), reRanging: reRangeRuns(deps.reRange?.(p.position), now()), lastReading: m.last ?? null, fallPpPerSec: fall, ...extra,
     };
   }
 
@@ -175,10 +176,20 @@ export function createAgentHooks(deps) {
       if (trusted) { m.trustedAt = now(); if (m.failed && exit?.family !== m.failed) m.failed = null; }
       proof.note(p, row);
       endedElsewhere(p, row, m);
-      if (row && c.mode === "on" && (row.agent_window || row.agent_deferral)) {
+      const pending = row && c.mode === "on" ? row.agent_window || row.agent_deferral : null;
+      // The bot is re-ranging the position: what is latched waits for the runner, which has the bound. Only an exit
+      // that breaks the wait anyway passes (a rule nobody can defer, a stop during a softer wait).
+      const reRanging = pending != null && reRangeRuns(deps.reRange?.(p.position), now());
+      const cls = agentFamilyClass(exit?.family);
+      const breaks = exit != null && ((cls === null && exit.family !== "harvest") || (cls === "stop" && pending?.class === "soft"));
+      if (reRanging && (row.agent_window ? now() >= Date.parse(row.agent_window.until) : !trusted || row.agent_deferral.limit_hit_at != null)) out = breaks ? exit : null;
+      else if (pending) {
         const res = settle(p, gateVerdict(row, exit, readingOf(p, trusted), c, now(), context(p, row)));
         if (res.verdict === "wait" || res.verdict === "defer-active") out = null;
-        else if (res.verdict === "expired" || res.verdict === "floor-hit") { out = res.exit; log("position_agent", `[AGENT_DEFER] ${p.pair}: closing — ${res.exit.reason}`); }
+        else if (res.verdict === "expired" || res.verdict === "floor-hit") {
+          if (reRanging && res.verdict === "floor-hit") out = breaks ? exit : null; // due from now on: settle() handed it to the runner
+          else { out = res.exit; log("position_agent", `[AGENT_DEFER] ${p.pair}: closing — ${res.exit.reason}`); }
+        }
         else out = res.exit ?? null;
       }
       observe(p, deps.getRow(p.position), c, { ready: p.pnl_management_ready !== false, suspect: !trusted && p.pnl_management_ready !== false });

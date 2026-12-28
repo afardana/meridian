@@ -65,14 +65,14 @@ export { setAgentMode as __setAgentMode, agentStatus as __agentStatus, handleAge
   [url("telegram.js")]: (s) => swap(s, "export async function sendHTML(", "export async function sendHTML(...a) { globalThis.__h.html.push(a[0]); }\nasync function __sendHTML("),
   [url("tools/executor.js")]: (s) => swap(s, "export async function executeTool(", "export async function executeTool(...a) { return globalThis.__h.tool(...a); }\nasync function __executeTool("),
   [url("tools/dlmm.js")]: (s) => swap(swap(s, "export async function getMyPositions(", "export async function getMyPositions() { return { positions: globalThis.__h.rows() }; }\nasync function __getMyPositions("),
-    "export function positionOperationInFlight(", "export function positionOperationInFlight(a) { return globalThis.__h.inFlight.get(a) ?? null; }\nfunction __positionOperationInFlight("),
+    "export function positionOperationInFlight(", "export function positionOperationInFlight(a) { return globalThis.__h.inFlight.get(a) ?? null; }\nfunction __positionOperationInFlight(").replace("export function positionReRange(", "export function positionReRange(a) { return globalThis.__h.reRange.get(a) ?? null; }\nfunction __positionReRange("),
   [url("logger.js")]: (s) => swap(s, "fs.appendFileSync(logFile, line + \"\\n\");", "").replace("console.error(line);", "globalThis.__h.logs.push(category + \" \" + message);"),
 };
 registerHooks({ load(u, c, next) { const r = next(u, c); const fn = edits[u]; return fn ? { ...r, source: fn(String(r.source)) } : r; } });
 
 export const T0 = Date.parse("2026-12-28T10:00:00Z");
 export const h = globalThis.__h = {
-  logs: [], html: [], asks: [], tools: [], inFlight: new Map(), closeMs: 0, closeFails: 0, up: true,
+  logs: [], html: [], asks: [], tools: [], inFlight: new Map(), reRange: new Map(), closeMs: 0, closeFails: 0, up: true,
   answer: () => ({ error: new Error("no provider") }),
   gatewayUp: () => h.up,
   /** The trailing re-read (trailRereadShadowMode): the current figure after `rereadMs`. */
@@ -81,6 +81,13 @@ export const h = globalThis.__h = {
     const w = h.world.get(addr);
     await new Promise((r) => setTimeout(r, h.rereadMs));
     return { status: "ok", reason: null, pnl_pct: w.pnl, quality: "valid", active_bin: w.bin, slot: 2, slot_max: 2, endpoint: "y" };
+  },
+  /** A straddle of the bot's own on this position, as position-op-guard.js reports it. → end(record?) */
+  startStraddle(addr, kind = "straddle") {
+    const op = { kind, since: Date.now(), endedAt: null };
+    h.inFlight.set(addr, kind); h.reRange.set(addr, op);
+    S.noteAgentOperation(addr);
+    return (record = null) => { op.endedAt = Date.now(); if (h.inFlight.get(addr) === kind) h.inFlight.delete(addr); record?.(); };
   },
   world: new Map(),
   rows: () => [...h.world.values()].filter((w) => !S.peekTrackedPosition(w.position)?.closed).map((w) => rowOf(w)),
@@ -107,8 +114,8 @@ export const h = globalThis.__h = {
     if (tool !== "close_position") return { success: true };
     // The executor's HOLD guard, with the real authorisation.
     if (t.hold_mode === true && args.operator !== true && !holdOverrideActive(t, config.management, args.hold_override)) { rec.blocked = true; return { success: false, blocked: true, reason: "On Hold" }; }
-    // position-op-guard.js: a close waits for a claim, at most 20 s.
-    for (const t0 = Date.now(); h.inFlight.get(pos) === "claim" && Date.now() - t0 < 20_000;) await new Promise((r) => setTimeout(r, 250));
+    // position-op-guard.js: a close waits for a claim or a re-range, at most 20 s.
+    for (const t0 = Date.now(); ["claim", "straddle", "rebalance"].includes(h.inFlight.get(pos)) && Date.now() - t0 < 20_000;) await new Promise((r) => setTimeout(r, 250));
     if (h.inFlight.get(pos) === "close" || t.closed) return { success: false, error: "already in progress" };
     h.inFlight.set(pos, "close");
     S.noteAgentOperation(pos);
@@ -176,7 +183,7 @@ export function reset(over = {}) {
   for (const w of h.world.values()) if (!w.row().closed) S.recordClose(w.position, "test over");
   h.world.clear();
   Object.assign(h, { closeMs: 0, closeFails: 0, claimMs: 0, up: true, answer: () => ({ error: new Error("no provider") }) });
-  h.inFlight.clear();
+  h.inFlight.clear(); h.reRange.clear();
   I.__set({ screening: false, screeningMode: "off", command: false, skim: false, discovery: false });
   for (const k of ["logs", "html", "asks", "tools"]) h[k].length = 0;
   S.saveAgentBook({});

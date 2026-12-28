@@ -13,7 +13,7 @@
  * for itself. An agent close waits for every flag; an agent claim takes none (it never pauses the poller).
  * Check and take of the flags are one synchronous step (index.js). All dependencies are injected.
  */
-import { dueExit, endDeferral, endWindow, familyLabel, historyOf, latchedExit, makeCloseDue, positionAgentConfig, recordDecision, tripwireNext, AGENT_END_GRACE_MS, AGENT_REASON_MAX, AGENT_SILENCE_MS } from "./position-agent-gate.js";
+import { dueExit, endDeferral, endWindow, familyLabel, historyOf, latchedExit, makeCloseDue, positionAgentConfig, recordDecision, reRangeHoldsUntil, reRangeRuns, tripwireNext, AGENT_END_GRACE_MS, AGENT_REASON_MAX, AGENT_SILENCE_MS } from "./position-agent-gate.js";
 
 export const AGENT_RUNNER = Object.freeze({
   lookMinMs: 45_000, lookMaxMs: 90_000, // second look: asked this long after the first answer
@@ -33,6 +33,7 @@ const clip = (v, n) => Array.from(String(v ?? "").replace(/\s+/g, " ").trim()).s
 /**
  * deps: mgmt(), hooks (position-agent-hooks.js), getRow(addr), updateFields(addr, fn), getBook(), saveBook(b),
  *   isDraining(), handsOff(row), unsettled(row), operationInFlight(addr), busyElsewhere(addr) (a straddle decision or a close back-off),
+ *   reRange(addr) → { since, endedAt } | null (the bot's own straddle / rebalance of it),
  *   waitBlocker(), processBlocker(addr, { owned }), runExclusive(check, work), latchedBlocker(addr), runLatched(check, work),
  *   claimWorthIt(p) (the bot's own claim minimum), bootId, readRow(addr),
  *   buildExitAction(p, exit, extra), execute(p, action) → report, clearHistory(addr), finalizeExit(exit),
@@ -195,12 +196,17 @@ export function createCloseRunner(deps) {
     if (!d) return;
     const w = old?.id === d.id ? old : { id: d.id, since: now(), next: 0 };
     if (d.limit_hit_at != null) w.next = Math.max(w.next, msOf(d.limit_hit_at) + 1_000); // the tick that saw it closes by itself
-    const at = d.limit_hit_at != null ? w.next : Math.min(silentAt(addr, w, d), msOf(d.until) + AGENT_END_GRACE_MS);
+    let at = d.limit_hit_at != null ? w.next : Math.min(silentAt(addr, w, d), unjudgedAt(addr, d));
+    if (d.limit_hit_at == null && reRanging(addr)) at = Math.min(at, now() + 1_000); // its end moves the time
     w.timer = setTimer(() => { watches.delete(addr); void onWatch(addr, w); }, Math.max(0, at - now()));
     w.timer?.unref?.();
     watches.set(addr, w);
   }
-  const silentAt = (addr, w, d) => Math.max(w.since, hooks.trustedAt(addr) ?? 0) + AGENT_SILENCE_MS[d.class];
+  // The bot's own straddle or rebalance is not silence: both times count from its end (or its bound).
+  const reRangeOf = (addr) => deps.reRange?.(addr) ?? null;
+  const reRanging = (addr) => reRangeRuns(reRangeOf(addr), now());
+  const silentAt = (addr, w, d) => Math.max(Math.max(w.since, hooks.trustedAt(addr) ?? 0) + AGENT_SILENCE_MS[d.class], reRangeHoldsUntil(reRangeOf(addr), AGENT_SILENCE_MS[d.class]));
+  const unjudgedAt = (addr, d) => Math.max(msOf(d.until) + AGENT_END_GRACE_MS, reRangeHoldsUntil(reRangeOf(addr), AGENT_SILENCE_MS[d.class]));
   async function onWatch(addr, w) {
     try {
       const row = deps.getRow(addr);
@@ -208,7 +214,7 @@ export function createCloseRunner(deps) {
       if (!d || d.id !== w.id || row.closed || row.close_in_progress /* close-resume.js finishes it */ || cfg().mode !== "on" || deps.isDraining()) return;
       if (d.limit_hit_at == null) {
         const silent = now() >= silentAt(addr, w, d);
-        if (!silent && now() < msOf(d.until) + AGENT_END_GRACE_MS) { watches.set(addr, w); return watchDeferral(addr); }
+        if (!silent && now() < unjudgedAt(addr, d)) { watches.set(addr, w); return watchDeferral(addr); }
         const end = silent ? "no_reading" : "unjudged";
         const closes = silent || d.class === "stop";
         deps.updateFields(addr, (r) => (closes ? makeCloseDue(r, end, now()) : endDeferral(r, end, now())));
@@ -384,7 +390,8 @@ export function createCloseRunner(deps) {
         if (row.agent_window && now() >= msOf(row.agent_window.until)) void finishWindow(row.position, row.agent_window.episode, { timeout: true });
         else if (row.agent_deferral?.limit_hit_at != null && !due.has(row.position)) { const w = watches.get(row.position) ?? { id: row.agent_deferral.id, since: now(), next: 0 }; unwatch(row.position); void onWatch(row.position, w); }
       }
-      await Promise.all([...due.values()]);
+      // An exit that waits for a re-range of its position needs none of the cycle's flags: not waited for.
+      await Promise.all([...due].filter(([addr]) => !reRanging(addr)).map(([, done]) => done));
     },
     /** A closed position's record: tripwire 1. */
     notePerformance(entry) {
