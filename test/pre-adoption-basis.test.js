@@ -432,7 +432,7 @@ describe("live percent against the booked close", () => {
 });
 
 // ── whole-tree differential (test/redeposit-driver.js) ────────────────────────────────────────
-const BASE_COMMIT = "4ff1ac0"; // the commit before this change
+const BASE_COMMIT = "1704794"; // the commit before this change
 const WT = fileURLToPath(new URL("..", import.meta.url));
 const tmpDirs = [];
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });

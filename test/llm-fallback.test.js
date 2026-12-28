@@ -15,7 +15,7 @@ import {
 
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
-const BASE_COMMIT = "1d7059f";
+const BASE_COMMIT = "1579b65";
 const GW = "gw-general";
 const LAST = "google/gemini-3.7-flash";
 const tmpDirs = [];

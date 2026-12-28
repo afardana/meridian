@@ -3,7 +3,7 @@
  *
  * Characterization: test/fixtures/hold-observer.json holds, per case, the SEQUENCE of calls the
  * PnL poller's hold branch and the management cycle's hold branch (exit loop, then — when no
- * exit — the action loop's hold block) made on a053f88, where the two hand-copied branches had
+ * exit — the action loop's hold block) made on 50ce70f, where the two hand-copied branches had
  * been moved verbatim out of index.js, with stubbed state functions: function name + the
  * arguments that matter, every log line and every Telegram text. The fixture is frozen (the
  * old functions are gone); the unified function must reproduce it, apart from:

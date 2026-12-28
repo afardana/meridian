@@ -600,7 +600,7 @@ test("alert text: the 🚨 TVL floor exit message keeps its $ signs and, without
   const streak = { count: 3, last_tvl_usd: 8218.4, first_at: "2026-11-26T00:33:01Z", last_at: "2026-11-26T00:39:01Z" };
   for (const held of [true, false]) {
     const got = I.tvlFloorExitAlertText({ pairHtml: "🧑 PVE-SOL", held, streak, spanMin: 6.0, chainTvlUsd: 8100.2, floorUsd: 10000, pnlPct: -5.734 });
-    // the pre-2026-11-28 template (index.js at 36f7bdf), evaluated on the same inputs
+    // the pre-2026-11-28 template (index.js at 421a207), evaluated on the same inputs
     const head = `🚨 <b>TVL floor exit${held ? " — HOLD overridden" : ""}</b>\n🧑 PVE-SOL: pool TVL $${Math.round(8218.4).toLocaleString("en-US")} is below the $${(10000).toLocaleString("en-US")} floor ` +
       `(3 readings over 6m; on-chain reserves $${Math.round(8100.2).toLocaleString("en-US")}). PnL -5.73%.\n` +
       (held
@@ -633,7 +633,7 @@ test("e2e: a throw in the distress input closes nothing", () => withMgmt({ tvlFl
 }));
 
 // ── Property: the gate can only remove closes ─────────────────────────────────────────
-// `oldDecision` is a RE-IMPLEMENTATION of the HEAD (pre-2026-11-28, 36f7bdf) decision of
+// `oldDecision` is a RE-IMPLEMENTATION of the HEAD (pre-2026-11-28, 421a207) decision of
 // index.js checkTvlFloorExit, written from that code — not the HEAD code itself: the TVL streak
 // (advanceTvlFloorStreak, unchanged module), a fresh below-minimum reading completing the proof,
 // the on-chain verdict (unavailable → nothing, disagree → streak cleared), hands-off, enforce. (The

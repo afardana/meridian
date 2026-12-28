@@ -429,7 +429,7 @@ t("records: the perf record, the report row, the Telegram lines", async () => {
 });
 
 // ── Shadow and off against the base commit ───────────────────────────────────
-function baseTree(BASE_COMMIT = "2efd498") {
+function baseTree(BASE_COMMIT = "a13e9c1") {
   const git = (args) => execFileSync("git", ["-C", ROOT, ...args], { maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
   assert.doesNotThrow(() => git(["cat-file", "-e", `${BASE_COMMIT}^{commit}`]), `commit ${BASE_COMMIT} is missing`);
   const dir = path.join(TMP, BASE_COMMIT);
@@ -473,9 +473,9 @@ test("off = the base commit: results, transactions, tracked rows and logs; shado
   assert.ok(stamped >= 2);
 });
 
-// ── The three failures the review of 0697b9f found ───────────────────────────
-const REVIEWED = "0697b9f";
-test("review findings: each is reproduced on 0697b9f and gone here", () => {
+// ── The three failures the review of 36d233a found ───────────────────────────
+const REVIEWED = "36d233a";
+test("review findings: each is reproduced on 36d233a and gone here", () => {
   const run = (root) => Object.fromEntries(driveRepro(root).map((r) => [r.name, r]));
   const old = run(baseTree(REVIEWED)), now = run(ROOT);
   // 1. a node behind the purchase answers the first read of the unwind

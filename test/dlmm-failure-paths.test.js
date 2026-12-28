@@ -10,11 +10,11 @@ import { fileURLToPath } from "node:url";
 
 // 2026-12-01: two failure paths of tools/dlmm.js read names that were not in scope.
 //  - rebalancePosition declared closedAtStep1 / straddleBought / preXForUnwind with `let` inside
-//    its try (since 7eff4d0, 2026-09-25) and read them in the catch: every failure that reached
+//    its try (since 14478c5, 2026-09-25) and read them in the catch: every failure that reached
 //    the handler threw a ReferenceError from inside it, so a leg closed at step 1 was never
 //    marked closed and a straddle's bought base was never sold back.
 //  - deployPosition's sizing fallback (no amount_y / amount_sol) called getWalletBalances, which
-//    the file never imported (since 2f2cee4, 2026-04-10).
+//    the file never imported (since ca4ec8e, 2026-04-10).
 // No network, no wallet, no transaction: the handler and the fallback take fakes.
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));

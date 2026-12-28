@@ -14,7 +14,7 @@ import * as CLI from "../llm-cli.js";
 
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
-const BASE_COMMIT = "2d50ea9"; // the commit before the phase 0a fixes
+const BASE_COMMIT = "da57ebf"; // the commit before the phase 0a fixes
 const GW = "gw-general";
 const tmpDirs = [];
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });

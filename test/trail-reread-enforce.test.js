@@ -489,7 +489,7 @@ test("shadow episodes carry no enforce field; shadow and off give the same exits
 });
 
 // ── whole base tree vs this tree: modes shadow and off are byte-identical ───────────────────────
-const BASE_COMMIT = "32fe180"; // experimental before the enforce mode (2026-12-17)
+const BASE_COMMIT = "32c57b0"; // experimental before the enforce mode (2026-12-17)
 const WT = fileURLToPath(new URL("..", import.meta.url));
 const DRIVER = fileURLToPath(new URL("./trail-reread-enforce-driver.js", import.meta.url));
 const tmpDirs = [];

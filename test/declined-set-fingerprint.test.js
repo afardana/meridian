@@ -1,5 +1,5 @@
 // The declined-set fingerprint compares pool addresses, not the number of candidates
-// (fix 2026-12-01; from commit 2c81df0 it stringified candidate objects). Offline.
+// (fix 2026-12-01; from commit 25bf2fd it stringified candidate objects). Offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";

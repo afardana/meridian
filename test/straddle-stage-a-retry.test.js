@@ -1,4 +1,4 @@
-// Stage-A funding retry gate (2026-12-18, review of e70e873): a second stage-A send is allowed only
+// Stage-A funding retry gate (2026-12-18, review of 68ea835): a second stage-A send is allowed only
 // when every attempt's signature is provably not landed, the refusal is a real funding error and
 // the position account, read at a slot ≥ the failure, is byte-identical to before the send.
 process.env.OPENAI_API_KEY = "mock-key";

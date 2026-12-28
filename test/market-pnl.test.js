@@ -172,7 +172,7 @@ describe("calculateAssetAwareValue with basePriceUsd: the same math, only the ba
 });
 
 // ── (a) + (c): rows identical to the parent's, no extra request ──────────────
-const PARENT_COMMIT = "18383d0";
+const PARENT_COMMIT = "cd4b511";
 const gitAt = (wt, args) => execFileSync("git", ["-C", wt, ...args], { stdio: ["ignore", "pipe", "pipe"] });
 function hasGit() { try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch (e) { return e?.code !== "ENOENT"; } }
 let parentPnl = null;
@@ -524,7 +524,7 @@ describe("(f) the model never sees the market fields", () => {
   });
   test("the action-log summary equals the parent's text for the same row without the fields", async () => {
     const { summarizeResultForTests } = await import("../tools/executor.js");
-    // tools/executor.js summarizeResult at 18383d0, verbatim
+    // tools/executor.js summarizeResult at cd4b511, verbatim
     const parentSummarize = (result) => { const str = JSON.stringify(result); if (str.length > 1000) return str.slice(0, 1000) + "...(truncated)"; return result; };
     const big = { wallet: "W", positions: Array.from({ length: 6 }, () => shownRow()) };
     for (const v of [big, shownRow(), { success: true, tx: "abc" }, { positions: [] }]) {

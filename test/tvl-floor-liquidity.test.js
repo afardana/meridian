@@ -538,7 +538,7 @@ test("alert text: with no liquidity clause the 🚨 message equals the pre-chang
     for (const evidence of ["", "with heavy selling (1h turnover 5.6× pool TVL, price 36% under entry)"]) {
       const base = { pairHtml: "🧑 PVE-SOL", held, streak, spanMin: 6, chainTvlUsd: 8100.2, floorUsd: 10000, pnlPct: -5.734, evidence };
       assert.equal(I.tvlFloorExitAlertText({ ...base, liquidity: "" }), I.tvlFloorExitAlertText(base));
-      // the HEAD template (index.js at fac7136), evaluated on the same inputs
+      // the HEAD template (index.js at ca229d8), evaluated on the same inputs
       const head = `🚨 <b>TVL floor exit${held ? " — HOLD overridden" : ""}</b>\n🧑 PVE-SOL: pool TVL $8,218 is below the $10,000 floor ` +
         "(3 readings over 6m; on-chain reserves $8,100). PnL -5.73%.\n" +
         (evidence ? `Pool distress: ${evidence.replace(/^with /, "")}.\n` : "") +
@@ -1008,7 +1008,7 @@ test("back-off and pruning: a lasting failure retries at most every 10 min; clos
 }));
 
 // ── Property: the gate can only remove closes ─────────────────────────────────────────
-// `oldDecision` RE-IMPLEMENTS the HEAD (fac7136…1684920) decision of index.js checkTvlFloorExit from
+// `oldDecision` RE-IMPLEMENTS the HEAD (ca229d8…1684920) decision of index.js checkTvlFloorExit from
 // that code: the TVL streak, the distress gate (input from the same helper functions HEAD calls),
 // a fresh below-minimum reading completing the proof, the on-chain verdict (unavailable → nothing,
 // disagree → streak cleared), hands-off, the distress gate in its mode, master enforce, and the

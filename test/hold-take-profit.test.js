@@ -706,7 +706,7 @@ describe("(5) text, family, record, card, config", () => {
 
 // ── (6) whole base tree vs this tree ────────────────────────────────────────────────────────────
 const DRIVER = fileURLToPath(new URL("./hold-take-profit-driver.js", import.meta.url));
-const BASE_COMMIT = "dca8831"; // the parent: no take profit on HOLD
+const BASE_COMMIT = "7b41cf6"; // the parent: no take profit on HOLD
 const tmpDirs = [];
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const gitAt = (args) => execFileSync("git", ["-C", WT, ...args], { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });

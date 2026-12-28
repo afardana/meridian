@@ -205,7 +205,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.error = (...a) => { lines.push(a.join(" ")); }; // logger.js writes there
   const T = await loadTree(cfg.root);
   if (cfg.repro) {
-    // The review's reproductions of 0697b9f: what is left at the end of one deploy.
+    // The review's reproductions of 36d233a: what is left at the end of one deploy.
     const res = [], notices = [];
     let s;
     T.executor._setRunupDepsForTests({ sleep: async (ms) => { s.advance(ms / 200); }, notify: (kind) => notices.push(kind) });

@@ -3,7 +3,7 @@
  *
  * Characterization: test/fixtures/perf-record-sites.json holds, per case, the site's local
  * variables at its recordPerformance call (`args`) and the exact object the site passed on
- * 876fc16 (`expected`) — proven equal to the original inline literals when the fixture was
+ * 4684910 (`expected`) — proven equal to the original inline literals when the fixture was
  * generated. Sentinels: "__undefined__" = key present with value undefined, "__NaN__" = NaN.
  * Since the buildPerfRecord refactor the records must still equal `expected`, except for the
  * drift fixes listed in DRIFT below (asserted one by one).
@@ -57,7 +57,7 @@ const DRIFT = {
   main_missing_amount_and_deployed_at: { amount_sol: ["__undefined__", 0.5] },
 };
 
-// Fields added to buildPerfRecord after the characterization (876fc16): every site writes them,
+// Fields added to buildPerfRecord after the characterization (4684910): every site writes them,
 // null when the tracked row carries none. They are checked here and left out of the comparison.
 //   max_hold_shadow (max-hold.js, 2026-11-07)
 //   post_stop_block_until / post_stop_gate_would_skip (post-stop-cooldown.js, 2026-11-08)

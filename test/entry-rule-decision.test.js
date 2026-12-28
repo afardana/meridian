@@ -1,6 +1,6 @@
 // Characterization of the four "entry rule only" gates in tools/executor.js
 // (tvlAboveCap, tvlFloorDecision, txFloorDecision, binStepDecision).
-// Every expected value below was RECORDED from the helpers as they stood at 5c81a70
+// Every expected value below was RECORDED from the helpers as they stood at 7df59f0
 // (before entryRuleDecision existed) by running them over this grid: above / below / at
 // each bound, unknown / NaN / string readings, existingPosition strictly true vs anything
 // else, scout tier on / off, custom rug floors. Do not edit an expected value to make a

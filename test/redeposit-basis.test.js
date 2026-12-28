@@ -14,7 +14,7 @@
 //   (3) enforce against an independent reference: the count, the percent basis of every reading,
 //       and every re-base (trailing, pending exits, tick ring, hold_resume_rebase, the switch stamp,
 //       the held high) — sentinels show that nothing is re-based anywhere else. Set
-//       REDEPOSIT_ENFORCE_COMMIT=<sha> to run this part against another commit (4eec42c fails it);
+//       REDEPOSIT_ENFORCE_COMMIT=<sha> to run this part against another commit (911a6af fails it);
 //   (4) in-process unit cases: the switch moment, a missing Meteora record, capital re-base
 //       pending, interactions (top-up, partial withdrawal on HOLD, straddle, range change, re-range
 //       on HOLD, adoption basis, closed-API path, perf record, restart, adoptOrphanPosition), and
@@ -182,7 +182,7 @@ describe("rescaleValuationRef / rememberBounded", () => {
 });
 
 // ── harness for (2)/(3): one process per tree ─────────────────────────────────────────────────
-const BASE_COMMIT = "bb4c112";
+const BASE_COMMIT = "03f6417";
 const WT = fileURLToPath(new URL("..", import.meta.url));
 const DRIVER = fileURLToPath(new URL("./redeposit-driver.js", import.meta.url));
 const gitAt = (args, opts = {}) => execFileSync("git", ["-C", WT, ...args], { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28, ...opts });

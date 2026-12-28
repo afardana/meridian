@@ -94,8 +94,8 @@ function countingDb(fake) {
   return c;
 }
 
-// ── independent reference: the parent commit's (fa66de2) persist semantics ─────
-// Simplified copy of fa66de2 state.js save()/persistNormalized: on EVERY save, stringify every
+// ── independent reference: the parent commit's (b7dae11) persist semantics ─────
+// Simplified copy of b7dae11 state.js save()/persistNormalized: on EVERY save, stringify every
 // row and upsert the ones that differ from what was last persisted, delete vanished rows, and
 // upsert all eight state_meta keys. Driven by the real module's saves (onSave seam), it does not
 // share any code with the new persist path.

@@ -31,7 +31,7 @@ const tmpDirs = [DATA];
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const WT = fileURLToPath(new URL("..", import.meta.url));
-const BASE_COMMIT = "bc551a8"; // the parent: rules present (switched off by config in production)
+const BASE_COMMIT = "4e9193d"; // the parent: rules present (switched off by config in production)
 
 // ── the removed keys and symbols ──────────────────────────────────────────────────────────────
 const REMOVED_KEYS = [

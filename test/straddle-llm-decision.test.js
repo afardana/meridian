@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BASE_COMMIT = "786bcab";
+const BASE_COMMIT = "9c35a15";
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "straddle-llm-"));
 process.on("exit", () => fs.rmSync(TMP, { recursive: true, force: true }));
 /** A fake `claude`: records its stdin and prints one result envelope. */

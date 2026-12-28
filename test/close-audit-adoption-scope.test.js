@@ -25,7 +25,7 @@ const V = A.CLOSE_AUDIT_VERSION;
 // (valuation-slot-gate, redeposit-basis): skip only without git; with git, a missing commit or one
 // that is not an ancestor of HEAD FAILS. ──
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const BASE = "95114e1";
+const BASE = "104af77";
 const git = (...args) => execFileSync("git", ["-C", ROOT, ...args], { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
 function hasGit() { try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch (e) { return e?.code !== "ENOENT"; } }
 let base = null;

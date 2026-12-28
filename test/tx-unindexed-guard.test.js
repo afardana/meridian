@@ -1089,7 +1089,7 @@ describe("review round 1", () => {
 
 // ── guard off vs the base tree (adapted from the reviewer's differential driver) ──────────────
 describe("guard off = the base tree", () => {
-  const BASE_COMMIT = "1c1d02f"; // experimental before the guard
+  const BASE_COMMIT = "7f1cd76"; // experimental before the guard
   const WT = fileURLToPath(new URL("..", import.meta.url));
   const DRIVER = fileURLToPath(new URL("./tx-unindexed-driver.js", import.meta.url));
   const hasGit = () => { try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch (e) { return e?.code !== "ENOENT"; } };

@@ -14,7 +14,7 @@ import { buildTranscript } from "../llm-cli.js";
 
 const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
-const BASE_COMMIT = "4d4c6c1"; // the commit before the router
+const BASE_COMMIT = "5ba4691"; // the commit before the router
 // The base's LLM layer on today's other files, so a later change of a prompt or a tool is not a difference.
 const LLM_LAYER = ["agent.js", "llm-cli.js", "llm-fallback.js", "llm-status.js"];
 const REAL = "example-model-sentinel-77";

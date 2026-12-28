@@ -334,7 +334,7 @@ test("one record per grace: a reading in a new grace starts a fresh record and l
 });
 
 // ── whole base tree vs this tree: mode off is byte-identical; shadow changes no exit ─────────────
-const BASE_COMMIT = "4c7f12a"; // experimental before the grace backstop (2026-12-18)
+const BASE_COMMIT = "081e07d"; // experimental before the grace backstop (2026-12-18)
 const WT = fileURLToPath(new URL("..", import.meta.url));
 const DRIVER = fileURLToPath(new URL("./grace-backstop-driver.js", import.meta.url));
 const tmpDirs = [];

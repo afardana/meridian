@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BASE = "a6c280e"; // origin/experimental before the preference
+const BASE = "a637034"; // origin/experimental before the preference
 const SOL = "So11111111111111111111111111111111111111112";
 const P = await import("../same-token-pool.js");
 const { config, reloadScreeningThresholds } = await import("../config.js");

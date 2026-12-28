@@ -162,7 +162,7 @@ async function withPoolLog(fn) {
 // tools/pnl.js AND tools/rpc.js of PARENT_COMMIT (the commit this change sits on), loaded from a
 // temporary tree whose every other file is a symlink to this worktree. Skipped ONLY without git;
 // with git, a missing commit or one that is not an ancestor of HEAD FAILS the test.
-const PARENT_COMMIT = "f8a04e8";
+const PARENT_COMMIT = "313e9ac";
 const gitAt = (wt, args) => execFileSync("git", ["-C", wt, ...args], { stdio: ["ignore", "pipe", "pipe"] });
 function hasGit() { try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch (e) { return e?.code !== "ENOENT"; } }
 let parentCache = null;

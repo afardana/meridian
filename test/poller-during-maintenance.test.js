@@ -65,7 +65,7 @@ const CYCLE = () => fnBody(IDX, "export async function runManagementCycle(");
 const cycleTry = () => { const c = CYCLE(); return c.slice(0, c.indexOf("} finally {")); };
 const cycleFinally = () => { const c = CYCLE(); return c.slice(c.indexOf("} finally {")); };
 
-/** The wiring the regression depends on. Every check fails on the parent commit (3e0baff). */
+/** The wiring the regression depends on. Every check fails on the parent commit (17d4f3f). */
 function assertNewOrderingWiring() {
   const body = cycleTry();
   // nothing of the read maintenance runs inside the flagged part of the cycle …

@@ -26,7 +26,7 @@ const { modeFor } = await import("../rule-mode.js");
 const read = (f) => fs.readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
 const IDX = indexSource();
 
-// The parent's function (27b473c management-tail.js), verbatim — the truth table mode off must keep.
+// The parent's function (ad16741 management-tail.js), verbatim — the truth table mode off must keep.
 function parentPollerSkipReason({ managementBusy = false, screeningBusy = false, pollBusy = false, discoveryBusy = false, skimSendInFlight = false } = {}) {
   if (pollBusy) return "poll_tick";
   if (managementBusy) return "management_cycle";
