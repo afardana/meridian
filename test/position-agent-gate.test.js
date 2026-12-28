@@ -305,3 +305,16 @@ test("properties over random walks: bounds, monotone limits, no hidden stop, bou
     }
   }
 });
+
+test("positionAgentStopDeferMaxMin: only a missing key means 10; whatever is stored and is no number means 0, told once", () => {
+  const read = (m) => { const p = []; return [G.positionAgentConfig({ positionAgentMode: "on", ...m }, p).stop.maxMin, p.length]; };
+  assert.deepEqual(read({}), [10, 0]);
+  for (const v of [0, "0", -5]) assert.equal(read({ positionAgentStopDeferMaxMin: v })[0], 0);
+  assert.deepEqual(read({ positionAgentStopDeferMaxMin: 0 }), [0, 0]);
+  assert.deepEqual(read({ positionAgentStopDeferMaxMin: "7" }), [7, 0]);
+  for (const v of ["off", "none", "", " ", null, false, true, [], [5], {}, NaN]) assert.deepEqual(read({ positionAgentStopDeferMaxMin: v }), [0, 1], JSON.stringify(v));
+  const cfg = on({ positionAgentStopDeferMaxMin: "off" });
+  assert.match(G.deferralBlocked({}, "stop_loss", cfg), /stop deferrals are switched off/);
+  assert.equal(G.deferralBlocked({}, "trailing_tp", cfg), null, "softer rules are untouched");
+  assert.equal(on({ positionAgentSoftDeferMaxMin: "off" }).soft.maxMin, 30, "other keys keep their default");
+});

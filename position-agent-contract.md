@@ -48,7 +48,7 @@ Every call into the core is wrapped in try/catch; a throw is logged and ignored.
 | `positionAgentOnHold` | true | only false / "false" switch it off | `onHold` |
 | `positionAgentStopWindowSec` | 5 | 0–10 | `stopWindowMs` |
 | `positionAgentSoftWindowSec` | 12 | 0–30 | `softWindowMs` |
-| `positionAgentStopDeferMaxMin` | 10 | 0–30 (0 = no stop deferral) | `stop.maxMin` |
+| `positionAgentStopDeferMaxMin` | 10 | 0–30 (0 = no stop deferral; a stored non-number reads as 0) | `stop.maxMin` |
 | `positionAgentStopDeferMaxLossPp` | 4 | 0.5–10 | `stop.maxLossPp` |
 | `positionAgentStopDeferMaxCount` | 1 per position, all stop families together | 0–3 | `stop.maxCount` |
 | `positionAgentStopDeferMaxOpen` | 1 across the book | 1–5 | `stop.maxOpen` |
@@ -218,7 +218,7 @@ the model's words are shown and journalled, never put into a close reason (other
 | `adopted`, `rerange`, `capital_change` | no | state changes |
 | `valuation_ready` | no | readings usable again after > 2 min |
 | `operator_change` | no | note, HOLD or hands-off changed |
-| `review` | no | `detail: { source: "instruction" | "health", text }` — replaces the cycle's MANAGER call; not sent while `urgentAvailable()` is false (the MANAGER model judges then) |
+| `review` | no | `detail: { source: "instruction" | "health", text }` — replaces the cycle's MANAGER call; not sent while `urgentAvailable()` is false, nor after one without a valid answer (`lastAnswer(position)`, `withdrawReview(position)`): the MANAGER model judges then |
 
 The heartbeat is the core's own timer. Movement kinds fire only on usable readings.
 
