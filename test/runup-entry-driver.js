@@ -78,8 +78,8 @@ globalThis.__RUNUP = {
     rec().push([buy ? "buy" : "sell", buy ? a.amount : String(a.amount_raw), a.slippage_bps ?? null]);
     return buy ? S.landBuy(a.amount) : S.landSell(BigInt(a.amount_raw), `SELLSIG${S.txs.size}`);
   },
-  sendAndConfirmWithRetry: async (_conn, tx, signers, label, _retries, opts) => {
-    rec().push(["send", label]); S.signer = signers[1];
+  sendAndConfirmWithRetry: async (_conn, tx, signers, label, retries, opts) => {
+    S.sendRetries = retries; rec().push(["send", label]); S.signer = signers[1];
     if (S.hangSend) return new Promise(() => {});
     tx.lastValidBlockHeight = S.slot + 150;
     if (S.sendError) { // default: signed and sent once, never lands
