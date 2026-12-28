@@ -528,10 +528,11 @@ t("killed while the deposit was being sent: a landed one becomes the bot's posit
   let rec = null;
   const probe = await go({ sendError: new Error("x"), beforeSendError: () => { rec = structuredClone(P.pendingEntries()[0]); } });
   assert.equal(probe.res.success, false); closeAll();
-  for (const lands of [true, false]) {
+  for (const [lands, reminded] of [[true], [false], [false, true]]) {
     X._resetSlotsForTests(); CUR = scenario(); T.bind(CUR); notices = [];
     CUR.landBuy(0.081088); if (lands) CUR.landDeposit({ ...probe.builds[0], position: rec.deposit.position });
     const { id: _i, ...f } = structuredClone(rec); f.deposit.position = lands ? rec.deposit.position : "11111111111111111111111111111112"; f.deposit.track.position = f.deposit.position;
+    if (reminded) f.reminded_at = CUR.now?.() ?? Date.now(); // the operator was told that it is still open
     P.openPending(f); P._reloadPendingForTests();
     if (lands) { // no second position in the token while the first one may exist
       const again = await executor.executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: 1, bins_below: 62, bins_above: 0, strategy: "spot", bin_step: 100, volatility: 2.1 }, {});
@@ -539,6 +540,8 @@ t("killed while the deposit was being sent: a landed one becomes the bot's posit
     }
     const all = []; for (let i = 0; i < 6 && P.pendingEntries().length; i++) all.push((await pass()).at(-1).outcome);
     assert.deepEqual(all.filter((o) => o !== "open"), lands ? ["tracked"] : ["sold", "closed"]);
+    assert.deepEqual(notices.map((x) => x[0]).filter((k) => k !== "unresolved"), lands ? ["tracked"] : ["undone", ...(reminded ? ["closed"] : [])], "the last message is never 'still open'");
+    if (reminded) assert.match(notices.at(-1)[1], /^✅ <b>Run-up entry settled<\/b> — X-SOL: .*nothing is left to settle/);
     const row = state.getTrackedPosition(f.deposit.position);
     if (lands) assert.deepEqual([row.adopted, row.entry_shape, row.amount_sol, row.bin_range.min, row.entry_cost_source, row.pool], [false, "runup_two_sided", 1, -474, "runup_entry", POOL]);
     else assert.equal(CUR.base, 0n);

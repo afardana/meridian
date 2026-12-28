@@ -450,7 +450,8 @@ export async function resolvePending({ handles, d: deps }) {
       try { r = await bound(resolveOne(mark, d), d.left()); } catch (e) { r = { outcome: "open", why: text(e) }; } finally { mark.giveUp(); release(); leave(); }
       out.push(r);
       d.log(r.outcome === "open" ? "deploy_warn" : "deploy", `[RUNUP_ENTRY] ${pair}: entry of ${rec.at} — ${r.outcome}${r.why ? ` (${r.why})` : ""}`);
-      const kind = { tracked: "tracked", late: "late", none: "none", sold: "undone", gone: "gone", given_up: "given_up" }[r.outcome];
+      const kind = { tracked: "tracked", late: "late", none: "none", sold: "undone", gone: "gone", given_up: "given_up" }[r.outcome]
+        ?? (r.outcome === "closed" && rec.reminded_at != null ? "closed" : null); // told as open since: its end is told too
       if (kind) d.notify(kind, { pair, buy_sol: rec.purchase.sol, tokens: rec.buy?.tokens, error: "settled later", sol_back: r.sol_back, sell_error: r.sell_error });
       // A record nobody has heard of yet (the process was killed): say once that it is open.
       else if (r.outcome === "open" && !rec.told) { soft(() => orphan.update({ told: true, told_at: d.now() }), sayer(d, pair));
@@ -496,6 +497,7 @@ export function runupNoticeHtml(kind, { pair, buy_sol, sol_back = null, tokens =
     return `ℹ️ <b>Run-up entry undone</b> — ${esc(pair)}: the deposit did not land${why}, and the bought tokens (${sol}) are not in the wallet any more: another sale of the same token took them. Nothing was opened.`;
   }
   if (kind === "none") return `✅ <b>Run-up entry settled</b> — ${esc(pair)}: the purchase (${sol}) never happened: nothing was bought and nothing is left in the wallet. Deploys into this token are allowed again.`;
+  if (kind === "closed") return `✅ <b>Run-up entry settled</b> — ${esc(pair)}: the second look at the deposit found nothing either. Nothing was opened, nothing is left to settle; the token is free again.`;
   if (kind === "late") return `⚠️ <b>Run-up entry: the deposit landed after all</b> — ${esc(pair)}: an earlier message said nothing was opened. The position exists and is tracked as the bot's; check it.`;
   if (kind === "tracked") return `✅ <b>Run-up entry settled</b> — ${esc(pair)}: the deposit had landed; the position is tracked as the bot's.`;
   if (kind === "unresolved") {
