@@ -1,5 +1,5 @@
-// S4 (2026-12-28): a latched exit of the position agent runs beside a management cycle, so its close can overlap
-// the cycle's dust sweep. Driven on the real executor, closePosition and sweeper (test/wide-close-harness.js).
+// S4 (2026-12-28): a dashboard or Telegram close, or a latched exit of the position agent, can overlap a management
+// cycle's dust sweep. Driven on the real executor, closePosition and sweeper (test/wide-close-harness.js).
 import { loadBot, createPosition, MINT } from "./wide-close-harness.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -12,14 +12,14 @@ const { getAllPerformance } = bot.lessons;
 const until = async (ok) => { for (let i = 0; i < 2_000 && !ok(); i++) await new Promise((r) => setImmediate(r)); assert.ok(ok()); };
 
 /** The sweep starts when the close has landed and is booked, before its own swap (the closed-PnL read hangs there). */
-async function overlap(sweepArgs) {
+async function overlap(sweepArgs, reason = "Stop loss: PnL -16% <= -15%", ctx = undefined) {
   const sim = createPosition(bot, { lower: 0, upper: 9 }); // $10 of base tokens come back
   let release;
   const gate = new Promise((r) => { release = r; });
   const offline = globalThis.fetch;
   globalThis.fetch = async () => { if (sim.closed) await gate; throw new Error("offline"); };
   try {
-    const close = executeTool("close_position", { position_address: sim.position, reason: "Stop loss: PnL -16% <= -15%", urgent: true });
+    const close = executeTool("close_position", { position_address: sim.position, reason, urgent: !ctx }, ctx);
     await until(() => bot.S.getTrackedPosition(sim.position).closed === true);
     assert.equal(isMintClosing(MINT), true);
     const swept = await sweepWalletDust(...sweepArgs);
@@ -39,6 +39,8 @@ test("without the check the sweeper takes the remainder and the record has no ex
   const good = await overlap([{ skipMint: isMintClosing }]);
   assert.deepEqual([good.swept, good.bySweeper, good.swaps], [0, 0, 1]);
   assert.ok(good.record.exit_swap);
+  const dashboard = await overlap([{ skipMint: isMintClosing }], "manual close (dashboard)", { operatorOverride: true });
+  assert.deepEqual([dashboard.swept, dashboard.bySweeper, dashboard.swaps, !!dashboard.record.exit_swap], [0, 0, 1, true]);
 });
 
 test("the next sweep sells what a finished close left; a close that throws leaves no mark", async () => {
@@ -51,7 +53,8 @@ test("the next sweep sells what a finished close left; a close that throws leave
   assert.equal(isMintClosing(MINT), false);
 });
 
-test("index.js: the check is on only while the agent is on", () => {
+test("index.js: every sweep has the check, whatever the agent's mode", () => {
+  assert.equal(bot.config.management.positionAgentMode ?? "off", "off", "the cases above ran with the agent off");
   const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.match(src, /await sweepWalletDust\(\.\.\.\(_agentHooks\.gates\(\) \? \[\{ skipMint: isMintClosing \}\] : \[\]\)\);/);
+  assert.deepEqual(src.match(/sweepWalletDust\([^\n]*?\);/g), ["sweepWalletDust({ skipMint: isMintClosing });"]);
 });
