@@ -49,7 +49,7 @@ export const AGENT_LIMITS = Object.freeze({
 const URGENT = new Set(["rule_breach", "window_open", "deferral_ending", "hold_rule"]);
 // Standard triggers that go to the front of the queue; the first two also skip the cooldown.
 const PRIORITY = { deferral_ending: 3, hold_rule: 3, tvl_count: 2, operator_change: 1, review: 1 };
-const STANDARD = new Set(["tvl_count", "pnl_move", "bin_move", "range_edge", "grace_ending", "grace_end", "giveback", "flow_count", "adopted", "rerange", "capital_change", "fees", "valuation_ready", "operator_change", "review", "heartbeat"]);
+const STANDARD = new Set(["tvl_count", "pnl_move", "bin_move", "range_edge", "grace_ending", "grace_end", "giveback", "flow_count", "adopted", "rerange", "capital_change", "valuation_ready", "operator_change", "review", "heartbeat"]);
 const LATE = /no time left|too late|timed? ?out|deadline|aborted/i;
 const DAY_MS = 86_400_000;
 
@@ -426,7 +426,7 @@ export function createPositionAgent(deps = {}) {
     return {
       questions: n((x) => x.outcome !== "not_asked"), decisions: n((x) => x.outcome === "answered"), urgent: n((x) => x.lane === "urgent" && x.outcome !== "not_asked"),
       invalid: n((x) => x.outcome === "unusable"), late: n((x) => x.outcome === "late"), failed: n((x) => x.outcome === "failed"),
-      hold: by("hold"), defer: by("defer"), close: by("close"), claim: by("claim"), note: by("note"), accepted: n((x) => x.accepted), p50_ms: pct(0.5), p95_ms: pct(0.95),
+      let_rule_act: by("let_rule_act"), hold: by("hold"), defer: by("defer"), close: by("close"), claim: by("claim"), note: by("note"), accepted: n((x) => x.accepted), p50_ms: pct(0.5), p95_ms: pct(0.95),
     };
   }
 

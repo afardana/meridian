@@ -4,7 +4,7 @@
  * "unusable", and an unusable answer means the fixed rule acts. Pure (untrusted-text.js only).
  *
  * bounds (position-agent-context.js offers them to the model in the same words):
- *   allowed         the actions of this question, e.g. ["defer","close"]
+ *   allowed         the actions of this question, at a rule breach ["let_rule_act","defer"], else of hold / close / claim / note
  *   family          the breached rule's family (defer only)
  *   maxMinutes      longest deferral that may be granted now
  *   minFloorPnlPct  lowest floor that may be granted now
@@ -12,7 +12,7 @@
  */
 import { untrustedText } from "./untrusted-text.js";
 
-export const AGENT_ACTIONS = Object.freeze(["hold", "defer", "close", "claim", "note"]);
+export const AGENT_ACTIONS = Object.freeze(["let_rule_act", "defer", "hold", "close", "claim", "note"]);
 export const REASON_MAX = 300;
 const ANSWER_MAX_CHARS = 4_000;
 const KEYS = new Set(["action", "family", "minutes", "floor_pnl_pct", "reason", "confidence"]);

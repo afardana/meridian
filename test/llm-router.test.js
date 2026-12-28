@@ -364,6 +364,25 @@ test("singleCompletion follows the management role: gateway, then Claude, then t
   assert.deepEqual(slow.alerts, []);
 });
 
+test("singleCompletion for the position agent: gateway only with its own time and effort, nobody after it, logged as AGENT", async () => {
+  const urgent = { role: "MANAGER", model: GW, single: { timeoutMs: 9000, gatewayMs: 9000, gatewayOnly: true, effort: "none", usageRole: "AGENT", label: "position_agent_urgent" } };
+  const ok = await drive({ ...ON, primary: [say("{\"a\":1}")], runs: [urgent] });
+  assert.deepEqual(ok.results, [{ text: "{\"a\":1}", model: GW }]);
+  assert.deepEqual([ok.requests[0].body.reasoning_effort, ok.requests[0].body.max_tokens, ok.requests[0].body.cache["no-cache"]], ["none", 2048, true]);
+  assert.equal(ok.logs.filter((l) => /\[LLM_USAGE\] role=AGENT step=position_agent_urgent/.test(l)).length, 1);
+  const bad = await drive({ ...ON, cli: [cliSay("x")], primary: [err(500)], runs: [urgent] });
+  assert.equal(bad.requests.length, 1); // neither Claude nor the last resort was asked
+  assert.deepEqual(providers(bad), []);
+  assert.match(JSON.stringify(bad.results[0]), /gateway model failed|error/i);
+  noLeak(bad);
+  const claude = await drive({ ...ON, cli: [cliSay("x")], primary: [say("wrong")], runs: [{ ...urgent, model: SONNET }] });
+  assert.equal(claude.requests.length, 0);
+  assert.match(JSON.stringify(claude.results[0]), /not in use/);
+  const late = await drive({ ...ON, cli: [cliSay("x")], primary: [{ hang: true }], runs: [{ ...urgent, single: { ...urgent.single, timeoutMs: 8000, gatewayMs: 5600, gatewayOnly: false } }] });
+  assert.deepEqual(late.results, [{ text: cliSay("x"), model: SONNET }]);
+  assert.ok(late.walls[0] >= 5500 && late.walls[0] < 6800, `${late.walls[0]} ms`);
+});
+
 // ── not configured, settings, secrecy ───────────────────────────────────────
 
 test("without the env pair or a usable id a gateway role is its Claude chain, with one warning", async () => {

@@ -238,13 +238,13 @@ export function urgentSystemPrompt(limits = {}) {
     "You decide, within seconds, whether ONE close by a fixed rule may wait.",
     POSITION_TEXT,
     "A rule of the bot has just been breached. Without an answer from you it closes the position. Choose exactly one:",
-    "- close: let the rule close now. This is the normal outcome.",
+    "- let_rule_act: the rule closes the position now. This is the normal outcome.",
     "- defer: the rule waits for `minutes`. If pnl_pct reaches floor_pnl_pct in that time the position is closed at once; at the end the rule closes if it is still breached.",
-    `Limits enforced by code: a stop rule (class stop) can wait at most ${n(limits.stopMaxMin)} minutes and ${n(limits.stopMaxLossPp)} percentage points, ${n(limits.stopMaxCount)} time(s) per position and never under ${n(limits.stopFloorPct)}%; any other rule (class soft) at most ${n(limits.softMaxMin)} minutes and ${n(limits.softMaxLossPp)} points, ${n(limits.softMaxCount)} time(s) per rule; ${n(limits.totalMin)} minutes in total per position. you_may states what is left for this case: ask for no more than max_minutes and no floor under lowest_floor_pnl_pct.`,
+    `Limits enforced by code: a stop rule (class stop) can wait at most ${n(limits.stopMaxMin)} minutes and ${n(limits.stopMaxLossPp)} percentage points, ${n(limits.stopMaxCount)} time(s) per position; any other rule (class soft) at most ${n(limits.softMaxMin)} minutes and ${n(limits.softMaxLossPp)} points, ${n(limits.softMaxCount)} time(s) per rule; ${n(limits.totalMin)} minutes in total per position. you_may states what is left for this case: ask for no more than max_minutes and no floor under lowest_floor_pnl_pct.`,
     "The floor is a trigger, not a guaranteed price: in a fast fall the sale lands lower.",
-    "Defer only for a concrete reason in the data, for example a drop that has already turned (path, bins) while buying is not weaker than selling. A fall that is still running, or gets faster, is a reason to close. Hoping for a recovery is not a reason.",
+    "Defer only for a concrete reason in the data, for example a drop that has already turned (path, bins) while buying is not weaker than selling. A fall that is still running, or gets faster, is a reason to let the rule act. Hoping for a recovery is not a reason.",
     DATA_TEXT,
-    answerText('{"action":"close"|"defer","minutes":<number, defer only>,"floor_pnl_pct":<number, defer only>,"reason":"<at most 200 characters>"}'),
+    answerText('{"action":"let_rule_act"|"defer","minutes":<number, defer only>,"floor_pnl_pct":<number, defer only>,"reason":"<at most 200 characters>"}'),
   ].join("\n");
 }
 
