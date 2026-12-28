@@ -84,7 +84,8 @@ agent_question  { episode, family, action, class, asked_at, seq, answer: null | 
                 minutes, floor_pnl_pct, reason, at } }          a rule's breach the core was asked about
 agent_window    { episode, family, class, action, exit, exit_context, opened_at, until, pnl_pct, boot_id }
 agent_deferral  { id, decision_id, class, family, action, started_at, until, minutes, grant_pnl_pct, floor_pnl_pct,
-                count, total_min, reason, model, held, exit, last_pnl_pct, last_bin, suspect_floor_hits }
+                count, total_min, reason, model, held, exit, last_pnl_pct, last_bin, suspect_floor_hits,
+                limit_hit_at, due_why, stuck_told_at (close due; when the operator was told that it does not complete) }
 agent_budget    { stop_count, soft_count: { family: n }, minutes_used, floors: { stop, soft } }
 agent_last      { at, action, reason (≤ 200), decision_id, model }
 agent_stamp     { decision_id, action:"close", seq, at }         HOLD override, see §6
@@ -217,7 +218,7 @@ the model's words are shown and journalled, never put into a close reason (other
 | `adopted`, `rerange`, `capital_change` | no | state changes |
 | `valuation_ready` | no | readings usable again after > 2 min |
 | `operator_change` | no | note, HOLD or hands-off changed |
-| `review` | no | `detail: { source: "instruction" | "health", text }` — replaces the cycle's MANAGER call |
+| `review` | no | `detail: { source: "instruction" | "health", text }` — replaces the cycle's MANAGER call; not sent while `urgentAvailable()` is false (the MANAGER model judges then) |
 
 The heartbeat is the core's own timer. Movement kinds fire only on usable readings.
 
