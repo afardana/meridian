@@ -18,7 +18,7 @@ import BN from "bn.js";
 import bs58 from "bs58";
 import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, deployBinsBelowLimit } from "../config.js";
 import { WIDE_RANGE, buildWideDeployTransaction, closeTxCount, oneTxClose, positionRentSol, straddleUnitsCheck } from "../wide-range.js";
-import { runCloseTxs } from "../close-resume.js";
+import { runCloseTxs, closeResumeRevoked, CLOSE_RESUME_HOLD_OVERRIDE } from "../close-resume.js";
 import { flowGuardMode } from "../flow-guard.js";
 import { createPositionReadCoordinator } from "../position-read-coordinator.js";
 import { positionCacheDecision } from "../position-cache-gate.js";
@@ -45,6 +45,7 @@ import {
   noteCloseProgress,
   closeStoppedByOperator,
   dropRevokedCloseResume,
+  takeOverCloseInProgress,
 } from "../state.js";
 import { recordPerformance, getAllPerformance, recordExitBaseline, amendHoldLimitBounceShadow } from "../lessons.js";
 import { holdLimitBounceConfig, isBounceShadowOpen, endBounceShadow, bounceShadowEndLine } from "../hold-limit-bounce-shadow.js";
@@ -3229,6 +3230,11 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
   const isManual = _operator_override === true;
   let partial = null; // { landed, total } once a transaction that is not the last landed in this call
   let hadMarker = !!resumedClose;
+  // The rule this close runs for, null = the operator or an ordinary rule. A resumed close keeps the
+  // authority it was started with; any other one takes the half-finished close over.
+  const authority = _operator_override === true ? null
+    : hold_override === CLOSE_RESUME_HOLD_OVERRIDE ? resumedClose?.authority ?? null : hold_override ?? null;
+  takeOverCloseInProgress(position_address, authority);
   let stoppedByOperator = false;
 
   try {
@@ -3375,14 +3381,18 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
           notLanded: (sendErr) => closeProvablyNotLanded(sendErr, closeConnection, positionPubKey, rawBefore),
           onPartial: (landedTxs, total) => {
             partial = { landed: landedTxs, total };
-            const noted = noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, hadMarker, reason, urgent, authority: hold_override, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
+            const noted = noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, hadMarker, reason, urgent, authority, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
             log("close", `[CLOSE_RESUME] ${tracked?.pool_name || position_address.slice(0, 8)}: ${landedTxs} of ${total} close transactions landed`);
             if (noted === false) stoppedByOperator = true; else if (noted) hadMarker = true;
           },
           // HOLD, hands-off, or the flow guard that started this close disarmed: no further transaction.
           stopped: () => {
-            stoppedByOperator ||= dropRevokedCloseResume(position_address, flowGuardMode(config.management) === "armed")
-              || closeStoppedByOperator(position_address, { callStartedMs: closeStartedAtMs, hadMarker });
+            const guardArmed = flowGuardMode(config.management) === "armed";
+            if (closeResumeRevoked(tracked, guardArmed, authority)) {
+              dropRevokedCloseResume(position_address, guardArmed); // tells the operator when part of it landed
+              stoppedByOperator = true;
+            }
+            stoppedByOperator ||= closeStoppedByOperator(position_address, { callStartedMs: closeStartedAtMs, hadMarker });
             return stoppedByOperator;
           },
           log: (m) => log("close_warn", `[WIDE_CLOSE] ${position_address.slice(0, 8)}: ${m}`),
@@ -3878,7 +3888,9 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     // Also a stop while the transaction that failed was being sent.
     const operatorStopped = !half && (stoppedByOperator || (hadMarker && closeStoppedByOperator(position_address, { callStartedMs: closeStartedAtMs, hadMarker })));
     if (!half && !operatorStopped) return { success: false, error: error.message };
-    const { landed, total } = half ?? partial ?? resumedClose ?? { landed: 0, total: "several" };
+    const counts = half ?? partial ?? resumedClose;
+    if (!counts) return { success: false, error: `${error.message} — the operator stopped the close before any of it landed` };
+    const { landed, total } = counts;
     return { success: false, error: `${error.message} — ${landed} of ${total} close transactions landed; ${half ? "the bot finishes the close on its next pass" : "the operator stopped the close, the rest is kept"}` };
   }
 }

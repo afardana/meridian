@@ -86,9 +86,12 @@ export function closeResumeFailed(marker, errorText = "", nowMs = Date.now()) {
   return { alert, marker: { ...marker, last_error: closeErrorClass(errorText), next_at: closeResumeNextAt(marker.attempts, nowMs), ...(alert ? { alerted_at: iso(nowMs) } : {}) } };
 }
 
-/** The flow guard started this close on a held position and no longer has the operator's authority. */
-export const closeResumeRevoked = (pos, flowGuardArmed) =>
-  pos?.hold_mode === true && pos.close_in_progress?.authority === "flow_guard" && !(flowGuardArmed && pos.flow_guard?.armed_at);
+/**
+ * The flow guard started this close on a held position and no longer has the operator's authority.
+ * `authority`: the marker's, or that of the close that is running now.
+ */
+export const closeResumeRevoked = (pos, flowGuardArmed, authority = pos?.close_in_progress?.authority) =>
+  pos?.hold_mode === true && authority === "flow_guard" && !(flowGuardArmed && pos.flow_guard?.armed_at);
 
 /** The exit object that closes the rest: the stored reason and its family, through the HOLD guards. */
 export function buildCloseResumeExit(marker) {

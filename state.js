@@ -4070,6 +4070,19 @@ function dropCloseInProgress(pos, position_address, why, marker = pos.close_in_p
   try { _closeDroppedNotifier?.({ position: position_address, pair: pos.pool_name || position_address.slice(0, 8), landed: marker.landed, total: marker.total, why }); } catch { /* message only */ }
 }
 
+/**
+ * Another close takes over a half-finished one: from now on its own authority counts (null = the
+ * operator's or an ordinary rule's), so disarming the flow guard no longer stops it. Never the reverse.
+ */
+export function takeOverCloseInProgress(position_address, authority) {
+  const marker = peekTrackedPosition(position_address)?.close_in_progress;
+  if (!marker || (marker.authority ?? null) === authority || authority === "flow_guard") return;
+  const state = load();
+  const pos = posAt(state, position_address);
+  pos.close_in_progress = { ...pos.close_in_progress, authority };
+  save(state);
+}
+
 /** Drops the marker when the flow guard that started the close was disarmed or switched off. → dropped? */
 export function dropRevokedCloseResume(position_address, flowGuardArmed) {
   if (!closeResumeRevoked(peekTrackedPosition(position_address), flowGuardArmed)) return false;

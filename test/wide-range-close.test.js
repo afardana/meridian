@@ -151,6 +151,77 @@ test("stopped while it is being sent: the transaction in flight may land, no fur
   S.setCloseDroppedNotifier(null);
 });
 
+test("an operator close that takes over a flow-guard close is stopped by HOLD only, not by the guard", async () => {
+  const dropped = [];
+  S.setCloseDroppedNotifier((d) => dropped.push(d));
+  const during = (n, sim, act) => { const real = globalThis.__WC.sendAndConfirmWithRetry; globalThis.__WC.sendAndConfirmWithRetry = async (...a) => { if (sim.sent.length === n) act(); return real(...a); }; };
+  const half = async () => {
+    const sim = createPosition(bot, { lower: 0, upper: 279, send: ["ok", expired] });
+    const pos = S.getTrackedPosition(sim.position);
+    S.setPositionHold(sim.position, true, "operator");
+    pos.hold_set_at = new Date(Date.now() - 60_000).toISOString();
+    pos.flow_guard = { armed_at: pos.hold_set_at, confirmed_at: new Date().toISOString() };
+    await close(sim, { hold_override: "flow_guard" });
+    assert.equal(pos.close_in_progress.authority, "flow_guard");
+    dropped.length = 0;
+    return [sim, pos, () => S.setFlowGuard(sim.position, null)];
+  };
+  const operator = (sim) => close(sim, { reason: "operator close" }, { operatorOverride: true });
+  // Disarmed before; during; during, with the poller looking for revoked markers as well.
+  for (const kind of ["before", "during", "poller"]) {
+    const [sim, pos, disarm] = await half();
+    if (kind === "before") disarm();
+    else during(3, sim, () => { disarm(); if (kind === "poller") assert.equal(S.dropRevokedCloseResume(sim.position, false), false); });
+    const res = await operator(sim);
+    assert.deepEqual([kind, res.success, pos.closed, sim.sent.length, dropped.length], [kind, true, true, 5, 0], res.error);
+  }
+  // A HOLD set after the operator's close began does stop it.
+  let [sim, pos] = await half();
+  during(2, sim, () => S.setPositionHold(sim.position, true, "stop"));
+  const res = await operator(sim);
+  assert.deepEqual([res.success, pos.closed, sim.sent.length, dropped.length], [false, false, 3, 1]);
+  pos.closed = true;
+  // It fails half-way: the rest is the operator's close, also for the resume and the HOLD guards.
+  [sim, pos] = await half();
+  during(3, sim, () => { S.setFlowGuard(sim.position, null); throw expired; });
+  assert.equal((await operator(sim)).success, false);
+  assert.equal(S.dropRevokedCloseResume(sim.position, false), false);
+  globalThis.__WC.sendAndConfirmWithRetry = ((real) => async (...a) => { try { return await real(...a); } catch { return real(...a); } })(globalThis.__WC.sendAndConfirmWithRetry);
+  S.noteCloseResumeAttempt(sim.position);
+  assert.equal(holdOverrideActive(pos, { flowGuardMode: "off" }, "close_resume"), true);
+  pos.closed = true;
+  // The resume of the guard's own close is still stopped by the disarm.
+  [sim, pos] = await half();
+  during(2, sim, () => S.setFlowGuard(sim.position, null));
+  assert.equal((await resume(sim)).success, false);
+  assert.deepEqual([sim.sent.length, pos.closed, dropped.length], [3, false, 1]);
+  pos.closed = true;
+  S.setCloseDroppedNotifier(null);
+});
+
+test("merged flow-guard close did not land and the guard was disarmed meanwhile: no separate transaction", async () => {
+  config.tx.closeWideInOneTx = true;
+  const sim = createPosition(bot, { lower: 0, upper: 209, send: [withSigs(Object.assign(new Error("block height exceeded"), { name: "TransactionExpiredBlockheightExceededError" }))] });
+  const pos = S.getTrackedPosition(sim.position);
+  S.setPositionHold(sim.position, true, "operator");
+  pos.hold_set_at = new Date(Date.now() - 60_000).toISOString();
+  pos.flow_guard = { armed_at: pos.hold_set_at, confirmed_at: new Date().toISOString() };
+  const real = globalThis.__WC.sendAndConfirmWithRetry;
+  globalThis.__WC.sendAndConfirmWithRetry = async (...a) => { if (!sim.sent.length) S.setFlowGuard(sim.position, null); return real(...a); };
+  const res = await close(sim, { hold_override: "flow_guard" });
+  config.tx.closeWideInOneTx = false;
+  assert.equal(sim.sent.length, 1); assert.match(res.error, /the operator stopped the close before any of it landed/);
+  pos.closed = true;
+});
+
+test("HOLD set while a close of up to 70 bins is being prepared: its one transaction is sent, as before", async () => {
+  const sim = createPosition(bot, { lower: 0, upper: 69 });
+  const real = globalThis.__WC.getPool;
+  globalThis.__WC.getPool = async (...a) => { S.setPositionHold(sim.position, true, "late"); return real(...a); };
+  assert.equal((await close(sim)).success, true);
+  assert.equal(sim.sent.length, 1);
+});
+
 test("bookkeeping fails after the whole close landed, or the position is untracked: the plain error", async () => {
   const sim = createPosition(bot, { lower: 0, upper: 139 });
   const pos = S.getTrackedPosition(sim.position);
