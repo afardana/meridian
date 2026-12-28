@@ -3,6 +3,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -532,7 +533,7 @@ test("isolated read: source guard — no shared-cache entry point is reachable f
   for (const forbidden of ["getMyPositions", "computePositions", "buildPositionsFromMap", "buildPosition(", "getMeteoraData", "getValuationPrices", "getJupiterPrices", "getCachedPoolDiscoveryDetail", "recordPositionValuationState", "settlePendingFlow", "syncClaimedFeesFloor", "markInRange", "markOutOfRange", "rememberPrice", "_meteoraCache.set", "attachSlotFields", "noteValuationRead", "noteEvaluated", "pollerSlotGate", "minContextSlot", "avoidEndpoint", "callRpcWithConnection"]) {
     assert.ok(!fn.includes(forbidden), `readPositionValuationIsolated must not call ${forbidden}`);
   }
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   const launch = idx.slice(idx.indexOf("function launchTrailReread"), idx.indexOf("function launchTrailReread") + 1200);
   for (const forbidden of ["assessValuation", "confirmPeak", "registerExitSignal", "recordTick", "getMyPositions", "_lastValuation", "await ", "pollerSlotGate", "_pollGap", "noteEvaluated"]) {
     assert.ok(!launch.slice(0, launch.indexOf("\n}\n")).includes(forbidden), `launchTrailReread must not use ${forbidden}`);
@@ -694,7 +695,7 @@ test("the overshoot shortcut never opens an episode; hold and close end an open 
 });
 
 test("wiring: the poller, the management cycle and both not-ready paths feed the shadow after the live path", () => {
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.match(idx, /const registration = registerExitSignal\([^\n]*\);\n\s*readingGuardAfter\(p, rgBefore, valuation, \{ exit, registration, source: "poller" \}\);\n[^\n]*_screenPollShadow\.noteEvaluation[^\n]*\n\s*trailRereadAfter\(p, \{ exit, registration, valuation, source: "poller", readSlots: tickReadSlots \}\);/);
   assert.match(idx, /if \(pollerSlotGate\(result\)\)[\s\S]{0,4000}const tickReadSlots = \{ slot: result\.snapshot_slot \?\? null, slotMax: result\.snapshot_slot_max \?\? null, endpoint: result\.slot_endpoint \?\? null \};/, "read from the result AFTER the poller's own gate");
   assert.ok(!/p\.read_slot|row\.read_slot|read_slot:/.test(idx), "nothing is put on a row");

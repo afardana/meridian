@@ -1,6 +1,7 @@
 process.env.OPENAI_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -176,7 +177,7 @@ test("wiring: both hold branches feed the held high; briefing and report read it
   // one gated call in observeHeldPosition's shared core; index.js runs it from the poller and the management cycle
   const ho = fs.readFileSync(new URL("../hold-observer.js", import.meta.url), "utf8");
   assert.equal((ho.match(/p\.pnl_management_ready !== false && p\.pnl_pct_suspicious !== true\)[\s\S]{0,40}noteHoldPeakReading\(p\.position, p\.pnl_pct\)/g) || []).length, 1);
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.equal((idx.match(/observeHeldPosition\(p, heldRow, \{ source: "(?:poller|management)"/g) || []).length, 2);
   const brief = fs.readFileSync(new URL("../briefing.js", import.meta.url), "utf8");
   assert.equal((brief.match(/holdGiveBackReferencePct\(p\)/g) || []).length, 2);

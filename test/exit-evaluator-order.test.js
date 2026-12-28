@@ -2,6 +2,7 @@ process.env.OPENAI_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -87,7 +88,7 @@ test("a suspect valuation (≤ −90 % with value) fires nothing", () => withPos
 }));
 
 test("index.js no longer carries a second evaluator", () => {
-  const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const src = indexSource();
   assert.doesNotMatch(src, /function getDeterministicCloseRule/);
   assert.doesNotMatch(src, /URGENT_EXIT_ACTIONS\.has/);
   assert.match(src, /async function applyExitGates\(p, exit\)/);

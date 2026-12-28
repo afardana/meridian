@@ -1,9 +1,10 @@
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { classifyPnlJump } from "../valuation-jump.js";
 
-const src = readFileSync(new URL("../index.js", import.meta.url), "utf8");
+const src = indexSource();
 const ho = readFileSync(new URL("../hold-observer.js", import.meta.url), "utf8");
 
 test("HIGGS-SOL 2026-10-06: against the pre-hold reference the post-hold reading is a 'jump'", () => {

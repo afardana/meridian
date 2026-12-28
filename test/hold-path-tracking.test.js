@@ -3,6 +3,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
@@ -107,7 +108,7 @@ const snap = (a) => JSON.stringify(EXIT_FACING.map((k) => pos(a)[k] ?? null));
 // ── Wiring: both hold branches feed it; the three record sites carry the fields ───────
 {
   const ho = fs.readFileSync(new URL("../hold-observer.js", import.meta.url), "utf8");
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   // one call in the shared core of observeHeldPosition, which the poller and the management cycle both run
   assert.equal((ho.match(/noteHoldPathReading\(p\.position, p\)/g) || []).length, 1);
   assert.equal((idx.match(/observeHeldPosition\(p, heldRow, \{ source: "(?:poller|management)"/g) || []).length, 2);

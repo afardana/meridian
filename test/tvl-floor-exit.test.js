@@ -2,6 +2,7 @@ process.env.OPENAI_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
@@ -194,7 +195,7 @@ for (const hold of [true, false]) {
 }
 
 // ── Wiring ────────────────────────────────────────────────────────────────────────────
-const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+const idx = indexSource();
 const exe = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
 const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
 // evaluated in the management cycle before the hold skip, for every position

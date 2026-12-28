@@ -15,6 +15,7 @@
 process.env.OPENAI_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -90,7 +91,7 @@ describe("(1) source guard", () => {
   });
 
   test("the poller's decision path: the evaluator + close-efficiency gate is the only source of an exit", () => {
-    const idx = fs.readFileSync(path.join(WT, "index.js"), "utf8");
+    const idx = indexSource();
     // the 5 s PnL poller: from its valuation check to the signal registration
     const b = idx.indexOf("const registration = registerExitSignal(p.position, exit?.action ?? null, effectiveConfirm");
     const a = idx.lastIndexOf("const valuation = assessValuation(p);", b);

@@ -3,6 +3,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
@@ -172,7 +173,7 @@ const series = (moves) => (nowMs) => {
   const st = fs.readFileSync(new URL("../state.js", import.meta.url), "utf8");
   const writers = st.slice(st.indexOf("export function noteGraceReleaseCheck"), st.indexOf(" * Operator ends a position's profit grace early"));
   assert.doesNotMatch(writers, /profit_grace_|peak_pnl_pct|trailing_active|hold_mode\s*=/);
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.equal((idx.match(/runGraceReleaseShadow\(/g) || []).length, 1);
   // management cycle only, in the non-held / trusted-valuation branch (window 900 → 1100 on
   // 2026-11-25: the reading-guard shadow's two calls sit in the same branch)

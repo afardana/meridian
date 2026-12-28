@@ -16,6 +16,7 @@
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -26,7 +27,7 @@ const { EventEmitter } = await import("node:events");
 const { pollerSkipReason } = await import("../management-tail.js");
 
 const IDX_URL = new URL("../index.js", import.meta.url);
-const IDX = fs.readFileSync(IDX_URL, "utf8");
+const IDX = indexSource();
 
 // ─── the two implementations, same interface ─────────────────────────────────
 /** The pattern index.js used until 2026-12-01: take = `flag = true`, release = `flag = false`. */

@@ -6,6 +6,7 @@ process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 process.env.TELEGRAM_BOT_TOKEN = "";
 process.env.LLM_BASE_URL = "http://127.0.0.1:1/v1";
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -483,7 +484,7 @@ test("singleCompletion: a last resort cut off by the caller's own short budget i
 });
 
 test("wiring: both harvest sites ask first; the wait holds no flag; the runner is dropped with the cron jobs", () => {
-  const idx = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
+  const idx = indexSource();
   assert.match(idx, /const taken = _straddleDecider\.intercept\(p, exitMap\.get\(p\.position\)\);\s*if \(taken\) \{[^}]*actionMap\.set\(p\.position, taken === true \? \{ action: "STAY"[^}]*\} : taken\);\s*continue;\s*\}\s*actionMap\.set\(p\.position, await buildExitAction\(p, exitMap\.get\(p\.position\)\)\);/);
   assert.match(idx, /closing: \(addr\) => \{\s*if \(isPositionCloseInFlight\(addr\)\)[^\n]+\s*const retry = _closeRetryState\.get\(addr\);\s*return retry && Date\.now\(\) < retry\.retryAt \? /);
   assert.match(idx, /const taken = _straddleDecider\.intercept\(p, exit, \{ exit_context: exitContext \}\);\s*if \(taken === true\) continue;\s*const actionSpec = taken \|\| await buildExitAction\(p, exit, \{ exit_context: exitContext \}\);/);
