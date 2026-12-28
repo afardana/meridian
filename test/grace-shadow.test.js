@@ -3,6 +3,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -210,7 +211,7 @@ test("the shadow changes no live field and no exit (same sequence with both shad
 });
 
 test("index.js feeds the shadow from the confirmPeak stream at both sites", () => {
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   // Same stream as confirmPeak (same condition), fed right after the exit evaluator since 2026-11-26
   // so a capital change the evaluator reconciled on that tick is pending and skipped.
   assert.match(idx, /if \(!valuation\.suspect\) confirmPeak\(p\.position, p\.pnl_pct, 1\);\n(?:\s*\/\/[^\n]*\n)*\s*const exit = await applyExitGates\(p, updatePnlAndCheckExits\(p\.position, p, config\.management\)\);\n\s*readingGuardAfter\([^\n]*\n\s*if \(!valuation\.suspect\) feedGraceShadow\(p, 1\);/);

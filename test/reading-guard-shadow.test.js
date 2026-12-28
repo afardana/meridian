@@ -3,6 +3,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -289,7 +290,7 @@ test("hold ends an open episode `hold`; a close ends it `closed` (record and sta
 });
 
 test("wiring: both non-held call sites feed the guard around the live path", () => {
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.match(idx, /const valuation = assessValuation\(p\);\n\s*const rgBefore = readingGuardBefore\(p\);[^\n]*\n\s*if \(!valuation\.suspect\) confirmPeak\(p\.position, p\.pnl_pct, 1\);[\s\S]{0,400}const exit = await applyExitGates\(p, updatePnlAndCheckExits\(p\.position, p, config\.management\)\);\n\s*readingGuardAfter\(p, rgBefore, valuation, \{ exit, source: "management" \}\);/);
   assert.match(idx, /const valuation = assessValuation\(p\);\n\s*const rgBefore = readingGuardBefore\(p\);[^\n]*\n\s*if \(valuation\.fresh && !valuation\.suspect\) confirmPeak\(p\.position, p\.pnl_pct, confirmTicks\);/);
   assert.match(idx, /const registration = registerExitSignal\([^\n]*\);\n\s*readingGuardAfter\(p, rgBefore, valuation, \{ exit, registration, source: "poller" \}\);/);

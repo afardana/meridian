@@ -8,6 +8,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test, describe, after, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -935,7 +936,7 @@ describe("review round 1", () => {
     assert.equal(firstReady.exit, null);
     assert.equal(enf.at(-1).pct, off.at(-1).pct, "same steady state as the base");
     // wired where index.js handles a not-ready row of a non-held position (poller and management cycle)
-    const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+    const idx = indexSource();
     assert.equal((idx.match(/registerExitSignal\(p\.position, null, (?:1|confirmTicks)\);\s+trailRereadAfter\(p, \{ source: "(?:poller|management)", notReady: true \}\);[^\n]*\n\s+\/\/ tx-unindexed guard:[^\n]*\n\s+try \{ noteUnverifiedRangeReading\(p\.position, p, config\.management\); \}/g) || []).length, 2);
   });
 

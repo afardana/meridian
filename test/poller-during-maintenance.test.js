@@ -5,6 +5,7 @@
 // the cycle under the flag. index.js cannot be driven with fakes (it starts timers, RPC and
 // Telegram), so the ordering lives in management-tail.js, which index.js calls, and the wiring is
 // pinned by source checks.
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +24,7 @@ const lessons = await import("../lessons.js");
 const txActivity = await import("../tx-activity.js");
 const { fetchCloseFlows } = await import("../close-audit.js");
 
-const IDX = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+const IDX = indexSource();
 
 // ─── perf records + one audit pass (real lessons.js, json store) ─────────────
 function perf(position, recordedAtMs, extra = {}) {

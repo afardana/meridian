@@ -5,6 +5,7 @@
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -176,6 +177,6 @@ test("the poller hook is O(1), never throws, and allocates nothing on an unchang
   const src = fs.readFileSync(new URL("../tools/socket-monitor.js", import.meta.url), "utf8");
   const body = src.slice(src.indexOf("export function notePollerActiveBin"), src.indexOf("\n}\n", src.indexOf("export function notePollerActiveBin")));
   assert.doesNotMatch(body, /getTrackedPositions|new (Map|Set|Array)|\[\.\.\./);
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.match(idx, /for \(const p of result\.positions\) \{\n[^\n]*\n[^\n]*\n\s*notePollerActiveBin\(p\.pool, p\.active_bin, p\.pair\);\n\s*const heldRow/, "called for every position, before the HOLD branch");
 });

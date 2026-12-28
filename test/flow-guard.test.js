@@ -3,6 +3,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
@@ -482,7 +483,7 @@ function fireOn(a, endMs) {
   // item 10: a resurrected row carries no old guard / shadow
   const src = fs.readFileSync(new URL("../state.js", import.meta.url), "utf8");
   assert.match(src, /existing\.flow_guard = null; existing\.flow_guard_shadow = null; existing\.flow_guard_shadow_state = null;/);
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.match(idx, /if \(!bin\?\.ok\) return commandJson\(res, 503,/, "arming fails with 503 without the on-chain reference");
   assert.match(idx, /getPoolActiveBinFresh\(tracked\.pool, \{ timeoutMs: 3_000 \}\)/);
   const dl = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
@@ -662,7 +663,7 @@ async function cycle(addrs, nowMs, over, { bin = -420, fetchThrows = false } = {
   assert.equal(F.flowGuardOffLatched(), false, "a successful write clears the latch");
   const cfgSrc = fs.readFileSync(new URL("../config.js", import.meta.url), "utf8");
   assert.match(cfgSrc, /fresh\.flowGuardMode !== undefined && !\(flowGuardOffLatched\(\) && fresh\.flowGuardMode !== "off"\)/, "a reload of a stale file cannot re-arm while latched");
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.match(idx, /parseFlowGuardModeBody\(body\)/);
   assert.match(idx, /facts: FLOW_GUARD_ARMING_FACTS/);
   assert.equal(F.FLOW_GUARD_ARMING_FACTS.length, 5);
@@ -698,7 +699,7 @@ async function cycle(addrs, nowMs, over, { bin = -420, fetchThrows = false } = {
 
 // ── Wiring ──────────────────────────────────────────────────────────────────────────────────
 {
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   const exe = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
   const defs = fs.readFileSync(new URL("../tools/definitions.js", import.meta.url), "utf8");
   const agent = fs.readFileSync(new URL("../agent.js", import.meta.url), "utf8");

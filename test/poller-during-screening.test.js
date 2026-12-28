@@ -5,6 +5,7 @@
 // in management-tail.js (pollerSkipReason) and screening-poller.js (the exclusive section and the
 // shadow bookkeeping), which index.js calls; the tests drive those for real and pin the index.js /
 // agent.js wiring by source checks. Each test says which kind it is.
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +24,7 @@ const { createPollGapTracker } = await import("../poll-gap.js");
 const { modeFor } = await import("../rule-mode.js");
 
 const read = (f) => fs.readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
-const IDX = read("index.js");
+const IDX = indexSource();
 
 // The parent's function (27b473c management-tail.js), verbatim — the truth table mode off must keep.
 function parentPollerSkipReason({ managementBusy = false, screeningBusy = false, pollBusy = false, discoveryBusy = false, skimSendInFlight = false } = {}) {

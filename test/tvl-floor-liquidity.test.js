@@ -10,6 +10,7 @@ process.env.PERSIST_BACKEND = "json";
 // liquidity has left, measured as its reserves valued at a FIXED reference price (C = Y + X × P0),
 // which trading can only raise. The gate can only REMOVE closes.
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -1178,7 +1179,7 @@ test("wiring: leaf module, order of the gates, one call site, reference capture 
   const src = fs.readFileSync(new URL("../tvl-floor-liquidity.js", import.meta.url), "utf8");
   assert.deepEqual([...src.matchAll(/^import .* from "(.*)";$/gm)].map((m) => m[1]), ["./rule-mode.js"]);
   assert.doesNotMatch(src, /fetch\(|await /);
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   // after the distress gate's held-back return, before the exit is built
   assert.match(idx, /\/\/ Distress gate: the TVL proof stands[\s\S]{0,2200}return null;\s*\}\s*\/\/ Liquidity gate \(tvl-floor-liquidity\.js, 2026-11-29\): the TVL proof and the distress gate stand;[\s\S]{0,2600}const exit = buildTvlFloorExit\(/);
   // the relative shadow's record-only hook stays on the TVL-only proof, before hands-off and both gates

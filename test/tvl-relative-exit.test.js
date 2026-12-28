@@ -8,6 +8,7 @@ process.env.OPENROUTER_API_KEY = "mock-key";
 process.env.DRY_RUN = "true";
 process.env.PERSIST_BACKEND = "json";
 
+import { indexSource } from "./index-source.js"; // index.js with position-step.js put back inline
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -369,7 +370,7 @@ test("index wiring: FACTORY-like path would-fires once, held and hands-off posit
 });
 
 test("index.js: the shadow runs AFTER the fixed rule's decision is recorded, detached; the live rule only gains a record-only hook", () => {
-  const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const idx = indexSource();
   assert.match(idx, /const tvlFloorExit = await checkTvlFloorExit\(p, tvlFloorCfg, operatorHold(?:, \{ prefetched: tvlLiqReads, cycleRows: positionData \})?\);\s*if \(tvlFloorExit\) \{\s*exitMap\.set\(p\.position, tvlFloorExit\);\s*log\([^\n]*\n\s*\}\s*(\/\/[^\n]*\n\s*)*void checkTvlRelativeShadow\(p, operatorHold\);\s*if \(tvlFloorExit\) continue;/);
   assert.equal((idx.match(/checkTvlRelativeShadow\(p, operatorHold\)/g) || []).length, 1); // one call site, never awaited
   assert.doesNotMatch(idx, /await checkTvlRelativeShadow\(p/);
