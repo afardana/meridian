@@ -119,6 +119,9 @@ function harness(o = {}) {
       calls.push("execute");
       flags.lastAction = map.get(positions[0].position);
       flags.lastRow = positions[0];
+      if (o.notTried) return "X-SOL: close suppressed — On Hold";
+      flags.lastAction.on_close?.before();
+      if (o.putOff) { flags.lastAction.on_close?.after("put off", { success: false, deferred: true, error: "put off" }); return "X-SOL: close put off after waiting 12 s"; }
       if (o.closeThrows) throw new Error("boom");
       if (!o.closeFails) flags.closed = true;
       return o.closeFails ? "X-SOL: close FAILED — rpc" : "X-SOL: closed";
@@ -294,6 +297,47 @@ test("a close that was sent but not closed at the check → still fired by the r
     assert.ok(n && n.includes('"close_confirmed":false') && !n.includes("fired_by_reread"), n);
     assert.equal(h.flags.mgmtBusy, false);
   }
+});
+
+test("a close put off in the wallet-operation queue, or never tried → fired_by_reread false, not a failed close", async () => {
+  for (const o of [{ putOff: true }, { notTried: true }]) {
+    const h = harness(o);
+    h.breach();
+    const r = await h.enf.onResult("X", agreeingEp().first_at, agreeingEp());
+    assert.deepEqual([r.fired, r.closeFailed], [false, false]);
+    const n = h.calls.find((c) => c.startsWith("note:"));
+    assert.ok(n.includes('"fired_by_reread":false') && n.includes("close not sent") && !n.includes("close_confirmed"), n);
+    assert.deepEqual([h.enf.stats().fired, h.enf.stats().declined, h.enf.stats().close_failed], [0, 1, 0]);
+    assert.equal(h.flags.mgmtBusy, false);
+  }
+});
+
+test("after a put-off close the live rule confirms and closes on its own; the record does not credit the re-read", async () => {
+  Date.now = () => clock;
+  T._resetTrailRereadForTests();
+  try {
+    const cfg = mgmt("enforce");
+    const { a, registration, launch, applied, exit, p } = await breachOn("PUTOFF", cfg);
+    let sends = 0;
+    const enf = E.createTrailRereadEnforcer({
+      mode: () => "enforce", waitBlocker: () => null, processBlocker: () => null, now: () => clock,
+      claimState: (addr, o) => S.claimTrailRereadEnforce(addr, { ...o, mgmtConfig: cfg }),
+      runExclusive: async (check, work) => { const b = check(); return b ? { ran: false, reason: b } : { ran: true, result: await work() }; },
+      applyExitGates: async (_p, x) => x, buildExitAction: async (_p, x, extra) => ({ action: "CLOSE", ...x, ...extra }),
+      executeManagementActions: async (_ps, map) => { sends++; const { on_close: c } = map.get(a); c.before(); c.after("put off", { deferred: true }); return "close put off"; },
+      isClosed: (addr) => pos(addr).closed === true, clearPriceHistory: () => {}, noteEnforce: S.noteTrailRereadEnforce,
+    });
+    enf.noteBreach(a, launch.first_at, { p, exit, registration });
+    const r = await enf.onResult(a, launch.first_at, applied.episode);
+    assert.deepEqual([sends, r.fired, pos(a).closed ?? false], [1, false, false]);
+    assert.equal(T.findTrailRereadEpisode(pos(a), launch.first_at).fired_by_reread, false);
+    const first = await tick(a, 25, 1.38, -503, cfg);
+    assert.deepEqual([first.registration.action ?? first.exit.action, first.registration.count, first.registration.fire === true], ["TRAILING_TP", 1, false]);
+    const second = await tick(a, 30, 1.36, -503, cfg);
+    assert.equal(second.registration.fire, true, "the live rule fires on its second reading");
+    const rec = buildPerfRecord({ source: "closed_api", tracked: pos(a), close: { position: a, pool: "y", pool_name: "TRE-SOL", minutes_held: 10, minutes_oor: 0 } });
+    assert.equal(rec.trail_reread_shadow.recent.some((e) => e.fired_by_reread === true || e.live_outcome === "fired_by_reread"), false);
+  } finally { Date.now = realNow; T._resetTrailRereadForTests(); }
 });
 
 test("a close that was never sent (buildExitAction throws) → fired_by_reread false", async () => {

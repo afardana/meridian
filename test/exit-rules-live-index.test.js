@@ -201,6 +201,7 @@ test("which exits may be given back after a long wait, and what is asked again b
   for (const family of ["trailing_tp", "take_profit", "oor_above", "oor_below", "low_yield", "harvest", "agent"]) assert.equal(ctx({ family }).softExit, true, family);
   for (const family of ["stop_loss", "young_stop", "probation_stop", "grace_backstop", "hold_limit", "tvl_floor", "flow_guard", "close_resume", undefined]) assert.equal(ctx({ family }).softExit, false, String(family));
   assert.equal(ctx({ family: "harvest" }, true).softExit, false, "a straddle that stopped half-way");
+  for (const family of ["trailing_tp", "harvest", "agent"]) assert.equal(ctx({ rule: "close_resume", family }).softExit, false, `resume of ${family}`);
   assert.equal(typeof ctx({ family: "stop_loss", hold_override: "position_agent" }).atTurn, "function");
   assert.equal(ctx({ family: "stop_loss" }).atTurn, undefined);
 });

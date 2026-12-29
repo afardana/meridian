@@ -1921,10 +1921,21 @@ function judgeBeside(positions, actionMap, cur) {
 /** What tools/executor.js asks when a close's turn has come (exitRulesAlwaysOn = enforce only: a close may wait there). */
 function _closeContext(addr, act, cashNow = false) {
   if (!walletOps.enforced()) return [];
-  const soft = !cashNow && (agentFamilyClass(act.family) === "soft" || act.family === "harvest" || act.family === "agent");
+  const resume = act.rule === "close_resume"; // part of the position is already sold: never given back, whatever family began it
+  const soft = !cashNow && !resume && (agentFamilyClass(act.family) === "soft" || act.family === "harvest" || act.family === "agent");
   const seq = act.family === "agent" ? getTrackedPosition(addr)?.agent_seq : null;
-  const atTurn = act.hold_override === "position_agent" ? () => _closeRunner.restamp(addr)
+  const changed = resume ? () => {
+    dropRevokedCloseResume(addr, flowGuardMode(config.management) === "armed");
+    const row = getTrackedPosition(addr);
+    return row && !row.closed && !row.close_in_progress ? "the unfinished close was stopped (HOLD, hands-off or flow guard) while it waited" : null;
+  } : act.hold_override === "position_agent" ? () => _closeRunner.restamp(addr)
     : seq != null ? () => (getTrackedPosition(addr)?.agent_seq === seq ? null : "the position changed while its close waited") : null;
+  // A half-finished close: the try counts, and its HOLD stamp is renewed, only now that it is sent.
+  const atTurn = getTrackedPosition(addr)?.close_in_progress ? () => {
+    const no = changed?.() ?? null;
+    if (!no) announceCloseResume(addr);
+    return no;
+  } : changed;
   return [{ softExit: soft, ...(atTurn ? { atTurn } : {}) }];
 }
 
@@ -2052,7 +2063,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       markStateChanged(); // announce even if the close ultimately fails — a failed close matters too
       const closeCtx = { pair: p.pair, reason, key: `close:${p.position}` };
       await liveMessage?.toolStart("close_position", closeCtx);
-      if (heldNow?.close_in_progress) announceCloseResume(p.position);
+      if (heldNow?.close_in_progress && !walletOps.enforced()) announceCloseResume(p.position); // enforced: at its turn (_closeContext)
       act.on_close?.before(); // straddle-decision.js: a kept cash-out records whether its close completed
       const res = await executeTool("close_position", {
         position_address: p.position,

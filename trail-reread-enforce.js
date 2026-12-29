@@ -186,6 +186,9 @@ export function createTrailRereadEnforcer(deps = {}) {
           note(addr, firstAt, { fired_by_reread: false, enforce_close_failed: `close not sent: ${String(e?.message || e).slice(0, 160)}` });
           throw e;
         }
+        // Did this close go out? Not when it was never tried (HOLD, back-off) or was put off in the queue (wallet-ops.js).
+        let sent = false;
+        actionSpec.on_close = { before: () => { sent = true; }, after: (_text, res) => { if (res?.deferred) sent = false; } };
         safeLog("state", `[PnL poll] ${gated.action} confirmed (independent re-read): ${pair} — ${gated.reason} — closing directly`);
         let rpt = null;
         try {
@@ -198,6 +201,13 @@ export function createTrailRereadEnforcer(deps = {}) {
         if (isClosed(addr)) {
           safeLog("state", `[PnL poll] ${pair}: ${rpt || "closed"}`);
           return { fired: true };
+        }
+        if (!sent) {
+          stats.fired--;
+          stats.declined++;
+          note(addr, firstAt, { fired_by_reread: false, enforce_close_failed: `close not sent: ${String(rpt || "not tried").slice(0, 160)}` });
+          safeLog("trail_reread", `[TRAIL_REREAD] ${pair}: the close on the re-read was not sent (${String(rpt || "not tried").slice(0, 160)}) — the live rule decides from the next reading (trailRereadShadowMode=enforce)`);
+          return { fired: false, notSent: true };
         }
         stats.close_failed++;
         // The close was SENT: it may still have landed (the row not yet marked closed at this check).

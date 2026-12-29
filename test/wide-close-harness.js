@@ -49,6 +49,7 @@ export async function loadBot(userConfig) {
   const edits = {
     "tools/dlmm.js": ["async function getPool(", "async function sendAndConfirmWithRetry(", "function getConnection(", "function sleep(", "export async function getMyPositions("],
     "tools/wallet.js": ["export async function getWalletBalances(", "export async function readWalletMintBalance(", "export async function swapToken(", "export async function getSwapQuote("],
+    "telegram.js": ["export async function notifySwap("],
   };
   const byUrl = Object.fromEntries(Object.entries(edits).map(([f, heads]) => [pathToFileURL(path.join(ROOT, f)).href, heads]));
   registerHooks({ load(url, ctx, next) { const r = next(url, ctx); return byUrl[url] ? { ...r, source: byUrl[url].reduce(stub, String(r.source)) } : r; } });
@@ -77,7 +78,7 @@ export function createPosition(bot, { lower, upper, send = [], row = null, simul
   };
   const program = sdk.createProgram(conn);
   const poolPk = new web3.PublicKey(POOL);
-  const sim = { position, closed: false, bins: new Set(Array.from({ length: upper - lower + 1 }, (_, i) => lower + i)), sent: [], swaps: [], statuses: {}, base: 0, conn };
+  const sim = { position, closed: false, bins: new Set(Array.from({ length: upper - lower + 1 }, (_, i) => lower + i)), sent: [], swaps: [], notices: [], statuses: {}, base: 0, conn };
   const removeHead = Buffer.from(sdk.IDL.instructions.find((i) => i.name === "remove_liquidity_by_range2").discriminator).toString("hex");
   const rangeOf = (tx) => { const d = Buffer.from(tx.instructions.find((i) => Buffer.from(i.data.subarray(0, 8)).toString("hex") === removeHead).data); return [d.readInt32LE(8), d.readInt32LE(12)]; };
   const land = ([lo, hi]) => {
@@ -102,6 +103,7 @@ export function createPosition(bot, { lower, upper, send = [], row = null, simul
     getWalletBalances: async () => ({ sol: 1, tokens: sim.base > 0 ? [{ mint: MINT, symbol: "WR", balance: sim.base, usd: sim.base }] : [], sol_price: 100 }),
     readWalletMintBalance: async () => ({ balance: sim.base, amount_raw: String(sim.base * 1e6), decimals: 6, slot: 1000 }),
     getSwapQuote: async () => { throw new Error("no quote"); },
+    notifySwap: async (m) => { sim.notices.push(m); },
     swapToken: async (a) => { sim.swaps.push(a); const sold = sim.base; sim.base = 0; return { success: true, tx: "swap", amount_in: sold, amount_out: 1 }; },
     sendAndConfirmWithRetry: async (_c, tx, _s, label) => {
       const range = rangeOf(tx);

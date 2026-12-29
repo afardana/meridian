@@ -38,7 +38,7 @@ else if (!MODE) {
     const first = await bot.executor.executeTool("close_position", { position_address: sim.position, reason: "Stop loss: PnL -16%", urgent: true });
     assert.equal(first.success, true);
     assert.equal(recs(sim.position).length, 1);
-    const rec = structuredClone(recs(sim.position)[0]), sent = sim.sent.length, swaps = sim.swaps.length;
+    const rec = structuredClone(recs(sim.position)[0]), sent = sim.sent.length, swaps = sim.swaps.length, notices = sim.notices.length;
     const late = await bot.executor.executeTool("close_position", { position_address: sim.position, reason: "yield is dead" }, { modelCall: {} });
     assert.equal(late.success, false);
     assert.equal(late.already_closed, true);
@@ -48,6 +48,8 @@ else if (!MODE) {
     const left = await bot.executor.executeTool("close_position", { position_address: sim.position, reason: "harvest (straddle stopped)" });
     assert.equal(left.leftover_sold, true);
     assert.deepEqual([sim.base, sim.swaps.length], [0, swaps + 1]);
+    assert.equal(sim.notices.length, notices + 1, "the operator is told of the sale, once");
+    assert.deepEqual([sim.notices.at(-1).amountIn, sim.notices.at(-1).outputSymbol, sim.notices.at(-1).tx], [7, "SOL", "swap"]);
     assert.deepEqual(recs(sim.position), [rec], "the record is untouched by the leftover's sale");
   });
 

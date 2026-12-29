@@ -2383,7 +2383,15 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
     // Closed and recorded before: only what is left of its token in the wallet is sold (a straddle that stopped late).
     if (result?.already_closed && result.base_mint && !args.skip_swap) {
       const left = await afterCloseSwapCall({ base_mint: result.base_mint, pool_name: result.pool_name }, args).catch((e) => { log("executor_warn", `Leftover of a closed position not sold: ${e.message}`); return null; });
-      if (left?.swapped) result.leftover_sold = true;
+      if (left?.swapped) {
+        result.leftover_sold = true;
+        const r = left.result, landed = Number(r?.amount_out_landed);
+        const sol = (r?.amount_out_source === "tx_meta" && landed > 0 ? landed : Number(r?.amount_out)) / 1e9;
+        notifySwap({
+          inputSymbol: left.token?.symbol || result.base_mint.slice(0, 8), outputSymbol: "SOL", amountIn: left.token?.balance,
+          amountOut: Number.isFinite(sol) ? sol.toFixed(6) : null, tx: r?.tx, valueSol: Number.isFinite(sol) ? sol : null, owner: getTrackedPosition(args.position_address) || null,
+        }).catch((e) => log("telegram_error", `notifySwap (leftover) failed: ${e.message}`));
+      }
     }
 
     logAction({

@@ -139,12 +139,16 @@ export function createCloseRunner(deps) {
     return withStamp(p.position, exit, id, async (e) => {
       const action = await deps.buildExitAction(p, e, extra);
       // What became of this close itself: handed back, refused at its turn, not tried, or done by another one before.
-      let tried = false, why = null;
-      action.on_close = { before: () => { tried = true; }, after: (text, res) => { if (text != null) why = res?.already_closed ? "the position was already closed" : text; } };
+      let tried = false, why = null, notOurs = false;
+      action.on_close = { before: () => { tried = true; }, after: (text, res) => {
+        if (text != null) why = res?.already_closed ? "the position was already closed" : text;
+        notOurs = !!(res?.already_closed || res?.deferred || res?.blocked);
+      } };
       const report = await deps.execute(p, action);
       deps.clearHistory(p.position);
       const closed = deps.getRow(p.position)?.closed === true;
-      if (!tried) why = clip(report, 160) || "not tried";
+      if (!tried) { why = clip(report, 160) || "not tried"; notOurs = true; }
+      else if (closed && !notOurs) why = null; // our close landed; only its record or log failed
       return { closed: closed && why == null, report, why };
     });
   }

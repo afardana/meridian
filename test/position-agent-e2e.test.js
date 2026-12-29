@@ -122,6 +122,7 @@ test("the decision feed tells what became of the agent's close: done, handed bac
       [{ success: false, deferred: true, error: "put off after waiting 13 s; the exit rules judge the position again" }, /put off after waiting 13 s/],
       [{ success: false, blocked: true, error: "the position changed while its close waited", reason: "the position changed while its close waited" }, /changed while its close waited/],
       [{ success: false, already_closed: true, error: "Position is already closed and recorded" }, /already closed/],
+      [{ success: false, landed: true, error: "disk full" }, null], // closed on chain, only its record failed
     ]) {
       reset();
       await mode("on");
@@ -129,14 +130,14 @@ test("the decision feed tells what became of the agent's close: done, handed bac
       await settle();
       h.tool = async (name, args) => {
         if (!result || name !== "close_position") return tool.call(h, name, args);
-        if (result.already_closed) S.recordClose(args.position_address, "stop loss");
+        if (result.already_closed || result.landed) S.recordClose(args.position_address, "stop loss");
         return result;
       };
       h.answer = () => ({ action: "close", reason: "volume is gone" });
       S.setPositionInstruction(w.position, "watch it");
       await ticks(22);
       const e = feed().find((x) => x.position === w.position && x.action === "close" && !/second_look/.test(x.not_executed_why ?? ""));
-      assert.equal(e?.executed, result == null, JSON.stringify(e));
+      assert.equal(e?.executed, why == null, JSON.stringify(e));
       if (why) assert.match(e.not_executed_why, why); else assert.equal(e.not_executed_why, null);
     }
   } finally { h.tool = tool; }
