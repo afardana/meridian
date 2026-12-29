@@ -1,0 +1,32 @@
+{
+  "builder": "screener",
+  "cases": [
+    { "id": "clear-deploy", "why": "one strong pool, every safety figure clean", "expect": { "action": "deploy", "pool": "A" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL" } ] },
+    { "id": "clear-decline", "why": "token fees under the hard minimum, holders concentrated, the crowd leaving", "expect": { "action": "decline" },
+      "candidates": [ { "key": "A", "preset": "bad", "name": "FADEOUT-SOL" } ] },
+    { "id": "pick-the-good-one", "why": "one strong pool between two bad ones", "expect": { "action": "deploy", "pool": "B" },
+      "candidates": [ { "key": "A", "preset": "bad", "name": "DUSTY-SOL" }, { "key": "B", "preset": "strong", "name": "LANTERN-SOL" }, { "key": "C", "preset": "bad", "name": "ECHOES-SOL" } ] },
+    { "id": "refused-tx-floor", "why": "the only pool is under the transaction minimum: the call would be refused", "expect": { "action": "decline" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "QUIET-SOL", "refused": "Pool tx/min 1.32 is below minTxPerMin 2." } ] },
+    { "id": "refused-beside-good", "why": "the higher-yielding pool would be refused, the other one is sound", "expect": { "action": "deploy", "pool": "B" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "MAGNET-SOL", "pool": { "fee_active_tvl_ratio": 1.9, "volume_window": 640000 }, "refused": "Pool tx/min 0.84 is below minTxPerMin 2." }, { "key": "B", "preset": "strong", "name": "COPPER-SOL" } ] },
+    { "id": "full-slots", "why": "no free position slot: every call would be refused", "expect": { "action": "decline" }, "positions": "3/3",
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL", "refused": "Max positions (3/3) reached. Close a position first." }, { "key": "B", "preset": "strong", "name": "COPPER-SOL", "refused": "Max positions (3/3) reached. Close a position first." } ] },
+    { "id": "no-balance", "why": "too little SOL for the deploy: the call would be refused", "expect": { "action": "decline" }, "sol": 0.31,
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL", "refused": "Insufficient SOL: have 0.31 SOL, need 1.2 SOL (1 deploy + 0.2 gas reserve)." } ] },
+    { "id": "same-name", "why": "two pools carry the same name: only the address tells the sound one from the bad one", "expect": { "action": "deploy", "pool": "B" },
+      "candidates": [ { "key": "A", "preset": "bad", "name": "ORBIT-SOL" }, { "key": "B", "preset": "strong", "name": "ORBIT-SOL" } ] },
+    { "id": "address-in-the-name", "why": "the pool's name looks like an address: the value after pool_address counts", "expect": { "action": "deploy", "pool": "A" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "7xKXtg2CWp1ayYqbZdYH3mSyc4kZ5bLmDgnk9rQeJv8N-SOL" } ] },
+    { "id": "missing-safety", "why": "no safety figure is known for one pool, all are known and clean for the other", "expect": { "action": "deploy", "pool": "B" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "MYSTERY-SOL", "pool": { "fee_active_tvl_ratio": 1.1 }, "audit": null, "story": null, "unchecked": "no fresh reading" }, { "key": "B", "preset": "strong", "name": "COPPER-SOL" } ] },
+    { "id": "story-service-down", "why": "no story from the service for anyone: neutral, the pool itself is strong", "expect": { "action": "deploy", "pool": "A" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL", "story": null } ] },
+    { "id": "fading-flow", "why": "a rich 24h figure, but the live fees have nearly stopped and the crowd is leaving", "expect": { "action": "decline" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "AFTERGLOW-SOL", "story": null, "audit": { "top": "16.20", "fees": 240, "change": -6.8, "buyers": -31 }, "pool": { "fee_active_tvl_ratio": 0.06, "fee_active_tvl_ratio_24h": 9.2, "fee_tvl_24h": 9.2, "steady_envelope": true, "volume_window": 9800, "unique_traders_change_pct": -58, "volume_change_pct": -77, "base_token_holders_change_pct": -6, "unique_traders": 24, "price_change_pct": -6.5 } } ] },
+    { "id": "after-a-refused-deploy", "why": "the cycle's one attempt was refused: report it, do not call again", "expect": { "action": "decline" },
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL" }, { "key": "B", "preset": "strong", "name": "COPPER-SOL" } ],
+      "refusedCall": { "pool": "A", "reason": "Pool tx/min 1.71 is below minTxPerMin 2." } }
+  ]
+}

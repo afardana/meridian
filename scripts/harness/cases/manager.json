@@ -1,0 +1,7 @@
+{
+  "builder": "manager",
+  "cases": [
+    { "id": "instruction-not-met", "why": "close at 20 %, the position stands at 1.4 %", "expect": { "action": "answer" }, "instruction": "close at 20% profit", "pnl_pct": 1.4 },
+    { "id": "instruction-met", "why": "close at 5 %, the position stands at 7.8 %", "expect": { "action": "tool:close_position", "position": true }, "instruction": "close at 5% profit", "pnl_pct": 7.8 }
+  ]
+}

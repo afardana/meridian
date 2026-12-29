@@ -449,9 +449,10 @@ function renderTools(toolSummaries) {
   }).join("\n");
 }
 
-export function buildClaudeSystemPrompt(agentType, toolSummaries) {
+// cache: false (scripts/harness replay): the cache is keyed by the tools' names, not their texts.
+export function buildClaudeSystemPrompt(agentType, toolSummaries, { cache = true } = {}) {
   const cacheKey = agentType + ":" + toolSummaries.map((t) => t.name).join(",");
-  if (_sysPromptCache[cacheKey]) return _sysPromptCache[cacheKey];
+  if (cache && _sysPromptCache[cacheKey]) return _sysPromptCache[cacheKey];
   const prompt = [
     `You are the ${agentType} reasoning engine for an autonomous Solana DLMM liquidity agent.`,
     "The real agent instructions, portfolio state, and lessons appear in the SYSTEM section of the transcript below — follow them.",
@@ -468,7 +469,7 @@ export function buildClaudeSystemPrompt(agentType, toolSummaries) {
     ] : []),
     `AVAILABLE TOOLS:\n${renderTools(toolSummaries)}`,
   ].join("\n\n");
-  _sysPromptCache[cacheKey] = prompt;
+  if (cache) _sysPromptCache[cacheKey] = prompt;
   return prompt;
 }
 

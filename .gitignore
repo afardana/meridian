@@ -83,6 +83,8 @@ runup-pending.json.corrupt-*
 .runup-pending.json.*.tmp
 # Model requests and answers for offline replay (prompt-capture.js)
 prompt-capture/
+# Results of the offline prompt replay (scripts/harness/replay.mjs)
+prompt-replay/
 # Journal of the position agent (db/agent-decision-store.js, json backend or pg fallback)
 agent-decisions.jsonl
 skim-ledger.json
