@@ -250,6 +250,7 @@ if (checks[0].ok) {
     tracked: { amount_sol: 2, tvl_lane: "normal", deployed_at: new Date(now - 7_200_000).toISOString(), base_token_created_at: new Date(now - 90 * 3_600_000).toISOString() },
     m: { proceeds_sol: 2.068, c5: c(12, 300), c15: c(8, 900), c1h: c(24, 3600), rule: { enforce: true, reason: "3/3 green 5m candles, net +2.1 %" }, quote: { sol_converted: 1.034, impact_pct: 0.41 }, grace_min: 60,
       pool: { tvl: 164000, volume_24h: 2_100_000, fee_tvl_24h: 9.4, volume_1h: 120000, fee_tvl_1h: 0.62, dynamic_fee_pct: 1.2, mcap: 2_400_000, holders: 5210 },
+      past_recentres: { all: { n: 40, gained: 21, median_pct: 0.4, mean_pct: -1.2, lost_10_or_more: 6, held_included: 3 }, same_pool_n: 1, same_pool: [{ h_ago: 20, below: 34, above: 35, pnl_before: 3.1, gain_pct: -2.4, min: 90, lowest_pnl_pct: -4.2, held: false }], note: "sample" },
       history: [1, 2, 3, 4, 5].map((i) => ({ pnl_pct: i - 2.5, minutes_held: 60 * i, closed_at: new Date(now - i * 18_000_000).toISOString() })) },
   });
   // Collecting the context may use up to 8 s of the budget (index.js gatherStraddleContext) before the gateway gets its half.

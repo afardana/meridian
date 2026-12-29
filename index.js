@@ -119,6 +119,7 @@ import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } fro
 import { atMost, boundedLive, createAlwaysOnPoller, createExitDispatcher, createExitRulesShadow, createExitWatch, exitRulesMode } from "./exit-watch.js"; // exitRulesAlwaysOn: the exit rules never pause
 import { CAPITAL, mintKey, walletOps } from "./wallet-ops.js";
 import { createStraddleDecider, straddleDecisionHtml, harvestCandleParts } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
+import { pastRecentres } from "./recentre-history.js";
 import { parseShape } from "./bin-shape.js";
 import { createPollerPositionStep, createManagementExitStep } from "./position-step.js";
 // ── Position agent (plan 20, 2026-12-28) ──
@@ -1011,6 +1012,7 @@ async function gatherStraddleContext({ p, tracked, quote, proceeds, candles }) {
   const row = h1 || h24 || {};
   return {
     env: straddleNow(), ...bars, quote: buy, history: getPoolDeploys(p.pool), grace_min: graceMinutesFor(tracked, cfg, "straddle"),
+    past_recentres: pastRecentres(getAllPerformance, { pool: p.pool }),
     pool: {
       tvl: row.tvl, volume_1h: h1?.volume, fee_tvl_1h: h1?.fee_active_tvl_ratio, volume_24h: h24?.volume, fee_tvl_24h: h24?.fee_active_tvl_ratio,
       dynamic_fee_pct: row.dynamic_fee_pct, mcap: row.token_x?.market_cap, holders: row.base_token_holders,
