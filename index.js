@@ -62,7 +62,7 @@ import { factsOfCandidate } from "./deploy-facts.js";
 import { chatRole } from "./chat-routing.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
-import { configKeySaves, executeTool, previewDeploys, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { anyPreviewRefused, configKeySaves, executeTool, markPreviewRefusals, previewDeploys, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -3057,9 +3057,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
     // exclusive section deferred (screeningPollerMode=enforce) writes neither and is logged as
     // deploy_deferred.
     const outcome = screeningOutcomeBookkeeping({
-      deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, candidateFp,
+      deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, previewRefused: anyPreviewRefused(checks), candidateFp,
       verdictCacheEnabled: config.screening.verdictCacheEnabled, passing, content, now: Date.now,
     });
+    if (!deployAttempted && !noToolFallback) markPreviewRefusals(passing.map((c) => c.pool), checks);
     if (outcome.declined !== "keep") _lastDeclinedCandidates = outcome.declined;
     if (outcome.clearVerdictCache) _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
     for (const [k, v] of outcome.verdictEntries) _verdictCache.set(k, v);

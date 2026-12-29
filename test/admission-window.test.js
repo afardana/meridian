@@ -26,11 +26,11 @@ function universe() {
     const tvl = pick([8_000, 16_000, 40_000, 99_000, 120_000, 500_000, 1_200_000]) * (0.9 + rnd() * 0.2);
     const perHour = { swaps: Math.round(pick([4, 60, 115, 125, 900]) * (0.5 + rnd())), fee: pick([0.02, 0.3, 1.1]) * (0.5 + rnd()), vol: tvl * pick([0.05, 0.4, 3]) };
     const span = Math.min(age, 24);
-    hour[pool_address] = { swap_count: Math.round(perHour.swaps * (0.3 + rnd() * 1.6)), fee_active_tvl_ratio: perHour.fee * (0.3 + rnd() * 1.6), volume: perHour.vol, pool_price_change_pct: rnd() * 60 - 30, volatility: 0.5 + rnd() * 4 };
+    hour[pool_address] = { swap_count: Math.round(perHour.swaps * (0.3 + rnd() * 1.6)), fee_active_tvl_ratio: perHour.fee * (0.3 + rnd() * 1.6), volume: perHour.vol, volume_active_tvl_ratio: perHour.vol / (tvl * 0.9), pool_price_change_pct: rnd() * 60 - 30, volatility: 0.5 + rnd() * 4 };
     return {
       pool_address, name: `T${i}-SOL`, pool_type: "dlmm", fee_pct: pick([1, 2, 3]), tvl, active_tvl: tvl * 0.9,
       token_x: { symbol: `T${i}`, address: `Mint${rnd() < 0.3 ? 0 : i}`, market_cap: 1e6, organic_score: 70, created_at: NOW - age * 3_600_000 }, token_y: { symbol: "SOL", address: SOL },
-      swap_count: perHour.swaps * span, fee_active_tvl_ratio: perHour.fee * span, volume: perHour.vol * span, fee: 100, unique_lps: 30, positions_created: 20, unique_traders: 200,
+      swap_count: perHour.swaps * span, fee_active_tvl_ratio: perHour.fee * span, volume: perHour.vol * span, volume_active_tvl_ratio: (perHour.vol * span) / (tvl * 0.9), fee: 100, unique_lps: 30, positions_created: 20, unique_traders: 200,
       pool_price_change_pct: rnd() * 200 - 60, volatility: 1 + rnd() * 5, base_token_holders: pick([300, 1500, 1500]), dlmm_params: { bin_step: pick([50, 100, 100, 125]) },
       unique_traders_change_pct: rnd() * 80 - 40, volume_change_pct: rnd() * 80 - 40,
     };
@@ -62,7 +62,9 @@ test("admitted set, order, funnel, rejections, scores, intel, trigger and reques
   const both = universes.reduce((n, u, i) => n + before.out[i].r.candidates.filter((c) => u.top.includes(c.pool) && u.envelope.includes(c.pool)).length, 0);
   const topOnly = universes.flatMap((u, i) => before.out[i].r.candidates.filter((c) => u.top.includes(c.pool) && !u.envelope.includes(c.pool) && !u.steady.includes(c.pool)));
   assert.ok(both > 50 && topOnly.length > 50 && topOnly.some((c) => c.token_age_hours <= 3), `${both} in both feeds, ${topOnly.length} only in Top Performers`);
-  assert.ok(before.out.some((o) => o.r.candidates.some((c) => c._intelScore)) && before.out.filter((o) => o.trigger).length > 30);
+  assert.ok(before.out.some((o) => o.r.candidates.some((c) => c._intelScore)));
+  const fired = before.out.filter((o) => o.trigger).length, quiet = before.out.filter((o) => o.r.candidates.length && !o.trigger).length;
+  assert.ok(fired > 30 && quiet > 30, `${fired} universes trigger, ${quiet} with candidates do not`);
 });
 
 test("a pool in the envelope and the Top-Performer feed keeps the envelope's row; only the other kind is labelled 24h", async () => {

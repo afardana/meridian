@@ -2,7 +2,8 @@
  * chat-routing.js — which role answers a Telegram chat message (2026-12-29; moved out of index.js). Leaf.
  *
  * A deploy request goes to the SCREENER, everything else to GENERAL. A question ABOUT a deploy ("why did you
- * deploy X?") is not a request: it needs the decision log and the closed records, which only GENERAL has.
+ * deploy X?", "did you deploy today?") is not a request: it needs the decision log and the closed records, which
+ * only GENERAL has. Nor is being told not to deploy.
  */
 const CLOSE_INTENT = /\bclose\b|\bsell\b|\bexit\b|\bwithdraw\b/i;
 const DEPLOY_REQUEST = /\bdeploy\b|\bopen position\b|\blp into\b|\badd liquidity\b/i;
@@ -11,9 +12,28 @@ const EXPLANATION = /^\W*(?:(?:hey|hi|ok|okay|so|and|but|please|pls|bot|claude|c
 
 export const isExplanationQuestion = (text) => EXPLANATION.test(String(text ?? ""));
 
+// Asking whether something was deployed. ("Can you deploy X?" is a request.)
+const PAST_QUESTION = /\b(?:did|didn['’]?t|have|haven['’]?t|has|hasn['’]?t|had) (?:you|we|i|the bot|it|meridian)\b|\bwhen (?:do|will|was|were|would)\b|\bhow (?:many|often)\b/i;
+// Told not to: the negation belongs to the deploy word itself ("don't wait, deploy X" does not).
+const NEGATED = /\b(?:do\s+not|don['’]?t|never|not|no|stop|without|avoid|shouldn['’]?t|mustn['’]?t)\s+(?:(?:want|like|need)\s+)?(?:(?:you|the bot|ever|even|just|please|to|any|anything|new|more|another|the|a)\s+)*$/i;
+const IMPERATIVE = /^\W*(?:(?:and|but|just|instead|please|now|then|rather|only)\b\W*)*$/i;
+
+/** Does one sentence ask for a deploy? A question or a "don't" covers the rest of it, except a clause that starts with the order. */
+function requestsDeploy(sentence) {
+  const s = sentence.replace(/\bwhy (?:wait|not)\s*[,:—–-]+/gi, "");
+  let covered = false;
+  for (const m of s.matchAll(new RegExp(DEPLOY_REQUEST.source, "gi"))) {
+    const before = s.slice(0, m.index);
+    if (/[,:—–]/.test(before) && IMPERATIVE.test(before.split(/[,:—–]/).at(-1))) return true;
+    if (!covered && !isExplanationQuestion(before + m[0]) && !PAST_QUESTION.test(before) && !NEGATED.test(before)) return true;
+    covered = true;
+  }
+  return false;
+}
+
 export function chatRole(text) {
   const t = String(text ?? "");
-  const m = CLOSE_INTENT.test(t) ? null : DEPLOY_REQUEST.exec(t);
-  // The question has to come before the deploy word: "deploy X, why not" is still a request.
-  return m && !isExplanationQuestion(t.slice(0, m.index + m[0].length)) ? "SCREENER" : "GENERAL";
+  if (CLOSE_INTENT.test(t)) return "GENERAL";
+  // Sentence by sentence: "Why wait? Deploy X now" is a request, "deploy X, why not" too.
+  return t.split(/[.!?]+(?=\s|$)|[\n;]/).some(requestsDeploy) ? "SCREENER" : "GENERAL";
 }

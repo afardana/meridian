@@ -16,9 +16,13 @@ export function fillDeployFacts(args, facts) {
 
 const fixed = (n, digits) => (n == null || !Number.isFinite(Number(n)) ? null : Number(Number(n).toFixed(digits)));
 
-/** Facts in the rounding of a condensed candidate row (tools/screening.js condensePool). */
-export function factsOfPoolRow({ binStep, volatility, feeTvlRatio, organicScore }) {
-  return { bin_step: binStep ?? null, volatility: fixed(volatility, 4), fee_tvl_ratio: fixed(feeTvlRatio, 4), organic_score: fixed(organicScore, 0) };
+/**
+ * Facts of the deploy check's own read, in the rounding of a condensed candidate row (condensePool). Without
+ * volatility: the strategy "dynamic" resolves on it, so a chat deploy that states none (no candidate shown)
+ * keeps resolving to spot, as it always did.
+ */
+export function factsOfPoolRow({ binStep, feeTvlRatio, organicScore }) {
+  return { bin_step: binStep ?? null, fee_tvl_ratio: fixed(feeTvlRatio, 4), organic_score: fixed(organicScore, 0) };
 }
 
 /** Facts of a candidate the model was shown. */

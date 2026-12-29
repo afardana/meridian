@@ -2,7 +2,7 @@
 SCREENING CYCLE
 DEPLOY STRATEGY: spot
 Positions: 1/3 | SOL: 2.410 | Deploy: 1.1 SOL
-NOT AVAILABLE THIS CYCLE: token stories and the top-LPer study. The service gave nothing, which says nothing about any candidate: do not count it for or against one.
+NOT AVAILABLE THIS CYCLE: token stories and the top-LPer study. The service gave nothing, which says nothing about any candidate: do not count it for or against one. (An unknown audit figure is different: it is a reason for caution.)
 deploy_check = the executor's own deploy checks, run on a fresh read of the pool just before this message; the executor runs them again at the call. Not checkable ahead: a deploy is also refused when the price moves more than 5 % before it lands.
 
 PRE-LOADED CANDIDATES (2 pools):

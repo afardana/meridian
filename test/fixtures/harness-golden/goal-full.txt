@@ -2,7 +2,7 @@
 SCREENING CYCLE
 DEPLOY STRATEGY: spot
 Positions: 0/3 | SOL: 2.000 | Deploy: 1 SOL
-NOT AVAILABLE THIS CYCLE: the top-LPer study. The service gave nothing, which says nothing about any candidate: do not count it for or against one.
+NOT AVAILABLE THIS CYCLE: the top-LPer study. The service gave nothing, which says nothing about any candidate: do not count it for or against one. (An unknown audit figure is different: it is a reason for caution.)
 deploy_check = the executor's own deploy checks, run on a fresh read of the pool just before this message; the executor runs them again at the call. Not checkable ahead: a deploy is also refused when the price moves more than 5 % before it lands.
 
 PRE-LOADED CANDIDATES (1 pools):
@@ -27,7 +27,7 @@ STEPS:
 3. If a pool qualifies, call deploy_position with pool_address = the address after "pool_address:" in its block, never the pool's name (active_bin is pre-fetched above — no need to call get_active_bin).
    strategy = spot (always use this, never change it).
    shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
-   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE; judge the pool on current conditions. A FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.
+   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE — the fee engine has restarted and the setup is fresh; judge it on current conditions. Strong ACCELERATING flow plus a clean safety profile also counts as the "exceptional case" that can clear the solo-candidate bar in place of smart-wallet confirmation. The reverse also binds: a FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.
    playstyle = balanced → range [60, 69] bins.
    bins_below = round(60 + (candidate volatility/5)*9) clamped to [60,69].
    bins_above = 0. Single-side SOL only: set amount_y, keep amount_x = 0.

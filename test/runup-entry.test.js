@@ -1003,6 +1003,7 @@ test("the removed sentences are gone from every mode, and nothing else changed i
   assert.equal(text("off"), text("shadow"));
   assert.doesNotMatch(text("shadow"), /RUN-UP|runup/i);
   const sentence = R.runupPromptSentence(R.runupEntryConfig(DEFAULTS, {}));
+  assert.ok(text("enforce").includes(`3. ${sentence}\n`), "enforce tells the model about it");
   assert.equal(text("enforce").replace(`3. ${sentence}\n`, ""), text("shadow"), "enforce adds exactly one item");
   assert.match(sentence, /54 bins below \/ 5 above the price on its own \(you still pass bins_above=0; naming shape=curve or shape=bidask keeps your own SOL-only ladder instead\)/);
   for (const role of ["MANAGER", "GENERAL"]) { assert.equal(text("enforce", role), text("off", role)); assert.doesNotMatch(text("enforce", role), /runupEntry/); }

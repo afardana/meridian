@@ -299,7 +299,7 @@ describe("read sites", () => {
     assert.match(dl, /fetchWithDeadline\(url, \{\}, \{ timeoutMs: POOL_SEARCH_TIMEOUT_MS/);
     assert.match(read("tools/gmgn.js"), /fetchWithDeadline\(url, \{[\s\S]*?GMGN_TIMEOUT_MS/);
     assert.match(read("tools/study.js"), /fetchWithDeadline\(`\$\{AGENT_MERIDIAN_API\}\/top-lp/);
-    assert.match(read("tools/executor.js"), /fetchWithDeadline\(url, \{\}, \{ timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Pool detail \(deploy check\)" \}\)/);
+    assert.match(read("tools/executor.js"), /const timeoutMs = deadline == null \? POOL_DETAIL_TIMEOUT_MS : Math\.min\(POOL_DETAIL_TIMEOUT_MS, deadline - Date\.now\(\)\);[\s\S]{0,120}fetchWithDeadline\(url, \{\}, \{ timeoutMs, label: "Pool detail \(deploy check\)" \}\)/);
     // the exit-market row is the same pool-discovery read as the pool detail: same deadline
     assert.match(dl, /const EXIT_MARKET_TIMEOUT_MS = POOL_DETAIL_TIMEOUT_MS;/);
     for (const p of ["tools/screening.js", "tools/token.js", "pvp.js", "tools/study.js", "tools/gmgn.js"]) {

@@ -413,7 +413,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
   if (!tvlFloor.pass) {
     // Name the minimum that applied: with the degen lane in force a new deploy may go down to its floor.
     const reason = !existingPosition && degenCfg.mode === "enforce" && minTvl != null && tvl < minTvl
-      ? `Pool TVL ${usd(tvl)} is below the ${usd(degenCfg.minTvlUsd)} minimum of the degen lane, the lowest TVL a new deploy may have (the normal lane starts at minTvl ${usd(minTvl)}).`
+      ? `Pool TVL ${usd(tvl)} is below the ${usd(degenCfg.minTvlUsd)} minimum of the degen lane (the normal lane starts at minTvl ${usd(minTvl)}).`
       : tvlFloor.reason;
     return { pass: false, reason };
   }
@@ -628,7 +628,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
   // fresh pool detail we already fetched, so it costs nothing extra. Read by the
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
-  const poolFacts = factsOfPoolRow({ binStep: actualBinStep, volatility, feeTvlRatio: feeActiveTvlRatio, organicScore: numberOrNull(detail?.token_x?.organic_score) });
+  const poolFacts = factsOfPoolRow({ binStep: actualBinStep, feeTvlRatio: feeActiveTvlRatio, organicScore: numberOrNull(detail?.token_x?.organic_score) });
   return { pass: true, entryMarketData, poolFacts, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
@@ -2758,6 +2758,21 @@ export async function previewDeploys(pools, common, { budgetMs = DEPLOY_PREVIEW_
   return out;
 }
 
+/** Is any shown candidate marked WOULD BE REFUSED? Such a set's decline is not remembered (screening-poller.js). */
+export const anyPreviewRefused = (checks) => [...checks.values()].some((c) => c.status === "refused");
+
+/**
+ * After a decline: remember the shown pools the preview refused on a threshold of their own, exactly as the
+ * executor does when a call is refused, so that the next cycle offers the token's next eligible pool. Before
+ * the preview the model called, was refused, and the mark came from there.
+ */
+export function markPreviewRefusals(pools, checks) {
+  for (const p of pools) {
+    const c = checks.get(p.pool);
+    if (c?.status === "refused" && c.mark) rememberPoolRefusal({ pool_address: p.pool, pool_name: p.name }, c.mark, c.reason);
+  }
+}
+
 /**
  * What the deploy check would say about this pool NOW, for the candidate block (deploy-check.js): one fresh
  * pool read (two when the window's fee is under its floor), then the decisions above in the check's own
@@ -2770,8 +2785,9 @@ export async function previewDeploy({ pool_address, pool_name = null, amountSol,
   try {
     const t = await validateDeployPoolThresholds({ pool_address, pool_name, existing_position: false }, { preview: true, deadline });
     const at = Date.now();
-    const refused = (reason) => ({ status: "refused", reason, at });
-    if (!t.pass) return t.unverified ? { status: "unknown", reason: NO_FRESH_READING, at } : refused(t.reason);
+    // mark: the refusal is on a threshold of this pool, the ones the executor remembers (markPreviewRefusals).
+    const refused = (reason, mark = null) => ({ status: "refused", reason, at, ...(mark ? { mark } : {}) });
+    if (!t.pass) return t.unverified ? { status: "unknown", reason: NO_FRESH_READING, at } : refused(t.reason, t.poolRefusal);
     const slots = deploySlotDecision(positions, pool_address);
     if (slots.reason) return refused(slots.reason);
     const dup = duplicateBaseTokenDecision({ positions, poolBaseMint: t.baseMint });
@@ -2787,7 +2803,7 @@ export async function previewDeploy({ pool_address, pool_name = null, amountSol,
     }
     if (t.degenLane) {
       const c = degenSizeCap({ requestedSol: amount, ...t.degenLane, solPriceUsd, minDeploySol });
-      if (!c.ok) return c.capSol == null ? { status: "unknown", reason: "no SOL price to size it", at } : refused(c.reason);
+      if (!c.ok) return c.capSol == null ? { status: "unknown", reason: "no SOL price to size it", at } : refused(c.reason, { mint: t.baseMint, feePct: t.feePct });
       if (c.capped) cap = `${t.degenLane.sharePct} % of pool TVL`;
       amount = c.amount;
     }
@@ -2823,7 +2839,7 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       }
       if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
       // A model's call: the pool's figures are the code's to know, not the model's to copy (2026-12-29).
-      if (modelCall) fillDeployFacts(args, poolThresholds.poolFacts);
+      if (modelCall) fillDeployFacts(args, poolThresholds.poolFacts); // no volatility: see factsOfPoolRow
       // scout/probe/low_conviction are executor-derived only — never trust them from
       // the caller (an LLM passing scout:true on a normal pool would falsely tag the
       // position). The LLM's only sizing input is the `conviction` param, applied below.

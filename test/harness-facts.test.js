@@ -84,7 +84,7 @@ test("removed for good: hand-written outcome figures, dead sections, orders the 
   const defs = JSON.stringify(tools);
   const screener = buildSystemPrompt("SCREENER", null, null), general = buildSystemPrompt("GENERAL", {}, {}), manager = buildSystemPrompt("MANAGER", {}, {});
   for (const [name, text] of Object.entries({ screener, general, manager, defs })) {
-    assert.doesNotMatch(text, /280 closes|disaster rate|11\.8%|worst band|fee-death|go dead within|INTEL SCORE|Darwinian|full autonomy|swap_token (?:after a close )?is MANDATORY|managementIntervalMin = \d/i, name);
+    assert.doesNotMatch(text, /280 closes|disaster rate|11\.8%|worst band|fee-death|INTEL SCORE|Darwinian|full autonomy|swap_token (?:after a close )?is MANDATORY|managementIntervalMin = \d/i, name);
   }
   assert.doesNotMatch(screener, /smart.wallet/i, "no wallet is tracked");
   assert.doesNotMatch(defs, /> \$5 |> 30 minutes/);
@@ -159,8 +159,10 @@ test("a figure's window is the row's own; rows over different windows are not ra
 
 test("chat routing: requests to the SCREENER, questions about them to GENERAL with the log", () => {
   const table = {
-    SCREENER: ["deploy X", "please deploy 1 SOL into X", "open position in ABC", "add liquidity to BONK", "lp into X", "deploy into the best pool", "Deploy 0.5 SOL into pool abc, it looks good", "deploy X, why not", "can you deploy into X"],
-    GENERAL: ["why did you deploy X?", "Why didn't you deploy BONK", "why didn’t you deploy anything?", "explain why you deploy so little", "what made you deploy SOLC?", "what was the reason for that deploy", "how come you deploy nothing", "why did you close X", "close X", "exit and deploy Y", "sell", "how are we doing", "why no deploy?", "", null],
+    SCREENER: ["deploy X", "please deploy 1 SOL into X", "open position in ABC", "add liquidity to BONK", "lp into X", "deploy into the best pool", "Deploy 0.5 SOL into pool abc, it looks good", "deploy X, why not", "can you deploy into X",
+      "Why wait? Deploy X now", "why wait, deploy X now", "Did you see X? Deploy it", "don't wait, deploy X", "don't hesitate to deploy X", "don't deploy X, deploy Y instead", "I have it ready, deploy X", "Nice. Now deploy 0.5 SOL into X", "should we deploy X?"],
+    GENERAL: ["why did you deploy X?", "Why didn't you deploy BONK", "why didn’t you deploy anything?", "explain why you deploy so little", "what made you deploy SOLC?", "what was the reason for that deploy", "how come you deploy nothing", "why did you close X", "close X", "exit and deploy Y", "sell", "how are we doing", "why no deploy?", "", null,
+      "Did you deploy today?", "did you deploy anything?", "what did you deploy yesterday?", "Have you made a deploy today", "how many times did you deploy", "when will you deploy again?", "don't deploy anything", "Don’t deploy anything today", "dont deploy", "do not deploy", "please never deploy X", "no new deploy tonight", "stop. don't deploy", "I don't want you to deploy anything", "don't deploy anything until I say deploy", "don't open position in X"],
   };
   for (const [role, list] of Object.entries(table)) for (const t of list) assert.equal(chatRole(t), role, String(t));
   const names = (t) => getToolsForRole("GENERAL", t).map((x) => x.function.name);

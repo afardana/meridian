@@ -14,9 +14,11 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { config } = await import("../config.js");
-const { executeTool, previewDeploy, previewDeploys, DEPLOY_PREVIEW_BUDGET_MS, _setToolForTests } = await import("../tools/executor.js");
+const { executeTool, previewDeploy, previewDeploys, anyPreviewRefused, markPreviewRefusals, DEPLOY_PREVIEW_BUDGET_MS, _setToolForTests } = await import("../tools/executor.js");
 const { setSolPriceUsd } = await import("../sol-price.js");
 const { deployCheckLine } = await import("../deploy-check.js");
+const { deployRefusalOf, _resetDeployRefusalsForTests } = await import("../same-token-pool.js");
+const { screeningOutcomeBookkeeping } = await import("../screening-poller.js");
 const { condensePool } = await import("../tools/screening.js");
 const { fillDeployFacts, factsOfCandidate } = await import("../deploy-facts.js");
 
@@ -92,7 +94,7 @@ test("slots, duplicates and the texts of the line", async () => {
   const slow = await at();
   assert.equal(deployCheckLine(slow, slow.at), "deploy_check (0 s old): WOULD BE REFUSED — Pool tx/min 1.32 is below minTxPerMin 2. (2 is the minimum over the 1h window; the configured 5 applies to 5m)");
   current = row({ tvl: 14_708 });
-  assert.equal((await at()).reason, "Pool TVL $14,708 is below the $15,000 minimum of the degen lane, the lowest TVL a new deploy may have (the normal lane starts at minTvl $100,000).");
+  assert.equal((await at()).reason, "Pool TVL $14,708 is below the $15,000 minimum of the degen lane (the normal lane starts at minTvl $100,000).");
 });
 
 test("a failed read is 'not checked', never a refusal; the check itself costs one read and logs nothing", async () => {
@@ -136,6 +138,48 @@ test("all candidates share 4 s: parallel, both reads inside it, late or failed =
     const t0 = performance.now(); await previewDeploys(list, { amountSol: 1 }, { budgetMs: 200 }); assert.ok(performance.now() - t0 < 350);
   } finally { globalThis.fetch = slow; current = row(); }
   assert.equal(DEPLOY_PREVIEW_BUDGET_MS, 4000);
+});
+
+test("a preview refusal is remembered for the same reasons, and only those, as a refused call; its decline is not", async () => {
+  Object.assign(config.screening, S); setSolPriceUsd(100);
+  const cases = { // row → is it a refusal the executor remembers?
+    ok: [row(), null], tx: [row({ swap_count: 79 }), true], volume: [row({ volume: 100 }), true], fee: [row({ fee_active_tvl_ratio: 0.01 }), true], maxTvl: [row({ tvl: 900_000 }), true], binStep: [row({ dlmm_params: { bin_step: 50 } }), true],
+    minTvl: [row({ tvl: 14_000 }), false], quote: [row({ token_y: { symbol: "USDC", address: "USDC" } }), false], volatility: [row({ volatility: null }), false], degenCap: [row({ tvl: 16_000, active_tvl: 16_000 }), true],
+  };
+  const shown = [{ pool: POOL, name: "X-SOL", mcap: 1, holders: 1 }];
+  for (const [name, [r, marked]] of Object.entries(cases)) {
+    current = r; day = row({ fee_active_tvl_ratio: 0.2 });
+    const price = name === "degenCap" ? 5000 : 100; setSolPriceUsd(price); // 2 % of $16,000 is under the minimum size
+    _resetDeployRefusalsForTests();
+    called = null; const res = await executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: 1, bins_below: 62, bins_above: 0 });
+    const byCall = deployRefusalOf(POOL)?.reason ?? null;
+    _resetDeployRefusalsForTests();
+    const checks = await previewDeploys(shown, { amountSol: 1, positions: [], balanceSol: 9, solPriceUsd: price });
+    assert.equal(deployRefusalOf(POOL), null, "the preview itself marks nothing");
+    markPreviewRefusals(shown, checks);
+    assert.equal(deployRefusalOf(POOL)?.reason ?? null, byCall, name);
+    assert.equal(byCall != null, marked === true, `${name}: ${res.reason}`);
+    assert.equal(anyPreviewRefused(checks), marked != null, name);
+  }
+  config.screening.sameTokenPoolPreference = "fee_rate"; markPreviewRefusals(shown, new Map([[POOL, { status: "refused", mark: {}, reason: "x" }]]));
+  delete config.screening.sameTokenPoolPreference; _resetDeployRefusalsForTests(); current = row(); day = null;
+  const decline = (over) => screeningOutcomeBookkeeping({ candidateFp: "F", passing: shown.map((pool) => ({ pool })), content: "⛔ NO DEPLOY", now: () => 5, ...over });
+  assert.deepEqual([decline({}).declined, decline({}).verdictEntries.length], [{ fp: "F", at: 5 }, 1]);
+  const d = decline({ previewRefused: true });
+  assert.deepEqual([d.declined, d.verdictEntries, d.decision.type], [{ fp: null, at: 0 }, [], "no_deploy"], "asked again, still logged as a decision");
+  assert.equal(decline({ previewRefused: true, noToolFallback: true }).declined, "keep");
+  assert.equal(decline({ previewRefused: true, deploySucceeded: true, deployAttempted: true }).clearVerdictCache, true);
+  const src = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
+  assert.match(src, /previewRefused: anyPreviewRefused\(checks\)/); assert.match(src, /if \(!deployAttempted && !noToolFallback\) markPreviewRefusals\(passing\.map\(\(c\) => c\.pool\), checks\);/);
+});
+
+test("a chat deploy without a shown candidate states no volatility, so strategy dynamic resolves as before", async () => {
+  Object.assign(config.screening, S); current = row({ volatility: 9 }); setSolPriceUsd(100);
+  const run = async (poolFacts) => { called = null; await executeTool("deploy_position", { pool_address: POOL, amount_y: 1, bins_below: 62, bins_above: 0, strategy: "dynamic" }, { modelCall: { poolFacts } }); return called; };
+  const chat = await run(null);
+  assert.equal(chat.volatility, undefined); assert.deepEqual([chat.bin_step, chat.fee_tvl_ratio, chat.organic_score], [100, 0.4, 81]);
+  assert.equal((await run(factsOfCandidate({ volatility: 2.4 }))).volatility, 2.4);
+  current = row();
 });
 
 test("facts: the caller's value stays, then the shown candidate's, then the pool read's", () => {

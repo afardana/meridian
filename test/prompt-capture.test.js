@@ -65,6 +65,27 @@ test("the gateway's host, domain, port and model id, the RPC URL and every key, 
   for (const l of raw.trim().split("\n")) JSON.parse(l);
 });
 
+test("no shape of a host, address, model name or key slips through; data the replay needs stays", () => {
+  const ids = ["gwvendor/Big-Model-9"];
+  const gone = {
+    "2001:db8:85a3::8a2e:370:7334": "addr 2001:db8:85a3::8a2e:370:7334 up", "fe80::1": "[fe80::1]:8080", "::1": "on ::1 now", "::ffff:10.1.2.3": "x ::ffff:10.1.2.3",
+    "gw.corp-name.co.id": "connect to gw.corp-name.co.id failed", "llm.corp-name.internal": "ENOTFOUND llm.corp-name.internal", "corp-name.com": "(corp-name.com)", "proxy.box:8443": "at proxy.box:8443", "localhost:4000": "localhost:4000/v1", "svc.pump.fun": "svc.pump.fun",
+    "big_model_9": "big_model_9", "BigModel9": "use BigModel9", "big model 9": "big model 9 is", "gwvendor.big.model.9": "gwvendor.big.model.9", "GWVENDOR big-model/9": "GWVENDOR big-model/9",
+    "abcd-1234": "api_key is abcd-1234", "zq81kk": "my API key was zq81kk", "hunter2": "the password is: hunter2", "k9k9k9": "set api-key to k9k9k9", "mm77mm": "secret => mm77mm", "word1": "private key is `word1 ", "p4p4": 'the bot token = "p4p4"',
+  };
+  for (const [s, text] of Object.entries(gone)) { const m = maskText(text, [], ids); assert.ok(!m.toLowerCase().includes(s.toLowerCase()), `${text} → ${m}`); }
+  const plain = "launchpad=pump.fun at 12:34:56 WIB 2026-12-29T10:00:00Z tvl=$21,300 vol 1.5x config.screening.minTvl prompt.js bins 60:69 a: b :: c Volatility: 2.4 e.g. api key is";
+  assert.equal(maskText(plain, [], ids), plain);
+});
+
+test("no text makes the masking slow: it runs on the bot's own thread", () => {
+  for (const unit of ["a", "a-", "a.", "a:", "a_", "1.", "f:", "a.b-", "key ", "api_key ", "eyJ", "x.com."]) {
+    const text = unit.repeat(Math.ceil(200_000 / unit.length)), t0 = performance.now();
+    maskText(text, ["plainsecretvalue"], ["gwvendor/Big-Model-9"]);
+    assert.ok(performance.now() - t0 < 1500, `${unit}: ${Math.round(performance.now() - t0)} ms`);
+  }
+});
+
 test("bounded in total: the folder never exceeds totalBytes, the oldest files go; an old file's mode is corrected", async () => {
   const { dir, c } = make({ limits: { ...CAPTURE_LIMITS, dayBytes: 1000, totalBytes: 3000 } });
   fs.mkdirSync(dir, { recursive: true, mode: 0o755 });

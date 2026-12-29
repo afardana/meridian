@@ -133,7 +133,7 @@ function missingLine(evidence) {
     evidence.story ? null : "token stories",
     evidence.lpStudy ? null : "the top-LPer study",
   ].filter(Boolean);
-  return missing.length ? `NOT AVAILABLE THIS CYCLE: ${missing.join(" and ")}. The service gave nothing, which says nothing about any candidate: do not count it for or against one.\n` : "";
+  return missing.length ? `NOT AVAILABLE THIS CYCLE: ${missing.join(" and ")}. The service gave nothing, which says nothing about any candidate: do not count it for or against one. (An unknown audit figure is different: it is a reason for caution.)\n` : "";
 }
 
 const or = (list) => (list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")}, or ${list.at(-1)}`);
@@ -159,7 +159,7 @@ STEPS:
 3. If a pool qualifies, call deploy_position with pool_address = the address after "pool_address:" in its block, never the pool's name (active_bin is pre-fetched above — no need to call get_active_bin).
    strategy = ${st.strategy} (always use this, never change it).
    shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
-${evidence.flow ? `   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE; judge the pool on current conditions. A FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.\n` : ""}   playstyle = ${st.playstyle} → range [${st.minBinsBelow}, ${st.maxBinsBelow}] bins.
+${evidence.flow ? `   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE — the fee engine has restarted and the setup is fresh; judge it on current conditions. Strong ACCELERATING flow plus a clean safety profile also counts as the "exceptional case" that can clear the solo-candidate bar${evidence.wallets ? " in place of smart-wallet confirmation" : ""}. The reverse also binds: a FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.\n` : ""}   playstyle = ${st.playstyle} → range [${st.minBinsBelow}, ${st.maxBinsBelow}] bins.
    ${st.targetDownsidePct != null
      ? `bins_below: Omit this parameter. The deploy_position tool will automatically calculate the required number of bins to cover a ${st.targetDownsidePct}% downside price drop.`
      : `bins_below = round(${st.minBinsBelow} + (candidate volatility/5)*${st.maxBinsBelow - st.minBinsBelow}) clamped to [${st.minBinsBelow},${st.maxBinsBelow}].`

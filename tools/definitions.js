@@ -311,6 +311,8 @@ This withdraws all tokens back to the wallet and closes the position account.
 The bot's rules already close on stop loss, trailing profit, time out of range and low yield, with the configured limits. Use this when:
 - the user asks for it, or a position's stored instruction is met
 - the token shows danger signals the rules do not cover (organic score drop, volume crash)
+- IL exceeds accumulated fees
+- rebalancing (close old + open new)
 Above its range a position is all SOL (sold out, no longer earning); below it holds the token.
 The base token is swapped back to SOL automatically (auto_swap_note in the result).
 
@@ -578,7 +580,7 @@ Use when the user says "add smart wallet", "track this wallet", "add to smart wa
     function: {
       name: "check_smart_wallets_on_pool",
       description: `Check if any tracked smart wallets have an active position in a given pool.
-A tracked wallet in the pool is a strong signal. None present, or tracked_wallets = 0 (no wallet is tracked at all), says nothing about the pool: rely on fundamentals (fees, volume, organic score).`,
+Use this before deploying to gauge confidence — a tracked wallet in the pool is a strong signal. None present, or tracked_wallets = 0 (no wallet is tracked at all), says nothing about the pool: rely on fundamentals (fees, volume, organic score).`,
       parameters: {
         type: "object",
         properties: {
