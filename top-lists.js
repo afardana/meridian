@@ -6,16 +6,33 @@
 // every other candidate has.
 
 import { LANE_LIST_FILTER, LANE_LIST_PAGE_SIZE } from "./fresh-lane.js";
+import { validTokenCreatedMs } from "./hold-thin-limit.js";
 
 export const TOP_WINDOWS = Object.freeze(["1h", "2h", "24h"]);
 
-const parts = (raw) => (Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : []).map((x) => (typeof x === "string" ? x.trim() : null)).filter((x) => x !== "");
+// "24" and 24 mean "24h".
+const named = (x) => (typeof x === "string" || typeof x === "number" ? String(x).trim().toLowerCase().replace(/^(1|2|24)$/, "$1h") : null);
+const parts = (raw) => (Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [raw]).map(named).filter((x) => x !== "");
 
-/** topPerformersWindows as stored: a list or "1h,2h"; absent → all three; unknown entries are left out. */
+const _warned = new Set();
+let _warn = null;
+/** config.js registers its config_warn logger. */
+export function setTopListsWarn(fn) { _warn = typeof fn === "function" ? fn : null; }
+
+/**
+ * topPerformersWindows as stored: a list or "1h,2h"; absent → all three; unknown entries are left out; an
+ * empty list → none. A list in which nothing is valid is a mistake, not a switch: all three, one warning.
+ */
 export function parseTopWindows(raw) {
   if (raw === undefined || raw === null) return [...TOP_WINDOWS];
-  const named = parts(raw);
-  return TOP_WINDOWS.filter((w) => named.includes(w));
+  const asked = parts(raw), known = TOP_WINDOWS.filter((w) => asked.includes(w));
+  if (known.length || !asked.length) return known;
+  const text = JSON.stringify(raw);
+  if (!_warned.has(text)) {
+    _warned.add(text);
+    try { _warn?.(`topPerformersWindows ${text} names none of ${TOP_WINDOWS.join(", ")} — using all of them ([] switches the lists off)`); } catch { /* never breaks the reader */ }
+  }
+  return [...TOP_WINDOWS];
 }
 
 /** The lists in force; none while topPerformersEnabled is false. */
@@ -23,7 +40,7 @@ export const topWindows = (screening = {}) => (screening.topPerformersEnabled ==
 
 /** For update_config: the value to store, or null when an entry is not one of the three (a typo is refused). */
 export function topWindowsInput(raw) {
-  if (!Array.isArray(raw) && typeof raw !== "string") return null;
+  if (!Array.isArray(raw) && typeof raw !== "string" && typeof raw !== "number") return null;
   return parts(raw).every((x) => TOP_WINDOWS.includes(x)) ? parseTopWindows(raw) : null;
 }
 
@@ -40,11 +57,13 @@ export function topListUrl(base, window, limits = []) {
 }
 
 /**
- * Is the token's age inside [minHours, maxHours]? An unknown or future creation time is not. Checked on
+ * Is the token's age inside [minHours, maxHours]? An unknown, implausible (validTokenCreatedMs: seconds, 0,
+ * a string) or future creation time is not. Checked on
  * the row as well: the server's filter alone would trust a row without the field.
  */
 export function tokenAgeAllowed(createdAt, { minHours = null, maxHours = null }, now = Date.now()) {
-  const h = createdAt == null ? NaN : (now - Number(createdAt)) / 3_600_000;
+  const ms = validTokenCreatedMs(createdAt, now);
+  const h = ms == null ? NaN : (now - ms) / 3_600_000;
   return h >= Math.max(0, Number(minHours) || 0) && (maxHours == null || h <= Number(maxHours));
 }
 

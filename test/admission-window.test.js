@@ -95,7 +95,7 @@ async function broad({ list, reread, gate = null, timeframe = "1h", envelope = [
   globalThis.fetch = async (url) => {
     const u = decodeURIComponent(String(url));
     if (u.includes("pool_address=[")) { calls.push(u); return reread(); }
-    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: /filter_by=pool_type=dlmm$/.test(u) ? list : envelope }) };
+    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: /category=top&timeframe=24h/.test(u) ? list : envelope }) };
   };
   scr.setDiscoveryRateGate(gate);
   try { const { pools } = await scr.discoverPoolsBroad(); return { by: Object.fromEntries(pools.map((p) => [p.pool, p])), calls, scr, config }; }

@@ -18,7 +18,7 @@ import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
 import { degenLaneConfig, readDegenBotHolders, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
-import { parseTopWindows } from "./top-lists.js";
+import { parseTopWindows, setTopListsWarn } from "./top-lists.js";
 import { setRunupEntryWarn, runupEntryConfig, RUNUP_DEFAULTS } from "./runup-entry.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
@@ -47,6 +47,7 @@ function shapeSetting(key, raw, fallback = "spot") {
 setTvlDistressWarn(warnConfig); // distress-gate reader: invalid stored values warn once (load + reload)
 setTvlLiquidityWarn(warnConfig); // liquidity-gate reader: the same
 setDegenLaneWarn(warnConfig); // degen lane reader: an unusable band or share warns once (load + reload)
+setTopListsWarn(warnConfig); // Top Performers lists: a value naming none of them warns once (load + reload)
 setRunupEntryWarn(warnConfig); // run-up entry reader: invalid stored values warn once (load + reload)
 const warnAgentSettings = (mgmt) => { const problems = []; positionAgentConfig(mgmt, problems); for (const text of problems) warnConfig(text); };
 setGraceBackstopWarn(warnConfig); // grace backstop pct reader: invalid stored values warn once (load + reload)

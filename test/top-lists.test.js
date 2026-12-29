@@ -23,6 +23,7 @@ const row = (a, o = {}) => ({
   token_x: { symbol: a, address: `M${a}`, market_cap: 1e6, created_at: Date.now() - 10 * H }, token_y: { symbol: "SOL", address: SOL }, ...o,
 });
 const young = (h) => ({ token_x: { symbol: "Y", address: "MY", market_cap: 1e6, created_at: h == null ? null : Date.now() - h * H } });
+const made = (created_at) => ({ token_x: { symbol: "Z", address: "MZ", market_cap: 1e6, created_at } });
 const reply = (data, o = {}) => ({ ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => ({ data }), ...o });
 const DEFAULTS = { timeframe: "1h", rankSteadyEnvelopeEnabled: false, topPerformersEnabled: true, topPerformersLimit: 10, topPerformersWindows: ["1h", "2h", "24h"], minTokenAgeHours: 2, maxTokenAgeHours: 720, minBinStep: 80, maxBinStep: 125, excludeHighSupplyConcentration: true, minTvl: 100_000, maxTvl: 800_000, minTxPerMin: 5, minVolumeTvlRatio: 0.05 };
 /** lists = { "1h": rows | fn }, again = the re-read's rows | fn */
@@ -33,7 +34,7 @@ async function broad({ lists = {}, envelope = [], again = null, set = {}, gate =
   globalThis.fetch = async (url) => {
     const u = decodeURIComponent(String(url)), tf = /timeframe=(\w+)/.exec(u)[1];
     if (u.includes("pool_address=[")) { calls.push(["again", tf, /\[(.*)\]/.exec(u)[1]]); return again ? give(again) : reply(Object.values(lists).flatMap((l) => (Array.isArray(l) ? l : [])).filter((p, i, a) => u.includes(p.pool_address) && a.findIndex((q) => q.pool_address === p.pool_address) === i)); }
-    if (/category=top/.test(u) && (/dlmm_collect_fee_mode/.test(u) || /filter_by=pool_type=dlmm$/.test(u))) { calls.push(["list", tf, String(url)]); return give(lists[tf]); }
+    if (/category=top/.test(u) && (/dlmm_collect_fee_mode/.test(u) || /category=top&timeframe=24h/.test(u))) { calls.push(["list", tf, String(url)]); return give(lists[tf]); }
     return reply(envelope);
   };
   console.error = (...a) => lines.push(a.join(" "));
@@ -44,9 +45,15 @@ async function broad({ lists = {}, envelope = [], again = null, set = {}, gate =
 
 test("key: default, unknown entries ignored, empty = off, update_config refuses a typo, reload", async () => {
   const p = L.parseTopWindows;
-  assert.deepEqual([undefined, null, ["24h"], ["24h", "1h", "1h"], ["5m", "2h", 3], "1h, 24h", [], "", "x", 7].map(p), [["1h", "2h", "24h"], ["1h", "2h", "24h"], ["24h"], ["1h", "24h"], ["2h"], ["1h", "24h"], [], [], [], []]);
+  assert.deepEqual([undefined, null, ["24h"], ["24h", "1h", "1h"], ["5m", "2h", 3], "1h, 24h", [], "", "24", 24, [1, "2H"]].map(p), [["1h", "2h", "24h"], ["1h", "2h", "24h"], ["24h"], ["1h", "24h"], ["2h"], ["1h", "24h"], [], [], ["24h"], ["24h"], ["1h", "2h"]]);
+  // nothing valid in a value that is not empty: a mistake, not a switch
+  const said = []; L.setTopListsWarn((m) => said.push(m));
+  for (const typo of ["x", "x", 7, ["5m", null], true, { a: 1 }]) assert.deepEqual(p(typo), ["1h", "2h", "24h"], JSON.stringify(typo));
+  assert.equal(said.length, 5, "one warning per value"); assert.match(said[0], /topPerformersWindows "x" names none of 1h, 2h, 24h — using all of them/);
+  L.setTopListsWarn(null);
+  assert.deepEqual([L.topWindowsInput("24"), L.topWindowsInput(24), L.topWindowsInput([1, "24h"])], [["24h"], ["24h"], ["1h", "24h"]]);
   assert.deepEqual(L.topWindows({ topPerformersEnabled: false, topPerformersWindows: ["1h"] }), []);
-  for (const bad of [["1h", "5m"], "1h,x", 5, null, true, [1]]) assert.equal(L.topWindowsInput(bad), null, JSON.stringify(bad));
+  for (const bad of [["1h", "5m"], "1h,x", 5, null, true, [3]]) assert.equal(L.topWindowsInput(bad), null, JSON.stringify(bad));
   const { executeTool } = await import("../tools/executor.js");
   const set = (v) => executeTool("update_config", { changes: { topPerformersWindows: v } });
   assert.equal((await set("1h,3h")).success, false);
@@ -75,7 +82,7 @@ test("requests: the site's own list with every other candidate's limits, one enc
   for (const c of ["dlmm_collect_fee_mode=both", "active_tvl>=10000", "tvl>=10000", "base_token_holders>=500", "base_token_market_cap>=100000", "dlmm_bin_step>=80", "dlmm_bin_step<=125", "base_token_has_critical_warnings=false", "base_token_has_high_single_ownership=false", "base_token_has_high_supply_concentration=false"]) assert.ok(f.includes(c), c);
   const bound = (op) => (Date.now() - Number(f.find((c) => c.startsWith(`base_token_created_at${op}`)).split(op)[1])) / H;
   assert.ok(Math.abs(bound("<=") - 2) < 0.01 && Math.abs(bound(">=") - 720) < 0.01);
-  assert.match(day, /page_size=20&category=top&timeframe=24h&filter_by=pool_type=dlmm$/, "the 24h list as before");
+  assert.equal(day.split("?")[1], "page_size=20&category=top&timeframe=24h&filter_by=pool_type%3Ddlmm%26%26base_token_has_critical_warnings%3Dfalse%26%26quote_token_has_critical_warnings%3Dfalse%26%26base_token_has_high_single_ownership%3Dfalse");
 });
 
 test("merge: one row per pool with the lists it came from; figures at the screening window through one re-read", async () => {
@@ -100,8 +107,8 @@ test("the 24h list's fee/TVL is carried when the row comes from the 1h list, a n
 });
 
 test("limits of the new lists: token age (unknown too), SOL quote, rug minimum, before the cut to ten", async () => {
-  const bad = [row("Y1", young(1.9)), row("Y2", young(null)), row("OLD", young(721)), row("FUT", young(-1)), row("USDC", { token_y: { symbol: "USDC", address: "EPjF" } }), row("DUST", { tvl: 9_999 }), row("NOTVL", { tvl: null })];
-  const good = Array.from({ length: 12 }, (_, i) => row(`G${i}`));
+  const bad = [row("Y1", young(1.9)), row("Y2", young(null)), row("OLD", young(721)), row("FUT", young(-1)), row("SEC", made(Math.floor(Date.now() / 1000) - 36_000)), row("ZERO", made(0)), row("EMPTY", made("")), row("TEXT", made(String(Date.now() - 10 * H))), row("USDC", { token_y: { symbol: "USDC", address: "EPjF" } }), row("DUST", { tvl: 9_999 }), row("NOTVL", { tvl: null })];
+  const good = Array.from({ length: 16 }, (_, i) => row(`G${i}`));
   for (const w of ["1h", "2h"]) {
     const { by } = await broad({ lists: { [w]: [...bad, row("AGE2", young(2.01)), ...good] } });
     assert.deepEqual(Object.keys(by), ["AGE2", ...good.slice(0, 9).map((p) => p.pool_address)], w);
@@ -133,13 +140,32 @@ test("a failed or stalled list is left out, the others are used, within the one 
   assert.ok(ticked <= 10_500, `lists 5 s, then the re-read 5 s: ${ticked} ms`);
 });
 
-test("rate gate: paused → no list; a 429 on one list pauses the readers and the re-read is not sent", async () => {
+test("rate gate: paused → only the 24h list, as before the others existed; a 429 on a new list pauses the readers", async () => {
   const gate = createDiscoveryRateGate();
   const r = await broad({ gate, lists: { "1h": () => reply(null, { ok: false, status: 429, statusText: "Too Many Requests" }), "2h": [row("B")], "24h": [row("C")] } });
   assert.deepEqual([r.by.B.metrics_window, r.by.C.metrics_window, r.calls.filter((c) => c[0] === "again").length], ["2h", "24h", 0]);
   assert.ok(gate.isPaused(Date.now()));
-  const p = await broad({ gate, lists: { "1h": [row("A")], "24h": [row("C")] }, envelope: [row("E")] });
-  assert.deepEqual([Object.keys(p.by), p.calls], [["E"], []]);
+  const lists = { "1h": [row("A")], "24h": [row("C"), row("E")] }, envelope = [row("E")];
+  const p = await broad({ gate, lists, envelope });
+  assert.deepEqual([Object.keys(p.by).sort(), p.calls.map((c) => c.slice(0, 2))], [["C", "E"], [["list", "24h"]]]);
+  assert.ok(p.lines.some((l) => /not read \(the others are used\): 1h, 2h: discovery API paused/.test(l)));
+  const only = await broad({ gate, lists, envelope, set: { topPerformersWindows: ["24h"] } });
+  const plain = (x) => Object.fromEntries(Object.entries(x.by).map(([k, { top_lists: _l, ...v }]) => [k, v]));
+  assert.deepEqual(plain(p), plain(only), "the same rows as with the 24h list alone");
+  // the 24h list's own 429 does not pause anybody, as before
+  const g2 = createDiscoveryRateGate();
+  await broad({ gate: g2, lists: { "24h": () => reply(null, { ok: false, status: 429, statusText: "Too Many Requests" }) } });
+  assert.equal(g2.isPaused(Date.now()), false);
+});
+
+test("the server refuses the 24h list's safety clauses: skipped and logged, never read without them", async () => {
+  const no = () => reply(null, { ok: false, status: 400, statusText: "Bad Request" });
+  for (const windows of [["1h", "2h", "24h"], ["24h"]]) {
+    const r = await broad({ lists: { "1h": [row("A")], "24h": no }, set: { topPerformersWindows: windows } });
+    assert.equal(r.calls.filter((c) => c[1] === "24h").length, 1, "one request, no second one without the clauses");
+    assert.deepEqual(Object.keys(r.by), windows.length > 1 ? ["A"] : []);
+    assert.ok(r.lines.some((l) => /400 Bad Request/.test(l)));
+  }
 });
 
 test("candidate block: one neutral line; record: position and perf record, absent without a list", async () => {
@@ -174,7 +200,7 @@ test("review: only entries no other feed had are counted; keep needs both sums",
   assert.match(get([rec(1, 0.1), rec(2, 0.1)], "2027-01-21"), /"review_due":true/);
 });
 
-test('["24h"] = the commit before: universe, requests, log lines, candidate text', () => {
+test('["24h"] = the commit before but for the safety clauses in its request: universe, requests, log lines, candidate text', () => {
   const base = path.join(TMP, "base"); fs.mkdirSync(base);
   execFileSync("tar", ["-x", "-C", base], { input: execFileSync("git", ["-C", ROOT, "archive", "--format=tar", BASE], { maxBuffer: 1 << 30 }) });
   fs.symlinkSync(fs.realpathSync(path.join(ROOT, "node_modules")), path.join(base, "node_modules"));
@@ -182,8 +208,8 @@ test('["24h"] = the commit before: universe, requests, log lines, candidate text
   const script = `const u=(f)=>import(process.argv[1]+"/"+f);const {config}=await u("config.js");const had="topPerformersWindows" in config.screening;Object.assign(config.screening,${JSON.stringify({ ...DEFAULTS, topPerformersWindows: ["24h"] })});if(!had)delete config.screening.topPerformersWindows;
     const NOW=${Date.now()};Date.now=()=>NOW;const rows=${JSON.stringify(rows)},reqs=[],lines=[];console.error=(...a)=>lines.push(a.join(" ").replace(/^\\[[^\\]]+\\] /,""));
     const S=await u("tools/screening.js"),G=await u("screener-goal.js"),R=await u("prompt.js");const out=[];
-    for(const mode of ["ok","fail"]){globalThis.fetch=async(url)=>{const x=decodeURIComponent(String(url));reqs.push(x);if(x.includes("pool_address=["))return mode==="fail"?{ok:false,status:500,statusText:"x",headers:new Headers()}:{ok:true,status:200,headers:new Headers(),json:async()=>({data:rows.filter((p)=>p.pool_address!=="GONE").map((p)=>({...p,swap_count:130}))})};
-      return{ok:true,status:200,headers:new Headers(),json:async()=>({data:/filter_by=pool_type=dlmm$/.test(x)?structuredClone(rows):[structuredClone(rows[4])]})}};
+    for(const mode of ["ok","fail"]){globalThis.fetch=async(url)=>{const x=decodeURIComponent(String(url));reqs.push(x.replace(/(category=top&timeframe=24h&filter_by=pool_type=dlmm)&&.*/,"$1"));if(x.includes("pool_address=["))return mode==="fail"?{ok:false,status:500,statusText:"x",headers:new Headers()}:{ok:true,status:200,headers:new Headers(),json:async()=>({data:rows.filter((p)=>p.pool_address!=="GONE").map((p)=>({...p,swap_count:130}))})};
+      return{ok:true,status:200,headers:new Headers(),json:async()=>({data:/category=top&timeframe=24h/.test(x)?structuredClone(rows):[structuredClone(rows[4])]})}};
       const r=await S.discoverPoolsBroad();out.push(r,r.pools.map((pool)=>G.candidateBlock({pool,sw:null,n:null,ti:null,mem:null},{evidence:{},now:NOW})))}
     process.stdout.write("@@"+JSON.stringify({out,reqs,lines,prompts:["SCREENER","GENERAL"].map((k)=>R.buildSystemPrompt(k,{},[]).replace(/Timestamp: \\S+/,""))}));process.exit(0)`;
   const read = (root) => execFileSync(process.execPath, ["--input-type=module", "-e", script, root], { env: { ...process.env, MERIDIAN_DATA_DIR: TMP }, stdio: ["ignore", "pipe", "ignore"] }).toString().split("@@")[1];

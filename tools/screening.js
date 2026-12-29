@@ -476,10 +476,14 @@ async function discoverSteadyEnvelope(s, byAddr) {
 }
 
 const TOP_PERFORMERS_TIMEFRAME = "24h";
-const TOP_PERFORMERS_URL = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=pool_type=dlmm`;
+// The envelope's safety clauses. The API's rows carry no such flags, so the client-side checks (critical_warnings,
+// single_ownership) never fire: only the server can keep a flagged pool out. If it ever refused a clause the
+// list would be skipped and logged, never read without them.
+const SAFETY_CLAUSES = ["base_token_has_critical_warnings=false", "quote_token_has_critical_warnings=false", "base_token_has_high_single_ownership=false"];
+const TOP_PERFORMERS_URL = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=${encodeURIComponent(["pool_type=dlmm", ...SAFETY_CLAUSES].join("&&"))}`;
 /**
  * Top Performers discovery: Ingest top DLMM pools directly from Meteora Top Performers tab.
- * Endpoint: category=top&timeframe=24h&filter_by=pool_type=dlmm
+ * Endpoint: category=top&timeframe=24h&filter_by=pool_type=dlmm + SAFETY_CLAUSES
  */
 export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
   const res = await fetchWithDeadline(TOP_PERFORMERS_URL, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
@@ -509,10 +513,8 @@ export async function fetchPoolsAtTimeframe(addresses, timeframe) {
 /** The limits the envelope is fetched with, as filter clauses for a 1h / 2h list; the fee and volume minimums are the lists' own. */
 function topListLimits(s, now) {
   return [
-    "base_token_has_critical_warnings=false",
-    "quote_token_has_critical_warnings=false",
+    ...SAFETY_CLAUSES,
     s.excludeHighSupplyConcentration ? "base_token_has_high_supply_concentration=false" : null,
-    "base_token_has_high_single_ownership=false",
     `base_token_market_cap>=${RANK_ENVELOPE.minMcap}`,
     `base_token_market_cap<=${RANK_ENVELOPE.maxMcap}`,
     `base_token_holders>=${RANK_ENVELOPE.minHolders}`,
@@ -526,28 +528,30 @@ function topListLimits(s, now) {
 
 /**
  * The lists of `windows`, all at once inside one POOL_DETAIL_TIMEOUT_MS, up to `limit` pools each. A list
- * that fails is left out; none is asked for while the shared rate gate is paused.
+ * that fails is left out. While the shared rate gate is paused the 1h and 2h lists are not asked for; the
+ * 24h list neither reads nor feeds the gate, as before the other two existed.
  * → { lists: [{ window, rows }], requests, failed: [text] }
  */
 async function fetchTopLists(windows, limit, s) {
-  if (_rateGate?.isPaused(Date.now())) return { lists: [], requests: 0, failed: ["discovery API paused after a rate limit"] };
   const now = Date.now();
+  const paused = _rateGate?.isPaused(now) ? windows.filter((w) => w !== TOP_PERFORMERS_TIMEFRAME) : [];
+  const asked = windows.filter((w) => !paused.includes(w));
   const age = { minHours: s.minTokenAgeHours, maxHours: s.maxTokenAgeHours };
   const read = async (window) => {
     const own = window === TOP_PERFORMERS_TIMEFRAME;
     const url = own ? TOP_PERFORMERS_URL : topListUrl(POOL_DISCOVERY_BASE, window, topListLimits(s, now));
     const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Top performers" });
-    _rateGate?.note(res, Date.now());
+    if (!own) _rateGate?.note(res, Date.now());
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const data = (await res.json())?.data;
     const rows = (Array.isArray(data) ? data : []).filter((p) => p?.pool_address && p.pool_type === "dlmm");
     if (own) return rows.slice(0, limit); // as before: the first rows, whatever they are
     return rows.filter((p) => quoteTokenRejectReason(p) == null && Number(p.tvl) >= RANK_ENVELOPE.minTvl && tokenAgeAllowed(p.token_x?.created_at, age, now)).slice(0, limit);
   };
-  const done = await Promise.allSettled(windows.map(read));
-  const lists = [], failed = [];
-  done.forEach((r, i) => (r.status === "fulfilled" ? lists.push({ window: windows[i], rows: r.value }) : failed.push(`${windows[i]}: ${r.reason?.message || r.reason}`)));
-  return { lists, requests: windows.length, failed };
+  const done = await Promise.allSettled(asked.map(read));
+  const lists = [], failed = paused.length ? [`${paused.join(", ")}: discovery API paused after a rate limit`] : [];
+  done.forEach((r, i) => (r.status === "fulfilled" ? lists.push({ window: asked[i], rows: r.value }) : failed.push(`${asked[i]}: ${r.reason?.message || r.reason}`)));
+  return { lists, requests: asked.length, failed };
 }
 
 /**

@@ -29,12 +29,12 @@ globalThis.fetch = async (url) => {
     const data = batch.split(",").filter((a) => !U.missing.includes(a)).map(at1h);
     return { ok, status: ok ? 200 : 500, statusText: "x", headers: new Headers(), json: async () => ({ data: structuredClone(data) }) };
   }
-  requests.push(u.replace(/created_at[<>]=\d+/g, "created_at"));
+  requests.push(u.replace(/(category=top&timeframe=24h&filter_by=pool_type=dlmm)&&.*/, "$1").replace(/created_at[<>]=\d+/g, "created_at"));
   const one = /filter_by=pool_address=(\w+)/.exec(u)?.[1];
   const hour = u.includes("timeframe=1h") || u.includes("timeframe=5m");
   let data;
   if (one) data = U.pools.filter((p) => p.pool_address === one).map((p) => ({ ...p, ...(hour ? U.hour[one] : {}) }));
-  else if (u.includes("filter_by=pool_type=dlmm")) data = U.top.map((a) => (oracle && !U.missing.includes(a) ? withDay(a) : U.pools.find((p) => p.pool_address === a))); // Top Performers, 24h
+  else if (u.includes("category=top&timeframe=24h")) data = U.top.map((a) => (oracle && !U.missing.includes(a) ? withDay(a) : U.pools.find((p) => p.pool_address === a))); // Top Performers, 24h
   else if (hour) data = U.envelope.map((a) => ({ ...U.pools.find((p) => p.pool_address === a), ...U.hour[a] }));
   else data = U.steady.map((a) => U.pools.find((p) => p.pool_address === a));
   return { ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => ({ data: structuredClone(data) }) };
