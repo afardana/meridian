@@ -104,7 +104,14 @@ export function makeDocStore(name, file, emptyValue, deps = {}) {
     }
   }
 
+  // Under pg a store that was never read must not be written: the stored document would be replaced by
+  // whatever default its caller fell back to (signal-weights, 2026-12-29).
+  function assertRead(action) {
+    if (isPg() && !cache) throw new Error(`doc store "${name}" not initialised — ${action} refused, the stored document was never read (pg backend).`);
+  }
+
   function set(value) {
+    assertRead("write");
     cache = value;
     counters.sets++;
     persist();
@@ -116,6 +123,7 @@ export function makeDocStore(name, file, emptyValue, deps = {}) {
    * value at once; durability waits for the caller's set().
    */
   function stage(value) {
+    assertRead("change");
     cache = value;
   }
 
