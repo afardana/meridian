@@ -2383,7 +2383,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
     // Closed and recorded before: only what is left of its token in the wallet is sold (a straddle that stopped late).
     if (result?.already_closed && result.base_mint && !args.skip_swap) {
       const left = await afterCloseSwapCall({ base_mint: result.base_mint, pool_name: result.pool_name }, args).catch((e) => { log("executor_warn", `Leftover of a closed position not sold: ${e.message}`); return null; });
-      if (left?.swapped) {
+      if (left?.swapped && left.result) { // no result = a retry found nothing left, nothing known to be sold
         result.leftover_sold = true;
         const r = left.result, landed = Number(r?.amount_out_landed);
         const sol = (r?.amount_out_source === "tx_meta" && landed > 0 ? landed : Number(r?.amount_out)) / 1e9;
