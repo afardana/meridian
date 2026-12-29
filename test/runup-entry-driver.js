@@ -240,6 +240,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   ];
   const out = {};
   for (const mode of cfg.modes) {
+    if (cfg.rangeMode) T.config.screening.runupEntryRangeMode = cfg.rangeMode;
     T.config.screening.runupEntryMode = mode;
     out[mode] = [];
     for (const [o, a] of cases) {

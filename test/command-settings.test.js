@@ -136,7 +136,7 @@ test("HTTP: GET /command/settings serves the menu table with explanations and cu
     const keys = doc.items.map((i) => i.key);
     assert.deepEqual(keys, menu.allMenuKeys(config));
     assert.deepEqual([...keys].sort(), Object.keys(SETTINGS_HELP).sort());
-    assert.equal(keys.length, 58); // 43 + the three LLM-page models (2026-12-09) + the four degen-lane keys + harvestStraddleDecisionMode (2026-12-27) + sameTokenPoolPreference, degenMaxBotHoldersPct, the five run-up entry keys (2026-12-28)
+    assert.equal(keys.length, 59); // 43 + the three LLM-page models (2026-12-09) + the four degen-lane keys + harvestStraddleDecisionMode (2026-12-27) + sameTokenPoolPreference, degenMaxBotHoldersPct, the five run-up entry keys (2026-12-28), runupEntryRangeMode (2026-12-29)
     for (const it of doc.items) {
       const h = SETTINGS_HELP[it.key];
       assert.equal(it.label, h.label);

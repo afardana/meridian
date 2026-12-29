@@ -15,7 +15,8 @@ import { formatSimilarDeploysLine } from "./lessons.js";
 import { formatTopLperStyle } from "./lper-signal.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
-import { runupCandidateLine, runupEntryConfig } from "./runup-entry.js";
+import { runupCandidateLine, runupEntryConfig, runupRangeFacts } from "./runup-entry.js";
+import { peekPoolEntry } from "./pump-gate.js";
 import { poolChoiceLine } from "./same-token-pool.js";
 import { NO_STORY, tokenStory } from "./token-story.js";
 import { degenCandidateLine, degenLaneConfig, degenPromptSentence } from "./tvl-lane.js";
@@ -65,11 +66,17 @@ export function cycleEvidence(passing, { lpStudies = {}, trackedWallets = 0 } = 
   };
 }
 
+/** What the model may choose for a run-up entry, from figures already fetched (the 24h ones: pump-gate.js' cache). */
+function runupRange(pool, amountSol, now) {
+  const seen = peekPoolEntry(pool.pool, now);
+  return runupRangeFacts({ pool, timeframe: config.screening.timeframe, amountSol, change24hPct: seen?.change, stats: seen?.stats }, runupEntryConfig(config.screening, config.management));
+}
+
 /**
  * One candidate's block. ctx: { deployUsd, lpStudy, activeBin, evidence, comparable } — comparable = every
  * candidate's figures cover the same window, so the fee_efficiency ranking means something.
  */
-export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, lpStudy = null, activeBin = null, evidence, comparable = true, check = null, now = Date.now() }) {
+export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploySol = null, lpStudy = null, activeBin = null, evidence, comparable = true, check = null, now = Date.now() }) {
   const s = config.screening;
   const window = rowWindow(pool);
   const sameWindow = window === screeningWindow();
@@ -113,6 +120,7 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, lpStud
       : null,
     // The executor decides on the screening window's change; a row over another window cannot tell.
     sameWindow ? runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: s.timeframe }, runupEntryConfig(s, config.management)) : null,
+    sameWindow ? runupRange(pool, check?.amountSol ?? deploySol, now) : null,
     evidence.wallets ? `smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map((w) => w.name).join(", ")})` : ""}` : null,
     activeBin != null ? `active_bin: ${activeBin}` : null,
     priceChange != null ? `1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${ti?.stats_1h?.net_buyers ?? "?"}` : null,
@@ -123,9 +131,9 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, lpStud
 }
 
 /** All blocks. `checks` = Map pool address → previewDeploy result; `activeBins` in candidate order. */
-export function candidateBlocks(passing, { deployUsd, lpStudies = {}, activeBins = [], evidence, checks = new Map(), now = Date.now() }) {
+export function candidateBlocks(passing, { deployUsd, deploySol = null, lpStudies = {}, activeBins = [], evidence, checks = new Map(), now = Date.now() }) {
   const comparable = new Set(passing.map((c) => rowWindow(c.pool))).size <= 1;
-  return passing.map((c, i) => candidateBlock(c, { deployUsd, lpStudy: lpStudies[c.pool.pool], activeBin: activeBins[i] ?? null, evidence, comparable, check: checks.get(c.pool.pool), now }));
+  return passing.map((c, i) => candidateBlock(c, { deployUsd, deploySol, lpStudy: lpStudies[c.pool.pool], activeBin: activeBins[i] ?? null, evidence, comparable, check: checks.get(c.pool.pool), now }));
 }
 
 function missingLine(evidence) {

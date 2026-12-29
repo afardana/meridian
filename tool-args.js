@@ -10,10 +10,9 @@ import { tools } from "./tools/definitions.js";
 // spelling of conviction="low" (deploy-sizing.js): dropping it would turn that call into a full-size deploy.
 const LEGACY_MODEL_ARGS = { deploy_position: ["tier"] };
 
-const ALLOWED = new Map(tools.map(({ function: f }) => [
-  f.name,
-  new Set([...Object.keys(f.parameters?.properties ?? {}), ...(LEGACY_MODEL_ARGS[f.name] ?? [])]),
-]));
+const SCHEMAS = new Map(tools.map(({ function: f }) => [f.name, f]));
+// Read per call: deploy_position's fields depend on the settings (tools/definitions.js).
+const allowedOf = (tool) => (SCHEMAS.has(tool) ? new Set([...Object.keys(SCHEMAS.get(tool).parameters?.properties ?? {}), ...(LEGACY_MODEL_ARGS[tool] ?? [])]) : null);
 
 /**
  * { args, dropped }: a new object with only the arguments a model may pass, and the names left out.
@@ -21,7 +20,7 @@ const ALLOWED = new Map(tools.map(({ function: f }) => [
  */
 export function sanitizeModelToolArgs(tool, args) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, dropped: [] };
-  const allowed = ALLOWED.get(tool);
+  const allowed = allowedOf(tool);
   const out = {};
   const dropped = [];
   for (const key of Object.keys(args)) {

@@ -96,6 +96,7 @@ export function straddleBaseShare(below, above, binStep) {
  * its direction and skew (the part that carries the judgment), while refusing would throw both away
  * for a rounding matter. Anything that is not a pair of plain non-negative integers of a plausible
  * size is not a range at all → ok:false (the caller lets the trend rule decide).
+ * `limits` may carry minBelow / minAbove / maxAbove (runup-entry.js); without them both sides share minSide.
  * → { ok, below, above, total, share, changed: [reasons] } | { ok:false, reason }
  */
 export function clampStraddleRange({ below, above, binStep, proceedsSol = null, limits = straddleRangeLimits() }) {
@@ -105,26 +106,28 @@ export function clampStraddleRange({ below, above, binStep, proceedsSol = null, 
   }
   if (!(Number(binStep) > 0)) return { ok: false, reason: "bin step unknown" };
   const { minSide, minTotal, maxTotal, maxBaseShare, minConvertSol } = limits;
+  const { minBelow = minSide, minAbove = minSide, maxAbove = Infinity } = limits;
   const changed = [];
   let b = below, a = above;
-  if (b < minSide) { b = minSide; changed.push(`below raised to ${minSide}`); }
-  if (a < minSide) { a = minSide; changed.push(`above raised to ${minSide}`); }
+  if (b < minBelow) { b = minBelow; changed.push(`below raised to ${minBelow}`); }
+  if (a < minAbove) { a = minAbove; changed.push(`above raised to ${minAbove}`); }
+  if (a > maxAbove) { a = maxAbove; changed.push(`above lowered to ${maxAbove}`); }
   const scaleTo = (total) => {
     const sides = total - 1; // the active bin is the last one
-    b = Math.min(sides - minSide, Math.max(minSide, Math.round((sides * b) / (b + a))));
+    b = Math.min(sides - minAbove, Math.max(minBelow, Math.round((sides * b) / (b + a))));
     a = sides - b;
   };
   if (b + a + 1 < minTotal) { scaleTo(minTotal); changed.push(`widened to ${minTotal} bins`); }
   if (b + a + 1 > maxTotal) { scaleTo(maxTotal); changed.push(`narrowed to ${maxTotal} bins`); }
   if (straddleBaseShare(b, a, binStep) > maxBaseShare) {
-    while (a > minSide && straddleBaseShare(b, a, binStep) > maxBaseShare) { a--; b++; }
+    while (a > minAbove && straddleBaseShare(b, a, binStep) > maxBaseShare) { a--; b++; }
     changed.push(`base share capped at ${Math.round(maxBaseShare * 100)}%`);
   }
   const proceeds = Number(proceedsSol);
   if (proceedsSol != null && Number.isFinite(proceeds)) {
     const enough = () => straddleBaseShare(b, a, binStep) * proceeds >= minConvertSol;
     if (!enough()) {
-      while (b > minSide && !enough() && straddleBaseShare(b - 1, a + 1, binStep) <= maxBaseShare) { b--; a++; }
+      while (b > minBelow && !enough() && straddleBaseShare(b - 1, a + 1, binStep) <= maxBaseShare) { b--; a++; }
       if (!enough()) return { ok: false, reason: `proceeds ◎${proceeds.toFixed(3)} too small to split` };
       changed.push(`above raised so that at least ◎${minConvertSol} is converted`);
     }

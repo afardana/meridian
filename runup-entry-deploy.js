@@ -17,7 +17,7 @@
 // Whenever money moved and no position came out of it, one Telegram line says so.
 
 import { straddleBaseShare } from "./straddle-range.js";
-import { buyTooSmall, runupFallbackStamp, runupShapeText } from "./runup-entry.js";
+import { buyTooSmall, runupFallbackStamp, runupFewerBinsAbove, runupShapeText } from "./runup-entry.js";
 import { isMintBeingSold, reserveMint } from "./mint-reservation.js";
 import { hasPendingMint, isOpenOutcome, openPending } from "./runup-pending.js";
 import { noteSlot, withDeadline } from "./tx-settle.js";
@@ -129,10 +129,18 @@ export async function deployRunupEntry({ args, plan: planned, d: deps }) {
     const preRaw = rawOf(before);
     if (preRaw == null) return await ladder("the wallet's token balance could not be read");
     const impactOf = (raw) => buyImpactPct(raw, dec, plan.buy_sol, pre.sol_per_base);
-    const check = await d.race(d.preCheck({
-      swapSol: plan.buy_sol, solPerBase: pre.sol_per_base, decX: dec, maxImpactPct: plan.max_impact_pct,
+    const quoted = (p) => d.race(d.preCheck({
+      swapSol: p.buy_sol, solPerBase: pre.sol_per_base, decX: dec, maxImpactPct: p.max_impact_pct,
       getQuote: (sol) => d.quote(sol, mint),
     }), PREFLIGHT_MS).catch((e) => ({ ok: false, reason: `the quote failed: ${text(e)}` }));
+    let check = await quoted(plan);
+    // A range the model chose that costs too much: once more with fewer bins above (one extra quote).
+    const fewer = check.ok ? null : runupFewerBinsAbove(plan, check.impactPct, pre.bin_step);
+    if (fewer && d.left() >= NEED_FOR_BUY_MS) {
+      say(`${check.reason} with ${plan.bins_above} bins above — trying ${fewer.bins_above}`);
+      check = await quoted(fewer);
+      if (check.ok) plan = fewer;
+    }
     if (!check.ok) return await ladder(check.reason, { impactPct: check.impactPct });
     if (d.left() < NEED_FOR_BUY_MS) return await ladder("the checks took too long");
 

@@ -135,6 +135,8 @@ export const RULE_MODE_SPECS = Object.freeze({
   // runup-entry.js runupEntryConfig() + config.js load (2026-12-28; no earlier parse). The two-sided
   // entry after a price rise: absent and any unknown value → shadow (log only — a typo never buys).
   runupEntryMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
+  // Who picks that entry's bins (2026-12-29): absent → llm (operator), any unknown value → fixed.
+  runupEntryRangeMode: spec({ allowed: Object.freeze(["fixed", "llm"]), fallback: "llm", unknown: "fixed", normalize: "strict", missing: "nullish" }),
   // same-token-pool.js sameTokenPreference() + config.js load (2026-12-28; no earlier parse).
   // Which eligible pool of a token is admitted: absent and any unknown value → fee_pct.
   sameTokenPoolPreference: spec({ allowed: Object.freeze(["fee_pct", "fee_rate"]), fallback: "fee_pct", normalize: "strict" }),

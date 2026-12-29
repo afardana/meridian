@@ -232,6 +232,9 @@ export const config = {
     runupEntryBinsBelow:    u.runupEntryBinsBelow    ?? RUNUP_DEFAULTS.binsBelow,
     runupEntryBinsAbove:    u.runupEntryBinsAbove    ?? RUNUP_DEFAULTS.binsAbove,
     runupEntryMaxImpactPct: u.runupEntryMaxImpactPct ?? null,
+    // Who names those bins: llm (default: the screener model may, inside the code's bounds; without an
+    // answer the two numbers above) | fixed (always the two numbers above).
+    runupEntryRangeMode:    modeFor("runupEntryRangeMode", u.runupEntryRangeMode),
     // ── Probe tier (plan #12, 2026-08-22) — removed 2026-10-10 (operator). A
     //    lower-conviction pick is deployed at management.deployAmountSol instead
     //    (deploy_position conviction:"low", deploy-sizing.js), with no slot cap.
@@ -1244,6 +1247,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (overrides == null || fresh.degenLaneMode !== undefined) s.degenLaneMode = degenLaneConfig(fresh, { warn: null }).configuredMode;
     if (overrides == null || fresh.sameTokenPoolPreference !== undefined) s.sameTokenPoolPreference = modeFor("sameTokenPoolPreference", fresh.sameTokenPoolPreference);
     if (overrides == null || fresh.runupEntryMode !== undefined) s.runupEntryMode = modeFor("runupEntryMode", fresh.runupEntryMode);
+    if (overrides == null || fresh.runupEntryRangeMode !== undefined) s.runupEntryRangeMode = modeFor("runupEntryRangeMode", fresh.runupEntryRangeMode);
     if (fresh.runupEntryMinChangePct != null) s.runupEntryMinChangePct = fresh.runupEntryMinChangePct;
     if (fresh.runupEntryBinsBelow != null) s.runupEntryBinsBelow = fresh.runupEntryBinsBelow;
     if (fresh.runupEntryBinsAbove != null) s.runupEntryBinsAbove = fresh.runupEntryBinsAbove;

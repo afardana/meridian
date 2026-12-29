@@ -111,6 +111,12 @@ async function loadPool(poolAddress, { fetchCandles = fetchPoolCandles, now = Da
   return entry;
 }
 
+/** What an earlier read of this pool left in the cache ({ change, stats }), or null. No request. */
+export function peekPoolEntry(poolAddress, now = Date.now()) {
+  const hit = _cache.get(poolAddress);
+  return hit && now - hit.at < CACHE_TTL_MS ? { change: hit.change, stats: hit.stats } : null;
+}
+
 export function _resetPumpGateCache() {
   _cache.clear();
 }

@@ -24,7 +24,8 @@ const X = await import("../tx-settle.js");
 const { straddleBaseShare } = await import("../straddle-range.js");
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b} (±${tol})`);
-const DEFAULTS = { runupEntryMode: "enforce", runupEntryMinChangePct: 20, runupEntryBinsBelow: 54, runupEntryBinsAbove: 5, runupEntryMaxImpactPct: null };
+// Range mode fixed throughout: this file is the behaviour before the model could name the range (runup-range.test.js).
+const DEFAULTS = { runupEntryMode: "enforce", runupEntryRangeMode: "fixed", runupEntryMinChangePct: 20, runupEntryBinsBelow: 54, runupEntryBinsAbove: 5, runupEntryMaxImpactPct: null };
 
 let notices = [], sleeps = 0;
 let CUR = null; // the scenario whose clock runs
@@ -55,12 +56,12 @@ const t = (name, fn) => test(name, async () => { closeAll(); await fn(); });
 test("config: defaults, bounds, one 70-bin account, the straddle's impact cap unless its own", () => {
   const warned = [];
   const cfg = (s, m = { harvestStraddleMaxImpactPct: 2 }) => R.runupEntryConfig(s, m, { warn: (x) => warned.push(x) });
-  assert.deepEqual(cfg({}), { mode: "shadow", minChangePct: 20, below: 54, above: 5, maxImpactPct: 2 });
+  assert.deepEqual(cfg({}), { mode: "shadow", rangeMode: "llm", minChangePct: 20, below: 54, above: 5, maxImpactPct: 2 });
   assert.equal(cfg({}, {}).maxImpactPct, 3);
   assert.equal(cfg({ runupEntryMaxImpactPct: 1.5 }).maxImpactPct, 1.5);
   for (const m of ["ENFORCE", "on", "", null, 1]) assert.equal(cfg({ runupEntryMode: m }).mode, "shadow");
   assert.equal(warned.length, 0);
-  assert.deepEqual(cfg({ runupEntryBinsBelow: 64, runupEntryBinsAbove: 5 }), { mode: "shadow", minChangePct: 20, below: 64, above: 5, maxImpactPct: 2 });
+  assert.deepEqual(cfg({ runupEntryBinsBelow: 64, runupEntryBinsAbove: 5 }), { mode: "shadow", rangeMode: "llm", minChangePct: 20, below: 64, above: 5, maxImpactPct: 2 });
   const wide = cfg({ runupEntryBinsBelow: 64, runupEntryBinsAbove: 6 });
   assert.deepEqual([wide.below, wide.above], [54, 5], "71 bins do not fit");
   const junk = cfg({ runupEntryMinChangePct: 0, runupEntryBinsBelow: 34, runupEntryBinsAbove: 21, runupEntryMaxImpactPct: 11 });

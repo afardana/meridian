@@ -44,6 +44,7 @@ const KEYS = {
   graceBackstopStopMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   sameTokenPoolPreference:         [["fee_pct", "fee_rate"],             "fee_pct",   "fee_pct",  false],
   runupEntryMode:                  [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
+  runupEntryRangeMode:             [["fixed", "llm"],                    "llm",       "fixed",    false],
   degenLaneMode:                   [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   harvestStraddleDecisionMode:     [["rule", "shadow", "llm"],           "rule",      "rule",     false],
   freshLaneMode:                   [["off", "shadow"],                   "shadow",    "shadow",   false],
@@ -119,6 +120,8 @@ const LEGACY = {
   // added 2026-12-28 (same-token-pool.js): no earlier parse; absent and unknown → fee_pct
   sameTokenPoolPreference: (x) => (x === "fee_rate" ? x : "fee_pct"),
   // added 2026-12-28 (runup-entry.js): no earlier parse; absent and unknown → shadow
+  // added 2026-12-29 (runup-entry.js): no earlier parse; absent → llm, unknown → fixed
+  runupEntryRangeMode: (x) => (x == null || x === "llm" ? "llm" : "fixed"),
   runupEntryMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   degenLaneMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-11-27 (fresh-lane.js): no earlier parse; the spec IS the definition

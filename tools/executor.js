@@ -73,7 +73,7 @@ import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
-import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
+import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupRangeNoteText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintClose, beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
@@ -1115,6 +1115,7 @@ const toolMap = {
       runupEntryBinsBelow: ["screening", "runupEntryBinsBelow"],
       runupEntryBinsAbove: ["screening", "runupEntryBinsAbove"],
       runupEntryMaxImpactPct: ["screening", "runupEntryMaxImpactPct"],
+      runupEntryRangeMode: ["screening", "runupEntryRangeMode"],
       // Plan #12 (2026-08-22): steady-pool envelope. (The probe tier keys were removed
       // 2026-10-10 — lower-conviction deploys use deployAmountSol.)
       rankSteadyEnvelopeEnabled: ["screening", "rankSteadyEnvelopeEnabled"],
@@ -1331,7 +1332,7 @@ const toolMap = {
       }
       if (match[0] === "harvestStraddleDecisionMode" && !STRADDLE_DECISION_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "sameTokenPoolPreference" && !SAME_TOKEN_POOL_PREFERENCES.includes(val)) { unknown.push(key); continue; }
-      if (match[0] === "runupEntryMode" && !isValidRunupValue(match[0], val)) { unknown.push(key); continue; }
+      if ((match[0] === "runupEntryMode" || match[0] === "runupEntryRangeMode") && !isValidRunupValue(match[0], val)) { unknown.push(key); continue; }
       if (RUNUP_NUMERIC_KEYS.includes(match[0])) {
         // The two sides must fit one position account together, also when both change in this call.
         const otherKey = { runupEntryBinsBelow: "runupEntryBinsAbove", runupEntryBinsAbove: "runupEntryBinsBelow" }[match[0]];
@@ -2596,6 +2597,8 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
  */
 async function deployWithRunup(deploy, args, plan) {
   const pair = args.pool_name || String(args.pool_address).slice(0, 8);
+  const rangeNote = runupRangeNoteText(plan);
+  if (rangeNote) log("deploy", `[RUNUP_ENTRY] ${pair}: ${rangeNote}`);
   if (plan.mode !== "enforce") {
     const small = buyTooSmall(plan.buy_sol);
     log("deploy", `[RUNUP_ENTRY_SHADOW] would open ${runupShapeText(plan)} on ${pair}: ◎${plan.buy_sol} of ◎${plan.total_sol} bought as the token${small ? ` — but SOL-only: ${small}` : ""} (runupEntryMode=shadow)`);
@@ -2832,6 +2835,9 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
   switch (name) {
     case "deploy_position": {
       // Before anything below fills in defaults (runup-entry.js).
+      // The model's range for a run-up entry (runup_bins_*): read here, never an argument of the deploy itself.
+      const askedRunup = { below: args.runup_bins_below, above: args.runup_bins_above };
+      delete args.runup_bins_below; delete args.runup_bins_above;
       const botsRange = rangeIsBotsChoice(args, defaultRange, config.strategy.strategy);
       if (modelCall) fillDeployFacts(args, modelCall.poolFacts);
       // existing_position is set only by the rebalance check below — never taken from tool args.
@@ -3052,9 +3058,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       const runup = botsRange
         ? runupEntryPlan({
           changePct: poolThresholds.entryMarketData?.entry_price_change_pct, binStep: poolThresholds.binStep, amountSol: amountY,
-          timeframe: config.screening.timeframe || "1h", cfg: runupEntryConfig(config.screening, config.management),
+          timeframe: config.screening.timeframe || "1h", cfg: runupEntryConfig(config.screening, config.management), asked: askedRunup,
         })
         : null;
+      if (!runup && (askedRunup.below != null || askedRunup.above != null)) log("executor", `[RUNUP_ENTRY] ${args.pool_name || String(args.pool_address).slice(0, 8)}: runup_bins ignored, this deploy is not a run-up entry`);
       return { pass: true, ...(runup ? { runup } : {}) };
     }
 

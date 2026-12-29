@@ -3028,7 +3028,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       positionsLine: `${positionsTowardCap(prePositions.positions)}/${config.risk.maxPositions}${config.risk.maxPositionsExcludeHold === true ? ` (held positions excluded; ${prePositions.total_positions} open in total)` : ""}`,
       sol: currentBalance.sol, deployAmount, timingAdvisory, evidence,
       blocks: candidateBlocks(passing, {
-        deployUsd, lpStudies, evidence, checks,
+        deployUsd, deploySol: deployAmount, lpStudies, evidence, checks,
         activeBins: activeBinResults.map((r) => (r.status === "fulfilled" ? r.value?.binId : null)),
       }),
       hasDegen: passing.some((c) => c.pool?._degenLane),

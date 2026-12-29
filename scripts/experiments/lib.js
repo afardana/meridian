@@ -1420,11 +1420,19 @@ function reportRunupEntry(def, records, { now = Date.now() } = {}) {
   const days = since == null ? null : (now - since) / DAY_MS;
   const due = two.length >= 20 || (days != null && days >= 21);
   const positive = two.length ? net(two) > 0 : null;
+  const splitBy = (rows, key) => {
+    const groups = {};
+    for (const r of rows) (groups[key(r)] ??= []).push(r);
+    return Object.fromEntries(Object.entries(groups).map(([k, l]) => [k, { n: l.length, net_sol: r6(net(l)), disasters: l.filter(isDisaster).length, entry_cost_sol: r6(l.reduce((s, r) => s + (num(r.entry_cost_sol) ?? 0), 0)) }]));
+  };
   return {
     n: two.length, days: days == null ? null : r4(days), review_due: due,
     net_sol: r6(net(two)), disasters: two.filter(isDisaster).length, entry_cost_sol: r6(two.reduce((s, r) => s + (num(r.entry_cost_sol) ?? 0), 0)),
     under_100k: two.filter((r) => num(r.entry_tvl) != null && Number(r.entry_tvl) < 100_000).length,
-    entries: two.map((r) => ({ ...recordRef(r), change_pct: num(r.runup_entry?.change_pct), entry_tvl: num(r.entry_tvl), capital_sol: num(r.amount_sol), net_sol: r6(netSol(r)), pnl_pct: num(r.pnl_pct), entry_cost_sol: num(r.entry_cost_sol) })),
+    entries: two.map((r) => ({ ...recordRef(r), change_pct: num(r.runup_entry?.change_pct), entry_tvl: num(r.entry_tvl), capital_sol: num(r.amount_sol), net_sol: r6(netSol(r)), pnl_pct: num(r.pnl_pct), entry_cost_sol: num(r.entry_cost_sol), bins_below: num(r.runup_entry?.bins_below), bins_above: num(r.runup_entry?.bins_above), range: r.runup_entry?.range_source ?? "fixed" })),
+    // The review's split (2026-12-29): who named the range, and how many bins above.
+    by_range: splitBy(two, (r) => r.runup_entry?.range_source ?? "fixed"),
+    by_bins_above: splitBy(two, (r) => { const a = num(r.runup_entry?.bins_above); return a == null ? "unknown" : a <= 4 ? "1-4" : a <= 9 ? "5-9" : "10-20"; }),
     sol_only: { n: ladders.length, net_sol: r6(net(ladders)), reasons: ladders.reduce((o, r) => { const k = String(r.runup_entry.fallback).replace(/◎?[\d.]+%?/g, "N"); o[k] = (o[k] || 0) + 1; return o; }, {}) },
     shadow: { n: shadow.length, net_sol: r6(net(shadow)), disasters: shadow.filter(isDisaster).length, too_small: shadow.filter((r) => r.runup_entry_shadow.fallback).length },
     net_positive: positive, vs_modelled_ladder: null,

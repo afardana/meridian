@@ -41,6 +41,10 @@ A purchase under ◎0.05 is not made. At 54 / 5 that is every deploy under about
 including the lower-conviction size, so those stay SOL-only. So does a deploy whose shape the model named
 itself (curve, bidask).
 
+Since 2026-12-29 (`runupEntryRangeMode`, default llm) the model may name the two sides per deploy: also
+recorded are `range_source` (llm | settings; absent = mode fixed), `range_asked`, `range_clamped`,
+`range_unusable` and `range_reduced_from` (bins above before the impact cap forced fewer).
+
 ## Review rule
 Written before any data. Report to the operator at 20 closed two-sided run-up entries, or 21 days
 after the first one, whichever comes first. The report lists per entry the recorded net result and
@@ -56,12 +60,34 @@ Otherwise: a proposal to switch `runupEntryMode` to shadow. The operator decides
 automatically. Entries under $100k TVL are listed separately. SOL-only fallbacks and shadow records
 are context, not counted.
 
+**Split added 2026-12-29, before any model-chosen entry existed.** The report also lists the entries by who
+named the range (llm / settings / fixed) and by bins above (1-4, 5-9, 10-20): count, net, count at −10 % or
+worse, entry cost (`by_range`, `by_bins_above` in the grader). The two conditions are applied to all entries
+together, as registered, and shown per range source as well. If the llm entries alone fail them and the
+others do not, the proposal is `runupEntryRangeMode: "fixed"`, not switching the entry off. At 20 entries the
+groups will be small: a difference between them is an indication, not a result.
+
 ## Counterfactual
 The SOL-only ladder on the same entry is **modelled, not observed**: the bin model of the research
 (`docs/research/data/2026-12-28-entry-range/`, local: `sim.mjs`, `main.mjs`) over the position's own
 `price_ticks`, with the ladder width the call asked for. Two differences to state in the report:
 the model's fees are calibrated, not measured; and the model did not apply the unfilled-ladder cap to
 two-sided ranges, the bot does (more than 25 bins above the top with PnL under 1 %).
+
+## Bins above on past entries (exploratory, 2026-12-29)
+Same model, entries, costs and exit rules as the research above, 6 h paths, 54 bins below (49 for 20 above),
+entries after a rise of 20 % or more. Net ◎ per 1 SOL each, difference to the SOL-only 54-bin ladder in brackets.
+
+| bins above | 0 | 1 | 3 | 5 | 10 | 15 | 20 |
+|---|---|---|---|---|---|---|---|
+| bot and declined, all ages (117) | +1.00 | +0.63 (−0.37) | +1.02 (+0.02) | +0.96 (−0.04) | +0.47 (−0.53) | +0.47 (−0.54) | +0.05 (−0.95) |
+| operator, all ages (106) | −0.68 | −0.78 (−0.09) | −1.04 (−0.35) | −1.55 (−0.87) | −1.56 (−0.88) | −2.27 (−1.59) | −2.47 (−1.78) |
+| both, token under 24 h (79) | −1.04 | −1.25 (−0.21) | −1.19 (−0.14) | −1.57 (−0.53) | −1.30 (−0.26) | −1.79 (−0.75) | −2.08 (−1.04) |
+| both, token under 2 h (9) | −0.30 | −0.31 | −0.31 | −0.30 | −0.31 | −0.62 | −0.66 |
+
+For tokens of 6–24 h alone the differences are small and of both signs (18 and 29 entries): one cell of many
+(15 above, bot, +◎0.38, interval 0.03 … 0.84) is above zero and is not confirmed by the operator entries
+(+◎0.02). With fee income halved, 1 to 15 bins above are worse than the ladder in every group of 15 or more.
 
 ## Grading log
 - 2026-12-28: registered, no records yet (0 / 20).

@@ -10,13 +10,17 @@
 // >= +20 % hour no two-sided range beat the SOL-only ladder after costs. 54 / 5 was the least harmful
 // pair (−0.28 % of capital per entry, 90 % CI −0.75 … +0.09). Built on the operator's instruction.
 //
+// runupEntryRangeMode llm (2026-12-29, operator): the screener model may name the two sides of such an
+// entry (deploy_position runup_bins_below / runup_bins_above); fixed: always the settings above.
+//
 // Pure: no I/O and no config import.
 
 import { modeFor } from "./rule-mode.js";
-import { straddleBaseShare } from "./straddle-range.js";
+import { clampStraddleRange, straddleBaseShare, STRADDLE_RANGE_HARD } from "./straddle-range.js";
 import { canonicalShape } from "./bin-shape.js";
 
 export const RUNUP_ENTRY_MODES = Object.freeze(["off", "shadow", "enforce"]);
+export const RUNUP_RANGE_MODES = Object.freeze(["fixed", "llm"]);
 export const RUNUP_DEFAULTS = Object.freeze({ minChangePct: 20, binsBelow: 54, binsAbove: 5 });
 export const RUNUP_ENTRY_SHAPE = "runup_two_sided";
 /** below >= the repo's 35-bin floor; with the active bin at most one 70-bin position account. */
@@ -38,6 +42,7 @@ const signed = (v) => `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`;
  */
 export function isValidRunupValue(key, raw, { other = null } = {}) {
   if (key === "runupEntryMode") return RUNUP_ENTRY_MODES.includes(raw);
+  if (key === "runupEntryRangeMode") return RUNUP_RANGE_MODES.includes(raw);
   if (key === "runupEntryMaxImpactPct" && raw === null) return true; // follow the straddle's cap
   const n = num(raw);
   if (n == null) return false;
@@ -92,6 +97,7 @@ export function runupEntryConfig(screening = {}, management = {}, { warn = _defa
   const own = pick("runupEntryMaxImpactPct", null);
   return {
     mode: modeFor("runupEntryMode", screening?.runupEntryMode),
+    rangeMode: modeFor("runupEntryRangeMode", screening?.runupEntryRangeMode),
     minChangePct: pick("runupEntryMinChangePct", RUNUP_DEFAULTS.minChangePct),
     below, above,
     maxImpactPct: own ?? Math.max(0.1, Number(management?.harvestStraddleMaxImpactPct ?? 3)),
@@ -122,20 +128,75 @@ export function rangeIsBotsChoice(args = {}, defaultRange = false, botStrategy =
   return defaultRange === true || !RANGE_ARGS.some(given);
 }
 
+/** May the model name the range (and is it told so)? Only while such entries are really opened. */
+export const runupRangeOffered = (cfg) => cfg.mode === "enforce" && cfg.rangeMode === "llm";
+
+/**
+ * The two sides of this entry. `asked` = what the model named ({ below, above }); a side it left out is
+ * the settings'. Brought inside RUNUP_BOUNDS by the straddle's own clamp, which keeps the direction and
+ * the skew; anything that is not a pair of whole numbers → the settings. `note` (absent in mode fixed)
+ * goes to the record: where the range came from and what was changed.
+ */
+export function resolveRunupRange(asked, cfg, binStep) {
+  const settings = { below: cfg.below, above: cfg.above };
+  if (cfg.rangeMode !== "llm") return settings;
+  const want = { below: asked?.below ?? null, above: asked?.above ?? null };
+  if (want.below == null && want.above == null) return { ...settings, note: { source: "settings" } };
+  const B = RUNUP_BOUNDS;
+  const c = clampStraddleRange({
+    below: want.below ?? cfg.below, above: want.above ?? cfg.above, binStep,
+    limits: { minSide: B.above[0], minBelow: B.below[0], minAbove: B.above[0], maxAbove: B.above[1], minTotal: B.below[0] + B.above[0] + 1, maxTotal: B.maxTotal, maxBaseShare: STRADDLE_RANGE_HARD.maxBaseShare },
+  });
+  // Model-written: only short scalars reach the record.
+  const said = Object.fromEntries(Object.entries(want).map(([k, v]) => [k, typeof v === "number" ? v : v == null ? null : String(v).slice(0, 20)]));
+  if (!c.ok) return { ...settings, note: { source: "settings", asked: said, why: c.reason } };
+  return { below: c.below, above: c.above, note: { source: "llm", asked: said, ...(c.changed.length ? { clamped: c.changed.join(", ") } : {}) } };
+}
+
+/** `−54/+8 bins chosen by the model (asked −60/+12: narrowed to 70 bins)`; null when there is nothing to say. */
+export function runupRangeNoteText(plan) {
+  const n = plan?.range;
+  if (!n?.asked) return null;
+  const said = `asked −${n.asked.below ?? "?"}/+${n.asked.above ?? "?"}`;
+  const got = `−${plan.bins_below}/+${plan.bins_above} bins`;
+  return n.source === "llm" ? `${got} chosen by the model${n.clamped ? ` (${said}: ${n.clamped})` : ""}` : `${got} from the settings, the model's range is not usable (${said}: ${n.why})`;
+}
+
 /**
  * The entry this deploy would get, or null when it does not qualify. `amountSol` = the final deploy
- * size: purchase and deposit together never exceed it.
+ * size: purchase and deposit together never exceed it. `asked` = the range the model named, if any.
  */
-export function runupEntryPlan({ changePct, binStep, amountSol, timeframe = null, cfg }) {
+export function runupEntryPlan({ changePct, binStep, amountSol, timeframe = null, cfg, asked = null }) {
   if (!runupQualifies(changePct, cfg)) return null;
   const total = num(amountSol);
-  const share = straddleBaseShare(cfg.below, cfg.above, binStep);
+  const { below, above, note } = resolveRunupRange(asked, cfg, binStep);
+  const share = straddleBaseShare(below, above, binStep);
   if (!(total > 0) || share == null) return null;
   return {
     mode: cfg.mode, change_pct: r(changePct, 2), timeframe,
-    bins_below: cfg.below, bins_above: cfg.above, base_share: share,
-    total_sol: total, buy_sol: Math.floor(total * share * 1e6) / 1e6, max_impact_pct: cfg.maxImpactPct,
+    bins_below: below, bins_above: above, base_share: share,
+    total_sol: total, buy_sol: buySolOf(total, share), max_impact_pct: cfg.maxImpactPct,
+    ...(note ? { range: note } : {}),
   };
+}
+const buySolOf = (total, share) => Math.floor(total * share * 1e6) / 1e6;
+
+/**
+ * A range the model chose whose purchase was quoted over the impact cap: the same entry with the most
+ * bins above whose purchase should fit, or null when none does (or the range is the settings').
+ * Estimate: impact proportional to the amount bought. A pool fee inside the impact makes the real one
+ * higher, and then the second quote refuses it; the cap itself is never relaxed.
+ */
+export function runupFewerBinsAbove(plan, impactPct, binStep) {
+  if (plan?.range?.source !== "llm" || !(impactPct > plan.max_impact_pct)) return null;
+  const fits = plan.buy_sol * (plan.max_impact_pct / impactPct);
+  for (let above = plan.bins_above - 1; above >= RUNUP_BOUNDS.above[0]; above--) {
+    const share = straddleBaseShare(plan.bins_below, above, binStep);
+    const buy_sol = buySolOf(plan.total_sol, share);
+    if (buyTooSmall(buy_sol)) return null;
+    if (buy_sol <= fits) return { ...plan, bins_above: above, base_share: share, buy_sol, range: { ...plan.range, reduced_from: plan.range.reduced_from ?? plan.bins_above } };
+  }
+  return null;
 }
 
 /** Why the purchase is too small to make, or null. */
@@ -148,9 +209,18 @@ export function runupShapeText(plan) {
   return `${plan.bins_below} below / ${plan.bins_above} above (pool ${signed(plan.change_pct)} % in ${plan.timeframe || "the window"})`;
 }
 
+/** Range source for the review's split: absent in mode fixed. */
+const rangeRecord = (n) => (n ? {
+  range_source: n.source,
+  ...(n.asked ? { range_asked: { ...n.asked } } : {}),
+  ...(n.clamped ? { range_clamped: n.clamped } : {}),
+  ...(n.why ? { range_unusable: n.why } : {}),
+  ...(n.reduced_from != null ? { range_reduced_from: n.reduced_from } : {}),
+} : {});
 const base = (plan) => ({
   mode: plan.mode, change_pct: plan.change_pct, timeframe: plan.timeframe,
   bins_below: plan.bins_below, bins_above: plan.bins_above, base_share: r(plan.base_share, 4),
+  ...rangeRecord(plan.range),
 });
 
 /** `runup_entry_shadow` on the position: what enforce would have opened (before any quote). */
@@ -181,7 +251,7 @@ export function runupEntryText(e) {
   const rise = `pool ${signed(e.change_pct)} % in ${e.timeframe || "the window"}`;
   return e.fallback
     ? `SOL-only ladder after a run-up (${rise}): ${e.fallback}`
-    : `two-sided after a run-up (${rise}): ${e.bins_below} bins below / ${e.bins_above} above, ◎${Number(e.buy_sol).toFixed(4)} bought as the token`;
+    : `two-sided after a run-up (${rise}): ${e.bins_below} bins below / ${e.bins_above} above${e.range_source === "llm" ? " (chosen by the model)" : ""}, ◎${Number(e.buy_sol).toFixed(4)} bought as the token`;
 }
 
 /** Perf-record fields: only what the position carries (`entry_shape` absent on every other entry). */
@@ -211,12 +281,48 @@ export function runupCandidateLine({ changePct, binStep, timeframe }, cfg) {
   if (cfg.mode !== "enforce" || !runupQualifies(changePct, cfg)) return null;
   const share = straddleBaseShare(cfg.below, cfg.above, binStep);
   if (share == null) return null;
-  return `  runup_entry: pool ${signed(changePct)} % in ${timeframe} — a deploy here opens ${cfg.below} bins below / ${cfg.above} above (≈ ${Math.round(share * 100)} % bought as the token)`;
+  const dflt = `${cfg.below} bins below / ${cfg.above} above (≈ ${Math.round(share * 100)} % bought as the token)`;
+  if (!runupRangeOffered(cfg)) return `  runup_entry: pool ${signed(changePct)} % in ${timeframe} — a deploy here opens ${dflt}`;
+  return `  runup_entry: pool ${signed(changePct)} % in ${timeframe} — a deploy here opens on both sides of the price; without a range from you: ${dflt}`;
+}
+
+const RANGE_EXAMPLES = [1, 3, 5, 10, 20];
+/**
+ * What the choice costs and the figures at hand, for a candidate with a runup_entry line; null unless the
+ * model may choose. `pool` = its candidate row, `stats` = pump-gate.js entry stats already in the cache.
+ */
+export function runupRangeFacts({ pool, timeframe, amountSol = null, change24hPct = null, stats = null }, cfg) {
+  if (!runupRangeOffered(cfg) || !runupQualifies(pool?.price_change_pct, cfg)) return null;
+  const step = Number(pool.bin_step), B = RUNUP_BOUNDS;
+  if (!(step > 0)) return null;
+  const share = (a) => straddleBaseShare(Math.min(cfg.below, B.maxTotal - 1 - a), a, step);
+  const total = num(amountSol);
+  const least = total > 0 ? Array.from({ length: B.above[1] }, (_, i) => i + 1).find((a) => !buyTooSmall(buySolOf(total, share(a)))) : null;
+  const pct = (v, d = 0) => { const n = num(v); return n == null ? null : `${n >= 0 ? "+" : ""}${n.toFixed(d)} %`; };
+  const toHigh = num(pool.price) > 0 && num(pool.max_price) > 0 ? (pool.price / pool.max_price - 1) * 100 : null;
+  const facts = [
+    `price ${pct(pool.price_change_pct)} in ${timeframe}`,
+    pct(change24hPct) ? `${pct(change24hPct)} in 24h` : null,
+    toHigh != null && toHigh <= 0 ? `${Math.abs(toHigh).toFixed(0)} % under the ${timeframe} high` : null,
+    num(stats?.offHighPct) != null ? `${Math.abs(stats.offHighPct).toFixed(0)} % under the 24h high` : null,
+    pct(pool.volume_change_pct) ? `volume ${pct(pool.volume_change_pct)} against the ${timeframe} before` : null,
+    num(pool.volatility) != null ? `volatility ${num(pool.volatility).toFixed(1)}` : null,
+    num(pool.fee_pct) != null ? `pool fee ${num(pool.fee_pct)} %` : null,
+  ].filter(Boolean);
+  return [
+    `  runup_range: runup_bins_below ${B.below[0]}-${B.below[1]}, runup_bins_above ${B.above[0]}-${B.above[1]}, at most ${B.maxTotal} bins with the active one; one bin = ${step / 100} % of price. Bought as the token: ${RANGE_EXAMPLES.map((a) => `${a} above ≈ ${Math.round(share(a) * 100)} %`).join(", ")}.` +
+      ` The purchase pays the swap fee plus its price impact and is refused over ${cfg.maxImpactPct} % in all.` +
+      (least == null && total > 0 ? ` At ◎${total} no choice reaches the ◎${RUNUP_MIN_BUY_SOL} minimum purchase: the deploy stays a SOL-only ladder.` : least > 1 ? ` At ◎${total} fewer than ${least} above stays a SOL-only ladder (purchase under ◎${RUNUP_MIN_BUY_SOL}).` : ""),
+    `  runup_facts: ${facts.join(", ")}`,
+  ].join("\n");
 }
 
 /** The sentence that replaced the anti-chase rule; null in shadow / off. */
 export function runupPromptSentence(cfg) {
   if (cfg.mode !== "enforce") return null;
+  if (runupRangeOffered(cfg)) {
+    return `RUN-UP ENTRY: a candidate with a "runup_entry:" line just rose ${cfg.minChangePct} % or more; the executor opens it on both sides of the price on its own (you still pass bins_above=0; naming shape=curve or shape=bidask keeps your own SOL-only ladder instead), so judge it on the same conviction bar as any other candidate. Its range is yours to name with runup_bins_below and runup_bins_above; left out, it is ${cfg.below} below / ${cfg.above} above. Bins above the price need a purchase of the token, earn while the price rises through them and lose if it falls; bins below hold SOL only. Tested on past run-ups, no range did better than the SOL-only ladder, and more bins above did worse on average.`;
+  }
   return `RUN-UP ENTRY: a candidate with a "runup_entry:" line just rose ${cfg.minChangePct} % or more; the executor opens it ${cfg.below} bins below / ${cfg.above} above the price on its own (you still pass bins_above=0; naming shape=curve or shape=bidask keeps your own SOL-only ladder instead), so judge it on the same conviction bar as any other candidate.`;
 }
 

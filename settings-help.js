@@ -34,7 +34,7 @@ import { tvlDistressRangeText } from "./tvl-floor-distress.js";
 import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
 import { DEGEN_LANE_MODES, degenRangeText } from "./tvl-lane.js";
 import { SAME_TOKEN_POOL_PREFERENCES } from "./same-token-pool.js";
-import { RUNUP_ENTRY_MODES, runupRangeText } from "./runup-entry.js";
+import { RUNUP_ENTRY_MODES, RUNUP_RANGE_MODES, runupRangeText } from "./runup-entry.js";
 import { GATEWAY_LABEL, GATEWAY_ROLE_ID } from "./llm-router.js";
 
 const distressAccepts = (key, unit) => {
@@ -304,14 +304,19 @@ export const SETTINGS_HELP = Object.freeze({
     help: "Price rise over the screening window (1h by default) from which a new deploy counts as a run-up entry. Lower = more deploys get the two-sided shape. No effect while Run-up entry is off.",
     accepts: `a % ${runupRangeText("runupEntryMinChangePct")}`,
   },
+  runupEntryRangeMode: {
+    label: "Run-up range", page: "strategy", kind: "choice", choices: [...RUNUP_RANGE_MODES], button: "Range",
+    help: "Who picks the bins of a run-up entry. llm (default): the screener model may name them per deploy, 35 to 64 below and 1 to 20 above, at most 70 in all; without a usable answer the two numbers below apply. fixed: always the two numbers below. More bins above means more of the deploy is bought as the token (5: about 8 %, 20: about 25 %) and did worse on average in past data.",
+    accepts: "fixed or llm",
+  },
   runupEntryBinsBelow: {
     label: "Run-up bins below", page: "strategy", kind: "number", unit: "bins", digits: 0,
-    help: "SOL bins under the price of a run-up entry. More bins = more room for a pullback and a smaller share bought as the token.",
+    help: "SOL bins under the price of a run-up entry (with Run-up range llm: used when the model names none). More bins = more room for a pullback and a smaller share bought as the token.",
     accepts: `a whole number, ${runupRangeText("runupEntryBinsBelow")}`,
   },
   runupEntryBinsAbove: {
     label: "Run-up bins above", page: "strategy", kind: "number", unit: "bins", digits: 0,
-    help: "Token bins above the price of a run-up entry. 5 means about 8 % of the deploy is bought as the token. More bins did worse in the research, because the price fell within two hours in about half the cases.",
+    help: "Token bins above the price of a run-up entry (with Run-up range llm: used when the model names none). 5 means about 8 % of the deploy is bought as the token. More bins did worse in the research, because the price fell within two hours in about half the cases.",
     accepts: `a whole number, ${runupRangeText("runupEntryBinsAbove")}`,
   },
   runupEntryMaxImpactPct: {

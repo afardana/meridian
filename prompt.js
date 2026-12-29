@@ -25,7 +25,7 @@ import { trackedLpWalletCount } from "./smart-wallets.js";
 function screeningForPrompt() {
   const {
     degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, degenMaxBotHoldersPct, sameTokenPoolPreference,
-    runupEntryMode, runupEntryMinChangePct, runupEntryBinsBelow, runupEntryBinsAbove, runupEntryMaxImpactPct, ...rest
+    runupEntryMode, runupEntryMinChangePct, runupEntryBinsBelow, runupEntryBinsAbove, runupEntryMaxImpactPct, runupEntryRangeMode, ...rest
   } = config.screening; // eslint-disable-line no-unused-vars
   return rest;
 }
