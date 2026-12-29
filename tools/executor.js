@@ -72,7 +72,7 @@ import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
-import { SAME_TOKEN_POOL_PREFERENCES, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
+import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
@@ -2758,17 +2758,19 @@ export async function previewDeploys(pools, common, { budgetMs = DEPLOY_PREVIEW_
   return out;
 }
 
-/** Is any shown candidate marked WOULD BE REFUSED? Such a set's decline is not remembered (screening-poller.js). */
-export const anyPreviewRefused = (checks) => [...checks.values()].some((c) => c.status === "refused");
+/** The pools marked WOULD BE REFUSED: a decline is no judgment on them (screening-poller.js). */
+export const previewRefusedPools = (checks) => [...checks].filter(([, c]) => c.status === "refused").map(([pool]) => pool);
 
 /**
  * After a decline: remember the shown pools the preview refused on a threshold of their own, exactly as the
  * executor does when a call is refused, so that the next cycle offers the token's next eligible pool. Before
- * the preview the model called, was refused, and the mark came from there.
+ * the preview the model called, was refused, and the mark came from there. A cycle skipped because the refusal
+ * still stands renews only a mark that has run out, or the refused pool would keep its sibling away for good.
  */
-export function markPreviewRefusals(pools, checks) {
+export function markPreviewRefusals(pools, checks, { onlyExpired = false } = {}) {
   for (const p of pools) {
     const c = checks.get(p.pool);
+    if (onlyExpired && deployRefusalOf(p.pool)) continue;
     if (c?.status === "refused" && c.mark) rememberPoolRefusal({ pool_address: p.pool, pool_name: p.name }, c.mark, c.reason);
   }
 }

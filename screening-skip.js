@@ -116,3 +116,78 @@ export function screeningSkipDecision({
   const verdict = verdictCacheDecision({ passing, cache: verdictCache, enabled: verdictCacheEnabled, ttlMin: verdictTtlMin, now, marginMs });
   return { kind: verdict.skip ? "verdict_cache" : null, declined, verdict };
 }
+
+// ── After the deploy check of each candidate (2026-12-29) ────────────────────────────────────
+export const REFUSAL_MEMORY_MAX = 300;
+const REFUSAL_MEMORY_MS = 24 * 60 * 60_000;
+
+/** A refusal without its figures: "tx/min 1.32 …" and "tx/min 0.12 …" are the same status. */
+export const refusalKey = (reason) => String(reason ?? "").replace(/\d[\d.,]*/g, "#");
+
+/**
+ * What each passing pool's deploy check means for asking the model, against `memory` (Map pool →
+ * Map refusalKey → last seen; written by rememberRefusals, only for refusals the model was shown and declined).
+ * A failed read says nothing: the pool counts as still refused while a remembered refusal was seen within
+ * `ttlMs`, else as not refused. → Map pool → refusal key, or "" (not refused)
+ */
+export function previewStatuses({ passing, checks, memory, ttlMs, now }) {
+  const out = new Map();
+  for (const { pool } of passing) {
+    const c = checks.get(pool.pool);
+    let key = "";
+    if (c?.status === "refused") key = refusalKey(c.reason);
+    else if (c?.status !== "ok") {
+      const last = [...(memory.get(pool.pool) ?? [])].sort((a, b) => b[1] - a[1])[0];
+      if (last && now - last[1] < ttlMs) key = last[0];
+    }
+    out.set(pool.pool, key);
+  }
+  return out;
+}
+
+/** The set's fingerprint with the refused pools' status; without a refused pool the plain fingerprint. */
+export function previewFingerprint(fp, statuses) {
+  const refused = [...statuses].filter(([, key]) => key).map(([pool, key]) => `${pool}=${key}`).sort();
+  return fp && refused.length ? `${fp}|${refused.join("|")}` : fp;
+}
+
+/**
+ * The third "do not ask again" check, run on the fresh deploy checks right before the question. Skips when
+ *  - the same set with the same statuses was declined within the cooldown (as the plain fingerprint), or
+ *  - no pool needs a judgment: each one is refused for a reason the model was already shown for it (the
+ *    executor would refuse it, so nothing deployable waits), or carries a fresh NO-DEPLOY verdict.
+ * A set without a refused pool is left to the two checks before it.
+ * @returns {{ skip, fp, statuses, refused: string[] }}
+ */
+export function previewSkipDecision({ candidateFp, passing, checks, memory, last, verdictCache, cooldownMin, verdictCacheEnabled, verdictTtlMin, now }) {
+  const ttlMs = Math.max(0, Number(cooldownMin ?? 30)) * 60_000;
+  const statuses = previewStatuses({ passing, checks, memory, ttlMs, now });
+  const fp = previewFingerprint(candidateFp, statuses);
+  const refused = [...statuses].filter(([, key]) => key).map(([pool]) => pool);
+  if (refused.length === 0) return { skip: false, fp, statuses, refused };
+  const sameSet = !!fp && fp === last?.fp && now - (last?.at ?? 0) < ttlMs;
+  const judge = new Set(verdictCacheDecision({ passing, cache: verdictCache, enabled: verdictCacheEnabled, ttlMin: verdictTtlMin, now }).needsJudgment.map((c) => c.pool.pool));
+  const known = (pool) => (statuses.get(pool) ? memory.get(pool)?.has(statuses.get(pool)) : false);
+  return { skip: sameSet || passing.every(({ pool }) => known(pool.pool) || !judge.has(pool.pool)), fp, statuses, refused };
+}
+
+/**
+ * Keep the memory current: `declined` (the model saw the set and did not deploy) adds each refusal; otherwise
+ * only refusals already known are marked as seen again.
+ */
+export function rememberRefusals({ passing, checks, memory, declined, now }) {
+  for (const { pool } of passing) {
+    const c = checks.get(pool.pool);
+    if (c?.status !== "refused") continue;
+    const key = refusalKey(c.reason);
+    const seen = memory.get(pool.pool);
+    if (!declined && !seen?.has(key)) continue;
+    const next = (seen ?? new Map()).set(key, now);
+    memory.delete(pool.pool); // re-insert: oldest first
+    memory.set(pool.pool, next);
+  }
+  for (const [pool, seen] of memory) {
+    for (const [key, at] of seen) if (now - at > REFUSAL_MEMORY_MS) seen.delete(key);
+    if (seen.size === 0 || memory.size > REFUSAL_MEMORY_MAX) memory.delete(pool);
+  }
+}

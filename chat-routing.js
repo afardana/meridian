@@ -14,6 +14,16 @@ export const isExplanationQuestion = (text) => EXPLANATION.test(String(text ?? "
 
 // Asking whether something was deployed. ("Can you deploy X?" is a request.)
 const PAST_QUESTION = /\b(?:did|didn['’]?t|have|haven['’]?t|has|hasn['’]?t|had) (?:you|we|i|the bot|it|meridian)\b|\bwhen (?:do|will|was|were|would)\b|\bhow (?:many|often)\b/i;
+const DEPLOY_ANY_FORM = /\bdeploy(?:ed|ing|s|ments?)?\b|\bopen(?:ed)? (?:a |any |the |new )*positions?\b/i;
+
+/** A question about past or possible deploys, for the tools it needs: the reasons, or whether and what. */
+export function isDeployQuestion(text) {
+  return isExplanationQuestion(text) || String(text ?? "").split(/[.!?]+(?=\s|$)|[\n;]/).some((s) => {
+    const m = DEPLOY_ANY_FORM.exec(s);
+    return !!m && PAST_QUESTION.test(s.slice(0, m.index));
+  });
+}
+
 // Told not to: the negation belongs to the deploy word itself ("don't wait, deploy X" does not).
 const NEGATED = /\b(?:do\s+not|don['’]?t|never|not|no|stop|without|avoid|shouldn['’]?t|mustn['’]?t)\s+(?:(?:want|like|need)\s+)?(?:(?:you|the bot|ever|even|just|please|to|any|anything|new|more|another|the|a)\s+)*$/i;
 const IMPERATIVE = /^\W*(?:(?:and|but|just|instead|please|now|then|rather|only)\b\W*)*$/i;

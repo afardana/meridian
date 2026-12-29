@@ -62,7 +62,7 @@ import { factsOfCandidate } from "./deploy-facts.js";
 import { chatRole } from "./chat-routing.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
-import { anyPreviewRefused, configKeySaves, executeTool, markPreviewRefusals, previewDeploys, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { configKeySaves, executeTool, markPreviewRefusals, previewDeploys, previewRefusedPools, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -155,7 +155,7 @@ import { formatMgmtWalletHeader } from "./mgmt-header.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getLpStudiesForCycle, peekCachedLpStudy, lperConsensusStyle } from "./lper-signal.js";
-import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache } from "./screening-skip.js";
+import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache, previewSkipDecision, rememberRefusals } from "./screening-skip.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
@@ -1183,6 +1183,7 @@ let _lastDeclinedCandidates = { fp: null, at: 0 };
 // 1-3 pools cycle through screening for hours (claude-cli plan quota). Entries
 // only written on a genuine judgment decline (not no-tool fallbacks, not failed
 // deploy attempts); cleared entirely on any successful deploy. In-memory.
+const _refusalMemory = new Map(); // pool → Map refusal → last seen: WOULD BE REFUSED marks the model was shown (screening-skip.js)
 const _verdictCache = new Map(); // pool_address → { at, mcap, holders, name }
 // The early run of the two checks above (efficiency review L1) skips only when at least this much
 // of the cooldown / verdict window remains, because it runs before work the late run waits for:
@@ -3006,6 +3007,19 @@ export async function runScreeningCycle({ silent = false } = {}) {
     const checks = await previewDeploys(passing.map((c) => c.pool), {
       amountSol: deployAmount, positions: prePositions.positions, balanceSol: currentBalance.sol, solPriceUsd: currentBalance.sol_price,
     });
+    // Third and last "do not ask again" check, on the fresh deploy checks: a refused pool the model has already
+    // been shown is no reason to ask again, nor to ask again about the pools it declined beside it.
+    const preview = previewSkipDecision({
+      candidateFp, passing, checks, memory: _refusalMemory, last: _lastDeclinedCandidates, verdictCache: _verdictCache,
+      cooldownMin: config.opportunity.retriggerCooldownMin, verdictCacheEnabled: config.screening.verdictCacheEnabled, verdictTtlMin: config.screening.verdictCacheTtlMin, now: Date.now(),
+    });
+    if (preview.skip) {
+      rememberRefusals({ passing, checks, memory: _refusalMemory, declined: false, now: Date.now() });
+      markPreviewRefusals(passing.map((c) => c.pool), checks, { onlyExpired: true });
+      screenReport = reportScreeningSkip({ kind: "preview_refused", refused: preview.refused, checks, passing });
+      recordFunnel();
+      return screenReport;
+    }
     const evidence = cycleEvidence(passing, { lpStudies, trackedWallets: trackedLpWalletCount() });
     const goal = screeningGoal({
       strategyBlock,
@@ -3057,11 +3071,12 @@ export async function runScreeningCycle({ silent = false } = {}) {
     // exclusive section deferred (screeningPollerMode=enforce) writes neither and is logged as
     // deploy_deferred.
     const outcome = screeningOutcomeBookkeeping({
-      deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, previewRefused: anyPreviewRefused(checks), candidateFp,
+      deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, refusedPools: previewRefusedPools(checks), candidateFp: preview.fp,
       verdictCacheEnabled: config.screening.verdictCacheEnabled, passing, content, now: Date.now,
     });
     if (!deployAttempted && !noToolFallback) markPreviewRefusals(passing.map((c) => c.pool), checks);
     if (outcome.declined !== "keep") _lastDeclinedCandidates = outcome.declined;
+    rememberRefusals({ passing, checks, memory: _refusalMemory, declined: outcome.declined !== "keep" && !deploySucceeded, now: Date.now() });
     if (outcome.clearVerdictCache) _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
     for (const [k, v] of outcome.verdictEntries) _verdictCache.set(k, v);
     const funnelAppend = buildFunnelReport(funnelStageCounts, funnelAllFiltered);
@@ -5587,7 +5602,15 @@ function buildFunnelReport(stageCounts, allFiltered = []) {
 }
 
 // Log + report of a "do not ask the model again" skip — the texts the cycle has always used.
-function reportScreeningSkip({ kind, declined, verdict, passing }) {
+function reportScreeningSkip({ kind, declined, verdict, refused, checks, passing }) {
+  if (kind === "preview_refused") {
+    const names = passing.filter((c) => refused.includes(c.pool.pool)).map((c) => `${c.pool.name}: ${checks.get(c.pool.pool)?.reason ?? "no fresh reading"}`).join("; ");
+    log("cron", `[SCREEN_SKIP_REFUSED] ${refused.length} of ${passing.length} candidate(s) would still be refused by the deploy check (${names}), the rest recently declined — skipping LLM re-ask until a status changes`);
+    return skipReportWithVerdict({
+      base: `Screening skipped — ${refused.length} of ${passing.length} candidate(s) would be refused by the deploy check${refused.length < passing.length ? ", the rest recently declined" : ""}: ${names}`,
+      now: Date.now(),
+    });
+  }
   if (kind === "declined_set") {
     log("cron", `Screening: identical candidate set declined ${Math.round(declined.ageMs / 60000)}m ago — skipping LLM re-ask (${declined.minLeft}m cooldown left)`);
     return skipReportWithVerdict({

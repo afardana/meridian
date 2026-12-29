@@ -137,7 +137,7 @@ export const DEPLOY_DEFERRED_REASON = "poller close in flight for > 60 s";
  * @returns {{ declined: { fp, at } | "keep", clearVerdictCache: boolean, verdictEntries: [key, value][],
  *            decision: { type, summary, reason, useContent } | null }}
  */
-export function screeningOutcomeBookkeeping({ deploySucceeded, deployAttempted, noToolFallback, gateRefused = false, previewRefused = false, candidateFp, verdictCacheEnabled, passing = [], content = "", now = Date.now }) {
+export function screeningOutcomeBookkeeping({ deploySucceeded, deployAttempted, noToolFallback, gateRefused = false, refusedPools = [], candidateFp, verdictCacheEnabled, passing = [], content = "", now = Date.now }) {
   const deferred = !deploySucceeded && !!gateRefused;
   let declined;
   let clearVerdictCache = false;
@@ -147,14 +147,11 @@ export function screeningOutcomeBookkeeping({ deploySucceeded, deployAttempted, 
     clearVerdictCache = true;
   } else if (deferred || noToolFallback) {
     declined = "keep";
-  } else if (previewRefused) {
-    // A shown pool was marked WOULD BE REFUSED: that can pass within minutes, so the set is asked again.
-    // Nothing is remembered; null, not "keep", because a decline always replaced the earlier set.
-    declined = { fp: null, at: 0 };
   } else {
     declined = candidateFp ? { fp: candidateFp, at: now() } : { fp: null, at: 0 };
     if (!deployAttempted && verdictCacheEnabled !== false) {
       for (const { pool } of passing) {
+        if (refusedPools.includes(pool.pool)) continue; // marked WOULD BE REFUSED: the model did not judge it
         verdictEntries.push([pool.pool, {
           at: now(),
           mcap: Number(pool.mcap) || 0,

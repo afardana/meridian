@@ -125,8 +125,10 @@ export function noteDeployRefusal({ name, pool, mint, feePct, reason }, now = Da
   _refused.set(pool, { at: now, reason: String(reason) });
   if (_refused.size > DEPLOY_REFUSAL_MAX) _refused.delete(_refused.keys().next().value);
   if (now - _eligible.at > ELIGIBLE_POOLS_TTL_MS) return null;
-  if (!(_eligible.byMint.get(mint) || []).some((o) => o.pool !== pool && !deployRefusalOf(o.pool, now))) return null;
-  return `[POOL_FEE_PREF] ${name}: the ${pct(feePct)} % pool was refused at deploy (${reason}) — using the token's next eligible pool for 30 min`;
+  const pools = _eligible.byMint.get(mint) || [];
+  if (!pools.some((o) => o.pool !== pool && !deployRefusalOf(o.pool, now))) return null;
+  const fee = feePct ?? pools.find((o) => o.pool === pool)?.fee_pct;
+  return `[POOL_FEE_PREF] ${name}: the ${fee == null ? "" : `${pct(fee)} % `}pool was refused at deploy (${reason}) — using the token's next eligible pool for 30 min`;
 }
 
 export function _resetDeployRefusalsForTests() { _refused.clear(); }

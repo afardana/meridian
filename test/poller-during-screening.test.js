@@ -363,7 +363,7 @@ test("index.js / agent.js wiring: the gate only in enforce, the whole executeToo
   assert.match(gate, /reason: `DEFERRED by the system: /);
   assert.ok(!/report NO DEPLOY/i.test(gate), "the refusal must not tell the model to report NO DEPLOY");
   // the cycle's bookkeeping goes through the pure function, with the refusal
-  assert.match(IDX, /const outcome = screeningOutcomeBookkeeping\(\{\n\s+deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, previewRefused: anyPreviewRefused\(checks\), candidateFp,\n\s+verdictCacheEnabled: config\.screening\.verdictCacheEnabled, passing, content, now: Date\.now,\n\s+\}\);\n\s+if \(!deployAttempted && !noToolFallback\) markPreviewRefusals[^\n]*\n\s+if \(outcome\.declined !== "keep"\) _lastDeclinedCandidates = outcome\.declined;\n\s+if \(outcome\.clearVerdictCache\) _verdictCache\.clear\(\);[^\n]*\n\s+for \(const \[k, v\] of outcome\.verdictEntries\) _verdictCache\.set\(k, v\);/);
+  assert.match(IDX, /const outcome = screeningOutcomeBookkeeping\(\{\n\s+deploySucceeded, deployAttempted, noToolFallback, gateRefused: !!gateRefusal, refusedPools: previewRefusedPools\(checks\), candidateFp: preview\.fp,\n\s+verdictCacheEnabled: config\.screening\.verdictCacheEnabled, passing, content, now: Date\.now,\n\s+\}\);\n\s+if \(!deployAttempted && !noToolFallback\) markPreviewRefusals[^\n]*\n\s+if \(outcome\.declined !== "keep"\) _lastDeclinedCandidates = outcome\.declined;\n\s+rememberRefusals\([^\n]*\n\s+if \(outcome\.clearVerdictCache\) _verdictCache\.clear\(\);[^\n]*\n\s+for \(const \[k, v\] of outcome\.verdictEntries\) _verdictCache\.set\(k, v\);/);
   const cyc0 = IDX.slice(IDX.indexOf("export async function runScreeningCycle("), IDX.indexOf("async function maybeRelaxOnStarvation("));
   assert.equal((cyc0.match(/_lastDeclinedCandidates = /g) || []).length, 1, "the fingerprint is written only through the outcome");
   assert.equal((cyc0.match(/_verdictCache\.set\(/g) || []).length, 1);
@@ -548,7 +548,7 @@ test("shadow wiring in index.js: refusal note, first tick hooks, phases (source-
   assert.match(IDX, /const registration = registerExitSignal\([^\n]+\n\s+readingGuardAfter\([^\n]+\n\s+if \(screenFirstTick\) _screenPollShadow\.noteEvaluation\(\{ family: exit\?\.family \?\? null, pnl_pct: p\.pnl_pct, registered: !!exit\?\.action && Number\(registration\?\.count\) >= 1, fired: !!\(exit\?\.action && registration\?\.fire\) \}\);/);
   assert.match(IDX, /\} finally \{\n(?:\s+\/\/[^\n]*\n)+\s+if \(resumeCloses\) await finishHalfClosed\(\)[^\n]*\n\s+if \(screenFirstTick\) _screenPollShadow\.finishFirstTick\(\);[^\n]*\n\s+_pnlPollBusy = false;\n\s+_pnlPollTickActive = false;/);
   assert.match(IDX, /function screenPollPhase\(phase\) \{\n\s+if \(_screeningCycleMode === "shadow"\) _screenPollShadow\.setPhase\(phase\);\n\}/);
-  assert.match(IDX, /screenPollPhase\("llm"\);[\s\S]{0,1900}?const \{ content, noToolFallback \} = await agentLoop\(goal, /);
+  assert.match(IDX, /screenPollPhase\("llm"\);[\s\S]{0,3400}?const \{ content, noToolFallback \} = await agentLoop\(goal, /);
   assert.match(IDX, /if \(TX_TOOLS\.has\(name\)\) screenPollPhase\("deploy"\);/);
   assert.match(IDX, /if \(TX_TOOLS\.has\(name\)\) screenPollPhase\("llm"\);/);
   assert.match(IDX, /\}\);\n\s+screenPollPhase\("other"\);[^\n]*\n(\s+\/\/[^\n]*\n)+\s+const outcome = screeningOutcomeBookkeeping\(\{/);

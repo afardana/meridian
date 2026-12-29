@@ -3,7 +3,7 @@
  * scripts/research/gateway-preflight.mjs can build a role's real tool list without the agent).
  */
 import { tools } from "./tools/definitions.js";
-import { isExplanationQuestion } from "./chat-routing.js";
+import { isDeployQuestion } from "./chat-routing.js";
 
 const MANAGER_TOOLS  = new Set(["close_position", "claim_fees", "swap_token", "get_position_pnl", "simulate_pnl_curve", "predict_range_survival", "get_my_positions", "get_wallet_positions", "get_wallet_balance", "set_position_note"]);
 const SCREENER_TOOLS = new Set(["deploy_position", "get_active_bin", "get_top_candidates", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_pool_memory", "simulate_pool", "get_wallet_balance", "get_my_positions"]);
@@ -49,7 +49,7 @@ const INTENT_TOOLS = {
 };
 
 const INTENT_PATTERNS = [
-  { intent: "decisions",   re: { test: (t) => isExplanationQuestion(t) || /\b(?:why.*rebalance|rebalanced?|drift|drifting)\b/i.test(t) } },
+  { intent: "decisions",   re: { test: (t) => isDeployQuestion(t) || /\b(?:why.*rebalance|rebalanced?|drift|drifting)\b/i.test(t) } },
   { intent: "deploy",      re: /\b(deploy|open|add liquidity|lp into|invest in)\b/i },
   { intent: "close",       re: /\b(close|exit|withdraw|remove liquidity|shut down)\b/i },
   { intent: "claim",       re: /\b(claim|harvest|collect)\b.*\bfee/i },

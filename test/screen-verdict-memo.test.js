@@ -68,5 +68,5 @@ test("index.js wiring: noteScreenVerdict only on the model-answer path; skip rep
   assert.ok(src.indexOf("const { content, noToolFallback } = await agentLoop") < i);
   assert.match(src.slice(i - 400, i), /funnelAppend \? /);
   const f = src.slice(src.indexOf("function reportScreeningSkip"), src.indexOf("function stageCandidateSignals"));
-  assert.equal(f.match(/skipReportWithVerdict\(/g).length, 2);
+  assert.equal(f.match(/skipReportWithVerdict\(/g).length, 3);
 });

@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { config } = await import("../config.js");
-const { executeTool, previewDeploy, previewDeploys, anyPreviewRefused, markPreviewRefusals, DEPLOY_PREVIEW_BUDGET_MS, _setToolForTests } = await import("../tools/executor.js");
+const { executeTool, previewDeploy, previewDeploys, previewRefusedPools, markPreviewRefusals, DEPLOY_PREVIEW_BUDGET_MS, _setToolForTests } = await import("../tools/executor.js");
 const { setSolPriceUsd } = await import("../sol-price.js");
 const { deployCheckLine } = await import("../deploy-check.js");
 const { deployRefusalOf, _resetDeployRefusalsForTests } = await import("../same-token-pool.js");
@@ -159,18 +159,25 @@ test("a preview refusal is remembered for the same reasons, and only those, as a
     markPreviewRefusals(shown, checks);
     assert.equal(deployRefusalOf(POOL)?.reason ?? null, byCall, name);
     assert.equal(byCall != null, marked === true, `${name}: ${res.reason}`);
-    assert.equal(anyPreviewRefused(checks), marked != null, name);
+    assert.deepEqual(previewRefusedPools(checks), marked != null ? [POOL] : [], name);
   }
   config.screening.sameTokenPoolPreference = "fee_rate"; markPreviewRefusals(shown, new Map([[POOL, { status: "refused", mark: {}, reason: "x" }]]));
   delete config.screening.sameTokenPoolPreference; _resetDeployRefusalsForTests(); current = row(); day = null;
   const decline = (over) => screeningOutcomeBookkeeping({ candidateFp: "F", passing: shown.map((pool) => ({ pool })), content: "⛔ NO DEPLOY", now: () => 5, ...over });
   assert.deepEqual([decline({}).declined, decline({}).verdictEntries.length], [{ fp: "F", at: 5 }, 1]);
-  const d = decline({ previewRefused: true });
-  assert.deepEqual([d.declined, d.verdictEntries, d.decision.type], [{ fp: null, at: 0 }, [], "no_deploy"], "asked again, still logged as a decision");
-  assert.equal(decline({ previewRefused: true, noToolFallback: true }).declined, "keep");
-  assert.equal(decline({ previewRefused: true, deploySucceeded: true, deployAttempted: true }).clearVerdictCache, true);
+  const d = decline({ refusedPools: [POOL], candidateFp: "F|x" });
+  assert.deepEqual([d.declined, d.verdictEntries, d.decision.type], [{ fp: "F|x", at: 5 }, [], "no_deploy"], "no verdict on a pool the model did not judge");
+  assert.equal(decline({ refusedPools: [POOL], noToolFallback: true }).declined, "keep");
+  // a skipped cycle renews a mark only once it has run out
+  current = row({ swap_count: 79 });
+  const checks = await previewDeploys(shown, { amountSol: 1, positions: [], balanceSol: 9, solPriceUsd: 100 });
+  markPreviewRefusals(shown, checks); const at = deployRefusalOf(POOL).at;
+  await new Promise((r) => setTimeout(r, 5));
+  markPreviewRefusals(shown, checks, { onlyExpired: true }); assert.equal(deployRefusalOf(POOL).at, at);
+  markPreviewRefusals(shown, checks); assert.ok(deployRefusalOf(POOL).at > at);
+  _resetDeployRefusalsForTests(); current = row();
   const src = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
-  assert.match(src, /previewRefused: anyPreviewRefused\(checks\)/); assert.match(src, /if \(!deployAttempted && !noToolFallback\) markPreviewRefusals\(passing\.map\(\(c\) => c\.pool\), checks\);/);
+  assert.match(src, /if \(!deployAttempted && !noToolFallback\) markPreviewRefusals\(passing\.map\(\(c\) => c\.pool\), checks\);/);
 });
 
 test("a chat deploy without a shown candidate states no volatility, so strategy dynamic resolves as before", async () => {

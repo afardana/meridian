@@ -257,6 +257,9 @@ test("a chosen pool refused on its own threshold gives way to the token's next p
     assert.equal((await scr.recheckSharedCandidates(list)).ok, true);
     P.noteDeployRefusal({ name: "X", pool: POOLS.hi, mint: MINT, feePct: 3, reason: "r" });
     assert.match((await scr.recheckSharedCandidates(list)).reason, /refused at deploy/);
+    P.noteEligiblePools([{ pool: "a", base: { mint: "MM" }, fee_pct: 3 }, { pool: "b", base: { mint: "MM" }, fee_pct: 1 }, { pool: "n", base: { mint: "MM" } }]);
+    assert.match(P.noteDeployRefusal({ name: "X", pool: "a", mint: "MM", feePct: null, reason: "r" }), /X: the 3 % pool was refused/, "the fee admission saw");
+    assert.match(P.noteDeployRefusal({ name: "X", pool: "n", mint: "MM", feePct: null, reason: "r" }), /X: the pool was refused/, "unknown: left out");
     assert.deepEqual(names(admit([pool("only", "M", 3, 150_000, 1, { pool: POOLS.hi })])), ["only"]);
     // expiry and bound
     const t = Date.now();

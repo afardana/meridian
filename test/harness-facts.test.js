@@ -170,6 +170,8 @@ test("chat routing: requests to the SCREENER, questions about them to GENERAL wi
     assert.ok(isExplanationQuestion(t));
     for (const n of ["get_recent_decisions", "get_performance_history"]) assert.ok(names(t).includes(n), `${t}: ${n}`);
   }
+  for (const t of ["Did you deploy today?", "how many did you deploy", "when will you deploy again?"]) assert.deepEqual(names(t), names("why did you deploy X?"), t);
+  for (const t of ["what have you deployed today?", "did you open any positions today"]) for (const n of ["get_recent_decisions", "get_performance_history"]) assert.ok(names(t).includes(n), `${t}: ${n}`);
   for (const t of ["Please disable cooldown", "turn off the young stop", "turn the TVL exit on", "switch off straddles", "enable trailing", "set minTvl to 5000", "change the settings"]) assert.ok(names(t).includes("update_config"), t);
   assert.ok(!names("what is my balance").includes("update_config"));
 });
