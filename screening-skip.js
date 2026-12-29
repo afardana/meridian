@@ -8,7 +8,7 @@
  * Why the early call can only remove work, never change a decision:
  *  - both checks read only the PASSING set (pool addresses, mcap, holders, fee/TVL of the
  *    condensed candidates) plus the two in-memory stores, and everything that builds the
- *    passing set (token lookups, launchpad / bot-holder / rug / CRI filters, lone-candidate
+ *    passing set (token lookups, launchpad / rug / CRI filters, lone-candidate
  *    skip) still runs before the early call;
  *  - the work moved behind it (active-bin reads, LP study, candidate blocks) writes none of
  *    those fields and neither store;

@@ -21,6 +21,7 @@ import { exitFamilyFromReason, exitFamilyOf } from "./exit-family.js";
 import { modelledNetFields } from "./modelled-net.js";
 import { needsNonSolQuotedRestamp, holdsWholeLifeFigure } from "./close-audit.js";
 import { chronologicalIndex } from "./chronological-index.js";
+import { mentionsBotShare } from "./bot-share.js";
 
 const USER_CONFIG_PATH = dataPath("user-config.json");
 
@@ -1872,8 +1873,10 @@ export function getLessonsForPrompt(opts = {}) {
   if (stored.lessons.length === 0) return null;
   // Lessons derived from operator positions stay in the store but never reach a prompt.
   const hidden = operatorLessonIds(stored);
-  const isHidden = (l) => hidden.has(l.id) && l.sourceType === "performance" && !l.pinned; // pinned / manual never filtered
-  const data = hidden.size ? { ...stored, lessons: stored.lessons.filter((l) => !isHidden(l)) } : stored;
+  // Pinned / manual ones are never filtered for that reason, but any lesson that argues from the
+  // bot-holder share or its removed limits is (operator, 2026-12-29; bot-share.js).
+  const isHidden = (l) => (hidden.has(l.id) && l.sourceType === "performance" && !l.pinned) || mentionsBotShare(l.rule);
+  const data = { ...stored, lessons: stored.lessons.filter((l) => !isHidden(l)) };
 
   // Smaller caps for automated cycles — they don't need the full lesson history
   const isAutoCycle = agentType === "SCREENER" || agentType === "MANAGER";
@@ -1922,7 +1925,7 @@ export function getLessonsForPrompt(opts = {}) {
   const shared = getSharedLessonsForPrompt({
     agentType,
     maxLessons: isAutoCycle ? 4 : 6,
-  });
+  })?.split("\n").filter((line) => !mentionsBotShare(line)).join("\n");
   if (selected.length === 0 && !shared) return null;
 
   const sections = [];

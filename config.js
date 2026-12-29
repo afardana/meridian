@@ -17,7 +17,7 @@ import { graceBackstopConfig, setGraceBackstopWarn } from "./grace-backstop.js";
 import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
-import { degenLaneConfig, readDegenBotHolders, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
+import { degenLaneConfig, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
 import { parseTopWindows, setTopListsWarn } from "./top-lists.js";
 import { setRunupEntryWarn, runupEntryConfig, RUNUP_DEFAULTS } from "./runup-entry.js";
 import { log } from "./logger.js";
@@ -221,8 +221,6 @@ export const config = {
     degenLaneMode:        degenLaneConfig(u, { warn: null }).configuredMode,
     degenMinTvlUsd:       u.degenMinTvlUsd ?? DEGEN_DEFAULT_MIN_TVL_USD,
     degenMaxPoolSharePct: degenLaneConfig(u).sharePct,
-    // Bot-holder limit (%) for degen-lane candidates only (enforce); null = maxBotHoldersPct.
-    degenMaxBotHoldersPct: readDegenBotHolders(u.degenMaxBotHoldersPct),
     // Which eligible pool of ONE token is admitted (same-token-pool.js, 2026-12-28, operator):
     // fee_pct = the highest base fee tier, whatever the lane; fee_rate = the older order.
     sameTokenPoolPreference: modeFor("sameTokenPoolPreference", u.sameTokenPoolPreference),
@@ -266,7 +264,6 @@ export const config = {
     //    nothing read them. Leftover keys in user-config.json are not read.
     avoidPvpSymbols:   u.avoidPvpSymbols   ?? true, // avoid exact-symbol rivals with real active pools
     blockPvpSymbols:   u.blockPvpSymbols   ?? true, // hard-filter PVP rivals before the LLM sees them
-    maxBotHoldersPct:  u.maxBotHoldersPct  ?? 38,  // max bot holder addresses % (Jupiter audit)
     maxTop10Pct:       u.maxTop10Pct       ?? 60,  // max top 10 holders concentration
     loneCandidateMinDegen: u.loneCandidateMinDegen ?? 50, // degen score that lets a SOLO candidate deploy without a narrative
 
@@ -1259,7 +1256,6 @@ export function reloadScreeningThresholds(overrides = null) {
     runupEntryConfig(s, config.management); // warns once about an unusable value
     if (fresh.degenMinTvlUsd != null) s.degenMinTvlUsd = fresh.degenMinTvlUsd;
     if (fresh.degenMaxPoolSharePct != null) s.degenMaxPoolSharePct = degenLaneConfig({ ...s, degenMaxPoolSharePct: fresh.degenMaxPoolSharePct }).sharePct;
-    if (overrides == null || fresh.degenMaxBotHoldersPct !== undefined) s.degenMaxBotHoldersPct = readDegenBotHolders(fresh.degenMaxBotHoldersPct);
     if (fresh.degenGraceMinutes != null) config.management.degenGraceMinutes = fresh.degenGraceMinutes;
     degenLaneConfig(s); // warns once when the band became unusable
     if (fresh.maxTvl         !== undefined) s.maxTvl   = fresh.maxTvl;
@@ -1271,7 +1267,6 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.maxTokenAgeHours  !== undefined) s.maxTokenAgeHours = fresh.maxTokenAgeHours;
     if (fresh.avoidPvpSymbols   !== undefined) s.avoidPvpSymbols = fresh.avoidPvpSymbols;
     if (fresh.blockPvpSymbols   !== undefined) s.blockPvpSymbols = fresh.blockPvpSymbols;
-    if (fresh.maxBotHoldersPct  != null) s.maxBotHoldersPct = fresh.maxBotHoldersPct;
     if (fresh.allowedLaunchpads !== undefined) s.allowedLaunchpads = fresh.allowedLaunchpads;
     if (fresh.blockedLaunchpads !== undefined) s.blockedLaunchpads = fresh.blockedLaunchpads;
     if (fresh.criFilterMode     != null) s.criFilterMode     = fresh.criFilterMode;

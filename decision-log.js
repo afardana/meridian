@@ -2,6 +2,7 @@ import { dataPath } from "./repo-root.js";
 import { makeDocStore } from "./db/doc-store.js";
 import { archiveHistory } from "./db/history-archive.js";
 import { fmtWib } from "./wib-time.js";
+import { decisionWithoutBotShare } from "./bot-share.js";
 
 const DECISION_LOG_FILE = dataPath("decision-log.json");
 const MAX_DECISIONS = 100;
@@ -77,7 +78,7 @@ export function getRecentDecisions(limit = 10) {
 }
 
 export function getDecisionSummary(limit = 6) {
-  const decisions = getRecentDecisions(limit);
+  const decisions = getRecentDecisions(limit).map(decisionWithoutBotShare); // this text is for a model
   if (!decisions.length) return "No recent structured decisions yet.";
   return decisions.map((d, i) => {
     const bits = [

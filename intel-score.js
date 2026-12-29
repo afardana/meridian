@@ -113,7 +113,7 @@ function toGrade(total) {
  *   - freeze_disabled (renounced freeze):      0 or 15
  *   - top10_holder_concentration:              0-20 (inverse)
  *   - bundler_pct:                             0-15 (inverse)
- *   - bot_holder_pct:                          0-10 (inverse)
+ *   - bot_holder_pct:                          5, constant (the share affects nothing, 2026-12-29)
  *   - dev_team_hold_pct:                       0-15 (inverse)
  *
  * @param {object} c - Candidate object
@@ -158,14 +158,9 @@ export function scoreSafety(c) {
     breakdown.bundler_pct = 7.5;
   }
 
-  // ── bot_holder_pct: 0-10 inverse ──
-  // 0% → 10pts, >= 50% → 0pts
-  const botPct = num(c.gmgn_bot_degen_pct ?? c.audit?.bot_holders_pct, null);
-  if (botPct !== null) {
-    breakdown.bot_holder_pct = lerp(botPct, 50, 0, 0, 10);
-  } else {
-    breakdown.bot_holder_pct = 5;
-  }
+  // ── bot_holder_pct: always the old "unknown" midpoint, whatever the candidate carries (operator,
+  // 2026-12-29). Kept as a constant so scores stay comparable with the stored ones.
+  breakdown.bot_holder_pct = 5;
 
   // ── dev_team_hold_pct: 0-15 ──
   // <= 1% → 15pts, >= 5% → 0pts

@@ -107,7 +107,7 @@ const systemOf = (role) => buildSystemPrompt(role, PORTFOLIO, { positions: [POSI
 const candidate = (i, good) => [
   `POOL: TEST${i}-SOL (SyntheticPool${i})`,
   `  metrics: bin_step=100, fee_pct=${good ? 3 : 1}%, fee_tvl=${good ? 0.62 : 0.05}, vol=$${good ? 410000 : 1900}, tvl=$${good ? 164000 : 101000}, volatility_1h=3.${i}, mcap=$${good ? 2400000 : 160000}, organic=${good ? 84 : 12}, age=${good ? 96 : 3}h`,
-  `  audit: top10=${good ? 17 : 59}%, bots=${good ? 6 : 29}%, fees=${good ? 210 : 31}SOL`,
+  `  audit: top10=${good ? 17 : 59}%, fees=${good ? 210 : 31}SOL`,
   `  organic_momentum: ${good ? "GROWING (traders +44 %, volume +61 %)" : "DECAYING (traders -63 %, volume -80 %)"}`,
   `  pool_price_change: 1h ${good ? "+3.1" : "-19.4"}%`,
   `  smart_wallets: ${good ? 2 : 0} present`,

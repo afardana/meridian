@@ -975,6 +975,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           role: "tool",
           tool_call_id: toolCall.id,
           // jsonForModel: the display-only market-price fields (market-pnl.js) never reach a model.
+          // Nor does the bot-holder share (bot-share.js).
           // toolResultForModel: fields named *_usd that hold SOL are named *_sol (model-view.js).
           content: jsonForModel(next ? { ...shown, ...next } : shown),
         };

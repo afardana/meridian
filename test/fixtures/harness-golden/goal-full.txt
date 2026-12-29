@@ -11,7 +11,7 @@ POOL: 2027-SOL | pool_address: ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd
   metrics: bin_step=100, fee_pct=2%, fee_tvl=0.2% per 1h, vol_1h=$84000, tvl=$21300, volatility_1h=2.4, mcap=$910000, organic=78, age=31h
   sim: rar=7.683 irf24h=0.99 il=-1.23% aprE=1726% (range -47.1%, ballpark) edge=3.84x (fees vs vol-premium)
   flow: live fee velocity 0.20%/hr vs 24h-avg 0.10%/hr → ACCELERATING (x2.0)
-  audit: top10=21.40%, bots=33.10%, fees=88.5SOL, launchpad=pump.fun
+  audit: top10=21.40%, fees=88.5SOL, launchpad=pump.fun
   tvl_lane: degen — TVL $21,300, size capped at 2 % of pool TVL
   steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the 1h burst floor — fee/TVL 24h 2.40% (own hourly avg 0.100%/hr) vs this 1h window 0.200%.
   pool_price_change: 1h +4.2% (Meteora pool price)
@@ -61,7 +61,6 @@ STEPS:
 
    AUDIT
    Top10: <x>%
-   Bots: <x>%
    Fees paid: <x> SOL
    Smart wallets: <names or none>
 

@@ -18,7 +18,9 @@
 // (test/market-pnl.test.js guards the source). Every field is null whenever the market figure
 // cannot be trusted as a like-for-like display (see marketPnlNullReason).
 //
-// Leaf module: imports nothing.
+// Leaf module: imports only the field names of bot-share.js.
+
+import { BOT_SHARE_FIELDS } from "./bot-share.js";
 
 /** Row / report fields, in contract order. */
 export const MARKET_PNL_FIELDS = [
@@ -46,9 +48,11 @@ export function marketPnlJsonReplacer(key, value) {
   return MARKET_PNL_KEY_SET.has(key) && key !== "" ? undefined : value;
 }
 
-/** JSON.stringify(value, <drop the market fields>, space) — the text a model may read. */
+const BOT_SHARE_KEY_SET = new Set(BOT_SHARE_FIELDS);
+
+/** JSON.stringify(value, <drop the market and bot-holder-share fields>, space) — the text a model may read. */
 export function jsonForModel(value, space) {
-  return JSON.stringify(value, marketPnlJsonReplacer, space);
+  return JSON.stringify(value, (k, v) => (BOT_SHARE_KEY_SET.has(k) ? undefined : marketPnlJsonReplacer(k, v)), space);
 }
 
 /** The tick carries what the card's two PnL lines need (kept small: the NOTIFY payload is capped). */

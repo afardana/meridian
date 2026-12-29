@@ -46,6 +46,7 @@ import { gatewayEnv } from "../llm-fallback.js";
 import { GATEWAY_ROLE_ID, gatewayRoleConfigured, gatewayRoleProblem, isGatewayRoleModel } from "../llm-router.js";
 import { config, FALLBACK_LLM_MODEL, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW, binsBelowCap, deployBinsBelowLimit, PLAYSTYLE_PRESETS } from "../config.js";
 import { getRecentDecisions } from "../decision-log.js";
+import { decisionWithoutBotShare, mentionsBotShare } from "../bot-share.js";
 import fs from "fs";
 import { execSync, spawn } from "child_process";
 import { REPO_ROOT, dataPath } from "../repo-root.js";
@@ -847,7 +848,7 @@ const toolMap = {
     }
   },
   get_performance_history: getPerformanceHistory,
-  get_recent_decisions: ({ limit } = {}) => ({ decisions: getRecentDecisions(limit || 6) }),
+  get_recent_decisions: ({ limit } = {}) => ({ decisions: getRecentDecisions(limit || 6).map(decisionWithoutBotShare) }),
   add_strategy:        addStrategy,
   list_strategies:     listStrategies,
   get_strategy:        getStrategy,
@@ -867,7 +868,10 @@ const toolMap = {
   },
   pin_lesson:   ({ id }) => pinLesson(id),
   unpin_lesson: ({ id }) => unpinLesson(id),
-  list_lessons: ({ role, pinned, tag, limit } = {}) => listLessons({ role, pinned, tag, limit }),
+  list_lessons: ({ role, pinned, tag, limit } = {}) => {
+    const listed = listLessons({ role, pinned, tag, limit });
+    return { ...listed, lessons: listed.lessons.filter((l) => !mentionsBotShare(l.rule)) };
+  },
   clear_lessons: ({ mode, keyword }) => {
     if (mode === "all") {
       const n = clearAllLessons();
@@ -905,7 +909,6 @@ const toolMap = {
       minTokenFeesSol: ["screening", "minTokenFeesSol"],
       avoidPvpSymbols: ["screening", "avoidPvpSymbols"],
       blockPvpSymbols: ["screening", "blockPvpSymbols"],
-      maxBotHoldersPct: ["screening", "maxBotHoldersPct"],
       maxTop10Pct: ["screening", "maxTop10Pct"],
       // practitioner rug heuristics (rug-signals.js); detector always on, gate off by default
       rugFilterMode: ["screening", "rugFilterMode"],
@@ -1110,7 +1113,6 @@ const toolMap = {
       degenLaneMode: ["screening", "degenLaneMode"],
       degenMinTvlUsd: ["screening", "degenMinTvlUsd"],
       degenMaxPoolSharePct: ["screening", "degenMaxPoolSharePct"],
-      degenMaxBotHoldersPct: ["screening", "degenMaxBotHoldersPct"],
       degenGraceMinutes: ["management", "degenGraceMinutes"],
       sameTokenPoolPreference: ["screening", "sameTokenPoolPreference"],
       // Run-up entry (runup-entry.js): two-sided entry after a price rise. off | shadow | enforce.
@@ -1350,10 +1352,6 @@ const toolMap = {
         if (!normalizedVal) { unknown.push(key); continue; }
       }
       if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
-      if (match[0] === "degenMaxBotHoldersPct") {
-        if (!isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
-        normalizedVal = val === null ? null : Number(val);
-      }
       if (match[0] === "degenMinTvlUsd" || match[0] === "degenMaxPoolSharePct" || match[0] === "degenGraceMinutes") {
         // Ranges: degenRangeText (tvl-lane.js); the band must stay under the normal minimum.
         if (!isValidDegenValue(match[0], val, { minTvl: changes.minTvl ?? config.screening.minTvl })) { unknown.push(key); continue; }

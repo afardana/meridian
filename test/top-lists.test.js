@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { withoutBotShare } from "./removed-bot-share.js";
 import { fileURLToPath } from "node:url";
 Object.assign(process.env, { OPENAI_API_KEY: "x", PERSIST_BACKEND: "json", DRY_RUN: "true" });
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -213,7 +214,7 @@ test('["24h"] = the commit before but for the safety clauses in its request: uni
       const r=await S.discoverPoolsBroad();out.push(r,r.pools.map((pool)=>G.candidateBlock({pool,sw:null,n:null,ti:null,mem:null},{evidence:{},now:NOW})))}
     process.stdout.write("@@"+JSON.stringify({out,reqs,lines,prompts:["SCREENER","GENERAL"].map((k)=>R.buildSystemPrompt(k,{},[]).replace(/Timestamp: \\S+/,""))}));process.exit(0)`;
   const read = (root) => execFileSync(process.execPath, ["--input-type=module", "-e", script, root], { env: { ...process.env, MERIDIAN_DATA_DIR: TMP }, stdio: ["ignore", "pipe", "ignore"] }).toString().split("@@")[1];
-  const [now, before] = [read(ROOT), read(base)];
+  const [now, before] = [read(ROOT), withoutBotShare(read(base), { absent: [", bot holders %"] })]; // that removal is a later, intended change; tool texts are not in this comparison
   assert.ok(before.length > 5000);
   let i = 0; while (i < now.length && now[i] === before[i]) i++;
   assert.ok(now === before, `differs at ${i}: ${now.slice(i - 80, i + 120)} | ${before.slice(i - 80, i + 120)}`);

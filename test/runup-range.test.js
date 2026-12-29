@@ -4,6 +4,7 @@ import { loadTree, scenario, MINT, SOL, POOL } from "./runup-entry-driver.js"; /
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { withoutBotShare } from "./removed-bot-share.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -205,7 +206,7 @@ test("fixed = the commit before: deploys, rows, logs, and everything the screene
     const block=G.candidateBlock({pool,sw:null,n:null,ti:null,mem:null},{deployUsd:100,deploySol:1,evidence:{},now:0});
     process.stdout.write("@@"+JSON.stringify({prompts:["SCREENER","MANAGER","GENERAL"].map((r)=>P.buildSystemPrompt(r,{},[]).replace(/Timestamp: \\S+/,"")),block,screener:R.getToolsForRole("SCREENER"),deploy:tools.find((t)=>t.function.name==="deploy_position"),args:A.sanitizeModelToolArgs("deploy_position",{pool_address:"p",runup_bins_above:3,tier:"probe",x:1})}));process.exit(0)`;
   const read = (root) => execFileSync(process.execPath, ["--input-type=module", "-e", script, root], { env: { ...process.env, MERIDIAN_DATA_DIR: TMP }, stdio: ["ignore", "pipe", "ignore"] }).toString().split("@@")[1];
-  const [mine, theirs] = [read(ROOT), read(base)];
+  const [mine, theirs] = [read(ROOT), withoutBotShare(read(base))]; // that removal is a later, intended change
   let i = 0; while (i < mine.length && mine[i] === theirs[i]) i++;
   assert.ok(mine === theirs, `differs at ${i}: ${mine.slice(i - 60, i + 120)} | ${theirs.slice(i - 60, i + 120)}`);
 });

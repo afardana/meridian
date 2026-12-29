@@ -104,7 +104,7 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
     momentum ? `${momentum}${sameWindow ? "" : ` (over ${window})`}` : null,
     similar,
     lpStudyLine(lpStudy),
-    `audit: top10=${audit.top_holders_pct ?? "?"}%, bots=${audit.bot_holders_pct ?? "?"}%, fees=${ti?.global_fees_sol ?? "?"}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
+    `audit: top10=${audit.top_holders_pct ?? "?"}%, fees=${ti?.global_fees_sol ?? "?"}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
     pool.is_pvp
       ? `pvp: HIGH — rival ${pool.pvp_rival_name || pool.pvp_symbol} (${pool.pvp_rival_mint?.slice(0, 8)}...) has pool ${pool.pvp_rival_pool?.slice(0, 8)}..., tvl=$${pool.pvp_rival_tvl}, holders=${pool.pvp_rival_holders}, fees=${pool.pvp_rival_fees}SOL`
       : null,
@@ -205,7 +205,6 @@ ${evidence.flow ? `   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's me
 
    AUDIT
    Top10: <x>%
-   Bots: <x>%
    Fees paid: <x> SOL
 ${evidence.wallets ? "   Smart wallets: <names or none>\n" : ""}
    WHY THIS WON

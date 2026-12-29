@@ -138,7 +138,7 @@ import { ownerTag, tagPair } from "./owner-tag.js";
 import { tokenBestScore, tokenScoreText } from "./same-token-pool.js";
 import { isMintClosing } from "./mint-reservation.js";
 import { runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
-import { botHolderExcess, botHolderLimitFor, degenBotHolderLimit, degenLaneConfig, graceMinutesFor } from "./tvl-lane.js";
+import { degenLaneConfig, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
@@ -2791,7 +2791,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       c.pool._criVerdict = evaluateClusterRisk(c.pool.cri, rugCfg);
     }
 
-    // Hard filters after token recon — block launchpads and excessive Jupiter bot holders
+    // Hard filters after token recon — launchpads, rug and cluster-risk signals
     const filteredOut = [];
     const passing = allCandidates.filter(({ pool, ti }) => {
       const launchpad = ti?.launchpad ?? null;
@@ -2803,13 +2803,6 @@ export async function runScreeningCycle({ silent = false } = {}) {
       if (launchpad && config.screening.blockedLaunchpads.includes(launchpad)) {
         log("screening", `Skipping ${pool.name} — blocked launchpad (${launchpad})`);
         filteredOut.push({ name: pool.name, reason: `blocked launchpad (${launchpad})` });
-        return false;
-      }
-      const botPct = ti?.audit?.bot_holders_pct;
-      const overBots = botHolderExcess(pool, botPct, config.screening);
-      if (overBots) {
-        log("screening", `Bot-holder filter: dropped ${pool.name} — bots ${overBots}`);
-        filteredOut.push({ name: pool.name, reason: `bot holders ${overBots}` });
         return false;
       }
       // Rug-signal filter — inert unless rugFilterMode says otherwise (see config.js).
@@ -5641,11 +5634,8 @@ function stageCandidateSignals({ pool, sw, n, ti }, lpStudy) {
     volume:                pool.volume_window         ?? null,
     mcap:                  pool.mcap                  ?? null,
     holder_count:          ti?.holders                ?? null,
-    // Jupiter-audit bot-holder % at entry — the maxBotHoldersPct filter censors
-    // everything above the cap, so our perf records carry NO outcome data on
-    // high-bot pools and "should the cap move?" is unanswerable from our own
-    // closes. Persisting the sub-cap distribution at least calibrates the
-    // low side (does 25-35% underperform <15%?) with real outcomes.
+    // Jupiter-audit bot-holder % at entry: RECORDED ONLY (operator, 2026-12-29). No filter,
+    // score, weight or prompt reads it; it stays so outcomes can be studied over the full range.
     bot_holders_pct:       ti?.audit?.bot_holders_pct ?? null,
     top10_pct:             ti?.audit?.top_holders_pct ?? null,
     // Entry momentum — shown to the LLM in the candidate block but never
@@ -5710,9 +5700,8 @@ export function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
   const degen = tokenBestScore(pool, (p) => degenScore(p, config.opportunity));
   const degenStrong = degen >= (config.screening.loneCandidateMinDegen ?? 50);
   const globalFeesSol = Number(tokenInfo.global_fees_sol);
-  // gmgn_top10_holder_pct / gmgn_bot_degen_pct are the safety-enrichment field names (enforce mode).
+  // gmgn_top10_holder_pct is the safety-enrichment field name (enforce mode).
   const top10Pct = Number(tokenInfo.audit?.top_holders_pct ?? pool.gmgn_top10_holder_pct);
-  const botPct = Number(tokenInfo.audit?.bot_holders_pct ?? pool.gmgn_bot_degen_pct);
 
   // Hard flags — no override.
   if (Number.isFinite(globalFeesSol) && globalFeesSol < config.screening.minTokenFeesSol) {
@@ -5720,10 +5709,6 @@ export function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
   }
   if (Number.isFinite(top10Pct) && top10Pct > config.screening.maxTop10Pct) {
     return `top10 concentration ${top10Pct}% above maximum ${config.screening.maxTop10Pct}%`;
-  }
-  const botLimit = botHolderLimitFor(pool, config.screening);
-  if (Number.isFinite(botPct) && botPct > botLimit.limit) {
-    return `bot holders ${botPct}% above maximum ${botLimit.limit}%${botLimit.note}`;
   }
 
   // Risk flags need strong conviction (degen) to deploy solo.
@@ -9359,7 +9344,6 @@ Commands:
       console.log(`  minTvl:               ${s.minTvl}`);
       console.log(`  maxTvl:               ${s.maxTvl}`);
       console.log(`  minTokenFeesSol:      ${s.minTokenFeesSol}`);
-      console.log(`  maxBotHoldersPct:     ${s.maxBotHoldersPct}${degenBotHolderLimit(s) != null ? ` (degen lane ${degenBotHolderLimit(s)})` : ""}`);
       console.log(`  maxTop10Pct:          ${s.maxTop10Pct}`);
       console.log(`  timeframe:            ${s.timeframe}`);
       const perf = getPerformanceSummary();

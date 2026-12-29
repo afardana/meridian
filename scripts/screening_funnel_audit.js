@@ -156,8 +156,7 @@ function scoreSafety(c) {
   const top10s = top10 !== null ? lerp(top10, 60, 20, 0, 20) : 10;
   const bundler = inum(c.gmgn_bundler_pct, null);
   const bundlers = bundler !== null ? lerp(bundler, 50, 0, 0, 15) : 7.5;
-  const bot = inum(c.gmgn_bot_degen_pct ?? c.audit?.bot_holders_pct, null);
-  const bots = bot !== null ? lerp(bot, 50, 0, 0, 10) : 5;
+  const bots = 5; // constant since 2026-12-29, as in intel-score.js
   const dev = inum(c.gmgn_dev_team_hold_pct, null);
   const devs = dev !== null ? lerp(dev, 5, 1, 0, 15) : 7.5;
   return clamp(mint + freeze + top10s + bundlers + bots + devs, 0, 100);

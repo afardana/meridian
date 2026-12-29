@@ -27,7 +27,7 @@ function golden(name, text) {
   if (process.env.UPDATE_GOLDEN) { fs.mkdirSync(GOLDEN, { recursive: true }); fs.writeFileSync(file, text); }
   assert.equal(text, fs.readFileSync(file, "utf8"), `${name}: UPDATE_GOLDEN=1 rewrites it after an intended change`);
 }
-Object.assign(config.screening, { timeframe: "1h", minTvl: 100_000, maxBotHoldersPct: 38, maxTop10Pct: 60, minTokenFeesSol: 30, minBinStep: 80, maxBinStep: 125, degenLaneMode: "enforce", degenMinTvlUsd: 15_000, degenMaxPoolSharePct: 2, degenMaxBotHoldersPct: 45, lpStudyEnabled: true, runupEntryMode: "off" });
+Object.assign(config.screening, { timeframe: "1h", minTvl: 100_000, maxTop10Pct: 60, minTokenFeesSol: 30, minBinStep: 80, maxBinStep: 125, degenLaneMode: "enforce", degenMinTvlUsd: 15_000, degenMaxPoolSharePct: 2, lpStudyEnabled: true, runupEntryMode: "off" });
 Object.assign(config.management, { solMode: true, deployAmountSol: 0.4, minClaimAmount: 5, outOfRangeWaitMinutesBelow: 60 });
 Object.assign(config.strategy, { strategy: "spot", playstyle: "balanced", minBinsBelow: 60, maxBinsBelow: 69, defaultBinsBelow: 65, targetDownsidePct: null });
 

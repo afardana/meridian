@@ -299,7 +299,6 @@ switch (subcommand) {
           net_buyers_1h: ti?.stats_1h?.net_buyers,
           audit: {
             top10_pct: ti?.audit?.top_holders_pct,
-            bots_pct: ti?.audit?.bot_holders_pct,
           },
         },
         holders: holders.status === "fulfilled" ? holders.value : null,
