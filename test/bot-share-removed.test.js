@@ -80,8 +80,8 @@ test("a tool result loses the figure on its way to a model, at any depth; the ca
 });
 
 test("stored lessons and decisions that argue from the share are not shown; the store is not touched", async () => {
-  for (const t of ["AVOID: bots > 38%", "bot holders 46.2% > 45% (degen lane)", "[SELF-TUNED] Changed degenMaxBotHoldersPct=45 — x", "bots=33.1%", "33 % bots", "high bot-holder share"]) assert.ok(mentionsBotShare(t), t);
-  for (const t of ["the bot closed 3% up", "bot deploys lost 12 %", "closed by the bot at 5% profit", "top10 concentration 61%", "bundlers 12%", null, 5]) assert.ok(!mentionsBotShare(t), String(t));
+  for (const t of ["AVOID: bots > 38%", "bot holders 46.2% > 45% (degen lane)", "[SELF-TUNED] Changed degenMaxBotHoldersPct=45 — x", "bots=33.1%", "33 % bots", "bots above 38% are bad", "high bot-holder share"]) assert.ok(mentionsBotShare(t), t);
+  for (const t of ["the bot closed 3% up", "bot deploys lost 12 %", "closed by the bot at 5% profit", "top10 concentration 61%", "bundlers 12%", "Never average down on bot positions; cap at -8% bot stop", "PREFER: hold winners, +5% bot deploys vs -3% operator", "win rate is 80% bot, 60% manual", "Telegram bot rate limit hit; deploy skipped", "Bot share of TVL capped", null, 5]) assert.ok(!mentionsBotShare(t), String(t));
 
   L.addLesson("[SELF-TUNED] Changed degenMaxBotHoldersPct=45 — operator", ["self_tune"]);
   L.addLesson("AVOID pools with bots > 38%", [], { pinned: true });

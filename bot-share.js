@@ -10,7 +10,9 @@
 /** Field names that carry the share; dropped at any depth by jsonForModel (market-pnl.js). */
 export const BOT_SHARE_FIELDS = Object.freeze(["bot_holders_pct", "gmgn_bot_degen_pct", "bot_holder_pct", "bot_pct"]);
 
-const MENTION = /bot[_\s-]?holder|bot[_\s-]?degen|\bbots?\s+(?:share|concentration|ratio|rate|percentage|pct)\b|\bbots\b[\s=:<>≥≤~(]*(?:at |is |are |of )?\d+(?:\.\d+)?\s*%|\d\s*%\s*(?:are |of (?:the )?holders are )?bots?\b/i;
+// Narrow on purpose: a missed old phrase costs little, a hidden lesson about the bot itself costs more.
+// Only the plural "bots" next to a percentage counts, never "bot" (a bot stop, bot deploys, 80% bot).
+const MENTION = /bot[_\s-]?holder|bot[_\s-]?degen|\bbots\b[\s=:<>≥≤~(]*(?:at |is |are |of |above |over )?\d+(?:\.\d+)?\s*%|\d\s*%\s*(?:are |of (?:the )?holders are )?bots\b/i;
 
 /** Does this text speak about the share of bot holders (or a removed limit on it)? */
 export function mentionsBotShare(text) {
