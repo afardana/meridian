@@ -391,7 +391,7 @@ test("B: the early check sits after the lone-candidate skip and before the activ
     "getLoneCandidateSkipReason(passing[0])",
     "const early = screeningSkipDecision({",
     "getActiveBin({ pool_address: pool.pool })",
-    "getCachedLpStudy(pool.pool)",
+    "getLpStudiesForCycle(passing",
     "stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool])",
     "const declinedLate = declinedSetDecision({",
     "verdictCacheDecision({",

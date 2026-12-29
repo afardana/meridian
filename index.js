@@ -154,7 +154,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { formatMgmtWalletHeader } from "./mgmt-header.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
-import { getCachedLpStudy, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
+import { getLpStudiesForCycle, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
 import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache } from "./screening-skip.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
@@ -2962,14 +2962,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
       passing.map(({ pool }) => getActiveBin({ pool_address: pool.pool }))
     );
 
-    // Top-LP study (advisory, tools/study.js; ≤ 8 s each, cached) — only the few post-filter candidates.
-    const lpStudies = {};
-    if (config.screening.lpStudyEnabled) {
-      for (const { pool } of passing.slice(0, config.screening.lpStudyMaxPools ?? 4)) {
-        lpStudies[pool.pool] = await getCachedLpStudy(pool.pool);
-        await new Promise((r) => setTimeout(r, 250)); // gentler than the recon spacing; respects the sources' rate limits
-      }
-    }
+    // Top-LP study (advisory, tools/study.js; 8 s for all of them together, cached) — only the few post-filter candidates.
+    const lpStudies = config.screening.lpStudyEnabled
+      ? await getLpStudiesForCycle(passing.slice(0, config.screening.lpStudyMaxPools ?? 4).map(({ pool }) => pool.pool))
+      : {};
 
     // Build compact candidate blocks
     const candidateBlocks = passing.map(({ pool, sw, n, ti, mem }, i) => {

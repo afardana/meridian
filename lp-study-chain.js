@@ -13,14 +13,16 @@
  *      discovery rate gate does not apply; this host sends its own x-ratelimit headers and the
  *      study stops early when fewer than METEORA_MIN_REMAINING requests are left for the bot.
  *
- * RPC side effects: the operation handed to callRpcWithConnection never throws, so a slow or
- * refused study read is ONE attempt: no fail-over to the next endpoint, no error count, no
- * cooldown on an endpoint the PnL poller needs. The request itself goes through fetchWithDeadline
- * on that endpoint, so it is really aborted at its deadline.
+ * RPC side effects: none on the shared read pool of tools/rpc.js. The study takes the pool's
+ * endpoints and READS their state (an endpoint that is rate limited, out of quota or circuit-opened
+ * is not used), but sends the request itself: one attempt through fetchWithDeadline. A call through
+ * callRpc would, on any returned value, clear the endpoint's 429 back-off and quota block, and on a
+ * throw start one, and the PnL poller depends on both.
  *
  * Size: a bin's liquidity share is price × x + y in Q64.64, so the sum of the shares' high halves
- * is the position's liquidity in quote units with the base token at each bin's own price (checked
- * 2026-12-29 on 12 positions: 98–99.7 % of Meteora's balance figure).
+ * is the position's liquidity in quote units with the base token at each bin's own price. Bins above
+ * the active one hold only base tokens, so their share is brought to the active bin's price by
+ * (1 + bin step)^(active − bin); without that a position below its range reads far too large.
  */
 import bs58 from "bs58";
 import { fetchWithDeadline, isHttpDeadlineError } from "./http-deadline.js";
@@ -55,19 +57,30 @@ export const BALANCED_MAX_BINS = 70;
 
 /** A failure of one source: `why` is short and safe to show (never provider text, URL or key). */
 export class StudySourceError extends Error {
-  constructor(source, why, { status = null, timeout = false } = {}) {
+  constructor(source, why, { status = null, timeout = false, budget = false } = {}) {
     super(`${source}: ${why}`);
     this.name = "StudySourceError";
     this.source = source;
     this.why = why;
     this.status = status;
     this.timeout = timeout;
+    this.budget = budget; // our own time ran out: says nothing about the source
   }
 }
 
+export const budgetError = (source) => new StudySourceError(source, "the study's own time ran out", { budget: true });
+
+/** Time for one request: its own limit, or what is left. `cut` = shorter than its own limit. */
+export function requestTime(source, limitMs, remaining) {
+  const left = remaining();
+  if (!(left >= 50)) throw budgetError(source);
+  return { timeoutMs: Math.min(limitMs, left), cut: left < limitMs };
+}
+
 /** Any thrown value → StudySourceError. Foreign messages are never copied. */
-export function toSourceError(source, e) {
+export function toSourceError(source, e, cut = false) {
   if (e instanceof StudySourceError) return e;
+  if (cut && isHttpDeadlineError(e)) return budgetError(source);
   if (isHttpDeadlineError(e)) return new StudySourceError(source, `no answer within ${e.timeout_ms} ms`, { timeout: true });
   if (e instanceof SyntaxError) return new StudySourceError(source, "unreadable answer");
   return new StudySourceError(source, "request failed");
@@ -92,32 +105,50 @@ const mostCommon = (values) => Object.keys(countValues(values))[0] ?? null;
 
 // ─── RPC ─────────────────────────────────────────────────────────────────────
 
-/** One JSON-RPC read on an endpoint chosen by the bot's read pool; one attempt, really aborted. */
-async function poolRead(method, params, { timeoutMs, indexed = false, cost }) {
-  const { callRpcWithConnection } = await import("./tools/rpc.js");
+let _turn = 0;
+
+/** An endpoint of the bot's read pool that may be used now, or null. Reads the pool's state only. */
+async function pickEndpoint(method, indexed) {
+  const { discoverHeliusEndpoints, getRpcHealthReport, isHeliusRpcUrl, maskUrl } = await import("./tools/rpc.js");
+  const helius = discoverHeliusEndpoints();
+  const others = [process.env.RPC_URL, process.env.RPC_URL_FALLBACK_1, process.env.RPC_URL_FALLBACK_2, "https://api.mainnet-beta.solana.com"]
+    .filter((u) => u && !isHeliusRpcUrl(u));
+  const report = getRpcHealthReport();
+  // The same key has one entry per pool; a block in either counts.
+  const usable = (url) => report.filter((r) => r.url === maskUrl(url))
+    .every((r) => !/Rate Limited|Quota Exceeded|Circuit Open/.test(r.status) && !r.unsupportedMethods.includes(method));
+  const healthy = (url) => report.filter((r) => r.url === maskUrl(url)).every((r) => /Healthy/.test(r.status));
+  for (const tier of indexed ? [helius] : [helius, [...new Set(others)]]) {
+    const open = tier.filter(usable);
+    const best = open.filter(healthy);
+    const list = best.length ? best : open;
+    if (list.length) return list[_turn++ % list.length];
+  }
+  return null;
+}
+
+/** One JSON-RPC read, one attempt, really aborted at its deadline. */
+async function poolRead(method, params, { limitMs, remaining, indexed = false, cost }) {
   const source = "chain scan";
-  let failure = null;
-  const { result } = await callRpcWithConnection(async (connection) => {
-    try {
-      cost.rpc_requests++;
-      const res = await fetchWithDeadline(connection.rpcEndpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      }, { timeoutMs, label: `LP study ${method}` });
-      if (!res.ok) throw new StudySourceError(source, `${method} HTTP ${res.status}`, { status: res.status });
-      const text = await res.text();
-      cost.rpc_bytes += text.length;
-      const body = JSON.parse(text);
-      if (body?.error) throw new StudySourceError(source, `${method} RPC error ${num(body.error.code) ?? "unknown"}`, { status: num(body.error.code) });
-      return body?.result ?? null;
-    } catch (e) {
-      failure = toSourceError(source, e);
-      return null;
-    }
-  }, { method, pool: indexed ? "indexed" : "standard" });
-  if (failure) throw failure;
-  return result;
+  const { timeoutMs, cut } = requestTime(source, limitMs, remaining);
+  const url = await pickEndpoint(method, indexed);
+  if (!url) throw new StudySourceError(source, "no RPC endpoint available");
+  try {
+    cost.rpc_requests++;
+    const res = await fetchWithDeadline(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }, { timeoutMs, label: `LP study ${method}` });
+    if (!res.ok) throw new StudySourceError(source, `${method} HTTP ${res.status}`, { status: res.status });
+    const text = await res.text();
+    cost.rpc_bytes += text.length;
+    const body = JSON.parse(text);
+    if (body?.error) throw new StudySourceError(source, `${method} RPC error ${num(body.error.code) ?? "unknown"}`, { status: num(body.error.code) });
+    return body?.result ?? null;
+  } catch (e) {
+    throw toSourceError(source, e, cut);
+  }
 }
 
 const accountBytes = (account) => {
@@ -167,6 +198,20 @@ export function applyTail(pos, account) {
   return true;
 }
 
+/**
+ * Pure: a position's liquidity in raw quote units at the active bin's price. A bin above the
+ * active one holds base tokens only (share ÷ its own price of them); at or under it the share is
+ * the quote amount already.
+ */
+export function valueAtActive(pos, activeBin, binStep) {
+  if (pos.lower == null || activeBin == null || !(binStep > 0)) return null;
+  const step = 1 + binStep / 1e4;
+  return pos.shares.reduce((total, share, i) => {
+    const above = pos.lower + i - activeBin;
+    return total + (above > 0 ? share * step ** -above : share);
+  }, 0);
+}
+
 /** Step 1: { positions (with liquidity, ours left out), scanned, capped }. */
 export async function scanPoolPositions(pool, { ownWallet = null, remaining, cost }) {
   const params = {
@@ -178,26 +223,20 @@ export async function scanPoolPositions(pool, { ownWallet = null, remaining, cos
     ],
     dataSlice: { offset: HEAD_OFFSET, length: HEAD_LENGTH },
   };
-  const timeoutMs = Math.min(SCAN_TIMEOUT_MS, remaining());
+  const read = { limitMs: SCAN_TIMEOUT_MS, remaining, cost };
   let rows;
   let capped = false;
   const before = cost.rpc_requests;
   try {
-    const page = await poolRead("getProgramAccountsV2", [DLMM_PROGRAM, { ...params, limit: SCAN_LIMIT }], { timeoutMs, indexed: true, cost });
+    const page = await poolRead("getProgramAccountsV2", [DLMM_PROGRAM, { ...params, limit: SCAN_LIMIT }], { ...read, indexed: true });
     const value = page?.value ?? page;
     rows = value?.accounts;
-    // The provider can hand out a cursor on the last page too; a full page is what a cut looks like.
-    capped = Array.isArray(rows) && rows.length >= SCAN_LIMIT;
-    if (Array.isArray(rows) && !capped && value?.paginationKey) capped = null; // unknown
+    // The end of the list is confirmed by an absent cursor only: a short page can be a part of it.
+    capped = !!value?.paginationKey;
   } catch (e) {
     // Only when no indexed endpoint could even be asked: still one program-accounts call per study.
-    if (cost.rpc_requests > before) throw toSourceError("chain scan", e);
-    try {
-      rows = await poolRead("getProgramAccounts", [DLMM_PROGRAM, params], { timeoutMs, cost });
-    } catch (e2) {
-      if (cost.rpc_requests === before) throw new StudySourceError("chain scan", "no RPC endpoint available");
-      throw toSourceError("chain scan", e2);
-    }
+    if (cost.rpc_requests > before || e.budget) throw e;
+    rows = await poolRead("getProgramAccounts", [DLMM_PROGRAM, params], read);
   }
   if (!Array.isArray(rows)) throw new StudySourceError("chain scan", "unreadable answer");
   const all = rows.map(decodeHead).filter(Boolean);
@@ -216,7 +255,7 @@ export async function readRanges(positions, { remaining, cost }) {
     const answer = await poolRead("getMultipleAccounts", [
       positions.map((p) => p.position),
       { encoding: "base64", commitment: "confirmed", dataSlice: { offset: TAIL_OFFSET, length: TAIL_MAX_LENGTH } },
-    ], { timeoutMs: Math.min(TAIL_TIMEOUT_MS, remaining()), cost });
+    ], { limitMs: TAIL_TIMEOUT_MS, remaining, cost });
     const rows = answer?.value;
     if (!Array.isArray(rows) || rows.length !== positions.length) throw new StudySourceError("chain scan", "unreadable range answer");
     positions.forEach((p, i) => { p.gone = !applyTail(p, rows[i]); });
@@ -230,8 +269,7 @@ export async function readRanges(positions, { remaining, cost }) {
 
 async function meteoraJson(path, { remaining, cost }) {
   const source = "Meteora PnL";
-  const timeoutMs = Math.min(METEORA_TIMEOUT_MS, remaining());
-  if (timeoutMs <= 50) throw new StudySourceError(source, "time budget used up", { timeout: true });
+  const { timeoutMs, cut } = requestTime(source, METEORA_TIMEOUT_MS, remaining);
   cost.meteora_requests++;
   try {
     const res = await fetchWithDeadline(`${METEORA_API}${path}`, {}, { timeoutMs, label: "LP study Meteora" });
@@ -239,7 +277,7 @@ async function meteoraJson(path, { remaining, cost }) {
     if (!res.ok) throw new StudySourceError(source, `HTTP ${res.status}`, { status: res.status });
     return { body: await res.json(), low: left != null && left < METEORA_MIN_REMAINING };
   } catch (e) {
-    throw toSourceError(source, e);
+    throw toSourceError(source, e, cut);
   }
 }
 
@@ -376,11 +414,11 @@ export async function runChainStudy(pool, { ownWallet, remaining, cost, scan, sk
   const toQuote = (raw) => (raw == null || facts.quote_decimals == null ? null : raw / 10 ** facts.quote_decimals);
 
   const owners = groupOwners(live).map((o) => {
-    const complete = o.positions.every((p) => p.liquidity_raw != null);
+    const values = o.positions.map((p) => valueAtActive(p, facts.active_bin, facts.bin_step));
     return {
       ...o,
-      order: sum(o.positions.map((p) => p.liquidity_raw ?? guess(p))),
-      liquidity: complete ? toQuote(sum(o.positions.map((p) => p.liquidity_raw))) : null,
+      order: sum(o.positions.map((p, i) => values[i] ?? p.liquidity_raw ?? guess(p))),
+      liquidity: values.every((v) => v != null) ? toQuote(sum(values)) : null,
     };
   }).sort((a, b) => b.order - a.order);
   const eligible = owners.filter((o) => !(facts.sol_quoted && o.liquidity != null && o.liquidity < MIN_OWNER_SOL));
@@ -400,7 +438,7 @@ export async function runChainStudy(pool, { ownWallet, remaining, cost, scan, sk
         if (r.low) { stop = true; meteoraError ??= new StudySourceError("Meteora PnL", "stopped: few requests left in the shared rate window"); }
       } catch (e) {
         meteoraError = e;
-        if (e.status === 429 || e.timeout) stop = true;
+        if (e.status === 429 || e.timeout || e.budget) stop = true;
       }
     }
   }));
@@ -496,8 +534,7 @@ export function renderChainStudy(a, limit) {
     : `the largest current LPs${floor} by open liquidity; their PnL is NOT known, so this is not a list of winners`;
   const missing = [
     "wallets that have closed everything in this pool are not in the sample (survivorship: open LPs only)",
-    a.capped ? `the pool has at least ${SCAN_LIMIT} positions; only the first ${SCAN_LIMIT} returned were looked at` : null,
-    a.capped === null ? "the provider did not confirm that the position list is complete" : null,
+    a.capped ? `the position list is not confirmed complete: ${a.scanned} positions were read and the provider had more to page through, so a larger LP can be missing` : null,
     a.range_error ? `ranges and full size not read (${a.range_error.why}); order of size is an estimate` : null,
     a.meteora_error ? `Meteora results incomplete: ${a.meteora_error.why}` : null,
     a.facts.quote_decimals == null ? "pool details not read, so sizes are unknown" : a.facts.sol_quoted === false ? "the pool is not quoted in SOL, so no SOL sizes and no minimum size" : null,
@@ -522,6 +559,7 @@ export function renderChainStudy(a, limit) {
       top_lper_count: lpers.length,
       study_mode: "chain_open_positions",
       ranked_by: a.ranked_by_pnl ? "pnl_per_deposit" : "open_liquidity",
+      scan_incomplete: a.capped,
       candidate_count: a.ranked_by_pnl ? a.ranked.length : a.chosen.length,
       profitable_count: a.ranked_by_pnl ? list.filter((o) => o.results.pnl_per_deposit > 0).length : null,
       candidates_in_profit: a.ranked_by_pnl ? a.ranked.filter((o) => o.results.pnl_per_deposit > 0).length : null,

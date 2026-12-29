@@ -7,7 +7,7 @@
  * organic-momentum), so no extra LLM tool-call. See docs/plans/03-lpagent-screener-signal.md.
  */
 
-import { studyTopLPers, DEGRADED_TTL_MS } from "./tools/study.js";
+import { studyTopLPers, DEGRADED_TTL_MS, STUDY_BUDGET_MS, MIN_RUN_MS } from "./tools/study.js";
 import { log } from "./logger.js";
 
 const _cache = new Map(); // pool_address -> { ts, ttl, data }
@@ -18,19 +18,53 @@ const TTL_MS = 30 * 60 * 1000; // matches LPAgent's ~30m server-side aggregate c
  * omits the line. Kept TTL_MS; a failure or a study with a failed part DEGRADED_TTL_MS (5 min).
  * The failure itself is logged by tools/study.js, once per cause per 10 min.
  */
-export async function getCachedLpStudy(poolAddress) {
+export async function getCachedLpStudy(poolAddress, { budgetMs = STUDY_BUDGET_MS } = {}) {
   if (!poolAddress) return null;
   const cached = _cache.get(poolAddress);
   if (cached && Date.now() - cached.ts < cached.ttl) return cached.data;
   let data = null;
   try {
-    const study = await studyTopLPers({ pool_address: poolAddress, limit: 4 });
+    const study = await studyTopLPers({ pool_address: poolAddress, limit: 4 }, { budgetMs });
+    if (study?.out_of_time) return null; // nothing learned about the pool: not kept
     if (!study?.error) data = study;
   } catch (e) {
     log("screening", `LP study skipped for ${poolAddress.slice(0, 8)}: ${e.message}`);
   }
   _cache.set(poolAddress, { ts: Date.now(), ttl: !data || data.degraded ? DEGRADED_TTL_MS : TTL_MS, data });
   return data;
+}
+
+export const CYCLE_BUDGET_MS = 8000;
+const CYCLE_PARALLEL = 2;
+
+/**
+ * The studies of ONE screening cycle: { [pool]: study | null }. All of them share budgetMs (the PnL
+ * poller can be paused meanwhile), two at a time. A pool there is no time left for gets no line;
+ * that is not a failure of the pool or of a source, so nothing is cached or paused. Never throws.
+ */
+export async function getLpStudiesForCycle(poolAddresses, { budgetMs = CYCLE_BUDGET_MS } = {}) {
+  const startedAt = Date.now();
+  const left = () => budgetMs - (Date.now() - startedAt);
+  const out = Object.fromEntries(poolAddresses.map((p) => [p, null]));
+  const queue = [];
+  for (const p of new Set(poolAddresses)) {
+    const cached = peekCachedLpStudy(p);
+    if (cached.hit) out[p] = cached.data; else queue.push(p);
+  }
+  if (!queue.length) return out;
+  let timer;
+  const deadline = new Promise((resolve) => { timer = setTimeout(resolve, budgetMs); });
+  const workers = Array.from({ length: CYCLE_PARALLEL }, async () => {
+    while (queue.length && left() >= MIN_RUN_MS) {
+      const p = queue.shift();
+      const study = await getCachedLpStudy(p, { budgetMs: left() });
+      if (left() > 0) out[p] = study;
+    }
+  });
+  // A study another caller started has its own, later deadline: do not wait for it past ours.
+  await Promise.race([Promise.all(workers), deadline]);
+  clearTimeout(timer);
+  return { ...out };
 }
 
 /**
@@ -83,9 +117,10 @@ function whoLabel(study, count) {
   const p = study.patterns || {};
   if (study.source === "lpagent") return p.profitable_count === count ? `${count} winners` : `${count} best by PnL`;
   if (study.source !== "chain+meteora") return `${count} winners`; // the relay's shape, as before
-  if (p.ranked_by === "open_liquidity") return `${count} largest open LPs (PnL unknown)`;
+  const found = p.scan_incomplete ? " found, list incomplete" : "";
+  if (p.ranked_by === "open_liquidity") return `${count} largest open LPs${found} (PnL unknown)`;
   // The best few of a sample are nearly always in profit; the whole sample says more.
-  return `${count} best of ${p.candidate_count} largest open LPs (${p.candidates_in_profit}/${p.candidate_count} in profit)`;
+  return `${count} best of ${p.candidate_count} largest open LPs${found} (${p.candidates_in_profit}/${p.candidate_count} in profit)`;
 }
 
 /**

@@ -21,7 +21,7 @@ import { fetchWithDeadline } from "../http-deadline.js";
 import { log } from "../logger.js";
 import {
   StudySourceError, toSourceError, scanPoolPositions, readRanges, runChainStudy, renderChainStudy,
-  num, roundOrNull, avgOrNull, isAddress, rangeStyle, countValues, MAX_OWNERS,
+  num, roundOrNull, avgOrNull, isAddress, rangeStyle, countValues, requestTime, MAX_OWNERS,
 } from "../lp-study-chain.js";
 
 export const STUDY_BUDGET_MS = 8000;
@@ -29,6 +29,7 @@ const RELAY_RESERVE_MS = 1500;     // kept back for the relay while our own stud
 const RELAY_TIMEOUT_MS = 2500;
 const LPAGENT_TIMEOUT_MS = 2500;
 const MAX_CONCURRENT = 2;
+export const MIN_RUN_MS = 2500;       // a study is not started with less time than this
 const TTL_MS = 30 * 60_000;
 export const DEGRADED_TTL_MS = 5 * 60_000;
 const LOG_INTERVAL_MS = 10 * 60_000;
@@ -64,6 +65,7 @@ function pauseMs(e) {
 }
 
 function noteFailure(e, pool) {
+  if (e.budget) return; // our own time ran out: no pause, nothing to log about the source
   let key = e.source;
   if (e.source === "chain scan") {
     // A very large pool can time out by itself; two in a row are the source's problem.
@@ -96,7 +98,7 @@ async function takeSlot(remaining) {
   if (_active < MAX_CONCURRENT) { _active++; return true; }
   return new Promise((resolve) => {
     const entry = { resolve };
-    entry.timer = setTimeout(() => { _waiting.splice(_waiting.indexOf(entry), 1); resolve(false); }, Math.max(1, remaining()));
+    entry.timer = setTimeout(() => { _waiting.splice(_waiting.indexOf(entry), 1); resolve(false); }, Math.max(1, remaining() - MIN_RUN_MS));
     _waiting.push(entry);
   });
 }
@@ -113,7 +115,8 @@ async function ownWalletAddress() {
   try { return (await import("./wallet.js")).getWalletAddress(); } catch { return null; }
 }
 
-export async function studyTopLPers({ pool_address, limit = 4 } = {}) {
+/** `budgetMs` (second argument, never a tool argument): the screener's share of its cycle budget. */
+export async function studyTopLPers({ pool_address, limit = 4 } = {}, { budgetMs = STUDY_BUDGET_MS } = {}) {
   const pool = String(pool_address ?? "").trim();
   if (!isAddress(pool)) return { pool: pool || null, error: "LP study: pool_address is missing or not a valid address.", patterns: {}, lpers: [] };
   const n = Math.min(MAX_OWNERS, Math.max(1, Math.floor(num(limit) ?? 4)));
@@ -121,16 +124,16 @@ export async function studyTopLPers({ pool_address, limit = 4 } = {}) {
   if (hit && Date.now() - hit.at < hit.ttl) return { ...hit.render(n), age_min: Math.round((Date.now() - hit.at) / 60_000) };
   let run = _running.get(pool);
   if (!run) {
-    run = study(pool).finally(() => _running.delete(pool));
+    run = study(pool, Math.min(STUDY_BUDGET_MS, budgetMs)).finally(() => _running.delete(pool));
     _running.set(pool, run);
   }
   return (await run)(n);
 }
 
 /** → render(limit). Never rejects. */
-async function study(pool) {
+async function study(pool, budget) {
   const startedAt = Date.now();
-  const until = (reserve = 0) => () => STUDY_BUDGET_MS - reserve - (Date.now() - startedAt);
+  const until = (reserve = 0) => () => budget - reserve - (Date.now() - startedAt);
   const cost = { rpc_requests: 0, rpc_bytes: 0, meteora_requests: 0, elapsed_ms: 0 };
   const failures = [];
   const fail = (e) => { failures.push(e); if (!e.paused) noteFailure(e, pool); };
@@ -148,7 +151,7 @@ async function study(pool) {
   };
 
   if (!(await takeSlot(until()))) {
-    return () => ({ pool, error: "LP study not done: other studies used up the 8 s. Try again.", patterns: {}, lpers: [] });
+    return () => ({ pool, error: "LP study not done: other studies used up its time. Try again.", out_of_time: true, patterns: {}, lpers: [] });
   }
   try {
     const ownWallet = await ownWalletAddress();
@@ -164,15 +167,18 @@ async function study(pool) {
     const key = lpAgentKey();
     if (key) {
       const pause = paused("LPAgent", pool);
+      let cut = false;
       try {
         if (pause) throw pause;
-        const rows = await fetchLpAgent(pool, key, { ownWallet, timeoutMs: Math.min(LPAGENT_TIMEOUT_MS, remaining()) });
+        const time = requestTime("LPAgent", LPAGENT_TIMEOUT_MS, remaining);
+        cut = time.cut;
+        const rows = await fetchLpAgent(pool, key, { ownWallet, timeoutMs: time.timeoutMs });
         if (rows.length) {
           const ranges = await rangesOf(rows, scan, { remaining, cost });
-          return finish((limit) => withOwnNote(renderLpAgent(pool, rows, ranges, limit)), !!ranges.error);
+          return finish((limit) => withOwnNote(renderLpAgent(pool, rows, ranges, limit)), !!(ranges.error || ranges.incomplete));
         }
         failures.push(new StudySourceError("LPAgent", "no LP listed for this pool"));
-      } catch (e) { fail(toSourceError("LPAgent", e)); }
+      } catch (e) { fail(toSourceError("LPAgent", e, cut)); }
     }
 
     try {
@@ -180,15 +186,18 @@ async function study(pool) {
       _chainTimeouts = 0;
       if (a.meteora_error) fail(a.meteora_error);
       if (a.range_error) fail(a.range_error);
-      return finish((limit) => withOwnNote(renderChainStudy(a, limit)), !!(a.meteora_error || a.range_error));
+      return finish((limit) => withOwnNote(renderChainStudy(a, limit)), !!(a.meteora_error || a.range_error || a.capped));
     } catch (e) { fail(toSourceError("chain scan", e)); }
 
     const relayPause = paused("Agent Meridian relay", pool);
+    let relayCut = false;
     try {
       if (relayPause) throw relayPause;
-      const data = await fetchRelay(pool, { timeoutMs: Math.max(1, Math.min(RELAY_TIMEOUT_MS, until()())) });
+      const time = requestTime("Agent Meridian relay", RELAY_TIMEOUT_MS, until());
+      relayCut = time.cut;
+      const data = await fetchRelay(pool, { timeoutMs: time.timeoutMs });
       return finish((limit) => withOwnNote(renderRelay(pool, data, ownWallet, limit)), false);
-    } catch (e) { fail(toSourceError("Agent Meridian relay", e)); }
+    } catch (e) { fail(toSourceError("Agent Meridian relay", e, relayCut)); }
 
     if (!key) failures.unshift(new StudySourceError("LPAgent", "not asked: LPAGENT_API_KEY is not set"));
     cost.elapsed_ms = Date.now() - startedAt;
@@ -196,6 +205,7 @@ async function study(pool) {
     return () => ({
       pool,
       error: `LP study failed, there is no data on this pool's LPs: ${tried.map((t) => `${t.source}: ${t.why}`).join("; ")}. Do not guess what top LPs do here.`,
+      ...(failures.some((e) => e.budget) ? { out_of_time: true } : {}),
       sources_tried: tried, study_cost: { ...cost }, patterns: {}, lpers: [],
     });
   } finally { releaseSlot(); }
@@ -225,11 +235,11 @@ async function fetchLpAgent(pool, key, { ownWallet, timeoutMs }) {
 
 async function rangesOf(rows, scan, ctx) {
   try {
-    const { positions } = await scan;
+    const { positions, capped } = await scan;
     const wanted = new Set(rows.map((row) => row.owner));
     const mine = positions.filter((p) => wanted.has(p.owner)).slice(0, 100);
     const error = await readRanges(mine, ctx);
-    return { byOwner: Map.groupBy(mine.filter((p) => p.lower != null && p.liquidity_raw > 0), (p) => p.owner), error };
+    return { byOwner: Map.groupBy(mine.filter((p) => p.lower != null && p.liquidity_raw > 0), (p) => p.owner), error, incomplete: capped };
   } catch (e) { return { byOwner: new Map(), error: toSourceError("chain scan", e) }; }
 }
 
@@ -281,6 +291,7 @@ function renderLpAgent(pool, rows, ranges, limit) {
     missing: [
       "PnL of open positions alone, liquidity shape and pool-wide counts are not in this source",
       ranges.error ? `ranges not read (${ranges.error.why})` : "ranges are those of positions open now; a wallet with none has no range here",
+      ...(ranges.incomplete ? ["the position list is not confirmed complete, so ranges can be missing"] : []),
     ],
     message: `LPAgent top LPs for this pool. "Top" = ${definition}. range_width_pct is in BINS.`,
     patterns: {
@@ -317,14 +328,38 @@ async function fetchRelay(pool_address, { timeoutMs }) {
   return { poolData: (await poolRes.json()) ?? {}, signalData: (await signalRes.json()) ?? {} };
 }
 
-function renderRelay(pool_address, { poolData, signalData }, ownWallet, limit) {
+/** Provider text → a short plain label, or null. */
+const label = (v, max = 24) => (typeof v === "string" ? v.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) || null : null);
+
+/** The relay's answer with only known fields, plain labels and never the bot's own wallet. Pure. */
+function cleanRelay({ poolData, signalData }, ownWallet) {
+  const owners = (list) => (Array.isArray(list) ? list : []).filter((o) => isAddress(o?.owner) && o.owner !== ownWallet);
+  const style = signalData.suggestedStyle;
+  return {
+    topLpers: owners(poolData.topLpers),
+    historicalOwners: owners(poolData.historicalOwners).map((o) => ({
+      ...o, preferredStrategy: label(o.preferredStrategy), preferredRangeStyle: label(o.preferredRangeStyle),
+      topPositions: Array.isArray(o.topPositions) ? o.topPositions.filter(Boolean) : null,
+    })),
+    topHistoricalOwners: owners(signalData.topHistoricalOwners).slice(0, 3).map((o) => ({
+      owner: o.owner, preferred_strategy: label(o.preferredStrategy), preferred_range_style: label(o.preferredRangeStyle),
+      avg_pnl_pct: roundOrNull(o.avgPnlPct), avg_hold_hours: roundOrNull(o.avgHoldHours),
+    })),
+    suggestedStyle: style && typeof style === "object"
+      ? { strategy: label(style.strategy), rangeStyle: label(style.rangeStyle ?? style.range_style ?? style.style) } : label(style),
+    name: label(poolData.overview?.name, 40)
+      || `${label(poolData.overview?.tokenXSymbol) || "TOKEN"}-${label(poolData.overview?.tokenYSymbol) || "SOL"}`,
+  };
+}
+
+function renderRelay(pool_address, data, ownWallet, limit) {
+  const { signalData } = data;
+  const { topLpers, historicalOwners, topHistoricalOwners, suggestedStyle, name: pool_name } = cleanRelay(data, ownWallet);
   const base = {
     pool: pool_address, source: "relay",
     definition: "the relay's own top-LP order (LPAgent aggregates; its ranking rule is not documented)",
     missing: ["sample size and ranking rule of the relay are not known"],
   };
-  const topLpers = (Array.isArray(poolData.topLpers) ? poolData.topLpers : []).filter((o) => typeof o?.owner === "string" && o.owner !== ownWallet);
-  const historicalOwners = (Array.isArray(poolData.historicalOwners) ? poolData.historicalOwners : []).filter((o) => o && o.owner !== ownWallet);
   const ranked = topLpers.slice(0, limit);
   if (!ranked.length) {
     return { ...base, message: "No LPAgent top LPer data found for this pool yet.", patterns: {}, lpers: [] };
@@ -335,7 +370,7 @@ function renderRelay(pool_address, { poolData, signalData }, ownWallet, limit) {
     const share = (v) => { const x = num(v); return x == null ? null : x / 100; };
     return {
       owner: owner.owner,
-      owner_short: owner.ownerShort || `${owner.owner.slice(0, 8)}...`,
+      owner_short: `${owner.owner.slice(0, 8)}...`,
       signal_tags: [
         history?.preferredStrategy ? `strategy:${history.preferredStrategy}` : null,
         history?.preferredRangeStyle ? `range:${history.preferredRangeStyle}` : null,
@@ -359,26 +394,24 @@ function renderRelay(pool_address, { poolData, signalData }, ownWallet, limit) {
         const pct = roundOrNull(position.pnlPct);
         return {
           pool: pool_address,
-          pair: poolData.overview?.name || "Unknown pool",
+          pair: pool_name,
           hold_hours: roundOrNull(position.ageHours),
           pnl_usd: roundOrNull(position.pnlUsd),
           pnl_pct: pct == null ? null : `${pct >= 0 ? "+" : ""}${pct}%`,
           fee_usd: roundOrNull(position.feeUsd),
           in_range_pct: position.inRange == null ? null : position.inRange ? 100 : 0,
-          strategy: position.strategy || null,
-          closed_reason: position.rangeStyle || null,
+          strategy: label(position.strategy),
+          closed_reason: label(position.rangeStyle),
           balance_usd: roundOrNull(position.inputValue),
           fee_per_tvl_24h_pct: roundOrNull(position.feePercent),
           range_width_pct: num(position.widthBins),
           distance_to_active_pct: null,
-          lower_bin_id: position.lowerBinId ?? null,
-          upper_bin_id: position.upperBinId ?? null,
+          lower_bin_id: num(position.lowerBinId),
+          upper_bin_id: num(position.upperBinId),
         };
       }),
     };
   });
-  const overview = poolData.overview || {};
-  const pool_name = overview.name || `${overview.tokenXSymbol || "TOKEN"}-${overview.tokenYSymbol || "SOL"}`;
   const mean = (field) => roundOrNull(avgOrNull(ranked.map((o) => num(o[field]))));
   const ages = ranked.map((o) => num(o.avgAgeHours)).filter((h) => h != null);
   const best = roundOrNull(ranked[0].pnlPerInflowPct);
@@ -401,8 +434,8 @@ function renderRelay(pool_address, { poolData, signalData }, ownWallet, limit) {
       holder_count: ages.length ? ages.filter((h) => h >= 4).length : null,
       preferred_strategies: countValues(historicalOwners.map((o) => o.preferredStrategy)),
       preferred_range_styles: countValues(historicalOwners.map((o) => o.preferredRangeStyle)),
-      top_historical_owners: (Array.isArray(signalData.topHistoricalOwners) ? signalData.topHistoricalOwners : []).slice(0, 3),
-      suggested_style: signalData.suggestedStyle || null,
+      top_historical_owners: topHistoricalOwners,
+      suggested_style: suggestedStyle,
     },
     lpers,
   };
