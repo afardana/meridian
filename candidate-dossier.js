@@ -7,16 +7,24 @@
  * I/O is injected (index.js wires it); nothing here throws into a caller.
  */
 import { errorKind, figure, pct, usdShort, ageText } from "./env-snapshot.js";
+import { createCandleCache } from "./candle-cache.js";
+import { FLOW_SNAPSHOT_MAX_AGE_MS, FLOW_SNAPSHOT_MAX_AHEAD_MS } from "./flow-guard.js";
 import { summarizeCandles } from "./straddle-decision.js";
 
 export const DOSSIER_BUDGET_MS = 4000;
 /** collect(): what the reads may still take once the deploy checks are done; inside the budget as well. */
 export const DOSSIER_SETTLE_MS = 1500;
 const RETRY_MIN_LEFT_MS = 1000;
-const STALE_AFTER_MS = 5 * 60_000; // a five-minute candle or a 5m trade count older than this
+const STALE_AFTER_MS = FLOW_SNAPSHOT_MAX_AGE_MS; // the flow guard's own limit; for candles too
 export const DAY_OF_5M = 288;
-/** Kept free of the shared GeckoTerminal budget for the position agent. */
-export const CANDLE_RESERVE = 2;
+/** The dossier's own requests a minute, and the total with the position agent's it must stay under. */
+export const DOSSIER_CANDLES_PER_MIN = 4;
+export const CANDLES_PER_MIN_TOTAL = 6;
+/** At the same time to one host, so that a first refusal stops the rest. */
+export const PER_HOST = 2;
+
+/** Did the source refuse (429 / 403)? An error, or a text of ours. A refusal is never tried again. */
+export const isRefusal = (e) => /\b(?:429|403)\b|rate.?limit|too many requests/i.test(String(e?.message ?? e ?? ""));
 
 const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 
@@ -52,38 +60,74 @@ export function priceHistory(candles, at) {
   };
 }
 
-/** The shared cached candle reader (candle-cache.js createAgentCandles) as a dossier read: { ok, data, at } or { ok: false, why }. */
-export function candleRead({ reader, cache, blocked = () => false }) {
+/** Bins under the top of the range that count as "near" for harvestNear. */
+export const HARVEST_NEAR_BINS = 5;
+/**
+ * May this position be harvested soon? Then the trend gate will ask the same source and cash out when refused.
+ * Above its range: yes. Within a few bins of the top: only in profit (a fresh ladder starts there). Not on HOLD.
+ */
+export function harvestNear(p, tracked = null) {
+  if (tracked?.hold_mode === true || p?.hold_mode === true) return false;
+  const active = num(p?.active_bin), upper = num(p?.upper_bin), pnl = num(p?.pnl_pct);
+  if (active == null || upper == null) return true; // not known: the gate comes first
+  return active > upper || (active >= upper - HARVEST_NEAR_BINS && (pnl == null || pnl > 0));
+}
+
+/**
+ * The dossier's candles: one day of 5m candles a pool, in a list of its own, so nobody else is served from it or loses a
+ * request to it. Stays away when a harvest is near, when anybody was refused lately, and over its share.
+ */
+export function createDossierCandles({ fetchCandles, agentSent = () => 0, refused = () => false, blocked = () => false, now = Date.now, cache = createCandleCache({ now }) }) {
+  let sent = [];
   return async (pool) => {
-    if (!cache.get(pool, "5m", DAY_OF_5M)) {
-      if (blocked()) return { ok: false, why: "left to the exit rules" };
-      if (cache.paused()) return { ok: false, why: "source paused after a refusal" };
-      if (!reader.room(CANDLE_RESERVE)) return { ok: false, why: "request limit" };
+    let candles = cache.get(pool, "5m", DAY_OF_5M);
+    if (!candles) {
+      if (blocked()) return { ok: false, why: "left to a harvest that is near" };
+      if (refused()) return { ok: false, why: "source refused a request lately" };
+      sent = sent.filter((t) => now() - t < 60_000);
+      if (sent.length >= DOSSIER_CANDLES_PER_MIN || sent.length + agentSent() >= CANDLES_PER_MIN_TOTAL) return { ok: false, why: "request limit" };
+      sent.push(now());
+      candles = await fetchCandles(pool, { timeframe: "5m", limit: DAY_OF_5M });
+      cache.note(pool, "5m", DAY_OF_5M, candles);
     }
-    const candles = await reader(pool, { timeframe: "5m", limit: DAY_OF_5M, reserve: CANDLE_RESERVE });
-    const at = cache.at(pool, "5m") ?? Date.now();
-    const data = candles ? priceHistory(candles, at) : null;
-    return data ? { ok: true, data, at } : { ok: false, why: "no usable candles" }; // no retry: a refusal pauses the source for all
+    const at = cache.at(pool, "5m") ?? now();
+    const data = candles?.length ? priceHistory(candles, at) : null;
+    return data ? { ok: true, data, at } : { ok: false, why: "no usable candles" };
   };
 }
 
 // ── The cycle's reads ────────────────────────────────────────────────────────
 /**
- * Starts at once. reads: { [part]: (candidate) => { ok, data, at } | { ok: false, why, retry? } }, one per part and candidate.
- * A failed read that says `retry` gets one more try while enough of the budget is left.
+ * Starts at once. reads: { [part]: { read: (candidate) => { ok, data, at } | { ok: false, why, retry?, refused? }, host? } }, in
+ * order of importance. A failed read that says `retry` gets one more try while enough of the budget is left; a refusal
+ * never does. Reads with a `host` go out PER_HOST at a time, and after a refusal no more start to that host;
+ * `refused` names the hosts that refused the cycle before.
  */
-export function startDossier({ passing, reads, budgetMs = DOSSIER_BUDGET_MS, now = Date.now }) {
+export function startDossier({ passing, reads, refused = [], budgetMs = DOSSIER_BUDGET_MS, now = Date.now }) {
   const startedAt = now();
   const left = () => startedAt + budgetMs - now();
   const out = new Map(passing.map((c) => [c.pool.pool, Object.fromEntries(Object.keys(reads).map((k) => [k, { ok: false, why: "not in time" }]))]));
+  const closed = new Set(refused);
+  const queues = new Map(); // host → [job]
   let open = true;
-  const one = async (c, name, read) => {
-    const attempt = async () => { try { return (await read(c)) ?? { ok: false, why: "nothing returned" }; } catch (e) { return { ok: false, why: errorKind(e), retry: true }; } };
-    let r = await attempt();
-    if (!r.ok && r.retry && open && left() >= RETRY_MIN_LEFT_MS) r = await attempt();
+  const one = async (c, name, { read, host }) => {
+    let r = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (host && closed.has(host)) { r ??= { ok: false, why: "not asked, the source refused a request" }; break; }
+      try { r = (await read(c)) ?? { ok: false, why: "nothing returned" }; } catch (e) { r = { ok: false, why: errorKind(e), retry: true, refused: isRefusal(e) }; }
+      if (r.refused && host) closed.add(host);
+      if (r.ok || r.refused || !r.retry || !open || left() < RETRY_MIN_LEFT_MS) break;
+    }
     if (open) out.get(c.pool.pool)[name] = r;
   };
-  const all = Promise.all(passing.flatMap((c) => Object.entries(reads).map(([name, read]) => one(c, name, read))));
+  const drain = async (queue) => { while (queue.length && open) await queue.shift()(); };
+  const work = [];
+  for (const [name, spec] of Object.entries(reads)) for (const c of passing) {
+    if (!spec.host) work.push(one(c, name, spec));
+    else queues.set(spec.host, [...(queues.get(spec.host) ?? []), () => one(c, name, spec)]);
+  }
+  for (const queue of queues.values()) for (let i = 0; i < PER_HOST; i++) work.push(drain(queue));
+  const all = Promise.all(work);
   return {
     left,
     /** → Map pool address → { [part]: result }. Waits at most `maxWaitMs`, never past the budget. */
@@ -100,12 +144,21 @@ export function startDossier({ passing, reads, budgetMs = DOSSIER_BUDGET_MS, now
   };
 }
 
+/**
+ * When Jupiter took the snapshot, on our clock: its own `updated_at` against the answer's clock (as the flow guard
+ * measures it), not the time of our request. null = not stated, unreadable or in the future.
+ */
+export function flowSnapshotAt(r) {
+  const asked = Date.parse(r?.at ?? ""), taken = Date.parse(r?.updated_at ?? ""), server = Date.parse(r?.server_at ?? "");
+  const age = (Number.isFinite(server) ? server : asked) - taken;
+  return Number.isFinite(asked) && Number.isFinite(age) && age >= -FLOW_SNAPSHOT_MAX_AHEAD_MS ? asked - Math.max(0, age) : null;
+}
 /** Trade flow of the token (tools/token-flow.js) as a dossier read. */
 export const flowRead = (getFlow) => async (c) => {
   const mint = c.pool.base?.mint;
   if (!mint) return { ok: false, why: "no token mint" };
   const r = await getFlow(mint);
-  return r?.ok ? { ok: true, data: r, at: Date.parse(r.at) } : { ok: false, why: errorKind(r?.reason), retry: !/HTTP 429/.test(r?.reason || "") };
+  return r?.ok ? { ok: true, data: r, at: flowSnapshotAt(r) } : { ok: false, why: errorKind(r?.reason), retry: true, refused: isRefusal(r?.reason) };
 };
 /** Second try for a token's audit figures; only for a candidate whose own lookup failed. */
 export const auditRead = (getInfo) => async (c) => {
@@ -146,7 +199,7 @@ export function createDecisionMemory({ now = Date.now } = {}) {
 }
 
 // ── Lines ────────────────────────────────────────────────────────────────────
-const age = (at, now) => `${ageText(at == null ? null : now - at)} old${at != null && now - at > STALE_AFTER_MS ? ", STALE" : ""}`;
+const age = (at, now) => (at == null ? "age unknown" : `${ageText(now - at)} old${now - at > STALE_AFTER_MS ? ", STALE" : ""}`);
 const bars = (label, s) => (s ? `${label} x${s.n} net ${pct(s.net_pct)}` : null);
 const moves = (s) => (s?.last_moves_pct?.length ? `, last ${s.last_moves_pct.length} (%): ${s.last_moves_pct.map((x) => figure(x, 1)).join(" ")}` : "");
 
@@ -185,7 +238,8 @@ export function dossierLines({ parts = {}, last = null, pool, now = Date.now() }
 export function candidateEntries({ pool, parts = {}, check, ti, story, lpStudy, activeBin, now = Date.now() }) {
   const of = pool.name;
   const flag = (part, ok, why, extra) => ({ part, of, status: ok ? "ok" : "missing", ...(ok ? {} : { why }), ...extra });
-  const read = (part, r) => (r?.ok ? { part, of, status: r.at != null && now - r.at > STALE_AFTER_MS ? "stale" : "ok" } : { part, of, status: "missing", why: r?.why || "not read" });
+  const read = (part, r) => (!r?.ok ? { part, of, status: "missing", why: r?.why || "not read" }
+    : r.at == null ? { part, of, status: "stale", why: "age unknown" } : { part, of, status: now - r.at > STALE_AFTER_MS ? "stale" : "ok" });
   const audit = ti?.global_fees_sol != null && ti?.audit?.top_holders_pct != null;
   return [
     flag("deploy check", !!check && check.status !== "unknown", /^check failed/.test(check?.reason ?? "") ? errorKind(check.reason) : check?.reason || "not checked"),
@@ -196,11 +250,12 @@ export function candidateEntries({ pool, parts = {}, check, ti, story, lpStudy, 
   ];
 }
 
-/** One more try for a failed deploy check or active-bin read before `untilMs`. Changes `checks` and `bins` in place, only from unknown to known. */
+/** One more try for a failed (not refused) deploy check or active-bin read before `untilMs`. Changes `checks` and `bins` in place, only from unknown to known. */
 export async function retryMissing({ passing, checks, bins, rerunChecks, readBin, untilMs, now = Date.now }) {
   const left = untilMs - now();
   if (left < RETRY_MIN_LEFT_MS) return;
-  const open = passing.filter((c) => checks.get(c.pool.pool)?.status === "unknown").map((c) => c.pool);
+  const refused = [...checks.values()].some((v) => v.source_refused); // one refusal: the source is not asked again
+  const open = refused ? [] : passing.filter((c) => checks.get(c.pool.pool)?.status === "unknown").map((c) => c.pool);
   const noBin = passing.map((c, i) => [c.pool.pool, i]).filter(([, i]) => bins[i] == null);
   if (!open.length && !noBin.length) return;
   let timer, live = true;

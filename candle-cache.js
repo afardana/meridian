@@ -43,19 +43,38 @@ export const candleCache = createCandleCache();
 export function createAgentCandles({ fetchCandles, cache = candleCache, perMin = AGENT_CANDLE_REQUESTS_PER_MIN, now = Date.now }) {
   let sent = [];
   const pending = new Map();
-  const inLastMinute = () => { sent = sent.filter((t) => now() - t < 60_000); return sent.length; };
-  // reserve: requests a less urgent caller leaves to the others (candidate-dossier.js)
-  const read = async (pool, { timeframe, limit, reserve = 0 }) => {
+  const read = async (pool, { timeframe, limit }) => {
     const hit = cache.get(pool, timeframe, limit);
     if (hit) return hit;
     const k = `${pool}|${timeframe}|${limit}`;
     if (pending.has(k)) return pending.get(k);
-    if (cache.paused() || inLastMinute() >= perMin - reserve) return null;
+    sent = sent.filter((t) => now() - t < 60_000);
+    if (cache.paused() || sent.length >= perMin) return null;
     sent.push(now());
     const p = Promise.resolve().then(() => fetchCandles(pool, { timeframe, limit })).then((c) => (c?.length ? c : null), () => null).finally(() => pending.delete(k));
     pending.set(k, p);
     return p;
   };
-  read.room = (reserve = 0) => inLastMinute() < perMin - reserve;
+  read.sentLastMinute = () => sent.filter((t) => now() - t < 60_000).length;
   return read;
 }
+
+/**
+ * Refusals of the candle source (HTTP 429 / 403), by who asked. The harvest's trend gate cashes out when it is
+ * refused, so a caller that can do without candles stays away for a while after anybody was (candidate-dossier.js).
+ */
+export const CANDLE_REFUSAL_MS = 10 * 60_000;
+export function createRefusalLog({ now = Date.now } = {}) {
+  let list = [];
+  return {
+    /** → "trend_gate 1, dossier 2" over the last 24 h, this one included. */
+    note(caller) {
+      list = [...list.filter((r) => now() - r.at < 86_400_000), { at: now(), caller }].slice(-1000);
+      const by = {};
+      for (const r of list) by[r.caller] = (by[r.caller] ?? 0) + 1;
+      return Object.entries(by).map(([k, v]) => `${k} ${v}`).join(", ");
+    },
+    recent: (ms = CANDLE_REFUSAL_MS) => list.some((r) => now() - r.at < ms),
+  };
+}
+export const candleRefusals = createRefusalLog();

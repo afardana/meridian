@@ -10,8 +10,10 @@ import { buildEnvSnapshot, contextManifest, contextMode, renderSnapshot, snapsho
 import { exitFamilyOf } from "./exit-family.js";
 import { firstEntryProbationConfig } from "./first-entry-probation.js";
 import { effectiveGraceBackstopPct, graceBackstopConfig } from "./grace-backstop.js";
-import { holdTakeProfitConfig } from "./hold-take-profit.js";
+import { holdTakeProfitConfig, holdTakeProfitEnforcing } from "./hold-take-profit.js";
 import { holdThinLimitConfig } from "./hold-thin-limit.js";
+import { flowGuardMode } from "./flow-guard.js";
+import { handsOffActive } from "./hands-off.js";
 import { getAllPerformance } from "./lessons.js";
 import { llmServiceState } from "./llm-status.js";
 import { log } from "./logger.js";
@@ -21,10 +23,15 @@ import { isOperatorRecord } from "./perf-record.js";
 import { positionAgentConfig } from "./position-agent-gate.js";
 import { countPositionsTowardCap, positionReadProblem } from "./position-cap.js";
 import { modeFor } from "./rule-mode.js";
-import { DEFAULT_YOUNG_STOP_MAX_AGE_HOURS, DEFAULT_YOUNG_STOP_PCT, peekTrackedPosition } from "./state.js";
+import {
+  adoptedProfitGraceRemainingMin, DEFAULT_YOUNG_STOP_MAX_AGE_HOURS, DEFAULT_YOUNG_STOP_PCT, getTrackedPositions, isStopPausedByGrace, peekTrackedPosition, profitGraceRemainingMin,
+  profitGraceStopLossMode, RANGE_HARVEST_PROFILE,
+} from "./state.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
 import { storyServiceState } from "./token-story.js";
+import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
 import { tvlFloorExitConfig } from "./tvl-floor-exit.js";
+import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { peekPositionsResult } from "./tools/dlmm.js";
 import { entryLimitsInForce } from "./tools/executor.js";
 import { getPriceFeedSnapshot } from "./tools/pnl.js";
@@ -37,35 +44,75 @@ export const currentContextMode = () => contextMode(config.llm?.contextSnapshotM
 
 const set = (v) => v != null && v !== "" && Number.isFinite(Number(v));
 const positive = (v) => set(v) && Number(v) > 0;
-const stateOf = (mode) => (mode === "enforce" ? "live" : mode === "off" ? "off" : "log");
-
-/** The exit rules as configured now, each through its own reader: [{ name, text, state: live | log | off }]. */
-export function exitRulesInForce(m = config.management) {
-  const rule = (on, live, name, state = "live") => ({ name, text: on ? live : name, state: on ? state : "off" });
-  const tvl = tvlFloorExitConfig(m), thin = holdThinLimitConfig(m), htp = holdTakeProfitConfig(m), mh = maxHoldConfig(m);
-  const fe = firstEntryProbationConfig(m), gb = graceBackstopConfig(m, { warn: null }), agent = positionAgentConfig(m);
-  const straddle = modeFor("harvestStraddleMode", m.harvestStraddleMode);
-  const by = straddleDecisionMode(m) === "llm" ? "asks the model" : "by the trend rule";
-  const minutes = (v) => `${Number(v)}m`;
+/**
+ * Every exit rule: is it in force (its own reader), and for which positions does it act. `acts(c)`, c = ruleContext():
+ * { hold, handsOff, grace: null | "adoption" | "straddle", stopsPaused, lazy, harvestProfile, armed }. The conditions
+ * are the evaluator's (state.js updatePnlAndCheckExits), the hold branch's and hold-override.js'; test/env-snapshot.test.js
+ * drives the evaluator against them.
+ */
+export function exitRules(m = config.management) {
+  const tvl = tvlFloorExitConfig(m), sick = tvlFloorDistressConfig(m, { warn: null }), left = tvlFloorLiquidityConfig(m, { warn: null });
+  const thin = holdThinLimitConfig(m), htp = holdTakeProfitConfig(m), mh = maxHoldConfig(m), fe = firstEntryProbationConfig(m), gb = graceBackstopConfig(m, { warn: null }), agent = positionAgentConfig(m);
+  const straddle = modeFor("harvestStraddleMode", m.harvestStraddleMode) === "enforce", byModel = straddleDecisionMode(m) === "llm";
+  const evaluated = (c) => !c.hold && !c.lazy;
+  const stop = (c) => evaluated(c) && !c.stopsPaused;
+  const profit = (c) => evaluated(c) && !c.grace;
+  const bins = (c) => evaluated(c) && c.grace !== "adoption";
+  const held = (c) => c.hold && !c.handsOff;
+  const rule = (key, on, name, text, acts) => ({ key, on: !!on, name, text, acts });
+  const tvlNeeds = [sick.mode === "enforce" ? `PnL ≤ ${sick.lossPct}% or heavy selling` : null, left.mode === "enforce" ? `≥ ${left.leftPct}% of liquidity gone` : null].filter(Boolean).map((x) => ` + ${x}`).join("");
   return [
-    rule(set(m.stopLossPct), `stop ${Number(m.stopLossPct)}%`, "stop"),
-    rule(!!m.youngStopEnabled, `young-token stop ${Number(m.youngStopPct ?? DEFAULT_YOUNG_STOP_PCT)}% (token < ${Number(m.youngStopMaxAgeHours ?? DEFAULT_YOUNG_STOP_MAX_AGE_HOURS)}h at entry)`, "young-token stop"),
-    rule(!!m.trailingTakeProfit, `trailing from +${Number(m.trailingTriggerPct ?? 3)}% drop ${Number(m.trailingDropPct ?? 1.5)}`, "trailing"),
-    rule(set(m.takeProfitPct), `take-profit +${Number(m.takeProfitPct)}%`, "take-profit"),
-    rule(m.roundTripHarvestEnabled === true, `harvest above range${straddle === "enforce" ? ` (re-centre or cash: ${by})` : " to cash"}`, "harvest"),
-    rule(positive(m.outOfRangeWaitMinutesBelow), `below range ${minutes(m.outOfRangeWaitMinutesBelow)}`, "below-range close"),
-    rule(positive(m.outOfRangeWaitMinutesAbove), `above range ${minutes(m.outOfRangeWaitMinutesAbove)}`, "above-range close"),
-    rule(set(m.outOfRangeBinsToClose), `> ${Number(m.outOfRangeBinsToClose)} bins above range`, "far-above close"),
-    rule(positive(m.outOfRangeBinsToCloseUnfilled), `never filled and > ${Number(m.outOfRangeBinsToCloseUnfilled)} bins above`, "unfilled-ladder close"),
-    rule(positive(m.minFeePerTvl24h), `low yield < ${Number(m.minFeePerTvl24h)}%/24h`, "low yield"),
-    rule(tvl.mode !== "off", `TVL exit < $${tvl.floorUsd}`, "TVL exit", stateOf(tvl.mode)),
-    rule(thin.mode !== "off", `thin-pool HOLD limit ${thin.limitPct}%`, "thin-pool HOLD limit", stateOf(thin.mode)),
-    rule(htp.mode !== "off" && htp.levelPct != null, `take-profit on HOLD +${htp.levelPct}%`, "take-profit on HOLD", stateOf(htp.mode)),
-    rule(mh.mode !== "off", `max hold ${minutes(mh.minutes)}`, "max hold", stateOf(mh.mode)),
-    rule(fe.mode !== "off", `first-entry stop ${fe.pct}%`, "first-entry stop", stateOf(fe.mode)),
-    rule(gb.mode !== "off", `stop in grace ${effectiveGraceBackstopPct(gb.pct, m.stopLossPct)}%`, "stop in grace", stateOf(gb.mode)),
-    rule(agent.mode !== "off", "position agent may defer a rule", "position agent", agent.mode === "on" ? "live" : "log"),
+    rule("stop_loss", set(m.stopLossPct), "stop", `stop ${Number(m.stopLossPct)}%`, stop),
+    rule("young_stop", m.youngStopEnabled, "young-token stop", `young-token stop ${Number(m.youngStopPct ?? DEFAULT_YOUNG_STOP_PCT)}% (token < ${Number(m.youngStopMaxAgeHours ?? DEFAULT_YOUNG_STOP_MAX_AGE_HOURS)}h at entry)`, stop),
+    rule("probation_stop", fe.mode === "enforce", "first-entry stop", `first-entry stop ${fe.pct}%`, stop),
+    rule("grace_backstop", gb.mode === "enforce" && profitGraceStopLossMode(m) === "paused", "grace stop", `stop ${effectiveGraceBackstopPct(gb.pct, m.stopLossPct)}%`, (c) => evaluated(c) && c.stopsPaused),
+    rule("trailing_tp", m.trailingTakeProfit, "trailing", `trailing from +${Number(m.trailingTriggerPct ?? 3)}% drop ${Number(m.trailingDropPct ?? 1.5)}`, (c) => profit(c) && !c.harvestProfile),
+    rule("take_profit", set(m.takeProfitPct), "take-profit", `take-profit +${Number(m.takeProfitPct)}%`, (c) => profit(c) && !c.harvestProfile),
+    rule("harvest", m.roundTripHarvestEnabled, "harvest", `harvest above range (${straddle ? `${byModel ? "model" : "trend rule"}: re-centre or cash` : "to cash"})`, profit),
+    rule("pumped_above", set(m.outOfRangeBinsToClose), "far-above", `> ${Number(m.outOfRangeBinsToClose)} bins above range`, bins),
+    rule("unfilled_above", positive(m.outOfRangeBinsToCloseUnfilled), "unfilled", `unfilled and > ${Number(m.outOfRangeBinsToCloseUnfilled)} bins above`, bins),
+    rule("oor_below", positive(m.outOfRangeWaitMinutesBelow), "below-range close", `below range ${Number(m.outOfRangeWaitMinutesBelow)}m`, evaluated),
+    rule("oor_above", positive(m.outOfRangeWaitMinutesAbove), "above-range close", `above range ${Number(m.outOfRangeWaitMinutesAbove)}m`, evaluated),
+    rule("low_yield", positive(m.minFeePerTvl24h), "low yield", `low yield < ${Number(m.minFeePerTvl24h)}%/24h`, evaluated),
+    rule("max_hold", mh.mode === "enforce", "max hold", `max hold ${mh.minutes}m`, profit),
+    rule("surge_decay", m.surgeDecayExitEnabled, "fee collapse", "fee collapse in profit", evaluated),
+    rule("toxic_conversion", m.toxicConversionEnabled !== false, "toxic conversion", "toxic conversion", evaluated),
+    rule("tvl_floor", tvl.mode === "enforce", "TVL exit", `TVL exit (pool < $${tvl.floorUsd}${tvlNeeds})`, (c) => !(c.hold && c.handsOff)),
+    rule("hold_limit", thin.mode === "enforce", `thin-pool limit ${thin.limitPct}%`, null, held),
+    rule("hold_take_profit", holdTakeProfitEnforcing(m), `take-profit +${htp.levelPct}% (not in a grace)`, null, (c) => held(c) && !c.grace),
+    rule("flow_guard", flowGuardMode(m) === "armed", "its flow guard if armed", null, (c) => c.armed),
+    rule("position_agent", agent.mode === "on", "position agent", "position agent (closes or defers)", (c) => (c.hold ? agent.onHold && !c.handsOff : true)),
   ];
+}
+
+/** What decides which rules act on a tracked position, from the rules' own readers. */
+export function ruleContext(row, m = config.management, now = Date.now()) {
+  const adoption = adoptedProfitGraceRemainingMin(row, m) > 0, graceMin = profitGraceRemainingMin(row, m);
+  return {
+    hold: row?.hold_mode === true, handsOff: handsOffActive(row, now), grace: adoption ? "adoption" : graceMin > 0 ? "straddle" : null, graceMin, stopsPaused: isStopPausedByGrace(row, m),
+    lazy: !!row?.lazy, harvestProfile: row?.management_profile === RANGE_HARVEST_PROFILE, armed: !!row?.flow_guard?.armed_at && flowGuardMode(m) === "armed",
+  };
+}
+/** Marks on a position's row: only what changes its rules. */
+export function ruleTags(row, m = config.management, now = Date.now()) {
+  if (!row) return [];
+  const c = ruleContext(row, m, now);
+  return [c.graceMin > 0 ? `grace ${Math.ceil(c.graceMin)}m left` : null, c.handsOff ? "hands-off" : null, c.armed ? "flow guard armed" : null, c.lazy ? "lazy: only the TVL exit" : null, c.harvestProfile ? "no trailing or take-profit" : null].filter(Boolean);
+}
+
+/** The rules in force, sorted by where they act (env-snapshot.js rulesLine). `armed`: some open position has a flow guard. */
+export function exitRulesInForce(m = config.management, { armed = getTrackedPositions(true).some((r) => ruleContext(r, m).armed) } = {}) {
+  const plain = { hold: false, handsOff: false, grace: null, stopsPaused: false, lazy: false, harvestProfile: false, armed };
+  const straddle = { ...plain, grace: "straddle", stopsPaused: profitGraceStopLossMode(m) === "paused" }, adoption = { ...straddle, grace: "adoption" };
+  const hold = { ...plain, hold: true }, handsOff = { ...hold, handsOff: true };
+  const rules = exitRules(m).filter((r) => r.on);
+  const names = (test) => rules.filter(test).map((r) => r.name);
+  return {
+    live: rules.filter((r) => r.acts(plain)).map((r) => r.text ?? r.name),
+    graceWaits: names((r) => r.acts(plain) && !r.acts(straddle)), adoptionWaits: names((r) => r.acts(straddle) && !r.acts(adoption)),
+    graceOnly: rules.filter((r) => !r.acts(plain) && !r.acts(hold) && r.acts(straddle)).map((r) => r.text),
+    onHold: names((r) => r.acts(hold)), handsOff: names((r) => r.acts(handsOff)),
+  };
 }
 
 function rpcState() {
@@ -127,8 +174,8 @@ export function envSnapshotNow({ wallet, positions, sizeSol = null, role = "GENE
       };
     },
     positions: () => (problem ? { error: problem } : pos && { rows: pos.positions, at: pos.snapshot_at }),
-    tracked: (addr) => { const row = peekTrackedPosition(addr); return { row, manual: isManualOwner(row) }; },
-    closes: () => recentCloses(now), limits: limitsNow, rules: () => ({ list: exitRulesInForce() }), services: () => ({ list: servicesNow({ now, role }) }),
+    tracked: (addr) => { const row = peekTrackedPosition(addr); return { row, manual: isManualOwner(row), tags: ruleTags(row, config.management, now) }; },
+    closes: () => recentCloses(now), limits: limitsNow, rules: () => exitRulesInForce(), services: () => ({ list: servicesNow({ now, role }) }),
   }, { now });
 }
 

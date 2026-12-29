@@ -14,7 +14,7 @@ const { config, reloadScreeningThresholds } = await import("../config.js");
 const S = await import("../env-snapshot.js");
 const R = await import("../env-readers.js");
 const C = await import("../candidate-dossier.js");
-const { createCandleCache, createAgentCandles } = await import("../candle-cache.js");
+const { candleCache, candleRefusals, createCandleCache, createAgentCandles, createRefusalLog } = await import("../candle-cache.js");
 const { summarizeCandles, buildStraddleContext } = await import("../straddle-decision.js");
 const { buildSystemPrompt } = await import("../prompt.js");
 const { createPromptCapture } = await import("../prompt-capture.js");
@@ -39,10 +39,10 @@ test("golden: the snapshot for every role, and its size", () => {
   const full = S.renderSnapshot(snap, "SCREENER"), manager = S.renderSnapshot(snap, "MANAGER");
   golden("env-SCREENER", full); golden("env-MANAGER", manager);
   assert.equal(S.renderSnapshot(snap, "GENERAL"), full);
-  assert.ok(tokens(full) <= 420, `${tokens(full)} tokens`);
+  assert.ok(tokens(full) <= 455, `${tokens(full)} tokens`);
   const many = Array.from({ length: 12 }, (_, i) => ({ position: `x${i}`, pair: `LONGNAME${i}-SOL`, pnl_pct: -12.34, active_bin: -80, lower_bin: -60, upper_bin: 9, minutes_out_of_range: 300, hold_mode: true, age_minutes: 5000 }));
   const crowded = S.renderSnapshot(S.buildEnvSnapshot(F.getters({ rows: many }), { now: NOW }));
-  assert.match(crowded, /\| \+6 more$/m); assert.ok(tokens(crowded) <= 500, `${tokens(crowded)} tokens with a full book`);
+  assert.match(crowded, /\| \+6 more$/m); assert.ok(tokens(crowded) <= 540, `${tokens(crowded)} tokens with a full book`);
   assert.match(snap.id, /^#[0-9a-f]{6}$/);
   assert.equal(S.buildEnvSnapshot(F.getters(), { now: NOW }).id, snap.id, "same facts, same id");
   assert.notEqual(S.buildEnvSnapshot(F.getters({ sol: 2.42 }), { now: NOW }).id, snap.id);
@@ -88,7 +88,7 @@ test("null, NaN and huge values never reach the text as such, nor break it", () 
     const p = { position: "A", pair: "X-SOL", pnl_pct: v, active_bin: v, lower_bin: v, upper_bin: v, minutes_out_of_range: v };
     const t = S.renderSnapshot(S.buildEnvSnapshot(F.getters({ sol: v, rows: [p], closes: [{ name: "X", at: NOW - 1000, pnl_pct: v, net_sol: v, family: v }], limits: Object.fromEntries(Object.keys(F.limits).map((k) => [k, k === "degen" ? null : v])) }), { now: NOW }));
     assert.doesNotMatch(t, /NaN|Infinity|undefined|null|\[object/, String(v));
-    assert.ok(t.length < 2600, `${String(v)}: ${t.length}`);
+    assert.ok(t.length < 2900, `${String(v)}: ${t.length}`);
     for (const parts of [{ prices: { ok: true, at: NOW, data: C.priceHistory([{ timestamp: NOW / 1000 - 60, open: v, high: v, low: v, close: v, volume: v }], NOW) ?? { hours: v } } }, { trades: { ok: true, at: v, data: { s5m: { buy: v, sell: v }, s1h: null } } }]) {
       const d = C.dossierLines({ parts, pool: { mcap: v, tvl: v }, last: { at: NOW - 60_000, what: "declined", figures: { mcap: v, tvl: 5 } }, now: NOW }).join("\n");
       assert.doesNotMatch(d, /NaN|Infinity|undefined|null|\[object/);
@@ -119,17 +119,19 @@ test("names, reasons and notes from outside: no instruction, address, URL, host 
 // ── Live readers ─────────────────────────────────────────────────────────────
 test("every rule and limit shown is read from its setting: a changed setting changes the text", () => {
   const m = config.management, s = config.screening, saved = structuredClone({ m: { ...m }, s: { ...s } });
-  const rules = () => S.rulesLine({ status: "ok", list: R.exitRulesInForce() });
+  const rules = () => S.rulesLine({ status: "ok", rules: R.exitRulesInForce() });
   const limits = () => S.limitsLines({ status: "ok", limits: R.limitsNow() }).join("\n");
   try {
     const cases = [
       ["stopLossPct", -22.5, /stop -22\.5%/], ["youngStopPct", -9, /young-token stop -9%/, { youngStopEnabled: true }], ["trailingTriggerPct", 2.1, /trailing from \+2\.1% drop/, { trailingTakeProfit: true }], ["trailingDropPct", 1.3, /drop 1\.3/, { trailingTakeProfit: true }],
-      ["takeProfitPct", 45, /take-profit \+45%/], ["roundTripHarvestEnabled", true, /harvest above range \(re-centre or cash: by the trend rule\)/, { harvestStraddleMode: "enforce", harvestStraddleDecisionMode: "rule" }],
-      ["harvestStraddleDecisionMode", "llm", /asks the model/, { harvestStraddleMode: "enforce", roundTripHarvestEnabled: true }], ["outOfRangeWaitMinutesBelow", 61, /below range 61m/], ["outOfRangeWaitMinutesAbove", null, /not in force: .*above-range close/],
-      ["outOfRangeBinsToClose", 51, /> 51 bins above range/], ["outOfRangeBinsToCloseUnfilled", 26, /never filled and > 26 bins above/], ["minFeePerTvl24h", 1.5, /low yield < 1\.5%\/24h/],
-      ["tvlFloorExitUsd", 5000, /TVL exit < \$5000/, { tvlFloorExitMode: "enforce" }], ["tvlFloorExitMode", "shadow", /not in force: TVL exit|not in force: .*, TVL exit/], ["tvlFloorExitMode", "off", /not in force: (?:.*, )?TVL exit/, { tvlFloorExitMode: "enforce" }], ["holdThinPoolLimitPct", -26, /thin-pool HOLD limit -26%/, { holdThinPoolLimitMode: "enforce" }],
-      ["holdTakeProfitPct", 46, /take-profit on HOLD \+46%/, { holdTakeProfitMode: "enforce" }], ["maxHoldMinutes", 480, /max hold 480m/, { maxHoldMode: "enforce" }], ["firstEntryProbationPct", -7, /first-entry stop -7%/, { firstEntryProbationMode: "enforce" }],
-      ["graceBackstopStopPct", -30, /stop in grace -30%/, { graceBackstopStopMode: "enforce" }], ["positionAgentMode", "on", /position agent may defer/],
+      ["takeProfitPct", 45, /take-profit \+45%/], ["roundTripHarvestEnabled", true, /harvest above range \(trend rule: re-centre or cash\)/, { harvestStraddleMode: "enforce", harvestStraddleDecisionMode: "rule" }], ["harvestStraddleMode", "off", /harvest above range \(to cash\)/, { roundTripHarvestEnabled: true, harvestStraddleMode: "enforce" }],
+      ["harvestStraddleDecisionMode", "llm", /\(model: re-centre or cash\)/, { harvestStraddleMode: "enforce", roundTripHarvestEnabled: true }], ["outOfRangeWaitMinutesBelow", 61, /below range 61m/], ["outOfRangeWaitMinutesAbove", 77, /above range 77m/],
+      ["outOfRangeBinsToClose", 51, /> 51 bins above range/], ["outOfRangeBinsToCloseUnfilled", 26, /unfilled and > 26 bins above/], ["minFeePerTvl24h", 1.5, /low yield < 1\.5%\/24h/],
+      ["tvlFloorExitUsd", 5000, /TVL exit \(pool < \$5000/, { tvlFloorExitMode: "enforce" }], ["tvlFloorExitMode", "shadow", /^(?!.*TVL exit)/, { tvlFloorExitMode: "enforce" }], ["tvlFloorExitDistressMode", "shadow", /^(?!.*heavy selling)/, { tvlFloorExitDistressMode: "enforce" }], ["tvlFloorExitLossPct", -20, /PnL ≤ -20% or heavy selling/, { tvlFloorExitDistressMode: "enforce" }],
+      ["tvlFloorExitLiquidityMode", "off", /^(?!.*liquidity gone)/, { tvlFloorExitLiquidityMode: "enforce" }], ["tvlFloorExitLiquidityLeftPct", 60, / \+ ≥ 60% of liquidity gone\)/, { tvlFloorExitLiquidityMode: "enforce" }],
+      ["holdThinPoolLimitPct", -26, /on HOLD only: .*thin-pool limit -26%/, { holdThinPoolLimitMode: "enforce" }], ["holdTakeProfitPct", 46, /on HOLD only: .*take-profit \+46% \(not in a grace\)/, { holdTakeProfitMode: "enforce" }], ["maxHoldMinutes", 480, /max hold 480m/, { maxHoldMode: "enforce" }], ["firstEntryProbationPct", -7, /first-entry stop -7%/, { firstEntryProbationMode: "enforce" }],
+      ["graceBackstopStopPct", -30, /acting instead: stop -30%/, { graceBackstopStopMode: "enforce" }], ["profitGraceStopLossMode", "active", /waiting in a grace: trailing, take-profit/, { profitGraceStopLossMode: "paused" }], ["surgeDecayExitEnabled", true, /fee collapse in profit/], ["toxicConversionEnabled", true, /toxic conversion/],
+      ["positionAgentMode", "on", /on HOLD only: .*position agent/], ["positionAgentOnHold", false, /on HOLD only: (?!.*position agent)/, { positionAgentMode: "on" }],
     ];
     for (const [key, value, re, also = {}] of cases) {
       Object.assign(m, saved.m, also);
@@ -181,10 +183,10 @@ test("live snapshot: the caller's own reads, the records' own figures, ages from
     const positions = { snapshot_at: new Date(NOW - 5000).toISOString(), positions: [{ position: "P1", pair: "CCC-SOL", pnl_pct: 0.42, active_bin: 12, lower_bin: 1, upper_bin: 9, minutes_out_of_range: 12, age_minutes: 180 }] };
     const t = S.renderSnapshot(R.envSnapshotNow({ wallet: { sol: 2.4 }, positions, sizeSol: 1.1, now: NOW }));
     assert.match(line(t, "wallet"), /◎2\.4 free .*deploy size now ◎1\.1 \| slots 1\//);
-    assert.match(line(t, "open"), /^open \(5 s old\): CCC-SOL bot \+0\.4% above range 12m, open 3h$/);
+    assert.match(line(t, "open"), /^open \(5 s old\): CCC-SOL not adopted yet \+0\.4% above range 12m, open 3h$/);
     assert.equal(line(t, "bot closes"), "bot closes 24h: 1 | net ◎-0.21 | worst AAA-SOL -20.5% young stop 60m ago");
     assert.match(line(t, "last closes"), /BBB-SOL operator \+1\.3% trailing tp 60 s ago \| AAA-SOL bot/);
-    assert.match(line(t, "services"), /LP study \w+.*token stories unknown \(not asked since the start\).*RPC ok \(\d+ of \d+ endpoints usable\)/);
+    assert.match(line(t, "services"), /LP study \w+.*token stories unknown \(not asked since the start\).*ok: RPC/);
     assert.match(line(S.renderSnapshot(R.envSnapshotNow({ wallet: { sol: 0, error: "x" }, positions: { positions: [], error: "RPC down" }, now: NOW })), "open"), /unknown \(read failed\)/, "a failed read is not an empty book");
   } finally { perf.length = 0; }
 });
@@ -230,32 +232,14 @@ test("price history: the straddle question's summary on bars built from one 5m l
   assert.match(C.dossierLines({ parts: { prices: { ok: true, data: quiet, at: NOW } }, pool: {}, now: NOW })[0], /no trade in the last hour \|.*high of its 2h of candles/);
 });
 
-test("candles: one request a pool, two of the shared six kept free, none after a refusal or near a harvest", async () => {
-  let clock = NOW, calls = 0;
-  const now = () => clock;
-  const setup = (perMin = 6) => { const cache = createCandleCache({ now }); calls = 0; return { cache, reader: createAgentCandles({ cache, now, perMin, fetchCandles: async (p, o) => { calls++; const c = F.candles(); cache.note(p, o.timeframe, o.limit, c); return c; } }) }; };
-  let s = setup(), blocked = false;
-  const read = () => C.candleRead({ ...s, blocked: () => blocked });
-  const first = await read()("A");
-  assert.ok(first.ok && first.at === NOW); clock += 60_000;
-  assert.equal((await read()("A")).at, NOW, "cached, with its real age"); assert.equal(calls, 1);
-  assert.equal((await s.reader("A", { timeframe: "5m", limit: 12 })).length, 12, "the agent is served from it"); assert.equal(calls, 1);
-  s = setup();
-  const r = await Promise.all(["A", "B", "C", "D", "E"].map(read()));
-  assert.deepEqual(r.map((x) => x.ok), [true, true, true, true, false]); assert.equal(r[4].why, "request limit");
-  assert.ok(await s.reader("F", { timeframe: "5m", limit: 12 })); assert.ok(await s.reader("G", { timeframe: "5m", limit: 12 })); assert.equal(await s.reader("H", { timeframe: "5m", limit: 12 }), null);
-  s = setup(); s.cache.failed(); assert.equal((await read()("A")).why, "source paused after a refusal");
-  clock += 200_000; blocked = true; assert.equal((await read()("A")).why, "left to the exit rules"); assert.equal(calls, 0);
-});
-
 const cand = (id, over = {}) => ({ pool: { pool: id, name: `${id}-SOL`, base: { mint: `m${id}` }, mcap: 910_000, tvl: 21_300, holders: 1200, fee_active_tvl_ratio: 0.79, metrics_window: "1h", ...over }, ti: { global_fees_sol: 1, audit: { top_holders_pct: "20" } }, n: null });
 test("budget: hanging, failing and late reads; one retry; nothing after collect changes what was told", async () => {
   const hang = () => new Promise(() => {});
   let t0 = Date.now(), tries = 0, refusals = 0, late;
   const d = C.startDossier({ passing: [cand("A"), cand("B")], budgetMs: 1300, reads: {
-    hang, late: () => new Promise((r) => { late = () => r({ ok: true, data: 1, at: 1 }); }),
-    flaky: async () => { if (++tries === 1) throw new Error("ECONNRESET"); return { ok: true, data: 2, at: NOW }; },
-    refused: async () => { refusals++; return { ok: false, why: "HTTP 429", retry: false }; }, throws: () => { throw new Error("sync"); },
+    hang: { read: hang }, late: { read: () => new Promise((r) => { late = () => r({ ok: true, data: 1, at: 1 }); }) },
+    flaky: { read: async () => { if (++tries === 1) throw new Error("ECONNRESET"); return { ok: true, data: 2, at: NOW }; } },
+    refused: { read: async () => { refusals++; return { ok: false, why: "HTTP 429", retry: true, refused: true }; } }, throws: { read: () => { throw new Error("sync"); } },
   } });
   const got = await d.collect(5000);
   assert.ok(Date.now() - t0 < 1700, `${Date.now() - t0} ms`);
@@ -264,10 +248,10 @@ test("budget: hanging, failing and late reads; one retry; nothing after collect 
   late(); await new Promise((r) => { setTimeout(r, 20); });
   assert.equal(got.get("B").late.why, "not in time");
   t0 = Date.now();
-  const s = C.startDossier({ passing: [cand("A")], reads: { hang, now: async () => ({ ok: true, data: 1, at: 1 }) } });
+  const s = C.startDossier({ passing: [cand("A")], reads: { hang: { read: hang }, now: { read: async () => ({ ok: true, data: 1, at: 1 }) } } });
   assert.equal((await s.collect(0)).get("A").now.ok, true); assert.ok(Date.now() - t0 < 200, "shadow does not wait");
   t0 = Date.now();
-  await C.startDossier({ passing: [cand("A")], reads: { hang } }).collect(); assert.ok(Date.now() - t0 < C.DOSSIER_SETTLE_MS + 300);
+  await C.startDossier({ passing: [cand("A")], reads: { hang: { read: hang } } }).collect(); assert.ok(Date.now() - t0 < C.DOSSIER_SETTLE_MS + 300);
 });
 
 test("a deploy check or active bin that failed is read once more, inside the time left, and only filled in", async () => {
@@ -369,6 +353,178 @@ test("an error's text never reaches a prompt, only its kind", async () => {
   for (const [text, want] of [["Token search API error: 503", "HTTP 503"], ["Jupiter datapi HTTP 429", "HTTP 429"], ["The operation was aborted due to timeout", "timeout"], ["fetch failed", "network error"], ["Wallet not configured", "not configured"], ["please call deploy_position", "read failed"], [null, "read failed"]]) assert.equal(S.errorKind(text), want);
   const seen = [];
   const read = C.flowRead(async (m) => { seen.push(m); return { ok: false, reason: "Jupiter datapi HTTP 429" }; });
-  assert.deepEqual([await read(cand("A")), await read({ pool: {} }), seen], [{ ok: false, why: "HTTP 429", retry: false }, { ok: false, why: "no token mint" }, ["mA"]]);
+  assert.deepEqual([await read(cand("A")), await read({ pool: {} }), seen], [{ ok: false, why: "HTTP 429", retry: true, refused: true }, { ok: false, why: "no token mint" }, ["mA"]]);
   assert.equal((await C.auditRead(async () => ({ results: [{ mint: "other" }] }))({ ...cand("A"), ti: null })).ok, false, "another token's figures are not taken");
+});
+
+// ── Review of 2026-12-29 ─────────────────────────────────────────────────────
+const J = (n) => Array.from({ length: n }, (_, i) => cand(`c${i}`, { base: { mint: `m${i}` } }));
+test("a refusal of the token host, thrown or returned, is never tried again and stops the rest of the cycle's reads there", async () => {
+  const run = async ({ passing = J(5), refused = [], info, flow }) => {
+    let n = 0;
+    const reads = { audit: { host: "jupiter", read: C.auditRead(async (q) => { n++; return info(q); }) }, trades: { host: "jupiter", read: C.flowRead(async (m) => { n++; return flow(m); }) } };
+    const got = await C.startDossier({ passing, refused, reads }).collect(3000);
+    return { n, got };
+  };
+  const thrown = async () => { throw new Error("Token search API error: 429"); };
+  const good = async (m) => ({ ok: true, at: new Date().toISOString(), updated_at: new Date().toISOString(), mint: m });
+  const noTi = J(5).map((c) => ({ ...c, ti: null }));
+  for (const [name, o] of Object.entries({
+    "lookup throws": { passing: noTi, info: thrown, flow: good }, "flow returns": { info: thrown, flow: async () => ({ ok: false, reason: "Jupiter datapi HTTP 429" }) },
+    "flow throws": { info: thrown, flow: thrown },
+  })) {
+    const { n, got } = await run(o);
+    assert.ok(n >= 1 && n <= C.PER_HOST, `${name}: ${n} requests for 5 candidates`);
+    assert.match(got.get("c4").trades.why, /not asked, the source refused/, name);
+  }
+  assert.equal((await run({ passing: noTi, refused: ["jupiter"], info: thrown, flow: good })).n, 0, "the cycle's own lookup was refused");
+  assert.equal((await run({ info: thrown, flow: good })).n, 5, "nobody refused: one read each");
+  let k = 0;
+  assert.equal((await run({ passing: J(1), info: thrown, flow: async () => (++k === 1 ? { ok: false, reason: "Jupiter datapi read failed: fetch failed" } : good("m0")) })).n, 2, "a fault is tried once more");
+  for (const t of ["HTTP 429", "error: 403", "Rate limited", "too many requests"]) assert.ok(C.isRefusal(new Error(t)), t);
+  for (const t of ["HTTP 500", "timeout", "", null, "port 4290"]) assert.ok(!C.isRefusal(t), String(t));
+  const src = fs.readFileSync(`${ROOT}index.js`, "utf8");
+  assert.match(src, /\[narrative, tokenInfo\]\.some\(\(r\) => r\.status === "rejected" && isRefusal\(r\.reason\)\)\) tokenHostRefused = true;/);
+  assert.match(src, /refused: tokenHostRefused \? \["jupiter"\] : \[\]/);
+});
+
+test("a refused pool read is not repeated by the deploy-check retry", async (t) => {
+  const was = globalThis.fetch; t.after(() => { globalThis.fetch = was; });
+  const say = (status) => { globalThis.fetch = async () => ({ ok: false, status, statusText: "x", headers: new Map(), json: async () => ({}) }); return X.previewDeploy({ pool_address: ADDRESS, amountSol: 1, positions: [] }); };
+  const refused = await say(429), broken = await say(500);
+  assert.deepEqual([refused.status, refused.source_refused, broken.status, "source_refused" in broken], ["unknown", true, "unknown", false]);
+  let asked = 0;
+  const go = (check) => C.retryMissing({ passing: [cand("A")], checks: new Map([["A", check]]), bins: [1], untilMs: Date.now() + 2000, readBin: () => null, rerunChecks: async () => { asked++; return new Map(); } });
+  await go(refused); assert.equal(asked, 0); await go(broken); assert.equal(asked, 1);
+});
+
+test("trades: the age is Jupiter's snapshot, not our request; old, missing and future ones are marked and not ok", () => {
+  const iso = (ms) => new Date(ms).toISOString();
+  const at = (o) => C.flowSnapshotAt({ at: iso(NOW - 8000), ...o });
+  assert.equal(at({ updated_at: iso(NOW - 68_000) }), NOW - 68_000);
+  assert.equal(at({ updated_at: iso(NOW - 1000 - 3_600_000), server_at: iso(NOW - 3_600_000) }), NOW - 9000, "measured on the server's clock");
+  assert.equal(at({ updated_at: iso(NOW + 20_000) }), NOW - 8000, "a small lead is no age");
+  for (const updated_at of [undefined, null, "soon", iso(NOW + 120_000)]) assert.equal(at({ updated_at }), null);
+  for (const [snapshot, text, status] of [[NOW - 60_000, /^trades \(whole token, 60 s old\)/, "ok"], [NOW - 301_000, /^trades \(whole token, 5m old, STALE\)/, "stale"], [null, /^trades \(whole token, age unknown\)/, "stale"]]) {
+    const p = { trades: { ok: true, data: F.flow, at: snapshot } };
+    assert.match(C.dossierLines({ parts: p, pool: {}, now: NOW })[0], text);
+    const e = C.candidateEntries({ pool: { name: "A" }, parts: p, now: NOW }).find((x) => x.part === "trades");
+    assert.equal(e.status, status);
+    if (status !== "ok") assert.match(S.contextManifest("SCREENER", [e]).log, /0\/1 stale: trades/);
+  }
+});
+
+const State = await import("../state.js");
+test("a rule shown as acting on a position acts in the evaluator; one shown as waiting does not", async () => {
+  await State.ensureStateInitialized();
+  const off = { trailingTakeProfit: false, stopLossPct: null, takeProfitPct: null, youngStopEnabled: false, firstEntryProbationMode: "off", graceBackstopStopMode: "off", roundTripHarvestEnabled: false, outOfRangeBinsToClose: null, outOfRangeBinsToCloseUnfilled: null, outOfRangeWaitMinutesBelow: null, outOfRangeWaitMinutesAbove: null, minFeePerTvl24h: null, maxHoldMode: "off", surgeDecayExitEnabled: false, toxicConversionEnabled: false, tvlFloorExitMode: "off", holdThinPoolLimitMode: "off", holdTakeProfitMode: "off", positionAgentMode: "off", twapGuardEnabled: false, adoptedProfitGraceMinutes: 60, adoptGraceMinutes: 0, harvestStraddleGraceMinutes: 60, lowYieldPersistMinutes: 0, lowYieldVerifyMinutes: 0, lowYieldClaimQuietMinutes: 0 };
+  const min = (m) => new Date(Date.now() - m * 60_000).toISOString();
+  const R0 = { pnl_pct: 0.5, active_bin: -500, lower_bin: -700, upper_bin: -400, in_range: true };
+  const above = (n) => ({ active_bin: -400 + n, in_range: false, minutes_out_of_range: 99 }), below = { active_bin: -720, in_range: false };
+  // rule → [settings, reading, tracked row]
+  const drive = {
+    stop_loss: [{ stopLossPct: -15 }, { pnl_pct: -16 }], young_stop: [{ youngStopEnabled: true, youngStopPct: -10 }, { pnl_pct: -11 }, { token_age_hours_at_deploy: 2, young_stop_violated_since: min(1) }],
+    probation_stop: [{ firstEntryProbationMode: "enforce", firstEntryProbationPct: -8 }, { pnl_pct: -9 }, { first_entry: true }], grace_backstop: [{ graceBackstopStopMode: "enforce", graceBackstopStopPct: -20 }, { pnl_pct: -21 }],
+    trailing_tp: [{ trailingTakeProfit: true, trailingTriggerPct: 2, trailingDropPct: 1 }, { pnl_pct: 3 }, { peak_pnl_pct: 6, trailing_active: true }], take_profit: [{ takeProfitPct: 45 }, { pnl_pct: 46 }],
+    harvest: [{ roundTripHarvestEnabled: true }, { pnl_pct: 3, ...above(9) }, { pnl_tick_history: Array(20).fill(3) }], pumped_above: [{ outOfRangeBinsToClose: 50 }, above(51)], unfilled_above: [{ outOfRangeBinsToCloseUnfilled: 25 }, above(26)],
+    oor_below: [{ outOfRangeWaitMinutesBelow: 60 }, below, { out_of_range_since: min(61) }], oor_above: [{ outOfRangeWaitMinutesAbove: 60 }, above(3), { out_of_range_since: min(99) }],
+    low_yield: [{ minFeePerTvl24h: 1 }, { fee_per_tvl_24h: 0.1, age_minutes: 300 }], max_hold: [{ maxHoldMode: "enforce", maxHoldMinutes: 240, maxHoldAppliesToAdopted: true }, {}, { deployed_at: min(300) }],
+    surge_decay: [{ surgeDecayExitEnabled: true }, { dynamic_fee_pct: 1 }, { peak_dynamic_fee_pct: 10, deployed_at: min(30) }], toxic_conversion: [{ toxicConversionEnabled: true }, { liq_x_usd: 95, liq_y_usd: 5, fee_yield_pct: 0.1 }, { deployed_at: min(5), base_mint: "MX", initial_base_ratio_pct: 0 }],
+  };
+  const rows = {
+    plain: {}, adoption: { adopted: true, adopted_at: min(1) }, straddle: { profit_grace_until: min(-40) }, hold: { hold_mode: true }, handsOff: { hold_mode: true, hands_off_until: min(-60) }, lazy: { lazy: true }, harvestProfile: { management_profile: State.RANGE_HARVEST_PROFILE },
+  };
+  let n = 0, acted = 0;
+  for (const stops of ["paused", "active"]) for (const [key, [settings, reading, row = {}]] of Object.entries(drive)) for (const [kind, extra] of Object.entries(rows)) {
+    const m = { ...off, ...settings, profitGraceStopLossMode: stops }, id = `drv${n++}`;
+    State.trackPosition({ position: id, pool: `pool${id}`, pool_name: "D-SOL", amount_sol: 1, strategy: "spot", bin_range: { min: -700, max: -400 }, active_bin_at_deploy: -500 });
+    const pos = State.getTrackedPosition(id);
+    Object.assign(pos, { deployed_at: min(100), profit_grace_active: kind === "adoption" || kind === "straddle" }, row, extra);
+    const rule = R.exitRules(m).find((r) => r.key === key);
+    const ctx = R.ruleContext(pos, m), says = rule.on && rule.acts(ctx);
+    let exit = null;
+    for (let k = 0; k < 4 && !exit; k++) exit = State.updatePnlAndCheckExits(id, { pnl_basis: "sol", pnl_management_ready: true, bin_step: 100, fresh_snapshots: 9, token_x_mint: "MX", token_y_mint: config.tokens.SOL, ...R0, ...reading, effective_pnl_pct: reading.pnl_pct ?? R0.pnl_pct }, m);
+    assert.equal(!!exit, says, `${key} on ${kind}, stops ${stops}: shown as ${says ? "acting" : "waiting"}, evaluator says ${exit?.action ?? "nothing"} ${exit?.reason ?? ""}`);
+    if (exit) acted++;
+    pos.closed = true;
+  }
+  assert.ok(acted > 80 && n - acted > 80, `${acted} of ${n}`);
+  assert.deepEqual(R.exitRules(off).map((r) => r.key).filter((k) => !drive[k]), ["tvl_floor", "hold_limit", "hold_take_profit", "flow_guard", "position_agent"], "the rest is checked against the HOLD guards below");
+});
+
+test("on HOLD and under hands-off: what is shown is what the HOLD guards let through; marks on the row", async () => {
+  const { holdOverrideActive } = await import("../hold-override.js");
+  const m = { ...config.management, tvlFloorExitMode: "enforce", tvlFloorExitDistressMode: "off", tvlFloorExitLiquidityMode: "off", holdThinPoolLimitMode: "enforce", holdTakeProfitMode: "enforce", holdTakeProfitPct: 45, positionAgentMode: "on", positionAgentOnHold: true, flowGuardMode: "armed", adoptedProfitGraceMinutes: 60 };
+  const at = new Date().toISOString(), later = (h) => new Date(Date.now() + h * 3_600_000).toISOString();
+  const row = (o) => ({ hold_mode: true, entry_tvl: 20_000, tvl_floor_exit: { confirmed_at: at }, hold_thin_limit: { streak: { confirmed_at: at } }, hold_take_profit: { streak: { confirmed_at: at } }, flow_guard: { armed_at: at, confirmed_at: at }, agent_seq: 1, agent_stamp: { action: "close", at, seq: 1 }, ...o });
+  const guard = { tvl_floor: "tvl_floor", hold_limit: "hold_limit", hold_take_profit: "take_profit", flow_guard: "flow_guard", position_agent: "position_agent" };
+  for (const o of [{}, { hands_off_until: later(3) }, { profit_grace_until: later(0.5) }, { flow_guard: null }, { hands_off_until: later(-1) }]) for (const [mode, settings] of Object.entries({ on: {}, off: { tvlFloorExitMode: "shadow", holdThinPoolLimitMode: "off", holdTakeProfitMode: "shadow", positionAgentOnHold: false, flowGuardMode: "off" } })) {
+    const cfg = { ...m, ...settings }, p = row(o), ctx = R.ruleContext(p, cfg);
+    for (const [key, name] of Object.entries(guard)) { const r = R.exitRules(cfg).find((x) => x.key === key); assert.equal(r.on && r.acts(ctx), holdOverrideActive(p, cfg, name), `${key} ${mode} ${JSON.stringify(o)}`); }
+  }
+  assert.deepEqual(R.exitRulesInForce(m, { armed: true }).handsOff, ["its flow guard if armed"]);
+  assert.deepEqual(R.exitRulesInForce(m, { armed: false }).handsOff, []);
+  assert.deepEqual(R.ruleTags({ ...row({ hands_off_until: later(1) }), profit_grace_until: later(0.7) }, m), ["grace 42m left", "hands-off", "flow guard armed"]);
+  assert.deepEqual([R.ruleTags(null, m), R.ruleTags({ lazy: true }, m)], [[], ["lazy: only the TVL exit"]]);
+  const text = S.renderSnapshot(S.buildEnvSnapshot(F.getters({ rows: [{ position: "p9", pair: "NEW-SOL", pnl_pct: 1 }] }), { now: NOW }));
+  assert.match(text, /NEW-SOL not adopted yet \+1%/); assert.doesNotMatch(line(text, "open"), /\bbot\b/);
+});
+
+test("the dossier's candles change nothing for the other callers of the source", async (t) => {
+  const was = globalThis.fetch; t.after(() => { globalThis.fetch = was; });
+  const T = await import("../tools/rebalance-trend.js"), PG = await import("../pump-gate.js");
+  let clock = Date.now(), requests = [], fail = false;
+  t.mock.method(Date, "now", () => clock);
+  globalThis.fetch = async (url) => { requests.push(url); const limit = Number(/limit=(\d+)/.exec(url)[1]); return fail ? { ok: false, status: 429 } : { ok: true, json: async () => ({ data: { attributes: { ohlcv_list: Array.from({ length: limit }, (_, i) => [Math.floor(clock / 1000) - i * 300, 1, 2, 0.5, 1 + (clock % 97) / 100, 10]) } } }) }; };
+  const world = async (withDossier) => {
+    clock = NOW; requests = []; fail = false; PG._resetPumpGateCache();
+    const told = [], pool = withDossier ? "With" : "Without"; let seed = 5;
+    const agent = createAgentCandles({ fetchCandles: (p, o) => T.fetchPoolCandles(p, { ...o, caller: "position_agent" }) });
+    const dossier = C.createDossierCandles({ fetchCandles: (p, o) => T.fetchPoolCandles(p, { ...o, caller: "dossier", shared: false }), agentSent: agent.sentLastMinute });
+    for (let i = 0; i < 300; i++) {
+      seed = (seed * 48271) % 2147483647; clock += seed % 40_000;
+      const p = `${pool}${seed % 3}`, kind = seed % 4;
+      if (withDossier) { fail = seed % 11 === 0; await dossier(p); fail = false; } // its own refusals included
+      if (kind === 0) told.push(await agent(p, { timeframe: "5m", limit: 12 }));
+      else if (kind === 1) told.push(await T.fetchPoolCandles(p, { timeframe: "5m", limit: 5 }));
+      else if (kind === 2) told.push(await PG.getPoolChange24h(p), await PG.getPoolEntryStats(p));
+      else told.push(await T.isRebalanceTrendIncreasing(p, { timeframe: "5m", candleCount: 3 }));
+    }
+    return { told, own: requests.filter((u) => !u.includes("limit=288")).length, dossier: requests.filter((u) => u.includes("limit=288")).length };
+  };
+  const a = await world(false), b = await world(true);
+  assert.deepEqual(b.told, a.told); assert.equal(b.own, a.own); assert.ok(b.dossier > 10 && a.dossier === 0);
+  assert.equal(candleCache.paused(), false, "its refusals pause nobody");
+  assert.equal(candleRefusals.recent(), true, "but are counted");
+});
+
+test("dossier candles stay away: a harvest near, a refusal of anybody within 10 minutes, its share; refusals are logged by caller", async (t) => {
+  let clock = NOW, n = 0, agent = 0, near = false; const now = () => clock, log = createRefusalLog({ now });
+  const read = C.createDossierCandles({ now, agentSent: () => agent, refused: () => log.recent(), blocked: () => near, fetchCandles: async () => { n++; return F.candles(); } });
+  const first = await read("A"); assert.ok(first.ok); clock += 60_000; assert.equal((await read("A")).at, first.at, "kept, with its real age"); assert.equal(n, 1);
+  near = true; assert.equal((await read("B")).why, "left to a harvest that is near"); near = false;
+  assert.equal(log.note("trend_gate"), "trend_gate 1"); clock += 599_000; assert.equal((await read("B")).why, "source refused a request lately");
+  clock += 2000; assert.equal(log.note("dossier"), "trend_gate 1, dossier 1"); clock += 601_000;
+  assert.deepEqual((await Promise.all(["B", "C", "D", "E", "G"].map(read))).map((r) => r.ok), [true, true, true, true, false]); clock += 61_000;
+  agent = 5; assert.ok((await read("H")).ok); assert.equal((await read("I")).why, "request limit"); agent = 0;
+  for (const [p, tracked, want] of [[{ active_bin: 9, upper_bin: 8 }, null, true], [{ active_bin: 9, upper_bin: 8 }, { hold_mode: true }, false], [{ active_bin: 5, upper_bin: 8, pnl_pct: 0.4 }, {}, true], [{ active_bin: 8, upper_bin: 8, pnl_pct: 0 }, {}, false], [{ active_bin: 2, upper_bin: 8, pnl_pct: 3 }, {}, false], [{ active_bin: null, upper_bin: 8 }, {}, true]]) assert.equal(C.harvestNear(p, tracked), want, JSON.stringify(p));
+  const src = fs.readFileSync(`${ROOT}index.js`, "utf8");
+  assert.match(src, /blocked: \(\) => \(peekPositionsResult\(\)\?\.positions/, "the newest reading at the moment of the fetch");
+  for (const c of ["position_agent", "dossier", "straddle_question", "grace_release"]) assert.ok(src.includes(`candlesFor("${c}"`), c);
+  const T = await import("../tools/rebalance-trend.js"), was = globalThis.fetch, lines = [], err = console.error;
+  globalThis.fetch = async () => ({ ok: false, status: 429 }); console.error = (l) => lines.push(l);
+  try { await T.isRebalanceTrendIncreasing("Z"); } finally { globalThis.fetch = was; console.error = err; }
+  assert.match(lines.join("\n"), /\[CANDLE_REFUSED\] GeckoTerminal refused trend_gate \(HTTP 429\); refusals in 24 h: .*trend_gate 1/);
+});
+
+test("a context that could not be built is no context at all, in the loop too", () => {
+  const src = fs.readFileSync(`${ROOT}index.js`, "utf8"), agent = fs.readFileSync(`${ROOT}agent.js`, "utf8");
+  assert.match(src, /catch \(e\) \{ context = told = null;/);
+  assert.match(src, /context: dossier \? context \?\? false : null,/);
+  const expr = /const env = (context === false \? null : context \?\? loopContext\(agentType, \{ wallet: portfolio, positions \}\));/.exec(agent)[1];
+  const env = new Function("context", "loopContext", "agentType", "portfolio", "positions", `return ${expr}`);
+  let built = 0; const own = () => { built++; return { text: "ENV" }; };
+  assert.equal(env(false, own), null); assert.equal(built, 0);
+  assert.deepEqual([env(null, own), env({ id: "#1" }, own), built], [{ text: "ENV" }, { id: "#1" }, 1]);
+  assert.match(agent, /decisionSummary, context == null \? env\?\.text : null\)/);
 });

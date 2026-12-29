@@ -574,6 +574,6 @@ test("a retried cash-out end to end: executed is true only once the position is 
 
 test("index.js asks the straddle question without gateway reasoning; no other question changes", () => {
   const src = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
-  assert.match(src, /label: "straddle_decision", effort: "none" \}\)/);
+  assert.match(src, /label: "straddle_decision", effort: "none"[,\s}]/);
   assert.equal(src.match(/effort: "none"/g).length, 2, "this one and the position agent at a rule breach");
 });

@@ -2821,7 +2821,8 @@ export async function previewDeploy({ pool_address, pool_name = null, amountSol,
     const at = Date.now();
     // mark: the refusal is on a threshold of this pool, the ones the executor remembers (markPreviewRefusals).
     const refused = (reason, mark = null) => ({ status: "refused", reason, at, ...(mark ? { mark } : {}) });
-    if (!t.pass) return t.unverified ? { status: "unknown", reason: NO_FRESH_READING, at } : refused(t.reason, t.poolRefusal);
+    // source_refused: the pool API refused the read; it is not asked a second time (candidate-dossier.js).
+    if (!t.pass) return t.unverified ? { status: "unknown", reason: NO_FRESH_READING, at, ...(/\b(?:429|403)\b/.test(t.reason) ? { source_refused: true } : {}) } : refused(t.reason, t.poolRefusal);
     const slots = deploySlotDecision(positions, pool_address);
     if (slots.reason) return refused(slots.reason);
     const dup = duplicateBaseTokenDecision({ positions, poolBaseMint: t.baseMint });

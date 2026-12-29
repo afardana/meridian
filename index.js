@@ -45,12 +45,12 @@ import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
 import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
-import { candleCache, createAgentCandles } from "./candle-cache.js";
-import { assembleContext, auditRead, candleRead, createDecisionMemory, flowRead, DOSSIER_SETTLE_MS, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
+import { candleRefusals, createAgentCandles } from "./candle-cache.js";
+import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, harvestNear, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
 import { contextManifest } from "./env-snapshot.js";
 import { currentContextMode, quickContext, roleContext, straddleNow } from "./env-readers.js";
 import { tokenStory } from "./token-story.js";
-import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, peekPositionsResult, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -781,17 +781,22 @@ export function installPositionAgentCore(core) {
   _agentHooks.install(core);
 }
 
-// One request budget for GeckoTerminal candles: the position agent's looks and the screener's candidate dossier.
-const agentCandles = createAgentCandles({ fetchCandles: fetchPoolCandles });
+const candlesFor = (caller, extra) => (pool, o) => fetchPoolCandles(pool, { ...o, caller, ...extra });
+const agentCandles = createAgentCandles({ fetchCandles: candlesFor("position_agent") });
+// The candidate dossier's own list and share of the source; the harvest's trend gate comes first (candidate-dossier.js).
+const dossierCandles = createDossierCandles({
+  fetchCandles: candlesFor("dossier", { shared: false }), agentSent: agentCandles.sentLastMinute, refused: () => candleRefusals.recent(),
+  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position))), // the newest reading there is
+});
 const _poolDecisions = createDecisionMemory();
 
 /** The candidates' extra facts, fetched beside the cycle's other reads; null with contextSnapshotMode off. */
-function startCandidateDossier(passing, openPositions) {
+function startCandidateDossier(passing, { tokenHostRefused }) {
   if (currentContextMode() === "off") return null;
-  // A position over its range is about to be harvested; that decision fetches candles from the same source.
-  const harvestNear = () => (openPositions || []).some((p) => p.active_bin > p.upper_bin && peekTrackedPosition(p.position)?.hold_mode !== true);
-  const candles = candleRead({ reader: agentCandles, cache: candleCache, blocked: harvestNear });
-  return startDossier({ passing, reads: { prices: (c) => candles(c.pool.pool), trades: flowRead(getTokenFlowAsset), audit: auditRead(getTokenInfo) } });
+  return startDossier({
+    passing, refused: tokenHostRefused ? ["jupiter"] : [],
+    reads: { prices: { host: "candles", read: (c) => dossierCandles(c.pool.pool) }, audit: { host: "jupiter", read: auditRead(getTokenInfo) }, trades: { host: "jupiter", read: flowRead(getTokenFlowAsset) } },
+  });
 }
 
 /** Everything the agent core may read and call (position-agent-contract.md §8). */
@@ -953,7 +958,7 @@ async function gatherStraddleContext({ p, tracked, quote, proceeds }) {
     return Promise.race([Promise.resolve().then(work).catch(() => null), late]).finally(() => clearTimeout(timer));
   };
   const cfg = config.management;
-  const candles = (timeframe, limit) => soft(async () => summarizeCandles(await fetchPoolCandles(p.pool, { timeframe, limit })));
+  const candles = (timeframe, limit) => soft(async () => summarizeCandles(await candlesFor("straddle_question")(p.pool, { timeframe, limit })));
   const [c5, c15, c1h, h1, h24, buy] = await Promise.all([
     candles("5m", 12), candles("15m", 8), candles("1h", 24),
     soft(() => getPoolDetail({ pool_address: p.pool, timeframe: "1h" })),
@@ -1160,7 +1165,7 @@ const pollerPositionStep = createPollerPositionStep({
 const managementExitStep = createManagementExitStep({
   config, log, getTrackedPosition, checkTvlFloorExit, checkTvlRelativeShadow, checkFlowGuard, flowGuardDeps, observeHeldPosition, holdObserverDeps, takeCloseResume,
   registerExitSignal, trailRereadAfter, noteUnverifiedRangeReading, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak,
-  applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles, noteGraceReleaseCheck, noteGraceReleaseShadow,
+  applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles: candlesFor("grace_release"), noteGraceReleaseCheck, noteGraceReleaseShadow,
   _agentHooks,
 });
 /**
@@ -2777,6 +2782,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     const funnelAllFiltered = topCandidates?.all_filtered ?? [];
 
     const allCandidates = [];
+    let tokenHostRefused = false; // a token lookup of this cycle got a 429: the dossier leaves that host alone
     for (const pool of candidates) {
       const mint = pool.base?.mint;
       const [smartWallets, narrative, tokenInfo] = await Promise.allSettled([
@@ -2784,6 +2790,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         mint ? getTokenNarrative({ mint }) : Promise.resolve(null),
         mint ? getTokenInfo({ query: mint }) : Promise.resolve(null),
       ]);
+      if ([narrative, tokenInfo].some((r) => r.status === "rejected" && isRefusal(r.reason))) tokenHostRefused = true;
       allCandidates.push({
         pool,
         sw: smartWallets.status === "fulfilled" ? smartWallets.value : null,
@@ -2960,7 +2967,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
 
-    const dossier = startCandidateDossier(passing, prePositions.positions); // not awaited: collected after the deploy checks
+    const dossier = startCandidateDossier(passing, { tokenHostRefused }); // not awaited: collected after the deploy checks
 
     // Pre-fetch active_bin for all passing candidates in parallel
     const activeBinResults = await Promise.allSettled(
@@ -3062,7 +3069,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     });
     const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
         candidateFacts: (addr) => factsOfCandidate(passing.find((c) => c.pool?.pool === addr)?.pool),
-        context,
+        context: dossier ? context ?? false : null, // false: it could not be built, the loop goes without one
         defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
         // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
         ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),

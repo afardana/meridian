@@ -511,7 +511,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // its exclusive section). Absent → executeTool is called directly, exactly as before.
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
-  // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js).
+  // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js); false = none at all.
   const { defaultRangeDeploys = false, candidateFacts = null, context = null } = options;
   // The provider order: a gateway/default role starts on the gateway (llm-router.js); a claude-cli/ or
   // plain id behaves as it always has.
@@ -525,8 +525,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const lessons = getLessonsForPrompt({ agentType });
   const perfSummary = getPerformanceSummary();
   const decisionSummary = getDecisionSummary();
-  const env = context ?? loopContext(agentType, { wallet: portfolio, positions });
-  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, decisionSummary, context ? null : env?.text);
+  const env = context === false ? null : context ?? loopContext(agentType, { wallet: portfolio, positions });
+  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, decisionSummary, context == null ? env?.text : null);
 
   let providerMode = "system";
   let messages = buildMessages(systemPrompt, sessionHistory, goal, providerMode);

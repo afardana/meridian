@@ -15,7 +15,7 @@ export const contextMode = (raw) => (raw === "shadow" || raw === "on" ? raw : "o
 
 export const STALE_MS = Object.freeze({ wallet: 120_000, positions: 60_000, prices: 5 * 60_000 });
 const MAX_POSITIONS = 6;
-const LAST_CLOSES = 3;
+const LAST_CLOSES = 2;
 const DAY_MS = 86_400_000;
 
 // ── Text helpers ─────────────────────────────────────────────────────────────
@@ -95,7 +95,7 @@ function positionFact(p, t, now) {
   const side = active == null || lo == null || hi == null ? null : active > hi ? "above" : active < lo ? "below" : "in";
   const opened = msOf(t.row?.deployed_at);
   return {
-    name: safeName(p.pair ?? t.row?.pool_name), owner: t.manual ? "operator" : "bot", hold: t.row?.hold_mode === true || p.hold_mode === true,
+    name: safeName(p.pair ?? t.row?.pool_name), owner: !t.row ? "not adopted yet" : t.manual ? "operator" : "bot", tags: (t.tags || []).slice(0, 4), hold: t.row?.hold_mode === true || p.hold_mode === true,
     pnl_pct: finite(p.pnl_pct), verified: p.pnl_management_ready !== false && !p.pnl_pct_suspicious,
     side, out_min: side && side !== "in" ? finite(p.minutes_out_of_range) : null,
     age_ms: Number.isFinite(opened) ? Math.max(0, now - opened) : finite(p.age_minutes) == null ? null : Number(p.age_minutes) * 60_000,
@@ -105,9 +105,9 @@ function positionFact(p, t, now) {
 /**
  * @param get getters, each may throw or return null / { error }:
  *   wallet() { sol, at, gasReserveSol, minDeploySol, sizeSol, slotsUsed, slotsMax, heldExcluded }
- *   positions() { rows, at } · tracked(address) { row, manual }
+ *   positions() { rows, at } · tracked(address) { row (null: not in the registry), manual, tags (what changes its rules) }
  *   closes() { rows: [{ name, manual, leg, at, pnl_pct, net_sol, family }] }
- *   limits() (tools/executor.js entryLimitsInForce) · rules() { list: [{ name, text, state: live | log | off }] }
+ *   limits() (tools/executor.js entryLimitsInForce) · rules() { live, graceWaits, adoptionWaits, graceOnly, onHold, handsOff } (texts; env-readers.js exitRulesInForce)
  *   services() { list: [{ name, state: ok | degraded | down | none | off | unknown, why?, at? }] }
  */
 export function buildEnvSnapshot(get, { now = Date.now() } = {}) {
@@ -129,7 +129,7 @@ export function buildEnvSnapshot(get, { now = Date.now() } = {}) {
       return { bot_24h: { n: day.length, net_sol: net.reduce((s, c) => s + Number(c.net_sol), 0), without_figure: day.length - net.length, worst: worst ? fact(worst) : null }, last: rows.slice(0, LAST_CLOSES).map(fact) };
     }, { now }),
     limits: part(get.limits, (l) => ({ limits: l }), { now }),
-    rules: part(get.rules, (r) => ({ list: r.list }), { now }),
+    rules: part(get.rules, (r) => ({ rules: r }), { now }),
     services: part(get.services, (r) => ({ list: r.list.map((s) => ({ name: s.name, state: s.state, why: s.why ? safeWhy(s.why) : null, age_ms: finite(s.at) == null ? null : Math.max(0, now - s.at) })) }), { now }),
   };
   return { id: `#${createHash("sha256").update(JSON.stringify([now, parts])).digest("hex").slice(0, 6)}`, at: now, parts };
@@ -148,7 +148,7 @@ function walletLine(p) {
 function openLine(p) {
   if (p.status === "missing") return unknown("open", p);
   if (!p.count) return `open ${aged(p)}: none`;
-  const one = (row) => `${row.name} ${row.owner}${row.hold ? " HOLD" : ""} ${pct(row.pnl_pct)}${row.verified ? "" : " (unverified)"} ${row.side == null ? "range side unknown" : row.side === "in" ? "in range" : `${row.side} range${row.out_min == null ? "" : ` ${ageText(row.out_min * 60_000)}`}`}, ${row.age_ms == null ? "age unknown" : `open ${ageText(row.age_ms)}`}`;
+  const one = (row) => `${row.name} ${row.owner}${row.hold ? " HOLD" : ""}${row.tags.length ? ` [${row.tags.join(", ")}]` : ""} ${pct(row.pnl_pct)}${row.verified ? "" : " (unverified)"} ${row.side == null ? "range side unknown" : row.side === "in" ? "in range" : `${row.side} range${row.out_min == null ? "" : ` ${ageText(row.out_min * 60_000)}`}`}, ${row.age_ms == null ? "age unknown" : `open ${ageText(row.age_ms)}`}`;
   return `open ${aged(p)}: ${p.rows.map(one).join(" | ")}${p.count > p.rows.length ? ` | +${p.count - p.rows.length} more` : ""}`;
 }
 const closeText = (c) => `${c.name} ${c.owner} ${pct(c.pnl_pct)} ${c.family} ${ageText(c.ago_ms)} ago`;
@@ -174,18 +174,27 @@ export function limitsLines(p) {
     `bin step ${figure(l.minBinStep, 0)}-${figure(l.maxBinStep, 0)}`,
     l.postStopHours != null ? `no pool within ${figure(l.postStopHours)}h of a stop there` : null,
   ].filter(Boolean).join(" | ")}`,
-  `one deploy attempt per cycle, a refused one counts; refused too if the price moves > ${figure(l.slippagePct)}% before it lands`];
+  `one deploy attempt per cycle, refused ones count; also refused if the price moves > ${figure(l.slippagePct)}% before it lands`];
 }
+const listed = (xs) => (xs?.length ? xs.join(", ") : "none");
 export function rulesLine(p) {
   if (p.status === "missing") return unknown("exit rules", p);
-  const not = p.list.filter((r) => r.state !== "live").map((r) => r.name);
-  return `exit rules run by code: ${p.list.filter((r) => r.state === "live").map((r) => r.text).join(", ") || "none"}${not.length ? ` | not in force: ${not.join(", ")}` : ""}`;
+  const r = p.rules;
+  return `exit rules run by code (others off): ${[
+    listed(r.live),
+    r.graceWaits.length || r.graceOnly.length ? `waiting in a grace: ${listed(r.graceWaits)}${r.adoptionWaits.length ? `; after adoption also ${r.adoptionWaits.join(", ")}` : ""}${r.graceOnly.length ? `; acting instead: ${r.graceOnly.join(", ")}` : ""}` : null,
+    `on HOLD only: ${listed(r.onHold)}`, `hands-off: ${listed(r.handsOff)}`,
+  ].filter(Boolean).join(" | ")}`;
 }
 function serviceText(s) {
-  const extra = [s.why, s.age_ms != null ? `${ageText(s.age_ms)}${s.state === "ok" ? "" : " ago"}` : null].filter(Boolean).join(", ");
+  const extra = [s.why, s.age_ms != null ? `${ageText(s.age_ms)} ago` : null].filter(Boolean).join(", ");
   return `${s.name} ${s.state === "down" || s.state === "none" ? s.state.toUpperCase() : s.state}${extra ? ` (${extra})` : ""}`;
 }
-const servicesLine = (p) => (p.status === "missing" ? unknown("services", p) : `services: ${p.list.map(serviceText).join(" | ")}`);
+const servicesLine = (p) => {
+  if (p.status === "missing") return unknown("services", p);
+  const fine = p.list.filter((s) => s.state === "ok").map((s) => `${s.name}${s.age_ms == null ? "" : ` (${ageText(s.age_ms)})`}`);
+  return `services: ${[...p.list.filter((s) => s.state !== "ok").map(serviceText), fine.length ? `ok: ${fine.join(", ")}` : null].filter(Boolean).join(" | ")}`;
+};
 
 /** MANAGER: open positions, live rules, services. Everybody else: all of it. */
 export const ROLE_PARTS = Object.freeze({ MANAGER: Object.freeze(["positions", "rules", "services"]) });
@@ -196,7 +205,7 @@ export function renderSnapshot(snap, role = "GENERAL") {
   const lines = {
     wallet: walletLine, positions: openLine, closes: closesLines, limits: limitsLines, rules: rulesLine, services: servicesLine,
   };
-  return [`ENV ${snap.id} | ${w.weekday} ${fmtWib(snap.at, "datetime")} (${iso.slice(11, 16)} UTC) | facts read by code`, ...partsOf(role).flatMap((k) => lines[k](snap.parts[k]))].filter(Boolean).join("\n");
+  return [`ENV ${snap.id} | ${w.weekday} ${fmtWib(snap.at, "datetime")} (${iso.slice(11, 16)} UTC)`, ...partsOf(role).flatMap((k) => lines[k](snap.parts[k]))].filter(Boolean).join("\n");
 }
 
 /** The few facts the straddle question gets, as data for its JSON (plain names, no address). */
@@ -205,7 +214,7 @@ export function straddleFacts(snap) {
   const off = s.status === "missing" ? null : s.list.filter((x) => !["ok", "off", "unknown"].includes(x.state)).map((x) => `${x.name} ${x.state}`);
   return {
     free_sol: w.status === "missing" ? null : Number(figure(w.sol, 3)), free_sol_age_s: w.age_ms == null ? null : Math.round(w.age_ms / 1000),
-    last_closes: c.status === "missing" ? null : c.last.slice(0, 2).map(closeText),
+    last_closes: c.status === "missing" ? null : c.last.map(closeText),
     services_down: off,
   };
 }

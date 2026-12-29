@@ -1,19 +1,22 @@
 import { log } from "../logger.js";
-import { candleCache } from "../candle-cache.js";
+import { candleCache, candleRefusals } from "../candle-cache.js";
 
 /**
  * Fetch OHLCV candles for a Solana pool via GeckoTerminal public API.
  * Supports "1m", "5m", "15m", "1h". Defaults to "5m".
  * Returns array of { timestamp, open, high, low, close, volume } ordered oldest to newest.
+ * caller: who asks, for the refusal log. shared: false = neither the shared candle list nor its pause after a
+ * failure hears of this request (the candidate dossier must not change what others get).
  */
 export async function fetchPoolCandles(poolAddress, opts = {}) {
   const candles = await requestPoolCandles(poolAddress, opts);
-  if (poolAddress && candles.length && !opts.currency) candleCache.note(poolAddress, opts.timeframe ?? "5m", opts.limit ?? 10, candles);
+  if (poolAddress && candles.length && !opts.currency && opts.shared !== false) candleCache.note(poolAddress, opts.timeframe ?? "5m", opts.limit ?? 10, candles);
   return candles;
 }
 
-async function requestPoolCandles(poolAddress, { timeframe = "5m", limit = 10, currency = null } = {}) {
+async function requestPoolCandles(poolAddress, { timeframe = "5m", limit = 10, currency = null, caller = "other", shared = true } = {}) {
   if (!poolAddress) return [];
+  const failed = () => { if (shared) candleCache.failed(); };
   try {
     let aggregate = 5;
     let type = "minute";
@@ -29,7 +32,8 @@ async function requestPoolCandles(poolAddress, { timeframe = "5m", limit = 10, c
       signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) {
-      candleCache.failed();
+      failed();
+      if (res.status === 429 || res.status === 403) log("candle_warn", `[CANDLE_REFUSED] GeckoTerminal refused ${caller} (HTTP ${res.status}); refusals in 24 h: ${candleRefusals.note(caller)}`);
       log("candle_warn", `GeckoTerminal ${timeframe} candle fetch returned HTTP ${res.status} for ${poolAddress}`);
       return [];
     }
@@ -49,7 +53,7 @@ async function requestPoolCandles(poolAddress, { timeframe = "5m", limit = 10, c
       isGreen: Number(close) >= Number(open),
     }));
   } catch (err) {
-    candleCache.failed();
+    failed();
     log("candle_error", `Failed fetching ${timeframe} candles for ${poolAddress}: ${err.message}`);
     return [];
   }
@@ -75,7 +79,7 @@ export async function isRebalanceTrendIncreasing(poolAddress, options = {}) {
   const timeframe = options.timeframe || "5m";
   const count = Math.max(3, Number(options.candleCount || 6));
 
-  const candles = await fetchPoolCandles(poolAddress, { timeframe, limit: count + 2 });
+  const candles = await fetchPoolCandles(poolAddress, { timeframe, limit: count + 2, caller: "trend_gate" });
   if (candles.length < count) {
     return {
       confirmed: false,

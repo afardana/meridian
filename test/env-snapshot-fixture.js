@@ -13,10 +13,11 @@ const closes = [
   { name: "NIFE-SOL", at: ago(300), pnl_pct: -20.5, net_sol: -0.21, family: "young_stop" },
   { name: "BULL-SOL", at: ago(400), pnl_pct: 2.6, net_sol: 0.32, family: "trailing_tp" },
 ];
-const rules = [
-  ["stop -22.5%", "live"], ["young-token stop -10% (token < 12h at entry)", "live"], ["trailing from +2% drop 1", "live"], ["take-profit +45%", "live"], ["harvest above range (re-centre or cash: asks the model)", "live"], ["below range 60m", "live"], ["above range 720m", "live"],
-  ["> 50 bins above range", "live"], ["never filled and > 25 bins above", "live"], ["low yield < 1%/24h", "live"], ["TVL exit < $5000", "live"], ["thin-pool HOLD limit", "off"], ["take-profit on HOLD +45%", "live"], ["max hold 360m", "log"], ["first-entry stop -8%", "log"], ["stop in grace -20%", "log"], ["position agent may defer a rule", "live"],
-].map(([text, state]) => ({ text, state, name: text.replace(/ (?:-?\d.*|limit)$/, "") }));
+const rules = {
+  live: ["stop -22.5%", "young-token stop -10% (token < 12h at entry)", "trailing from +2% drop 1", "take-profit +45%", "harvest above range (model: re-centre or cash)", "> 50 bins above range", "unfilled and > 25 bins above", "below range 60m", "above range 720m", "low yield < 1%/24h", "TVL exit (pool < $5000 + PnL ≤ -20% or heavy selling + ≥ 50% of liquidity gone)", "position agent (closes or defers)"],
+  graceWaits: ["stop", "young-token stop", "trailing", "take-profit", "harvest"], adoptionWaits: ["far-above", "unfilled"], graceOnly: [],
+  onHold: ["TVL exit", "take-profit +45% (not in a grace)", "position agent"], handsOff: [],
+};
 const services = [{ name: "LP study", state: "down", why: "chain scan: HTTP 500", at: ago(3) }, { name: "token stories", state: "none", why: "0 of the last 6 lookups", at: now - 9000 }, { name: "prices", state: "ok", at: now - 3000 }, { name: "RPC", state: "ok", why: "4 of 4 endpoints usable" }, { name: "model", state: "ok", at: ago(6) }];
 
 export const CONTEXT_FIXTURE = {
@@ -24,8 +25,8 @@ export const CONTEXT_FIXTURE = {
   getters: (o = {}) => ({
     wallet: () => ({ sol: "sol" in o ? o.sol : 2.413, at: "walletAt" in o ? o.walletAt : now - 4000, gasReserveSol: 0.05, minDeploySol: 0.4, sizeSol: 1.1, slotsUsed: 2, slotsMax: 5, heldExcluded: true }),
     positions: () => ({ rows: o.rows ?? rows, at: "positionsAt" in o ? o.positionsAt : now - 4000 }),
-    tracked: (a) => ({ row: null, manual: a === "p3" }),
-    closes: () => ({ rows: o.closes ?? closes }), limits: () => o.limits ?? limits, rules: () => ({ list: rules }), services: () => ({ list: o.services ?? services }),
+    tracked: (a) => ({ row: a === "p9" ? null : {}, manual: a === "p3", tags: { p2: ["grace 43m left"], p3: ["hands-off"] }[a] }),
+    closes: () => ({ rows: o.closes ?? closes }), limits: () => o.limits ?? limits, rules: () => rules, services: () => ({ list: o.services ?? services }),
   }),
   // 30 hours of 5m candles: a rise, then a slow fall; deterministic.
   candles: () => Array.from({ length: 360 }, (_, i) => { const p = (k) => 1 + Math.sin(k / 40) * 0.3 + Math.sin(k * 1.7) * 0.01; return { timestamp: now / 1000 - (359 - i) * 300, open: p(i), close: p(i + 1), high: Math.max(p(i), p(i + 1)) * 1.004, low: Math.min(p(i), p(i + 1)) * 0.996, volume: 1000 + (i % 7) * 350 }; }),

@@ -93,7 +93,7 @@ export async function getPoolEntryStats(poolAddress, opts = {}) {
   return (await loadPool(poolAddress, opts)).stats;
 }
 
-async function loadPool(poolAddress, { fetchCandles = fetchPoolCandles, now = Date.now() } = {}) {
+async function loadPool(poolAddress, { fetchCandles = (pool, o) => fetchPoolCandles(pool, { ...o, caller: "pump_gate" }), now = Date.now() } = {}) {
   const empty = { change: null, stats: entryRangeStatsFromCandles(null) };
   if (!poolAddress) return empty;
   const hit = _cache.get(poolAddress);
