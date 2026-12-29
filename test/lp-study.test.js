@@ -331,17 +331,14 @@ const blockHelius = async (message) => {
 const stateOf = () => RPC.getRpcHealthReport().map(({ pool, url, status, totalCalls, totalErrors, consecutiveErrors, rateLimitErrors }) => ({ pool, url, status: status.replace(/\(.*/, ""), totalCalls, totalErrors, consecutiveErrors, rateLimitErrors }));
 
 for (const [name, message, pattern] of [["rate-limited", "429 Too Many Requests", /Rate Limited/], ["quota-blocked", "monthly quota exceeded", /Quota Exceeded/]]) {
-  test(`a ${name} endpoint is neither used nor cleared by a study, whether it succeeds or is refused`, async () => {
+  test(`a ${name} endpoint is neither used nor cleared by a study, and the backup endpoints are left to the poller`, async () => {
     await blockHelius(message);
     const before = stateOf();
     assert.ok(before.some((r) => pattern.test(r.status)));
+    // Every Helius key is blocked: the other endpoints are what the poller has left, so no study read goes there.
     const r = await S.studyTopLPers({ pool_address: POOL });
-    assert.equal(r.source, "chain+meteora", "the public endpoint answers");
-    assert.ok(!calls.some((c) => c.url === HELIUS));
-    assert.deepEqual(stateOf(), before);
-    S.resetStudyForTests();
-    on.plainScan = () => json({}, 429);
-    assert.ok((await S.studyTopLPers({ pool_address: POOL })).error);
+    assert.notEqual(r.source, "chain+meteora");
+    assert.equal(calls.filter((c) => /getProgramAccounts|getMultipleAccounts/.test(JSON.stringify(c))).length, 0);
     assert.deepEqual(stateOf(), before);
   });
 }

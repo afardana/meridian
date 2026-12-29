@@ -118,7 +118,9 @@ async function pickEndpoint(method, indexed) {
   const usable = (url) => report.filter((r) => r.url === maskUrl(url))
     .every((r) => !/Rate Limited|Quota Exceeded|Circuit Open/.test(r.status) && !r.unsupportedMethods.includes(method));
   const healthy = (url) => report.filter((r) => r.url === maskUrl(url)).every((r) => /Healthy/.test(r.status));
-  for (const tier of indexed ? [helius] : [helius, [...new Set(others)]]) {
+  // The other endpoints only when no Helius one is configured. When every key is blocked they are
+  // what the PnL poller has left, so the study is skipped instead of loading them.
+  for (const tier of indexed || helius.length ? [helius] : [[...new Set(others)]]) {
     const open = tier.filter(usable);
     const best = open.filter(healthy);
     const list = best.length ? best : open;
