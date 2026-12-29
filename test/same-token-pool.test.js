@@ -77,7 +77,7 @@ test("ties keep the older order; unknown tiers are lowest; symbol is not identit
 
 test("a higher tier that fails a gate does not cost the token its other pool", () => {
   for (const over of [{ tx_per_min: 0.1 }, { bin_step: 20 }, { tvl: 9_000 }, { quote: { mint: "USDC", symbol: "USDC" } }, { price_change_pct: -40 }]) {
-    assert.deepEqual(names(admit([pool("HI", "M", 5, 150_000, 9, over), pool("LO", "M", 1, 150_000, 1)])), ["LO"], JSON.stringify(over));
+    assert.deepEqual(names(admit([pool("HI", "M", 5, 150_000, 9, over), pool("LO", "M", 1, 150_000, 1)], { txFloorScope: over.tx_per_min ? "pool" : "token" })), ["LO"], JSON.stringify(over)); // tx/min on the token: test/token-tx-floor.test.js
   }
 });
 
@@ -137,7 +137,7 @@ test("fee_rate equals the base commit on random universes; fee_pct admits the sa
     const u = Array.from({ length: 1 + Math.floor(rnd() * 14) }, (_, k) => pool(`P${k}`, rnd() < 0.05 ? undefined : `m${Math.floor(rnd() * 5)}`, pick([0.8, 1, 2, 3, 5, undefined, NaN]), Math.round(5_000 + rnd() * 200_000), rnd() < 0.05 ? undefined : Math.round(rnd() * 8) / 4, {
       tx_per_min: rnd() * 8, bin_step: rnd() < 0.1 ? 20 : 100, price_change_pct: rnd() * 60 - 35, top_performer: rnd() < 0.2, steady_envelope: rnd() < 0.2, fee_active_tvl_ratio_24h: rnd() < 0.2 ? rnd() * 10 : null,
     }));
-    const cfg = { ...SC, scoutTierEnabled: rnd() < 0.5, rankAdmitCount: 1 + Math.floor(rnd() * 6), degenLaneMode: pick(["off", "shadow", "enforce"]) };
+    const cfg = { ...SC, scoutTierEnabled: rnd() < 0.5, rankAdmitCount: 1 + Math.floor(rnd() * 6), degenLaneMode: pick(["off", "shadow", "enforce"]), txFloorScope: "pool" }; // the token scope (2026-12-29) postdates the base
     const b = base.admitByFeeRate(structuredClone(u), { screening: cfg });
     assert.deepEqual(scr.admitByFeeRate(structuredClone(u), { screening: { ...cfg, sameTokenPoolPreference: "fee_rate" } }), b);
     const all = { ...cfg, rankAdmitCount: 99 };
@@ -231,7 +231,7 @@ test("a chosen pool refused on its own threshold gives way to the token's next p
   const chosen = async () => (await scr.getTopCandidates({ limit: 5 })).candidates;
   const cases = {
     "fee floor": [{ fee_active_tvl_ratio: 0.0445 }, /minFeeActiveTvlRatio/],
-    "tx/min": [{ swap_count: 6 }, /tx\/min/i],
+    "tx/min": [{ swap_count: 6 }, /tx\/min/i, () => { config.screening.txFloorScope = "pool"; }],
     "volume/TVL": [{ volume: 10 }, /minVolumeTvlRatio/],
     "bin step": [{ dlmm_params: { bin_step: 20 } }, /bin_step/],
     "max TVL": [{ tvl: 900_000 }, /maxTvl/],
@@ -240,7 +240,7 @@ test("a chosen pool refused on its own threshold gives way to the token's next p
   config.screening.minFeeActiveTvlRatio = 0.05;
   try {
     for (const [label, [over, re, setup]] of Object.entries(cases)) {
-      P._resetDeployRefusalsForTests(); setSolPriceUsd(100); Object.assign(hi, before);
+      P._resetDeployRefusalsForTests(); setSolPriceUsd(100); Object.assign(hi, before); config.screening.txFloorScope = "token";
       assert.deepEqual((await chosen()).map((c) => c.pool), [POOLS.hi], label);
       Object.assign(hi, over); setup?.();
       const res = await deploy();

@@ -11,7 +11,7 @@ import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
 import { degenLaneConfig, tvlLaneOf } from "../tvl-lane.js";
-import { byFeeTier, deployRefusalOf, feeTierPct, noteEligiblePools, sameTokenPreference } from "../same-token-pool.js";
+import { MIN_OWN_TX_PER_MIN, byFeeTier, collectTokenTx, deployRefusalOf, feeTierPct, noteEligiblePools, noteTokenTx, passesOnToken, sameTokenPreference, tokenTxOf, tokenTxText, txFloorScope } from "../same-token-pool.js";
 import { mergeTopLists, noteTopSource, tokenAgeAllowed, topListUrl, topWindows } from "../top-lists.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
@@ -841,13 +841,17 @@ const POST_STOP_SHADOW_LOG_MS = 15 * 60_000;
 const _postStopShadowLogged = new Map();
 // [DEGEN_LANE] / [DEGEN_LANE_SHADOW] de-duplication: once per pool per 15 min (the opportunity poll
 // re-runs admission every 45 s).
-const _degenLogged = new Map();
-function degenLogDue(poolAddress, now = Date.now()) {
-  if (now - (_degenLogged.get(poolAddress) || 0) < POST_STOP_SHADOW_LOG_MS) return false;
-  _degenLogged.set(poolAddress, now);
-  if (_degenLogged.size > 200) for (const [k, ts] of _degenLogged) if (now - ts > POST_STOP_SHADOW_LOG_MS) _degenLogged.delete(k);
-  return true;
+function oncePerPool() {
+  const logged = new Map();
+  return (poolAddress, now = Date.now()) => {
+    if (now - (logged.get(poolAddress) || 0) < POST_STOP_SHADOW_LOG_MS) return false;
+    logged.set(poolAddress, now);
+    if (logged.size > 200) for (const [k, ts] of logged) if (now - ts > POST_STOP_SHADOW_LOG_MS) logged.delete(k);
+    return true;
+  };
 }
+const degenLogDue = oncePerPool();
+const tokenTxLogDue = oncePerPool(); // the [POOL_FEE_PREF] "passes on the token's tx/min" line
 
 /** The two per-pool gates behind admission; removes what an enforce mode drops from `admitted`. */
 async function applyPoolGates(admitted, s, filteredOut) {
@@ -993,7 +997,11 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
   // 3) Admission (audit 01 §5 Q2/Q3/Q10, live since 2026-09-26): safety floors, the
   //    dump rule, sub-floor = scout, velocity gates for every pool, then ONE sort on the
   //    24h-equivalent fee rate. No intel bar, no GMGN/GeckoTerminal call, no lane waivers.
-  const ranked = admitByFeeRate(safe, { screening: s, limit: Math.min(admitCount, limit || admitCount) });
+  //    The tx/min floor is judged on the token (txFloorScope): counted over the whole universe, before the
+  //    safety gates, and kept for the deploy check.
+  const tokenTx = tokenTxReadings(universe, s);
+  noteTokenTx(tokenTx, s.timeframe);
+  const ranked = admitByFeeRate(safe, { screening: s, limit: Math.min(admitCount, limit || admitCount), tokenTx });
   const byAddress = new Map(safe.map((p) => [p.pool ?? p.pool_address, p]));
   for (const r of ranked.rejected) {
     const cand = r.pool ? byAddress.get(r.pool) : null;
@@ -1010,6 +1018,10 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
     if (sv.degen) {
       p._degenLane = true;
       if (degenLogDue(sv.address)) log("screening", `[DEGEN_LANE] admitting ${sv.name}: TVL $${Math.round(sv.tvl)} in the degen band — size capped at ${degenLaneConfig(s).sharePct} % of pool TVL by the executor`);
+    }
+    if (sv.tokenTx) {
+      p._tokenTx = sv.tokenTx;
+      if (tokenTxLogDue(sv.address)) log("screening", `[POOL_FEE_PREF] ${sv.name}: the ${feeTierPct(p) ?? "?"} % pool passes on the token's ${sv.tokenTx.token.toFixed(2)} tx/min (its own ${sv.tokenTx.own.toFixed(2)})`);
     }
     scoreCandidate(p); // informational intel (signal snapshot, decision records) — not a gate
     if (p.top_performer || p._isTopPerformer) {
@@ -1418,12 +1430,39 @@ function onePoolPerTokenByFeeTier(survivors, rejected = []) {
   return ranked.sort(compareSurvivors);
 }
 
+/** A row's swaps per minute, or null. */
+function rowTxPerMin(p, tfMinutes) {
+  if (p.tx_per_min != null) return numeric(p.tx_per_min);
+  const swaps = numeric(p.swap_count);
+  return swaps != null && tfMinutes > 0 ? swaps / (p.rate_minutes ?? tfMinutes) : null;
+}
+// A Top-Performer row kept on its 24h figures says nothing about the screening window.
+const overScreeningWindow = (p, cfg) => p.metrics_window == null || cfg.timeframe == null || p.metrics_window === cfg.timeframe;
+
+/**
+ * tx/min per token (base mint) and pool, for the floor in scope "token"; null in scope "pool". Counted: every
+ * SOL-quoted row with a reading over the screening window, also a pool no deploy may go into (cooldown,
+ * held, post-stop, TVL cap, drain, bin step …): its swaps are real trades of the same token. Not counted: a
+ * pool under the TVL rug floor, where dust-sized bot swaps would switch the floor off without a market to
+ * exit through.
+ */
+export function tokenTxReadings(rows, screening = config.screening) {
+  if (txFloorScope(screening) !== "token") return null;
+  const tfMinutes = TIMEFRAME_MINUTES[screening.timeframe] || 5;
+  return collectTokenTx(rows, (p) => (quoteTokenRejectReason(p) || !overScreeningWindow(p, screening) || !((numeric(p.tvl ?? p.active_tvl) ?? 0) >= RANK_ENVELOPE.minTvl)
+    ? null
+    : { mint: p.base?.mint, pool: p.pool ?? p.pool_address, tx: rowTxPerMin(p, tfMinutes) }));
+}
+
 //
 // Degen lane (tvl-lane.js, 2026-12-27): a pool with TVL in [degenMinTvlUsd, minTvl) is, in enforce,
 // admitted as a degen candidate (survivor `degen: true`, ranked after the normal pools and before
 // scouts, every other gate unchanged). In shadow it is treated as before and the pools enforce
 // would have admitted into the free slots are listed in `degenWouldAdmit` (absent when none).
-export function admitByFeeRate(pools, { screening: s, limit } = {}) {
+//
+// tokenTx: tokenTxReadings of the whole universe (default: of `pools`). A survivor that is under the
+// tx/min floor alone and passed on its token's trades carries `tokenTx` { own, token, pools, min }.
+export function admitByFeeRate(pools, { screening: s, limit, tokenTx = tokenTxReadings(pools, s || config.screening) } = {}) {
   const cfg = s || config.screening;
   const tfMinutes = TIMEFRAME_MINUTES[cfg.timeframe] || 5;
   const minTvl = Number(cfg.minTvl ?? 0);
@@ -1457,11 +1496,18 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
     const isTop = !!(p.top_performer || p._isTopPerformer);
     const change = numeric(p.price_change_pct);
     if (change != null && change <= -20 && !isTop) { reject(`window dump ${change.toFixed(1)}% ≤ −20%`); continue; }
+    let viaToken = null;
     const velocityReject = () => {
       const volTvl = numeric(p.volume_tvl_ratio) ?? (tvl > 0 && p.volume_window != null ? numeric(p.volume_window) / tvl : null);
       if (minVolTvl > 0 && (volTvl == null || volTvl < minVolTvl)) return `volume/TVL ${volTvl != null ? volTvl.toFixed(4) : "unknown"} < ${minVolTvl}`;
-      const txPerMin = p.tx_per_min != null ? numeric(p.tx_per_min) : (numeric(p.swap_count) != null && tfMinutes > 0 ? numeric(p.swap_count) / (p.rate_minutes ?? tfMinutes) : null);
-      if (effectiveMinTx > 0 && (txPerMin == null || txPerMin < effectiveMinTx)) return `tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} < ${effectiveMinTx}`;
+      const txPerMin = rowTxPerMin(p, tfMinutes);
+      if (effectiveMinTx > 0 && (txPerMin == null || txPerMin < effectiveMinTx)) {
+        const t = tokenTx && overScreeningWindow(p, cfg) ? tokenTxOf(tokenTx, { mint: p.base?.mint, pool: p.pool ?? p.pool_address, own: txPerMin }) : null;
+        if (passesOnToken(t, effectiveMinTx)) { viaToken = { ...t, min: effectiveMinTx }; return null; }
+        if (t?.token >= effectiveMinTx) return `${tokenTxText(t.own, t.token)}: under the ${MIN_OWN_TX_PER_MIN} a pool needs itself`;
+        if (t) return `${tokenTxText(t.own, t.token)} < ${effectiveMinTx}`;
+        return `tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} < ${effectiveMinTx}`;
+      }
       return null;
     };
     const survivor = () => ({ pool: p, name, address: p.pool ?? p.pool_address ?? null, feeRate: feeRate24hEq(p, p.rate_minutes ?? tfMinutes) ?? -Infinity, scout: false, tvl });
@@ -1478,7 +1524,7 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
     }
     const slow = velocityReject();
     if (slow) { reject(slow); continue; }
-    survivors.push({ ...survivor(), scout, ...(degen ? { degen: true } : {}) });
+    survivors.push({ ...survivor(), scout, ...(degen ? { degen: true } : {}), ...(viaToken ? { tokenTx: viaToken } : {}) });
   }
   // Full-size candidates first, then degen-lane pools, then scouts; each group by fee rate
   // (desc). One pool per base token (the executor refuses a second position on the same base

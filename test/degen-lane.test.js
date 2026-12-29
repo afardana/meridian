@@ -135,7 +135,7 @@ test("admission in mode off equals the pre-lane commit on random universes", asy
   let seed = 7; const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
   for (let i = 0; i < 300; i++) {
     const u = Array.from({ length: 12 }, (_, k) => pool(`P${k}`, Math.round(5_000 + rnd() * 200_000), rnd() * 5, { tx_per_min: rnd() * 6, bin_step: rnd() < 0.1 ? 20 : 100, base: { mint: `m${Math.floor(rnd() * 8)}` } }));
-    const cfg = { ...SC, scoutTierEnabled: rnd() < 0.5, rankAdmitCount: 1 + Math.floor(rnd() * 6), sameTokenPoolPreference: "fee_rate" }; // fee_pct (2026-12-28) postdates the base
+    const cfg = { ...SC, scoutTierEnabled: rnd() < 0.5, rankAdmitCount: 1 + Math.floor(rnd() * 6), sameTokenPoolPreference: "fee_rate", txFloorScope: "pool" }; // fee_pct (2026-12-28) and the token scope (12-29) postdate the base
     assert.deepEqual(scr.admitByFeeRate(u, { screening: { ...cfg, degenLaneMode: "off" } }), base.admitByFeeRate(u, { screening: cfg }));
     const { degenWouldAdmit, ...shadow } = scr.admitByFeeRate(u, { screening: { ...cfg, degenLaneMode: "shadow" } }); // eslint-disable-line no-unused-vars
     assert.deepEqual(shadow, base.admitByFeeRate(u, { screening: cfg }), "shadow admits and rejects the same");

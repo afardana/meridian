@@ -88,6 +88,7 @@ export function settingValue(key, cfg = config) {
     degenMaxPoolSharePct: cfg.screening?.degenMaxPoolSharePct,
     degenGraceMinutes: m.degenGraceMinutes,
     sameTokenPoolPreference: cfg.screening?.sameTokenPoolPreference,
+    txFloorScope: cfg.screening?.txFloorScope,
     runupEntryMode: cfg.screening?.runupEntryMode,
     runupEntryMinChangePct: cfg.screening?.runupEntryMinChangePct,
     runupEntryBinsBelow: cfg.screening?.runupEntryBinsBelow,
@@ -261,6 +262,7 @@ function pageRows(page, cfg) {
         [inputButton("degenMinTvlUsd", cfg), inputButton("degenMaxPoolSharePct", cfg)],
         i("degenGraceMinutes"),
         choiceRow("sameTokenPoolPreference", cfg),
+        choiceRow("txFloorScope", cfg),
         i("managementIntervalMin"),
         i("screeningIntervalMin"),
       ];

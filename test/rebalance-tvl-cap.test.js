@@ -73,7 +73,7 @@ assert.equal(txFloorDecision(null, 2).reason, "Pool tx/min unknown is below minT
 assert.deepEqual(txFloorDecision(2, 2), { pass: true, exempt: false });
 assert.deepEqual(txFloorDecision(0.1, 0), { pass: true, exempt: false }); // no floor configured: as before
 // The validation uses the decision with the same strict existing_position flag.
-assert.match(src, /txFloorDecision\(txPerMin, effectiveMinTx, \{ existingPosition \}\)/);
+assert.match(src, /txFloorDecision\(txPerMin, effectiveMinTx, \{ existingPosition, tokenTx \}\)/);
 assert.match(src, /\[TX_FLOOR\] .* entry rule only/);
 // Exactly three gates read the flag: TVL floor, TVL cap, tx/min.
 assert.equal((src.match(/\{ existingPosition(,| \})/g) || []).length, 3);

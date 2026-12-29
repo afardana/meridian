@@ -25,7 +25,7 @@ import { trackedLpWalletCount } from "./smart-wallets.js";
 // run-up entry (runup-entry.js) and the Top Performers lists read (top-lists.js).
 function screeningForPrompt() {
   const {
-    degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, sameTokenPoolPreference,
+    degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, sameTokenPoolPreference, txFloorScope,
     runupEntryMode, runupEntryMinChangePct, runupEntryBinsBelow, runupEntryBinsAbove, runupEntryMaxImpactPct, runupEntryRangeMode, topPerformersWindows, ...rest
   } = config.screening; // eslint-disable-line no-unused-vars
   return rest;

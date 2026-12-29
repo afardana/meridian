@@ -140,6 +140,9 @@ export const RULE_MODE_SPECS = Object.freeze({
   // same-token-pool.js sameTokenPreference() + config.js load (2026-12-28; no earlier parse).
   // Which eligible pool of a token is admitted: absent and any unknown value → fee_pct.
   sameTokenPoolPreference: spec({ allowed: Object.freeze(["fee_pct", "fee_rate"]), fallback: "fee_pct", normalize: "strict" }),
+  // same-token-pool.js txFloorScope() + config.js load (2026-12-29; no earlier parse). What the
+  // trades-per-minute floor is judged on: absent and any unknown value → token.
+  txFloorScope: spec({ allowed: Object.freeze(["token", "pool"]), fallback: "token", normalize: "strict" }),
   // fee-edge.js evaluateFeeEdgeGate() + tools/executor.js (String(x ?? "shadow"), enforce not
   // built → shadow); config.js load is strict ["off","shadow"].includes(x) ? x : "shadow".
   feeEdgeGateMode: spec({ allowed: OS, fallback: "shadow", normalize: "string", missing: "nullish" }),

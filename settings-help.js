@@ -33,7 +33,7 @@
 import { tvlDistressRangeText } from "./tvl-floor-distress.js";
 import { tvlLiquidityRangeText } from "./tvl-floor-liquidity.js";
 import { DEGEN_LANE_MODES, degenRangeText } from "./tvl-lane.js";
-import { SAME_TOKEN_POOL_PREFERENCES } from "./same-token-pool.js";
+import { SAME_TOKEN_POOL_PREFERENCES, TX_FLOOR_SCOPES } from "./same-token-pool.js";
 import { RUNUP_ENTRY_MODES, RUNUP_RANGE_MODES, runupRangeText } from "./runup-entry.js";
 import { GATEWAY_LABEL, GATEWAY_ROLE_ID } from "./llm-router.js";
 
@@ -240,10 +240,15 @@ export const SETTINGS_HELP = Object.freeze({
     help: "Which pool is taken when one token has several eligible pools. fee_pct (default): the one with the highest base fee tier (3 % before 1 %), even if that pool is in the degen lane and the other is a normal one; its own TVL then sets size and grace. fee_rate: normal lane first, then the highest fees per TVL, as before 28 Dec 2026.",
     accepts: "fee_pct or fee_rate",
   },
+  txFloorScope: {
+    label: "Tx/min counted on", page: "screen", kind: "choice", choices: [...TX_FLOOR_SCOPES], button: "Tx on",
+    help: "What Min Tx/min is compared with when one token has several pools. token (default): the swaps of all its SOL pools found by the search, together, so a high-fee pool that needs fewer swaps is not dropped. pool: each pool's own swaps, as before 29 Dec 2026. A token with one pool is the same either way.",
+    accepts: "token or pool",
+  },
   minTxPerMin: {
     label: "Min Tx/min", page: "screen", kind: "number", unit: "swaps/min", digits: 1,
     check: { min: 0 },
-    help: "Minimum swaps per minute (over the screening window) for a pool to be admitted or deployed into. The window caps it: at the 1h timeframe (the default) anything above 2 acts as 2, at 24h as 0.8; only 5m uses it as set. New deploys only, not the re-check before a straddle; 0 = off.",
+    help: "Minimum swaps per minute (over the screening window) for a pool to be admitted or deployed into; pools of one token are counted together unless Tx/min counted on is pool. The window caps it: at the 1h timeframe (the default) anything above 2 acts as 2, at 24h as 0.8; only 5m uses it as set. New deploys only, not the re-check before a straddle; 0 = off.",
     accepts: "a number, 0 or more",
   },
   minVolumeTvlRatio: {

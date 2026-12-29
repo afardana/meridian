@@ -39,7 +39,7 @@ function universe() {
   const some = (p) => pools.filter(() => rnd() < p).map((x) => x.pool_address);
   return {
     pools, hour, missing: [], reread: "ok", envelope: some(0.4), steady: some(0.3), top: some(0.5),
-    screening: { timeframe: pick(["1h", "1h", "1h", "5m"]), minTvl: 100_000, maxTvl: 800_000, minTxPerMin: pick([5, 5, 1]), minVolumeTvlRatio: 0.1, degenLaneMode: pick(["enforce", "enforce", "shadow", "off"]), degenMinTvlUsd: 15_000, scoutTierEnabled: rnd() < 0.2, rankAdmitCount: 5, rankSteadyEnvelopeEnabled: true, topPerformersEnabled: true, avoidPvpSymbols: false, pumpGateMode: "off", reentryGateMode: "off", postStopCooldownMode: "off", sameTokenPoolPreference: pick(["fee_pct", "fee_rate"]) },
+    screening: { timeframe: pick(["1h", "1h", "1h", "5m"]), minTvl: 100_000, maxTvl: 800_000, minTxPerMin: pick([5, 5, 1]), minVolumeTvlRatio: 0.1, degenLaneMode: pick(["enforce", "enforce", "shadow", "off"]), degenMinTvlUsd: 15_000, scoutTierEnabled: rnd() < 0.2, rankAdmitCount: 5, rankSteadyEnvelopeEnabled: true, topPerformersEnabled: true, avoidPvpSymbols: false, pumpGateMode: "off", reentryGateMode: "off", postStopCooldownMode: "off", sameTokenPoolPreference: pick(["fee_pct", "fee_rate"]), txFloorScope: "pool" }, // the token scope is newer than BASE: test/token-tx-floor.test.js
   };
 }
 

@@ -153,12 +153,12 @@ test("all candidates share 4 s: parallel, both reads inside it, late or failed =
 test("a preview refusal is remembered for the same reasons, and only those, as a refused call; its decline is not", async () => {
   Object.assign(config.screening, S); setSolPriceUsd(100);
   const cases = { // row → is it a refusal the executor remembers?
-    ok: [row(), null], tx: [row({ swap_count: 79 }), true], volume: [row({ volume: 100 }), true], fee: [row({ fee_active_tvl_ratio: 0.01 }), true], maxTvl: [row({ tvl: 900_000 }), true], binStep: [row({ dlmm_params: { bin_step: 50 } }), true],
+    ok: [row(), null], tx: [row({ swap_count: 79 }), false], txPoolScope: [row({ swap_count: 79 }), true], /* token scope, no other pool noted: no mark (test/token-tx-floor.test.js) */ volume: [row({ volume: 100 }), true], fee: [row({ fee_active_tvl_ratio: 0.01 }), true], maxTvl: [row({ tvl: 900_000 }), true], binStep: [row({ dlmm_params: { bin_step: 50 } }), true],
     minTvl: [row({ tvl: 14_000 }), false], quote: [row({ token_y: { symbol: "USDC", address: "USDC" } }), false], volatility: [row({ volatility: null }), false], degenCap: [row({ tvl: 16_000, active_tvl: 16_000 }), true],
   };
   const shown = [{ pool: POOL, name: "X-SOL", mcap: 1, holders: 1 }];
   for (const [name, [r, marked]] of Object.entries(cases)) {
-    current = r; day = row({ fee_active_tvl_ratio: 0.2 });
+    current = r; day = row({ fee_active_tvl_ratio: 0.2 }); config.screening.txFloorScope = name === "txPoolScope" ? "pool" : "token";
     const price = name === "degenCap" ? 5000 : 100; setSolPriceUsd(price); // 2 % of $16,000 is under the minimum size
     _resetDeployRefusalsForTests();
     called = null; const res = await executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: 1, bins_below: 62, bins_above: 0 });
@@ -179,7 +179,7 @@ test("a preview refusal is remembered for the same reasons, and only those, as a
   assert.deepEqual([d.declined, d.verdictEntries, d.decision.type], [{ fp: "F|x", at: 5 }, [], "no_deploy"], "no verdict on a pool the model did not judge");
   assert.equal(decline({ refusedPools: [POOL], noToolFallback: true }).declined, "keep");
   // a skipped cycle renews a mark only once it has run out
-  current = row({ swap_count: 79 });
+  current = row({ volume: 100 });
   const checks = await previewDeploys(shown, { amountSol: 1, positions: [], balanceSol: 9, solPriceUsd: 100 });
   markPreviewRefusals(shown, checks); const at = deployRefusalOf(POOL).at;
   await new Promise((r) => setTimeout(r, 5));

@@ -43,6 +43,7 @@ const KEYS = {
   trailRereadShadowMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   graceBackstopStopMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   sameTokenPoolPreference:         [["fee_pct", "fee_rate"],             "fee_pct",   "fee_pct",  false],
+  txFloorScope:                    [["token", "pool"],                   "token",     "token",    false],
   runupEntryMode:                  [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   runupEntryRangeMode:             [["fixed", "llm"],                    "llm",       "fixed",    false],
   degenLaneMode:                   [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -119,6 +120,8 @@ const LEGACY = {
   harvestStraddleDecisionMode: (x) => (["rule", "shadow", "llm"].includes(x) ? x : "rule"),
   // added 2026-12-28 (same-token-pool.js): no earlier parse; absent and unknown → fee_pct
   sameTokenPoolPreference: (x) => (x === "fee_rate" ? x : "fee_pct"),
+  // added 2026-12-29 (same-token-pool.js): no earlier parse; absent and unknown → token
+  txFloorScope: (x) => (x === "pool" ? x : "token"),
   // added 2026-12-28 (runup-entry.js): no earlier parse; absent and unknown → shadow
   // added 2026-12-29 (runup-entry.js): no earlier parse; absent → llm, unknown → fixed
   runupEntryRangeMode: (x) => (x == null || x === "llm" ? "llm" : "fixed"),

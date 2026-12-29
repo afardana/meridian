@@ -366,6 +366,7 @@ const WRITABLE = [
   "degenLaneMode", "degenMinTvlUsd", "degenMaxPoolSharePct", "degenGraceMinutes", // 2026-12-27, operator: tunable from the menu
   "runupEntryMode", "runupEntryMinChangePct", "runupEntryBinsBelow", "runupEntryBinsAbove", "runupEntryMaxImpactPct", "runupEntryRangeMode", // 2026-12-28, operator: tunable from the menu
   "sameTokenPoolPreference", // 2026-12-28, operator: highest fee tier among one token's pools
+  "txFloorScope", // 2026-12-29, operator: the tx/min floor on one token's pools together
   "harvestStraddleDecisionMode", // 2026-12-27, operator: the model may decide a harvest
   "managementIntervalMin", "screeningIntervalMin",
   "tvlFloorExitMode", "tvlFloorExitDistressMode", "tvlFloorExitUsd", "tvlFloorExitMinReadings", "tvlFloorExitMinMinutes",

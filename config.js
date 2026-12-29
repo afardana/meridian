@@ -225,6 +225,9 @@ export const config = {
     // Which eligible pool of ONE token is admitted (same-token-pool.js, 2026-12-28, operator):
     // fee_pct = the highest base fee tier, whatever the lane; fee_rate = the older order.
     sameTokenPoolPreference: modeFor("sameTokenPoolPreference", u.sameTokenPoolPreference),
+    // The trades-per-minute floor (minTxPerMin) is judged on the token's pools together (token) or on
+    // each pool alone (pool, as before 2026-12-29).
+    txFloorScope: modeFor("txFloorScope", u.txFloorScope),
     // Run-up entry (runup-entry.js, 2026-12-28, operator): a new deploy into a pool whose price rose
     // ≥ runupEntryMinChangePct % over the screening window opens …BinsBelow under / …BinsAbove above the
     // price, the token side bought first. off | shadow (default: logs only) | enforce. The research
@@ -1252,6 +1255,7 @@ export function reloadScreeningThresholds(overrides = null) {
     // Degen lane (tvl-lane.js): same reader as the startup load (absent / unknown mode → shadow).
     if (overrides == null || fresh.degenLaneMode !== undefined) s.degenLaneMode = degenLaneConfig(fresh, { warn: null }).configuredMode;
     if (overrides == null || fresh.sameTokenPoolPreference !== undefined) s.sameTokenPoolPreference = modeFor("sameTokenPoolPreference", fresh.sameTokenPoolPreference);
+    if (overrides == null || fresh.txFloorScope !== undefined) s.txFloorScope = modeFor("txFloorScope", fresh.txFloorScope);
     if (overrides == null || fresh.runupEntryMode !== undefined) s.runupEntryMode = modeFor("runupEntryMode", fresh.runupEntryMode);
     if (overrides == null || fresh.runupEntryRangeMode !== undefined) s.runupEntryRangeMode = modeFor("runupEntryRangeMode", fresh.runupEntryRangeMode);
     if (fresh.runupEntryMinChangePct != null) s.runupEntryMinChangePct = fresh.runupEntryMinChangePct;

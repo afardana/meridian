@@ -85,7 +85,7 @@ test("condensePool carries the raw safety flags (null when the feed omits them)"
 
 test("the live rank path admits through admitByFeeRate and the old admission code is gone", () => {
   const src = fs.readFileSync(new URL("../tools/screening.js", import.meta.url), "utf8");
-  assert.match(src, /const ranked = admitByFeeRate\(safe, \{ screening: s, limit: Math\.min\(admitCount, limit \|\| admitCount\) \}\);/);
+  assert.match(src, /const ranked = admitByFeeRate\(safe, \{ screening: s, limit: Math\.min\(admitCount, limit \|\| admitCount\), tokenTx \}\);/);
   assert.match(src, /gates: survivors,/);
   for (const gone of ["computeAdmissionScore", "prescoreRankCandidates", "enrichSafetyInputs", "getGmgnDevInfo", "hasCleanPoolHistory", "rankMinIntelScore", "rankSteadyMinIntel", "scoutMinIntel", "getSteadyLaneHint", "TVL_EXEMPT", "isRebalanceTrendIncreasing"]) {
     assert.ok(!src.includes(gone + "("), `${gone} must no longer be called in screening.js`);

@@ -73,7 +73,7 @@ import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
-import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
+import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, notedTokenTx, passesOnToken, sameTokenPreference, txFloorScope, MIN_OWN_TX_PER_MIN, TX_FLOOR_SCOPES } from "../same-token-pool.js";
 import { topSourceOf, topWindowsInput } from "../top-lists.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupRangeNoteText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
@@ -277,9 +277,15 @@ export function tvlFloorDecision(tvl, minTvl, { existingPosition = false, scoutT
   return { pass: true, scout: d.scoutTier === true, exempt: d.entryRuleOnly, ...(d.degenLane === true ? { degen: true } : {}) };
 }
 
-// → { pass, exempt, reason? }; exempt = under the bar (or unknown) but held.
-export function txFloorDecision(txPerMin, effectiveMinTx, { existingPosition = false } = {}) {
+// → { pass, exempt, reason?, viaToken? }; exempt = under the bar (or unknown) but held; viaToken = under
+// the bar alone, passed on the token's pools together (tokenTx, same-token-pool.js notedTokenTx).
+export function txFloorDecision(txPerMin, effectiveMinTx, { existingPosition = false, tokenTx = null } = {}) {
   const d = entryRuleDecision({ rule: "minTxPerMin", value: txPerMin, bound: effectiveMinTx, existingPosition });
+  if (d.refuse && tokenTx) {
+    if (passesOnToken(tokenTx, effectiveMinTx)) return { pass: true, exempt: false, viaToken: true };
+    if (tokenTx.token >= effectiveMinTx) return { pass: false, exempt: false, reason: `Pool tx/min ${Number(txPerMin).toFixed(2)} is below minTxPerMin ${effectiveMinTx}, and under the ${MIN_OWN_TX_PER_MIN} a pool needs itself before the token's ${tokenTx.token.toFixed(2)} counts.` };
+    return { pass: false, exempt: false, reason: `Pool tx/min ${Number(txPerMin).toFixed(2)}, ${tokenTx.token.toFixed(2)} over the token's ${tokenTx.pools} pools, is below minTxPerMin ${effectiveMinTx}.` };
+  }
   if (d.refuse) return { pass: false, exempt: false, reason: d.reason };
   return { pass: true, exempt: d.entryRuleOnly };
 }
@@ -486,15 +492,33 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
     };
   }
 
+  // Token X mint of THIS pool — used by the deploy block's duplicate-token check and the token's
+  // tx/min. A row that names another pool (filter ignored upstream) gives no mint, so it can never
+  // cause a refusal.
+  const detailPool = detail?.pool_address ?? null;
+  const baseMint = detailPool && String(detailPool) !== String(args.pool_address)
+    ? null
+    : (detail?.token_x?.address || detail?.base_token_address || null);
+
   const effectiveMinTx = getMinTxPerMinForTimeframe(config.screening.timeframe || "1h", config.screening.minTxPerMin);
   const txPerMin = poolDetailTxPerMin(detail, config.screening.timeframe || "1h");
-  const txFloor = txFloorDecision(txPerMin, effectiveMinTx, { existingPosition });
+  // As at admission (txFloorScope): this pool's trades plus those of the token's other pools in the last
+  // admission. Nothing noted (restart, a token the search did not see) or no reading of its own → this pool alone.
+  const hasOwnTx = (detail?.tx_per_min ?? detail?.swap_count) != null;
+  const byToken = !existingPosition && txFloorScope(config.screening) === "token";
+  const noted = byToken ? notedTokenTx({ mint: baseMint, pool: args.pool_address, own: hasOwnTx ? txPerMin : null, screening: config.screening }) : null;
+  const tokenTx = noted?.figure ?? null;
+  const txFloor = txFloorDecision(txPerMin, effectiveMinTx, { existingPosition, tokenTx });
   if (!txFloor.pass) {
     const configuredTx = numberOrNull(config.screening.minTxPerMin);
     const window = config.screening.timeframe || "1h";
     const note = configuredTx != null && configuredTx !== effectiveMinTx ? ` (${effectiveMinTx} is the minimum over the ${window} window; the configured ${configuredTx} applies to 5m)` : "";
-    return { pass: false, reason: `${txFloor.reason}${note}`, poolRefusal };
+    // Give way to the token's other pools (poolRefusal) only when the refusal is this pool's own: not when the
+    // token as a whole is under the floor, nor when nothing is known about the token's other pools.
+    const poolsOwn = !byToken || (noted.known && !(tokenTx && tokenTx.token < effectiveMinTx));
+    return { pass: false, reason: `${txFloor.reason}${note}`, ...(poolsOwn ? { poolRefusal } : {}) };
   }
+  if (txFloor.viaToken) say("executor", `[TX_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: passes on the token's ${tokenTx.token.toFixed(2)} tx/min (its own ${txPerMin.toFixed(2)})`);
   if (txFloor.exempt) {
     say("executor", `[TX_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} is below minTxPerMin ${effectiveMinTx} — entry rule only, not applied to a position already held`);
   }
@@ -531,16 +555,10 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
     say("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
   }
 
-  // Token X mint of THIS pool — used by the deploy block's duplicate-token check. A row that
-  // names another pool (filter ignored upstream) gives no mint, so it can never cause a refusal.
-  const detailPool = detail?.pool_address ?? null;
-  const baseMint = detailPool && String(detailPool) !== String(args.pool_address)
-    ? null
-    : (detail?.token_x?.address || detail?.base_token_address || null);
   if (preview) {
     return {
       pass: true, baseMint, scoutTier, binStep: actualBinStep,
-      readings: { tvl, minTvl: inDegenBand ? degenCfg.minTvlUsd : minTvl, txPerMin, minTx: effectiveMinTx },
+      readings: { tvl, minTvl: inDegenBand ? degenCfg.minTvlUsd : minTvl, txPerMin, minTx: effectiveMinTx, ...(txFloor.viaToken ? { tokenTxPerMin: tokenTx.token } : {}) },
       ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}),
     };
   }
@@ -1120,6 +1138,7 @@ const toolMap = {
       degenMaxPoolSharePct: ["screening", "degenMaxPoolSharePct"],
       degenGraceMinutes: ["management", "degenGraceMinutes"],
       sameTokenPoolPreference: ["screening", "sameTokenPoolPreference"],
+      txFloorScope: ["screening", "txFloorScope"],
       // Run-up entry (runup-entry.js): two-sided entry after a price rise. off | shadow | enforce.
       runupEntryMode: ["screening", "runupEntryMode"],
       runupEntryMinChangePct: ["screening", "runupEntryMinChangePct"],
@@ -1344,6 +1363,7 @@ const toolMap = {
       }
       if (match[0] === "harvestStraddleDecisionMode" && !STRADDLE_DECISION_MODES.includes(val)) { unknown.push(key); continue; }
       if (match[0] === "sameTokenPoolPreference" && !SAME_TOKEN_POOL_PREFERENCES.includes(val)) { unknown.push(key); continue; }
+      if (match[0] === "txFloorScope" && !TX_FLOOR_SCOPES.includes(val)) { unknown.push(key); continue; }
       if ((match[0] === "runupEntryMode" || match[0] === "runupEntryRangeMode") && !isValidRunupValue(match[0], val)) { unknown.push(key); continue; }
       if (RUNUP_NUMERIC_KEYS.includes(match[0])) {
         // The two sides must fit one position account together, also when both change in this call.
