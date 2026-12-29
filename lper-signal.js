@@ -1,34 +1,35 @@
 /**
- * lper-signal.js — LPAgent winning-LPer signal for the screener (advisory, plan #3).
+ * lper-signal.js — what the top LPs of a candidate pool are doing (advisory, plan #3).
  *
- * Surfaces what the top/winning LPers on a candidate pool are actually doing (range style,
- * width, hold time, win rate) into the SCREENER candidate blocks — the cheap version of
- * yunus's "30k wallet" playstyle dataset, using LPAgent aggregates we already have access to
- * via tools/study.js. Deterministic enrichment (like fee-efficiency / organic-momentum), so
- * no extra LLM tool-call. See docs/plans/03-lpagent-screener-signal.md.
+ * Range style, width, hold time and results of the pool's top LPs for the SCREENER candidate
+ * blocks, from tools/study.js: LPAgent when the operator has a key, else our own study from chain
+ * and Meteora public data, else the relay. Deterministic enrichment (like fee-efficiency /
+ * organic-momentum), so no extra LLM tool-call. See docs/plans/03-lpagent-screener-signal.md.
  */
 
-import { studyTopLPers } from "./tools/study.js";
+import { studyTopLPers, DEGRADED_TTL_MS } from "./tools/study.js";
 import { log } from "./logger.js";
 
-const _cache = new Map(); // pool_address -> { ts, data }
+const _cache = new Map(); // pool_address -> { ts, ttl, data }
 const TTL_MS = 30 * 60 * 1000; // matches LPAgent's ~30m server-side aggregate cache
 
 /**
- * Fetch (cached) the LPAgent study for a pool. Never throws — 429 / no-data / API error
- * degrades to null so the caller simply omits the line. Cached for TTL_MS per pool.
+ * Fetch (cached) the study for a pool. Never throws; a failure is null, so the caller simply
+ * omits the line. Kept TTL_MS; a failure or a study with a failed part DEGRADED_TTL_MS (5 min).
+ * The failure itself is logged by tools/study.js, once per cause per 10 min.
  */
 export async function getCachedLpStudy(poolAddress) {
   if (!poolAddress) return null;
   const cached = _cache.get(poolAddress);
-  if (cached && Date.now() - cached.ts < TTL_MS) return cached.data;
+  if (cached && Date.now() - cached.ts < cached.ttl) return cached.data;
   let data = null;
   try {
-    data = await studyTopLPers({ pool_address: poolAddress, limit: 4 });
+    const study = await studyTopLPers({ pool_address: poolAddress, limit: 4 });
+    if (!study?.error) data = study;
   } catch (e) {
-    log("screening", `LPAgent study skipped for ${poolAddress.slice(0, 8)}: ${e.message}`);
+    log("screening", `LP study skipped for ${poolAddress.slice(0, 8)}: ${e.message}`);
   }
-  _cache.set(poolAddress, { ts: Date.now(), data });
+  _cache.set(poolAddress, { ts: Date.now(), ttl: !data || data.degraded ? DEGRADED_TTL_MS : TTL_MS, data });
   return data;
 }
 
@@ -41,7 +42,7 @@ export async function getCachedLpStudy(poolAddress) {
 export function peekCachedLpStudy(poolAddress) {
   if (!poolAddress) return { hit: true, data: null };
   const cached = _cache.get(poolAddress);
-  if (cached && Date.now() - cached.ts < TTL_MS) return { hit: true, data: cached.data };
+  if (cached && Date.now() - cached.ts < cached.ttl) return { hit: true, data: cached.data };
   return { hit: false };
 }
 
@@ -71,8 +72,24 @@ export function lperConsensusStyle(study) {
   return { name: sanitizeStyle(name), count, total };
 }
 
+const SOURCE_NOTE = {
+  "chain+meteora": "chain + Meteora, open LPs only",
+  lpagent: "LPAgent",
+  relay: "LPAgent via relay",
+};
+
+/** Who the line is about: "winners" only when a positive PnL of every one of them is known. */
+function whoLabel(study, count) {
+  const p = study.patterns || {};
+  if (study.source === "lpagent") return p.profitable_count === count ? `${count} winners` : `${count} best by PnL`;
+  if (study.source !== "chain+meteora") return `${count} winners`; // the relay's shape, as before
+  if (p.ranked_by === "open_liquidity") return `${count} largest open LPs (PnL unknown)`;
+  // The best few of a sample are nearly always in profit; the whole sample says more.
+  return `${count} best of ${p.candidate_count} largest open LPs (${p.candidates_in_profit}/${p.candidate_count} in profit)`;
+}
+
 /**
- * One advisory candidate-block line on what the winning LPers on this pool are doing.
+ * One advisory candidate-block line on what the top LPers on this pool are doing.
  * Returns null when there's no usable study data (so `.filter(Boolean)` drops it).
  * All interpolated fields are numeric or sanitized-enum — safe to put in the prompt.
  */
@@ -92,16 +109,22 @@ export function formatTopLperStyle(study) {
   const openPnl = Number.isFinite(p.avg_open_pnl_pct) ? p.avg_open_pnl_pct : null;
   const suggested = extractSuggestedStyle(p.suggested_style);
 
+  // In our own and the LPAgent study a missing figure is null, so a 0 there is a measured 0.
+  const measured = study.source === "chain+meteora" || study.source === "lpagent";
+  const roi = measured && Number.isFinite(p.avg_roi_pct) ? p.avg_roi_pct : null;
+
   const parts = [
-    `${count} winners`,
+    whoLabel(study, count),
     consensus ? `style=${consensus.name} (${consensus.count}/${consensus.total})` : null,
     avgBins != null ? `~${avgBins} bins` : null,
-    // hold/win come back as 0 when LPAgent hasn't populated them — omit rather than mislead.
-    hold != null && hold > 0 ? `hold ${hold}h` : null,
-    avgWin != null && avgWin > 0 ? `win ${avgWin}%` : null,
+    // hold/win come back as 0 when the relay hasn't populated them — omit rather than mislead.
+    hold != null && (hold > 0 || measured) ? `hold ${hold}h` : null,
+    avgWin != null && (avgWin > 0 || measured) ? `win ${avgWin}%` : null,
     openPnl != null ? `open_pnl ${openPnl >= 0 ? "+" : ""}${openPnl}%` : null,
+    roi != null ? `pnl/deposits ${roi >= 0 ? "+" : ""}${roi}%` : null,
   ].filter(Boolean);
   let line = `top_lpers: ${parts.join(", ")}`;
   if (suggested) line += ` [suggested: ${suggested}]`;
+  if (SOURCE_NOTE[study.source]) line += ` [source: ${SOURCE_NOTE[study.source]}]`;
   return line;
 }

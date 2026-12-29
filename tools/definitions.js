@@ -697,8 +697,9 @@ Returns pool address, name, bin_step, fee %, TVL, volume, and token mints.`,
 Use this when the user asks "who are the top LPers in this pool?" or wants to
 know how others are performing in a specific pool without saving lessons.
 
-Returns: aggregate LPAgent-backed top-LPer patterns from the Agent Meridian
-\`/top-lp/:pool\` endpoint. Data is cached server-side and refreshed on a 30m cadence.`,
+Same data as study_top_lpers. Read "source", "definition" and "missing" in the answer and
+tell the user what "top" means there; a null figure is unknown, not zero. On "error" say which
+source failed; do not guess. Cached 30 minutes.`,
       parameters: {
         type: "object",
         properties: {
@@ -721,15 +722,18 @@ Returns: aggregate LPAgent-backed top-LPer patterns from the Agent Meridian
     function: {
       name: "study_top_lpers",
       description: `Fetch and analyze top open LPers for a pool to learn from their behaviour.
-Returns LPAgent-backed owner aggregates and historical style/range samples from
-the Agent Meridian \`/study-top-lp/:pool\` endpoint.
+Source: LPAgent when the operator has set a key, else the bot's own study (the pool's open
+positions read from chain + the results of the 10 largest owners from Meteora's public API),
+else the Agent Meridian relay. "source" names it, "definition" says what "top" means, "sample"
+and "missing" say how far it reaches: only wallets with an open position are seen
+(survivorship), and a null figure is unknown, not zero.
 
 Use this before deploying into a new pool to:
 - See if top performers are scalpers (< 1h holds) or long-term holders.
-- Match your strategy and range to what is actually working for others right now.
-- Avoid pools where even the best open LPs are poorly placed or losing.
+- Compare range width (in bins), position in or out of range, and results.
+- See whether even the largest LPs are poorly placed or losing.
 
-Server note: study data is cached and refreshed every 30 minutes.`,
+On "error" no source answered: say so, do not guess. Results are cached 30 minutes.`,
       parameters: {
         type: "object",
         properties: {

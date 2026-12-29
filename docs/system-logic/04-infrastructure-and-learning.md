@@ -153,6 +153,8 @@ Busy flags: `busy` (REPL/Telegram command in flight, `:4005`), `_managementBusy`
 | Chart indicators (`config.indicators.enabled`, default false) | `GET …/api/chart-indicators/<mint>?interval&candles&rsiLength` | same | `tools/chart-indicators.js:214-244` | |
 | LPAgent direct | `GET https://api.lpagent.io/open-api/v1/lp-positions/opening?owner=` | `LPAGENT_API_KEY` (optional; no key → `{}`) | `tools/dlmm.js:1840-1868` — legacy enrichment, effectively inert without the key | |
 
+**Amended 2026-12-29:** the Top-LPer study asks LPAgent only with an own key, then studies the pool from chain + Meteora public data (`lp-study-chain.js`), then the relay above; see CLAUDE.md, Known Issues.
+
 **Amended 2026-12-01 (efficiency review T1):** `studyTopLPers` (`tools/study.js`, both requests) has an 8 s deadline per request; a timeout throws like a failed request. Not changed in T1: HiveMind (`requestJson` POSTs, optional) and Telegram (`postTelegram` retries a network failure, so a timeout on a send Telegram already delivered would duplicate the message; the long poll keeps its 35 s abort). The RPC failover pool's `withTimeout` (`tools/rpc.js`, 15 s) stops waiting but does not abort the underlying request — noted, not changed.
 
 ### 3.7 HiveMind (`hivemind.js`)

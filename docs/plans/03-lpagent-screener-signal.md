@@ -1,5 +1,9 @@
 # Plan 03 — LPAgent winning-LPer signal in the autonomous screener
 
+> **2026-12-29:** the data source changed. `studyTopLPers` now asks LPAgent only with an own key,
+> else studies the pool from chain + Meteora public data, with the relay as last resort. See
+> CLAUDE.md, Known Issues, "Top-LP study without a third-party key". The text below is history.
+
 **Edge copied:** yunus's *"30k wallet dianalyze buat nentuin … playstyle, apakah tight atau
 wide."* He built wallet-behavior infra from scratch. We mostly **already have it** — the
 LPAgent API behind `study.js` returns winning-LPer playstyle, range width, hold time, and win

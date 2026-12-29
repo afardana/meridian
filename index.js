@@ -2962,12 +2962,12 @@ export async function runScreeningCycle({ silent = false } = {}) {
       passing.map(({ pool }) => getActiveBin({ pool_address: pool.pool }))
     );
 
-    // LPAgent winning-LPer study (advisory) — only the few post-filter candidates, rate-limit-aware.
+    // Top-LP study (advisory, tools/study.js; ≤ 8 s each, cached) — only the few post-filter candidates.
     const lpStudies = {};
     if (config.screening.lpStudyEnabled) {
       for (const { pool } of passing.slice(0, config.screening.lpStudyMaxPools ?? 4)) {
         lpStudies[pool.pool] = await getCachedLpStudy(pool.pool);
-        await new Promise((r) => setTimeout(r, 250)); // gentler than the recon spacing; respect LPAgent rate limit
+        await new Promise((r) => setTimeout(r, 250)); // gentler than the recon spacing; respects the sources' rate limits
       }
     }
 
@@ -5818,7 +5818,7 @@ function stageCandidateSignals({ pool, sw, n, ti }, lpStudy) {
     intel_total:           pool._intelScore?.total    ?? null,
     intel_safety_enriched: pool._intelSafetyEnriched  ?? null,
     intel_total_enriched:  pool._intelTotalEnriched   ?? null,
-    // LPAgent winning-LPer signal (plan #3) — for later "did matching style help?" validation
+    // top-LP signal (plan #3; source in tools/study.js) — for later "did matching style help?" validation
     lper_suggested_style:  lpStudy?.patterns?.suggested_style ?? null,
     lper_consensus_style:  lperConsensusStyle(lpStudy)?.name ?? null,
   });

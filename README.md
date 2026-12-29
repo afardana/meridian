@@ -75,7 +75,7 @@ npm install
 OPENROUTER_API_KEY=sk-or-...           # fallback when the Claude CLI is limited
 WALLET_PRIVATE_KEY=your_base58_private_key
 TELEGRAM_BOT_TOKEN=123456:ABC...       # optional
-LPAGENT_API_KEY=lpagent_...            # optional, for study_top_lpers / get_top_lpers
+LPAGENT_API_KEY=lpagent_...            # optional (Premium plan); without it top LPs are studied from chain + Meteora data
 DRY_RUN=true                           # set false for live trading
 ```
 
