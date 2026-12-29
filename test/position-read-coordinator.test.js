@@ -197,7 +197,7 @@ test("wiring: getMyPositions uses the coordinator, the no-change discovery branc
   const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
   const dlmm = read("../tools/dlmm.js");
   assert.match(dlmm, /const _positionReads = createPositionReadCoordinator\(\);/);
-  assert.match(dlmm, /return _positionReads\.request\(\{ discovery, load: loadPositions, deliver \}\);/);
+  assert.match(dlmm, /return _positionReads\.request\(\{ discovery, load: loadPositions, deliver, independentAfterMs \}\);/);
   assert.doesNotMatch(dlmm, /_positionsInflight/, "the inline sharing code is gone");
 
   const pnl = read("../tools/pnl.js");

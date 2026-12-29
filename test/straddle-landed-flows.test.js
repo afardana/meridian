@@ -167,7 +167,7 @@ test("simulatedFlowRaw / flowOutSol agree with the old inline netOutSol", () => 
 test("wiring in tools/dlmm.js, state.js and perf-record.js", () => {
   const dlmm = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
   const body = dlmm.slice(dlmm.indexOf("export async function straddlePositionInPlace"), dlmm.indexOf("// ─── Helpers ───"));
-  assert.match(body, /sendAndConfirmWithRetry\(getConnection\(\), tx, \[wallet\], lbl, undefined, \{ keepTx: true \}\)/);
+  assert.match(body, /sendAndConfirmWithRetry\(getConnection\(\), tx, \[wallet\], lbl, undefined, walletOps\.enforced\(\) \? ownTxSendOpts\(position_address, \{ keepTx: true \}\) : \{ keepTx: true \}\)/);
   assert.match(body, /if \(landedTx\) landedTxFor\.set\(resp, landedTx\);/);
   assert.match(body, /flow = straddleStageFlow\(\{ tx: landedTxFor\.get\(resp\), resp, lbPair: poolAddress, mintX: baseMint, mintY: quoteMint, decX, solPerBase \}\);/);
   assert.match(body, /const out = principalOutSol\(flow\.out, claimedFeesSol\);/);

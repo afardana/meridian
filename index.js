@@ -50,7 +50,7 @@ import { assembleContext, auditRead, createDecisionMemory, createDossierCandles,
 import { contextManifest } from "./env-snapshot.js";
 import { currentContextMode, quickContext, roleContext, straddleNow } from "./env-readers.js";
 import { tokenStory } from "./token-story.js";
-import { getPoolActiveBinFresh, peekPositionsResult, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange } from "./tools/dlmm.js";
+import { getPoolActiveBinFresh, peekPositionsResult, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange, positionOperation, positionOperationEndedAt, positionsCacheCurrent } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
 // ── end flow guard imports ──
@@ -112,11 +112,13 @@ import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./repo
 import { buildScreeningFunnel } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
+import { atMost, boundedLive, createAlwaysOnPoller, createExitDispatcher, createExitRulesShadow, createExitWatch, exitRulesMode } from "./exit-watch.js"; // exitRulesAlwaysOn: the exit rules never pause
+import { CAPITAL, mintKey, walletOps } from "./wallet-ops.js";
 import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
 import { parseShape } from "./bin-shape.js";
 import { createPollerPositionStep, createManagementExitStep } from "./position-step.js";
 // ── Position agent (plan 20, 2026-12-28) ──
-import { positionAgentConfig, deferralSuffix, deferralBlocked, familyLabel, agentRowField, reRangeRuns } from "./position-agent-gate.js";
+import { positionAgentConfig, deferralSuffix, deferralBlocked, familyLabel, agentFamilyClass, agentRowField, reRangeRuns } from "./position-agent-gate.js";
 import { createAgentHooks } from "./position-agent-hooks.js";
 import { createCloseRunner } from "./close-runner.js";
 import { applyPositionAgentMode, parseAgentBody } from "./position-agent-config.js";
@@ -633,7 +635,7 @@ function trailRereadAfter(p, { exit = null, registration = null, valuation = nul
       capitalSol: tracked?.amount_sol ?? null, capitalRebasePending: !!tracked?.capital_rebase_pending, peakPct: tracked?.peak_pnl_pct ?? null,
       exit: exit ? { action: exit.action ?? null, threshold_pnl_pct: exit.threshold_pnl_pct ?? null, peak_pnl_pct: exit.peak_pnl_pct ?? null } : null,
       registration: registration ? { fire: registration.fire === true, count: registration.count ?? 0, action: registration.action ?? null, stale: registration.stale === true } : null,
-      gate: { draining: isDraining(), closeInFlight: _commandCloseInFlight === true || tracked?.closed === true },
+      gate: { draining: isDraining(), closeInFlight: (_alwaysOn ? isPositionCloseInFlight(p.position) : _commandCloseInFlight === true) || tracked?.closed === true },
     };
     const r = noteTrailRereadReading(p.position, obs, config.management);
     if (r?.launch) {
@@ -721,6 +723,7 @@ export { _straddleDecider as _straddleDeciderForTest };
  * agent core is installed. `_agentRuntime` (the exclusive section) belongs to startCronJobs like the ones above.
  */
 const _agentBootId = randomBytes(4).toString("hex"); // a window of an earlier process is not this one's
+const _exitRules = exitRulesMode(config.pnl); // exitRulesAlwaysOn: off | shadow | enforce, for the life of the process
 let _agentRuntime = null;
 let _agentModeSeen = "off";
 // Run-up entries whose purchase is not settled yet (runup-pending.js); a tree without that file has none.
@@ -806,7 +809,8 @@ function startCandidateDossier(passing, { tokenHostRefused }) {
 export function positionAgentCoreDeps() {
   const handsOff = (row) => handsOffActive(row);
   return {
-    config: () => positionAgentConfig(config.management),
+    // exitRulesAlwaysOn = enforce: no cap on questions running at once (the limits per 10 minutes stay).
+    config: () => ({ ...positionAgentConfig(config.management), ...(_exitRules === "enforce" ? { maxConcurrent: Infinity } : {}) }),
     now: Date.now, log, isDraining,
     notify: (text) => { sendHTML(`🧠 ${escapeHTML(text)}`).catch(() => {}); },
     submitAgentDecision: (decision) => _closeRunner.submit(decision),
@@ -1116,6 +1120,33 @@ export function getPnlPollGapStats() { return _pollGap.stats(); }
 let _stopPendingLogged = false; // one log line per wait
 let _screeningBusy = false;  // prevents overlapping screening cycles
 
+// The exit rules run at all times (exitRulesAlwaysOn, read at startup; exit-watch.js, wallet-ops.js, 2026-12-29).
+// `_alwaysOn` is the running always-on poller (startCronJobs, mode enforce), else null: every place below that
+// asks it behaves as before without one (off, shadow, /pause, the CLI). With it the flags above only keep a cycle
+// from running twice; they stop neither the poller nor each other's cycles nor the chat. What may not overlap is
+// decided per operation in wallet-ops.js.
+let _alwaysOn = null;
+const _exitWatch = createExitWatch({
+  opOf: (addr) => positionOperation(addr), opEndedAt: (addr) => positionOperationEndedAt(addr),
+  log: (line) => log("exit_rules", line),
+  onStuck: ({ position, pair, ms, why }) => {
+    sendHTML(`🚨 <b>Exit rules not evaluated</b> — ${tagPair(`<code>${escapeHTML(pair)}</code>`, ownerOf({ position }))}\nNo exit rule has judged this position for ${Math.round(ms / 60_000)} min (${escapeHTML(why)}). Look at it and close it yourself if needed.`).catch(() => {});
+  },
+});
+const _exitRulesShadow = _exitRules === "shadow" ? createExitRulesShadow({ log: (line) => log("exit_rules_shadow", line) }) : null;
+if (_exitRulesShadow) {
+  // Every reason the poller did not judge its positions is noted at _pollGap already (failed, stale and slot-behind reads too).
+  const { noteRefused, noteIdle, noteRead } = _pollGap;
+  _pollGap.noteRefused = (cause, ...a) => { if (getTrackedPositions(true).length > 0) _exitRulesShadow.refused(cause); return noteRefused(cause, ...a); };
+  _pollGap.noteIdle = (...a) => { _exitRulesShadow.reset(); return noteIdle(...a); };
+  _pollGap.noteRead = (...a) => { _exitRulesShadow.read(); return noteRead(...a); };
+}
+walletOps.onHung(({ label, ms }) => {
+  sendHTML(`⏳ <b>Wallet operation hangs</b> — ${escapeHTML(label)} has been running for ${Math.round(ms / 1000)} s. Exits no longer wait for it; check the wallet if it does not end.`).catch(() => {});
+});
+/** Diagnostics of exitRulesAlwaysOn: evaluations, exits running, operations waiting. */
+export function getExitRulesStats() { return { mode: _exitRules, active: _alwaysOn != null, watch: _exitWatch.stats(), wallet: walletOps.stats() }; }
+
 // Profit skimmer (2026-11-25): proposals bound to amount + destination + expiry + a
 // one-time id (in memory — a restart voids them); the PnL poller's tick flag mirrored
 // here so a skim never runs while that tick may be closing or straddling a position.
@@ -1172,6 +1203,10 @@ const managementExitStep = createManagementExitStep({
   applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles: candlesFor("grace_release"), noteGraceReleaseCheck, noteGraceReleaseShadow,
   _agentHooks,
 });
+const dispatchExit = createExitDispatcher({
+  watch: _exitWatch, log, getTrackedPosition, buildExitAction, executeManagementActions, clearPriceHistory,
+  withStamp: (...a) => _closeRunner.withStamp(...a),
+});
 /**
  * agentLoop toolGate for a screening cycle in mode enforce: a transaction-sending tool runs inside
  * the exclusive section (no poller tick starts; it waits ≤ SCREENING_EXCLUSIVE_MAX_WAIT_MS for a tick
@@ -1185,6 +1220,11 @@ const managementExitStep = createManagementExitStep({
  */
 async function screeningToolGate(name, run, onRefused = null) {
   if (!TX_TOOLS.has(name)) return run();
+  if (_alwaysOn) { // executeTool itself waits for what conflicts (wallet-ops.js) and answers `deferred` at the bound
+    const res = await run();
+    if (res?.deferred) { try { onRefused?.({ tool: name, waited_ms: null }); } catch { /* bookkeeping only */ } }
+    return res;
+  }
   const r = await _screeningExclusive.run(name, run);
   if (r.ran) return r.value;
   const waitedS = Math.round((r.waited_ms ?? SCREENING_EXCLUSIVE_MAX_WAIT_MS) / 1000);
@@ -1368,6 +1408,7 @@ function schedulerStopSteps() {
     ["post-close track timer", () => { if (_postCloseTrackTimer) { try { _postCloseTrackTimer.stop(); } catch { /* capture only */ } _postCloseTrackTimer = null; } }],
     ["trail re-read close runner", () => { _trailRereadRuntime = null; }],
     ["straddle decision runner", () => { _straddleDecisionRuntime = null; }],
+    ["always-on exit rules", () => { _alwaysOn = null; _exitRulesShadow?.reset(); }],
     ["position agent", () => { _agentRuntime = null; _closeRunner.stop(); _agentHooks.core()?.stop?.(); }],
     ["cron task list", () => { _cronTasks = []; }],
   ];
@@ -1645,9 +1686,22 @@ async function runMaxHoldCfCapture() {
  * poller keeps reading positions and running the exit rules while it runs. It used to hold the
  * flag for 25–100 s at cycle boundaries.
  */
-async function runPostCloseTxMaintenance({ closedCount = 0 } = {}) {
+/** With the always-on poller a close can run beside a reconciliation: an account that is gone then proves nothing (null = ask later). */
+function reconcileDeps() {
+  if (!_alwaysOn) return {};
+  return { deps: { isPositionAccountLive: async (addr) => { const live = await isPositionAccountLive(addr); return _exitWatch.busy(addr) || walletOps.holds(CAPITAL) ? null : live; } } };
+}
+
+let _dustSweep = null;
+async function runPostCloseTxMaintenance({ closedCount = 0, alwaysOn = false } = {}) {
   _mgmtCycleCount++;
   if (config.management.dustSweepEnabled && (closedCount > 0 || _mgmtCycleCount % 10 === 1)) {
+    if (alwaysOn) {
+      // Beside the cycle, one at a time: a slow sale must not hold up the next cycle's TVL and flow rules.
+      _dustSweep ??= sweepWalletDust({ skipMint: (mint) => isMintClosing(mint) || walletOps.holds(mintKey(mint)) })
+        .catch((e) => log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`)).finally(() => { _dustSweep = null; });
+      return;
+    }
     _managementPhase = "dust_sweep"; // poll-gap cause label only
     try { await sweepWalletDust({ skipMint: isMintClosing }); }
     catch (e) { log("cron_warn", `Dust sweep failed (non-fatal): ${e.message}`); }
@@ -1803,7 +1857,97 @@ async function finishHalfClosed() {
   }
 }
 
-async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null } = {}) {
+/** The same with the always-on poller: beside the ticks, in the position's exit slot. */
+function resumeHalfClosedBeside() {
+  const resume = takeCloseResume(getTrackedPositions(true).filter((r) => !_exitWatch.busy(r.position)));
+  if (!resume) return;
+  const { row, exit } = resume;
+  _exitWatch.dispatch(row.position, `unfinished close of ${row.pair}`, async () => {
+    try {
+      const rpt = await executeManagementActions([row], new Map([[row.position, await buildExitAction(row, exit)]]), {});
+      if (getTrackedPosition(row.position)?.closed) clearPriceHistory(row.position);
+      log("state", `[PnL poll] ${row.pair}: ${rpt || "closed"}`);
+    } catch (e) {
+      noteCloseResumeFailed(row.position, e.message);
+      log("cron_error", `Resumed close failed: ${e.message}`);
+    }
+  });
+}
+
+const CYCLE_ACTIONS_WAIT_MS = 45_000;
+const _judging = new Set(); // positions the management model is judging now
+let _lastJudgment = null;   // { at, text }: shown once in the next cycle's report
+/**
+ * The actions of a management cycle with the always-on poller: each position on its own, beside the others and the
+ * poller; the cycle waits at most 45 s for its report and never for the model. An exit already holds its position's
+ * slot (exitMap); a kept cash-out takes it here. A claim takes none, so the position's rules keep running.
+ */
+async function runCycleActionsBeside(actionPositions, actionMap, exitMap, { liveMessage, cur, onStateChange }) {
+  const opts = { liveMessage: boundedLive(liveMessage), cur, onStateChange };
+  const model = actionPositions.filter((p) => ["INSTRUCTION", "REVIEW"].includes(actionMap.get(p.position).action));
+  const runs = actionPositions.filter((p) => !model.includes(p)).map((p) => {
+    const act = actionMap.get(p.position);
+    if (act.action === "CLAIM" && _exitWatch.busy(p.position)) return Promise.resolve(`${p.pair}: an exit is being executed`);
+    const release = act.action === "CLAIM" ? () => {} : exitMap.releaseOf(p.position) ?? _exitWatch.claim(p.position, `${act.action} of ${p.pair} (management cycle)`);
+    if (!release) return Promise.resolve(`${p.pair}: an exit is already being executed`);
+    const run = executeManagementActions([p], new Map([[p.position, act]]), opts)
+      .catch((e) => { log("cron_error", `Management action failed for ${p.pair}: ${e.message}`); return `${p.pair}: failed — ${escapeHTML(e.message)}`; })
+      .finally(() => { release(); if (act.action === "CLOSE") clearPriceHistory(p.position); });
+    return atMost(run, CYCLE_ACTIONS_WAIT_MS).then((r) => (r.done ? r.value : `${p.pair}: still running`));
+  });
+  if (model.length) judgeBeside(model, actionMap, cur);
+  const lines = await Promise.all(runs);
+  if (model.length) lines.push(`${model.map((p) => p.pair).join(", ")}: with the model`);
+  return lines.filter(Boolean).join("\n");
+}
+/** The management model judges notes and health alerts, detached: it holds nothing while it thinks. */
+function judgeBeside(positions, actionMap, cur) {
+  for (const p of positions) _judging.add(p.position);
+  let acted = false;
+  executeManagementActions(positions, actionMap, {
+    cur, onStateChange: () => { acted = true; },
+    judgmentGate: createJudgmentGate(getTrackedPositions(true), peekTrackedPosition, (l) => log("cron", l)),
+  })
+    .then((text) => {
+      if (!text) return;
+      log("cron", `Management review: ${stripThink(text).slice(0, 500)}`);
+      if (acted && telegramEnabled()) sendHTML(`🔄 <b>Management review</b>\n\n${markdownToTelegramHTML(stripThink(text))}`).catch(() => {});
+      else _lastJudgment = { at: Date.now(), text: stripThink(text) };
+    })
+    .catch((e) => log("cron_error", `Management review failed: ${e.message}`))
+    .finally(() => { for (const p of positions) _judging.delete(p.position); });
+}
+
+/** What tools/executor.js asks when a close's turn has come (exitRulesAlwaysOn = enforce only: a close may wait there). */
+function _closeContext(addr, act, cashNow = false) {
+  if (!walletOps.enforced()) return [];
+  const soft = !cashNow && (agentFamilyClass(act.family) === "soft" || act.family === "harvest" || act.family === "agent");
+  const seq = act.family === "agent" ? getTrackedPosition(addr)?.agent_seq : null;
+  const atTurn = act.hold_override === "position_agent" ? () => _closeRunner.restamp(addr)
+    : seq != null ? () => (getTrackedPosition(addr)?.agent_seq === seq ? null : "the position changed while its close waited") : null;
+  return [{ softExit: soft, ...(atTurn ? { atTurn } : {}) }];
+}
+
+/**
+ * toolGate of the management model when it judges beside everything else: it answers up to minutes after the
+ * question, so its close or claim runs only on a position that is still the one it was asked about.
+ */
+export function createJudgmentGate(openRows, getRow, logLine = () => {}) {
+  const print = (r) => (r && !r.closed ? JSON.stringify([r.bin_range?.min, r.bin_range?.max, r.amount_sol, r.straddle_count || 0, r.rebalance_count || 0, r.in_place_rerange_count || 0, r.adopted_at ?? null, r.hold_mode === true, r.instruction ?? null]) : null);
+  const asked = new Map(openRows.map((r) => [r.position, print(r)]));
+  return (name, run, args) => {
+    if (!["close_position", "claim_fees", "rebalance_position"].includes(name)) return run();
+    const addr = String(args?.position_address ?? "").trim();
+    const changed = () => (!asked.has(addr) ? "this position was not open when the question was asked"
+      : asked.get(addr) === print(getRow(addr)) ? null : "the position has changed since the question (closed, re-ranged, topped up, or its note or HOLD changed)");
+    const no = changed();
+    if (!no) return run({ atTurn: changed });
+    logLine(`Management review: ${name} on ${addr.slice(0, 8)} refused — ${no}`);
+    return { success: false, blocked: true, error: `${no}. Nothing was executed; it is judged again next cycle.` };
+  };
+}
+
+async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null, onAlreadyClosed = null, judgmentGate = null } = {}) {
   const lines = [];
   // Fired as soon as this cycle does something that changes on-chain/position
   // state (close/flip/claim). The caller uses it to finalize the cycle with a
@@ -1846,6 +1990,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
     }
     if (llmActions.has(act.action)) { llmPositions.push(p); continue; }
 
+    let cashNow = false;
     if (act.action === "STRADDLE") {
       // Harvest → straddle (operator technique): rebalance_position with straddle=true.
       // Refused before the close (executor gates: pool validation, chain depth) → plain
@@ -1885,6 +2030,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         // Refused before anything was sent, or stopped after stage A re-ranged the account:
         // the harvest cashes out. A SOL-only half ladder re-centred at the top is not kept.
         log("straddle", `[STRADDLE] ${p.pair}: ${next === "close_untouched" ? "refused before stage A" : `stopped at stage ${res.stage} after the re-range`} (${res.error}) — closing to cash`);
+        cashNow = next !== "close_untouched"; // a re-ranged half ladder is closed however long it waits
         act.reason = `${act.reason} (straddle ${next === "close_untouched" ? "refused" : "stopped"}: ${res.error})`;
       } else if (res?.closed_leg) {
         lines.push(`${p.pair}: straddle aborted after the close — cashed out (${res.error || res.reason})`);
@@ -1914,9 +2060,16 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         urgent: act.urgent === true,
         exit_context: act.exit_context || null,
         ...(holdOverride ? { hold_override: act.hold_override } : {}),
-      }).catch(e => ({ error: e.message }));
-      const ok = res?.success !== false && !res?.error && !res?.blocked;
-      act.on_close?.after(ok ? null : String(res?.error || res?.reason || "unknown"));
+      }, ..._closeContext(p.position, act, cashNow)).catch(e => ({ error: e.message }));
+      if (res?.deferred) { // it waited behind another operation (wallet-ops.js); nothing was sent
+        act.on_close?.after(res.error, res);
+        await liveMessage?.toolFinish("close_position", res, false, closeCtx);
+        lines.push(`${p.pair}: close ${escapeHTML(res.error)}`);
+        continue;
+      }
+      const ok = (res?.success !== false && !res?.error && !res?.blocked) || res?.already_closed === true;
+      if (res?.already_closed) onAlreadyClosed?.();
+      act.on_close?.after(ok && !res?.already_closed ? null : String(res?.error || res?.reason || "unknown"), res);
       await liveMessage?.toolFinish("close_position", res, ok, closeCtx);
       if (ok) {
         _closeRetryState.delete(p.position);
@@ -1942,7 +2095,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       // Telegram reads that as a malformed tag and 400s the send; telegram.js then
       // retries as raw plain text, so nothing was lost — but the message arrived
       // unformatted. 37 sends degraded this way between 2026-06-22 and 07-25.
-      lines.push(`${p.pair}: ${ok ? `closed (${escapeHTML(reason)})` : `close FAILED — ${escapeHTML(res?.error || res?.reason || "unknown")}`}`);
+      lines.push(`${p.pair}: ${res?.already_closed ? "already closed" : ok ? `closed (${escapeHTML(reason)})` : `close FAILED — ${escapeHTML(res?.error || res?.reason || "unknown")}`}`);
     } else if (act.action === "CLAIM") {
       markStateChanged();
       const feeSol = p.unclaimed_fees_usd;
@@ -1954,6 +2107,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
       await liveMessage?.toolStart("claim_fees", claimCtx);
       const res = await executeTool("claim_fees", { position_address: p.position }).catch(e => ({ error: e.message }));
       const ok = res?.success !== false && !res?.error && !res?.blocked;
+      act.on_claim?.(ok ? null : String(res?.error || res?.reason || "unknown"));
       await liveMessage?.toolFinish("claim_fees", res, ok, claimCtx);
       lines.push(`${p.pair}: ${ok ? "fees claimed" : `claim FAILED — ${res?.error || res?.reason || "unknown"}`}`);
     }
@@ -1961,7 +2115,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
 
   // INSTRUCTION positions (free-text condition) and REVIEW positions (health alert fired)
   // need the LLM to judge — JS can't evaluate them.
-  if (llmPositions.length > 0 && _agentHooks.stopPending()) {
+  if (llmPositions.length > 0 && !_alwaysOn && _agentHooks.stopPending()) {
     // The model's answer would hold the management flag, and with it the poller, for its whole length.
     log("cron", `Management: ${llmPositions.length} position(s) not judged this cycle — a stop loss is waiting for the position agent`);
     lines.push(...llmPositions.map((p) => `${p.pair}: review next cycle (a stop is being watched)`));
@@ -2010,6 +2164,7 @@ RULES:
 After evaluating, write a brief one-line result per position.
     `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
       decisionTrace: decisionFeed.managementTrace({ positions: llmPositions, actions: actionMap }),
+      ...(judgmentGate ? { toolGate: judgmentGate } : {}),
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.position_address ? actionPositions.find(p => p.position === input.position_address)?.pair : null;
         await liveMessage?.toolStart(name, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name, covers: false });
@@ -2034,7 +2189,9 @@ After evaluating, write a brief one-line result per position.
 //         suppresses the every-interval "all STAY" repeats.
 // neither: always notify (manual /forcesync, explicit runs).
 export async function runManagementCycle({ silent = false, quiet = false } = {}) {
-  if (_managementBusy || _commandCloseInFlight || busy) return null;
+  const alwaysOn = _alwaysOn != null; // one mode for the whole cycle: /pause and /resume can come in between
+  if (!_managementBusy && (_commandCloseInFlight || busy)) _exitRulesShadow?.kept("management cycle", "chat or a close");
+  if (_managementBusy || (!alwaysOn && (_commandCloseInFlight || busy))) return null;
   // Taken immediately after the check (check-and-take is one synchronous step: no second cycle can
   // pass the check meanwhile); released only by this cycle's own release, first thing in the finally.
   const releaseManagementFlag = _managementFlag.take("management_cycle");
@@ -2052,13 +2209,14 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
   // `_managementBusy` is released (releaseManagementCycle in the finally, efficiency review Q2).
   let maintenanceDue = false;
   const screeningCooldownMs = 5 * 60 * 1000;
+  let exitMap = null; // released in the finally: with exitRulesAlwaysOn it holds the exit slots of its positions
 
   try {
     // Inside the try since 2026-12-01 (busy-flag.js), in their old order: a throw here releases the flag.
     timers.managementLastRun = Date.now();
     writeHeartbeat("management");
     // Position agent: an exit a rule latched and that is due goes before anything this cycle does.
-    if (_agentHooks.running()) await _closeRunner.runDue(getTrackedPositions(true));
+    if (_agentHooks.running()) await (alwaysOn ? atMost(_closeRunner.runDue(getTrackedPositions(true)), 5_000) : _closeRunner.runDue(getTrackedPositions(true)));
 
     // Log heap usage and telemetry warning if > 70% of 2048MB
     const mem = process.memoryUsage();
@@ -2079,16 +2237,23 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       // the rolling-bubble pair (mgmt or screening); start a fresh one if anything
       // else (deploy/close/alert, other processes) has posted since.
       const canReuse = _lastMgmtMsgId != null && isRollingBubbleLast();
-      liveMessage = await createLiveMessage("🔄 Management Cycle", "🔍 Scanning portfolio positions...", {
+      const opening = createLiveMessage("🔄 Management Cycle", "🔍 Scanning portfolio positions...", {
         role: "management",
         reuseMessageId: canReuse ? _lastMgmtMsgId : null,
       });
+      if (alwaysOn) {
+        // Telegram being slow must not hold up the rules only this cycle runs; a bubble that comes too late is ended.
+        const opened = await atMost(opening.catch(() => null), 8_000);
+        if (!opened.done) opening.then((late) => late?.finalize?.("Management cycle ran without a live report (Telegram was slow).")).catch(() => {});
+        liveMessage = boundedLive(opened.value ?? null, 8_000);
+      } else liveMessage = await opening;
       rememberRollingMessage("management", liveMessage?.getMessageId?.());
     }
     // Run-up purchases an earlier entry left open (runup-entry-deploy.js); nothing to do = no read.
-    await settlePendingRunupEntries();
+    if (alwaysOn) await atMost(settlePendingRunupEntries(), 10_000); else await settlePendingRunupEntries();
     // Degen lane (tvl-lane.js): stamp open positions that have an entry TVL but no lane yet.
     try { stampOpenTvlLanes(); } catch (e) { log("cron_warn", `[DEGEN_LANE] lane stamp failed: ${e.message}`); }
+    const readStartedAt = Date.now();
     const livePositions = await getMyPositions({ force: true }).catch(() => null);
     positions = livePositions?.positions || [];
     if (positions.length > 0) {
@@ -2190,7 +2355,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     // JS exit checks. Management is the slow cron backstop: raise peak immediately
     // (confirmTicks=1) and act on detected exits directly. Real-time 2-tick
     // confirmation lives in the fast 3s poller below.
-    const exitMap = new Map();
+    // With the always-on poller an exit takes its position's slot when it is put in (exit-watch.js).
+    exitMap = alwaysOn ? _exitWatch.exitMap(Math.min(readStartedAt, livePositions.read_started_at ?? readStartedAt)) : new Map();
     // Flow guard (flow-guard.js): ARMED positions only — one Jupiter read per base mint + one active-bin
     // read each, bounded at 4 s in total; nothing armed (or flowGuardMode=off) → no request, no wait.
     const flowInputs = await prefetchArmedFlowGuardInputs(positionData, flowGuardDeps()).catch(() => null);
@@ -2200,7 +2366,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     startTvlLiquidityRefCaptures(positionData);
     const tvlLiqReads = await prefetchTvlLiquidityReads(positionData);
     for (const p of positionData) {
-      await managementExitStep(p, { exitMap, tvlFloorCfg, tvlLiqReads, positionData, flowInputs });
+      await managementExitStep(p, { exitMap, tvlFloorCfg, tvlLiqReads, positionData, flowInputs, watch: exitMap.watch }).catch((e) => { if (!alwaysOn) throw e; log("cron_error", `Exit rules of the cycle failed for ${p.pair}: ${e.message}`); p.cycle_step_failed = true; });
+      exitMap.watch?.done(p); // it counts as judged, unless it failed or its valuation was not ready
     }
 
     // Flow guard shadow, LOG ONLY (default thresholds on positions that are not armed): detached,
@@ -2223,8 +2390,13 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
         log("adoption_pnl_shadow_warn", `[ADOPTION_PNL_SHADOW] ${p.pair}: ${e.message}`);
       }
       // Hard exit — highest priority
+      if (alwaysOn && !exitMap.has(p.position) && _exitWatch.busy(p.position)) {
+        actionMap.set(p.position, { action: "STAY", reason: "an exit or straddle of this position is being executed" });
+        continue;
+      }
       if (exitMap.has(p.position)) {
         const taken = _straddleDecider.intercept(p, exitMap.get(p.position));
+        if (taken === true) exitMap.releaseOf?.(p.position)?.(); // the decision takes the slot itself when it acts
         if (taken) {
           // An action = a cash-out already decided, its close retried.
           actionMap.set(p.position, taken === true ? { action: "STAY", reason: "harvest: the model is deciding between cash and a straddle" } : taken);
@@ -2261,7 +2433,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       if (p.instruction) {
         // Position agent on: it reads the note on its own looks; no model is asked under the management flag.
         if (_agentHooks.takesReview(p, { source: "instruction", text: String(p.instruction).slice(0, 280) })) { actionMap.set(p.position, { action: "STAY", reason: "note handed to the position agent" }); continue; }
-        actionMap.set(p.position, { action: "INSTRUCTION" });
+        actionMap.set(p.position, _judging.has(p.position) ? { action: "STAY", reason: "the model is still judging this position" } : { action: "INSTRUCTION" });
         continue;
       }
 
@@ -2290,7 +2462,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       // Health-alert review (only when autoReview is enabled; advisory otherwise)
       if (p.health?.review && p.health.alerts?.length) {
         if (_agentHooks.takesReview(p, { source: "health", text: p.health.alerts.map((a) => a.code).join(", ") })) { actionMap.set(p.position, { action: "STAY", reason: "health alert handed to the position agent" }); continue; }
-        actionMap.set(p.position, { action: "REVIEW", reason: p.health.alerts.map((a) => a.code).join(", ") });
+        actionMap.set(p.position, _judging.has(p.position) ? { action: "STAY", reason: "the model is still judging this position" } : { action: "REVIEW", reason: p.health.alerts.map((a) => a.code).join(", ") });
         continue;
       }
       actionMap.set(p.position, { action: "STAY" });
@@ -2476,27 +2648,28 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
 
     if (actionPositions.length > 0) {
       await liveMessage?.note(`⚡ Executing ${actionPositions.length} management action(s)...`);
-      const execReport = await executeManagementActions(actionPositions, actionMap, {
-        liveMessage,
-        cur,
-        onStateChange: () => { stateChanged = true; },
-      });
+      const execOpts = { liveMessage, cur, onStateChange: () => { stateChanged = true; } };
+      const execReport = alwaysOn
+        ? await runCycleActionsBeside(actionPositions, actionMap, exitMap, execOpts)
+        : await executeManagementActions(actionPositions, actionMap, execOpts);
       if (execReport) mgmtReport += `\n\n${markdownToTelegramHTML(execReport)}`;
     } else {
       log("cron", "Management: all positions STAY — skipping");
       await liveMessage?.note(`All ${positions.length} position(s) within parameters · No actions needed.`);
     }
 
-    // Clean up price history for positions that were closed
+    if (_lastJudgment) { mgmtReport += `\n\n🧠 <i>Last review (${fmtWib(_lastJudgment.at, "time")}):</i>\n${markdownToTelegramHTML(_lastJudgment.text)}`; _lastJudgment = null; }
+
+    // Clean up price history for positions that were closed (with the always-on poller: when their close ends)
     const closedActions = [...actionMap.entries()].filter(([, a]) => a.action === "CLOSE");
-    for (const [posAddr] of closedActions) {
+    if (!alwaysOn) for (const [posAddr] of closedActions) {
       clearPriceHistory(posAddr);
     }
 
     // Dust sweep (sends transactions) — under the flag, as before. The post-close reads (probes,
     // max-hold counterfactual, close audits, group audit) run after the flag is released, in the
     // finally below (efficiency review Q2). Shared with the zero-positions early return above.
-    await runPostCloseTxMaintenance({ closedCount: closedActions.length });
+    await runPostCloseTxMaintenance({ alwaysOn, closedCount: closedActions.length });
     maintenanceDue = true;
 
     // Display-only cost estimates (net-cost.js). Never while this cycle acted on a position.
@@ -2516,6 +2689,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     mgmtReport = `🚨 <b>Management cycle failed:</b> <code>${escapeHTML(error.message)}</code>`;
     cycleFailed = true;
   } finally {
+    // (An exit slot nobody used is given back right after it.)
     // Q2: the flag goes FIRST, then the post-close reads start (own single-flight), beside the
     // Telegram finalize and alerts below; the cycle awaits them at the end of this block.
     const maintenanceReads = releaseManagementCycle({
@@ -2523,6 +2697,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       readsDue: maintenanceDue,
       reads: _postCloseReads,
     });
+    exitMap?.releaseAll?.();
     // Notify decision (for the separate OOR alerts + the silent-cycle one-off):
     // silent → actions only; quiet → actions or a state change; otherwise → always.
     const changed = mgmtSig !== _lastNotifiedMgmtSig;
@@ -2609,19 +2784,20 @@ const candidateShare = createCandidateShare({
 
 export async function runScreeningCycle({ silent = false } = {}) {
   // A stop waits for the position agent: a cycle could pause the poller for its length. The next trigger runs it.
-  if (_agentHooks.stopPending()) {
+  if (!_alwaysOn && _agentHooks.stopPending()) {
     if (!_stopPendingLogged) log("cron", "Screening skipped — a stop loss is waiting for the position agent");
     _stopPendingLogged = true;
     return null;
   }
   _stopPendingLogged = false;
-  if (_screeningBusy || _commandCloseInFlight || busy) {
+  if (_screeningBusy || (!_alwaysOn && (_commandCloseInFlight || busy))) {
+    if (!_screeningBusy) _exitRulesShadow?.kept("screening cycle", "chat or a close");
     log("cron", "Screening skipped — previous cycle or close operation in flight");
     return null;
   }
   _screeningBusy = true; // set immediately — prevents TOCTOU race with concurrent callers
   _screeningLastTriggered = Date.now();
-  _screeningCycleMode = parseScreeningPollerMode(config.pnl); // Q1: one mode for the whole cycle
+  _screeningCycleMode = _alwaysOn ? "enforce" : parseScreeningPollerMode(config.pnl); // Q1: one mode for the whole cycle
   if (_screeningCycleMode === "shadow") _screenPollShadow.beginCycle();
   writeHeartbeat("screening");
 
@@ -3351,7 +3527,13 @@ async function recordBalanceHistory({ freshPositions = true } = {}) {
       }
     }
 
+    // Always-on poller: a close can land between the two halves of a sample (wallet, positions). Such a sample
+    // would count the position twice or not at all; the next one is minutes away.
+    const runsBefore = walletOps.stats().runs;
+    const settled = () => !_alwaysOn || (!walletOps.busy() && walletOps.stats().runs === runsBefore && (freshPositions || positionsCacheCurrent()));
+    if (!settled()) { log("state", "[Balance History] Skipping sample: a wallet operation is running or has just ended"); return; }
     const wallet = await getWalletBalances({ freshPositions });
+    if (!settled()) { log("state", "[Balance History] Skipping sample: a wallet operation ran during it"); return; }
     if (wallet.error) {
       log("cron_error", `Failed to get wallet balance for history: ${wallet.error}`);
       return;
@@ -3617,6 +3799,7 @@ export function startCronJobs() {
     // Never compete with a management action, poll, or discovery read.
     // Candidates stay queued and the next 5s slot retries them.
     if (_managementBusy || _pnlPollBusy || _pnlDiscoveryBusy) return;
+    if (_alwaysOn && walletOps.holds(CAPITAL)) return; // the new account may be the bot's own deploy or rebalance
     _adoptionBurstBusy = true;
     try {
       for (const candidate of [..._orphanCandidates.values()]) {
@@ -3667,6 +3850,8 @@ export function startCronJobs() {
       if (nowMs - lastChecked < MISSING_TRACKED_CHECK_INTERVAL_MS) continue;
       _missingTrackedCheckAt.set(tracked.position, nowMs);
       const stillLive = await isPositionAccountLive(tracked.position);
+      // The bot's own close (or rebalance) of it is under way: the account is gone, the record is still to come.
+      if (_alwaysOn && (_exitWatch.busy(tracked.position) || getTrackedPosition(tracked.position)?.closed)) { _missingTrackedCheckAt.delete(tracked.position); continue; }
       if (stillLive === false) {
         const repaired = await reconcileExternallyClosedPosition(tracked.position, {
           reason: "External close detected during discovery reconciliation",
@@ -3815,6 +4000,26 @@ export function startCronJobs() {
     processBlocker: trailRereadProcessBlocker,
     runExclusive: runTrailRereadExclusive,
   };
+  if (_exitRules === "enforce") {
+    // exitRulesAlwaysOn: the three runners above take the position's exit slot instead of every flag. The poller,
+    // the cycles and other positions' exits go on; the close itself waits only for what conflicts (wallet-ops.js).
+    const slotBlocker = (addr, { owned = false } = {}) => {
+      if (isDraining()) return "the process is shutting down";
+      if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
+      if (reRangeRuns(positionReRange(addr), Date.now())) return "the bot is re-ranging this position";
+      return !owned && _exitWatch.job(addr) ? "an exit of this position is being executed" : null;
+    };
+    const inSlot = (label) => async (check, work, addr) => {
+      const blocker = check();
+      if (blocker) return { ran: false, reason: blocker };
+      const release = _exitWatch.claim(addr, label); // in the same synchronous step as the check
+      if (!release) return { ran: false, reason: "an exit of this position is being executed" };
+      try { return { ran: true, result: await work() }; } finally { release(); }
+    };
+    _straddleDecisionRuntime = { processBlocker: slotBlocker, runExclusive: inSlot("straddle decision") };
+    _trailRereadRuntime = { waitBlocker: () => null, processBlocker: slotBlocker, runExclusive: inSlot("close on the re-read") };
+    _agentRuntime = { waitBlocker: () => null, processBlocker: slotBlocker, runExclusive: inSlot("position agent close"), latchedBlocker: (addr) => slotBlocker(addr), runLatched: inSlot("deferred rule exit") };
+  }
   const runPnlDiscovery = async () => {
     // A busy guard must defer discovery, not drop it. The old return-only guard
     // could starve the 30s owner scan because the 5s PnL tick usually occupied
@@ -3878,6 +4083,50 @@ export function startCronJobs() {
   // the first discovery interval, while the fast poller remains independent.
   runPnlDiscovery().catch((e) => log("cron_warn", `Initial PnL discovery failed (ignored): ${e.message}`));
 
+  const publishNewPositions = (result) => {
+    // Fresh-deploy fast publish: a brand-new position won't reach the
+    // dashboard-report doc until the next management cycle (~3 min), during
+    // which the dashboard card renders bin ids for prices and zeroed token
+    // lines. The poller's positions carry the full card payload (same
+    // buildPosition shape the cycle publishes), so publish immediately when
+    // an address is missing from the last report. Health/pvp enrichment and
+    // actions arrive with the next cycle publish; restart's first tick
+    // fast-publishes once (empty set), which is just a fresh report.
+    try {
+      if (result.positions.some((p) => p.position && !_lastReportPositionSet.has(p.position))) {
+        publishReportTracked({ positions: result.positions, actions: null, nextScreenSec: null, aum: _lastSampledAum });
+        log("state", `[REPORT] fast publish — new position detected by poller`);
+      }
+    } catch (e) { log("cron_warn", `poller fast report publish failed (ignored): ${e.message}`); }
+  };
+  _exitWatch.configure({ pollMs: pnlPollMs });
+  _alwaysOn = _exitRules !== "enforce" ? null : createAlwaysOnPoller({
+    watch: _exitWatch, gap: _pollGap, log: (line) => log("exit_rules", line), readTimeoutMs: Math.max(2 * pnlPollMs, 10_000),
+    open: () => getTrackedPositions(true),
+    read: () => {
+      _pnlPollBusy = _pnlPollTickActive = true; // the read only: discovery and adoption keep out of its way
+      return getMyPositions({ force: true, silent: true, independentAfterMs: pnlPollMs });
+    },
+    usable: (result) => {
+      const age = snapshotAgeMs(result);
+      if (age != null && age > Math.max(2 * pnlPollMs, 15_000)) return "stale_snapshot";
+      return pollerSlotGate(result) ? "slot_regression" : null;
+    },
+    before: (result) => {
+      publishNewPositions(result);
+      return { confirmTicks, screenFirstTick: false, tickReadSlots: { slot: result.snapshot_slot ?? null, slotMax: result.snapshot_slot_max ?? null, endpoint: result.slot_endpoint ?? null }, dispatch: dispatchExit };
+    },
+    step: (p, ctx) => pollerPositionStep(p, ctx),
+    unjudged: (p) => (getTrackedPosition(p.position)?.close_in_progress ? "a half-finished close is being finished" : null),
+    after: (result) => notifyDashboardTick(result),
+    resume: resumeHalfClosedBeside,
+    done: () => {
+      _pnlPollBusy = _pnlPollTickActive = false;
+      if (_pnlDiscoveryPending && !_managementBusy) queuePnlDiscovery();
+    },
+  });
+  if (_alwaysOn) log("startup", "[EXIT_RULES] the exit rules run at all times: poller, cycles, chat and exits run beside each other; only operations that conflict wait (exitRulesAlwaysOn=enforce)");
+
   const pnlPollInterval = setInterval(async () => {
     writeHeartbeat("pnl_poll");
     // Diagnostics only (busy-flag.js): one [BUSY_FLAG] line per hold older than 30 min; never releases.
@@ -3911,6 +4160,7 @@ export function startCronJobs() {
     // Q1 (screening-poller.js): in mode enforce the screening flag refuses a tick only while the
     // cycle's deploy section is active; in off / shadow the two extra flags are always false.
     syncAgentMode(); // a mode changed in the settings file
+    if (_alwaysOn) { await _alwaysOn.tick().catch((e) => log("cron_error", `[EXIT_RULES] tick failed: ${e.message}`)); return; }
     const pollSkip = pollerSkipReason({ managementBusy: _managementBusy, screeningBusy: _screeningBusy, pollBusy: _pnlPollBusy, discoveryBusy: _pnlDiscoveryBusy, skimSendInFlight: _skimSendInFlight, screeningExclusive: _screeningExclusive.active(), screeningPollerEnforce: _screeningCycleMode === "enforce" });
     if (pollSkip) {
       _pollGap.noteRefused(pollSkip === "management_cycle" && _managementPhase ? _managementPhase : pollSkip);
@@ -3953,110 +4203,16 @@ export function startCronJobs() {
       resumeCloses = true; // after this tick's evaluation, see below
       if (!result.positions.length) return;
 
-      // Fresh-deploy fast publish: a brand-new position won't reach the
-      // dashboard-report doc until the next management cycle (~3 min), during
-      // which the dashboard card renders bin ids for prices and zeroed token
-      // lines. The poller's positions carry the full card payload (same
-      // buildPosition shape the cycle publishes), so publish immediately when
-      // an address is missing from the last report. Health/pvp enrichment and
-      // actions arrive with the next cycle publish; restart's first tick
-      // fast-publishes once (empty set), which is just a fresh report.
-      try {
-        if (result.positions.some((p) => p.position && !_lastReportPositionSet.has(p.position))) {
-          publishReportTracked({ positions: result.positions, actions: null, nextScreenSec: null, aum: _lastSampledAum });
-          log("state", `[REPORT] fast publish — new position detected by poller`);
-        }
-      } catch (e) { log("cron_warn", `poller fast report publish failed (ignored): ${e.message}`); }
+      publishNewPositions(result);
 
       // Trailing re-read shadow, log only: the slot facts of THIS read (C4, non-enumerable on the
       // result — never put on a row); read once here and handed to the shadow at a first breach.
       const tickReadSlots = { slot: result.snapshot_slot ?? null, slotMax: result.snapshot_slot_max ?? null, endpoint: result.slot_endpoint ?? null };
       for (const p of result.positions) {
-        if (await pollerPositionStep(p, { confirmTicks, screenFirstTick, tickReadSlots }) === "stop") break;
+        if (await pollerPositionStep(p, { confirmTicks, screenFirstTick, tickReadSlots, ...(_exitRulesShadow ? { onEvaluated: (q, exit, reg) => { if (exit && (reg?.fire || reg?.count === 1)) _exitRulesShadow.signal(q, exit, reg.fire === true); } } : {}) }) === "stop") break;
       }
 
-      // Lightweight real-time tick for the dashboard's pg LISTEN → SSE bridge.
-      // Built from the position data the poller already holds (no extra RPC).
-      // Throttled to ≤1/15s and fully try/catch-isolated so it can NEVER break
-      // the poll loop; pgNotify itself is fire-and-forget + fail-open.
-      try {
-        const now = Date.now();
-        if (now - _lastTickNotify >= 2_000) {
-          _lastTickNotify = now;
-          const tickTs = new Date(now).toISOString();
-          // value_sol/fees_sol: explicit SOL-basis position value for the
-          // dashboard's live Current Balance interpolation. Only shipped under
-          // solMode (where *_usd already carries SOL) — the dashboard skips the
-          // interpolation entirely when they're null, so a non-solMode config
-          // can never leak a USD figure into a SOL sum.
-          const tickSolMode = !!config.management?.solMode;
-          // The tick is complete only when the fast RPC result exactly covers
-          // the persisted open LP set. During restart/discovery the known-address
-          // reader can temporarily return a partial set; marking that partial
-          // result complete would make the dashboard close still-live rows.
-          const liveTickPositions = (result.positions || []).filter((p) => !peekTrackedPosition(p.position)?.closed);
-          const expectedPositionIds = new Set(getTrackedPositions(true).map((p) => p.position));
-          const tickPositionIds = new Set(liveTickPositions.map((p) => p.position));
-          const completeTick = expectedPositionIds.size === tickPositionIds.size
-            && [...expectedPositionIds].every((position) => tickPositionIds.has(position));
-          if (!completeTick) {
-            log("pnl_safety", `[TICK] partial active set — expected=${expectedPositionIds.size} received=${tickPositionIds.size}; dashboard reconciliation deferred`);
-          }
-          const positions = liveTickPositions.map((p) => ({
-            position: p.position ?? null,
-            pair: p.pair ?? null,
-            pnl_pct: p.pnl_pct ?? null,
-            pnl_pct_usd: p.pnl_pct_usd ?? null,
-            pnl_usd: p.pnl_usd ?? null,
-            pnl_true_usd: p.pnl_true_usd ?? null,
-            in_range: p.in_range ?? null,
-            minutes_out_of_range: p.minutes_out_of_range ?? null,
-            value_sol: tickSolMode ? (p.total_value_usd ?? null) : null,
-            fees_sol: tickSolMode ? (p.unclaimed_fees_usd ?? null) : null,
-            active_bin: p.active_bin ?? null,
-            lower_bin: p.lower_bin ?? null,
-            upper_bin: p.upper_bin ?? null,
-            price_active: p.price_active ?? null,
-            price_lower: p.price_lower ?? null,
-            price_upper: p.price_upper ?? null,
-            // display only: two_sided + the two cost % of capital (net = pnl_pct − their sum)
-            ...tickNetCostFields(p),
-            // display only: is this PnL reading verified (the card marks an unverified one)
-            ...tickPnlReadinessFields(p),
-            // display only: the same reading valued at Jupiter's market price (market-pnl.js) — the
-            // card shows it as its headline; every rule keeps the pool-priced pnl_pct above.
-            ...tickMarketPnlFields(p),
-            bins: Array.isArray(p.bins) && p.bins.length > 0 ? p.bins : null,
-          }));
-          // Dashboard movement telemetry uses the same already-computed PnL
-          // snapshot. It is display-only and intentionally records even when
-          // deposit basis temporarily pauses automatic exits.
-          const solPriceUsd = getSolPriceUsd();
-          recordLiquidityTicks(
-            liveTickPositions.map((p) => ({ ...p, sol_price_usd: solPriceUsd })),
-            new Date(now),
-          );
-          let json = JSON.stringify({ ts: tickTs, complete: completeTick, positions });
-          // NOTIFY payloads must stay < 7900 bytes; tier-strip if large.
-          if (Buffer.byteLength(json, "utf8") > 7500) {
-            json = JSON.stringify({
-              ts: tickTs,
-              complete: completeTick,
-              positions: positions.map(({ bins: _b, ...rest }) => rest),
-            });
-          }
-          if (Buffer.byteLength(json, "utf8") > 7500) {
-            json = JSON.stringify({
-              ts: tickTs,
-              complete: completeTick,
-              positions: positions.map((p) => ({ position: p.position, pnl_pct: p.pnl_pct, active_bin: p.active_bin, pnl_management_ready: p.pnl_management_ready })),
-            });
-          }
-          pgNotify("meridian_tick", json); // fire-and-forget
-        }
-      } catch (e) {
-        log("cron_warn", `tick notify build error (ignored): ${e.message}`);
-      }
+      notifyDashboardTick(result);
     } finally {
       // A close that stopped half-way (close-resume.js) goes on last, from the tracked rows (its account
       // may be gone from this read): sending it can take a minute, every other position comes first.
@@ -4066,11 +4222,96 @@ export function startCronJobs() {
       _pnlPollTickActive = false;
       // If the discovery timer fired during this tick, run that scan as soon
       // as the fast read releases the guard instead of waiting another 15s.
-      if (_pnlDiscoveryPending && !_managementBusy && !_screeningBusy) {
+      // (With screeningPollerMode=enforce the poller also ticks during screening: not held back by it either.)
+      if (_pnlDiscoveryPending && !_managementBusy && (!_screeningBusy || _screeningCycleMode === "enforce")) {
         queuePnlDiscovery();
       }
     }
   }, pnlPollMs);
+  const notifyDashboardTick = (result) => {
+    // Lightweight real-time tick for the dashboard's pg LISTEN → SSE bridge.
+    // Built from the position data the poller already holds (no extra RPC).
+    // Throttled to ≤1/15s and fully try/catch-isolated so it can NEVER break
+    // the poll loop; pgNotify itself is fire-and-forget + fail-open.
+    try {
+      const now = Date.now();
+      if (now - _lastTickNotify >= 2_000) {
+        _lastTickNotify = now;
+        const tickTs = new Date(now).toISOString();
+        // value_sol/fees_sol: explicit SOL-basis position value for the
+        // dashboard's live Current Balance interpolation. Only shipped under
+        // solMode (where *_usd already carries SOL) — the dashboard skips the
+        // interpolation entirely when they're null, so a non-solMode config
+        // can never leak a USD figure into a SOL sum.
+        const tickSolMode = !!config.management?.solMode;
+        // The tick is complete only when the fast RPC result exactly covers
+        // the persisted open LP set. During restart/discovery the known-address
+        // reader can temporarily return a partial set; marking that partial
+        // result complete would make the dashboard close still-live rows.
+        const liveTickPositions = (result.positions || []).filter((p) => !peekTrackedPosition(p.position)?.closed);
+        const expectedPositionIds = new Set(getTrackedPositions(true).map((p) => p.position));
+        const tickPositionIds = new Set(liveTickPositions.map((p) => p.position));
+        const completeTick = expectedPositionIds.size === tickPositionIds.size
+          && [...expectedPositionIds].every((position) => tickPositionIds.has(position));
+        if (!completeTick) {
+          log("pnl_safety", `[TICK] partial active set — expected=${expectedPositionIds.size} received=${tickPositionIds.size}; dashboard reconciliation deferred`);
+        }
+        const positions = liveTickPositions.map((p) => ({
+          position: p.position ?? null,
+          pair: p.pair ?? null,
+          pnl_pct: p.pnl_pct ?? null,
+          pnl_pct_usd: p.pnl_pct_usd ?? null,
+          pnl_usd: p.pnl_usd ?? null,
+          pnl_true_usd: p.pnl_true_usd ?? null,
+          in_range: p.in_range ?? null,
+          minutes_out_of_range: p.minutes_out_of_range ?? null,
+          value_sol: tickSolMode ? (p.total_value_usd ?? null) : null,
+          fees_sol: tickSolMode ? (p.unclaimed_fees_usd ?? null) : null,
+          active_bin: p.active_bin ?? null,
+          lower_bin: p.lower_bin ?? null,
+          upper_bin: p.upper_bin ?? null,
+          price_active: p.price_active ?? null,
+          price_lower: p.price_lower ?? null,
+          price_upper: p.price_upper ?? null,
+          // display only: two_sided + the two cost % of capital (net = pnl_pct − their sum)
+          ...tickNetCostFields(p),
+          // display only: is this PnL reading verified (the card marks an unverified one)
+          ...tickPnlReadinessFields(p),
+          // display only: the same reading valued at Jupiter's market price (market-pnl.js) — the
+          // card shows it as its headline; every rule keeps the pool-priced pnl_pct above.
+          ...tickMarketPnlFields(p),
+          bins: Array.isArray(p.bins) && p.bins.length > 0 ? p.bins : null,
+        }));
+        // Dashboard movement telemetry uses the same already-computed PnL
+        // snapshot. It is display-only and intentionally records even when
+        // deposit basis temporarily pauses automatic exits.
+        const solPriceUsd = getSolPriceUsd();
+        recordLiquidityTicks(
+          liveTickPositions.map((p) => ({ ...p, sol_price_usd: solPriceUsd })),
+          new Date(now),
+        );
+        let json = JSON.stringify({ ts: tickTs, complete: completeTick, positions });
+        // NOTIFY payloads must stay < 7900 bytes; tier-strip if large.
+        if (Buffer.byteLength(json, "utf8") > 7500) {
+          json = JSON.stringify({
+            ts: tickTs,
+            complete: completeTick,
+            positions: positions.map(({ bins: _b, ...rest }) => rest),
+          });
+        }
+        if (Buffer.byteLength(json, "utf8") > 7500) {
+          json = JSON.stringify({
+            ts: tickTs,
+            complete: completeTick,
+            positions: positions.map((p) => ({ position: p.position, pnl_pct: p.pnl_pct, active_bin: p.active_bin, pnl_management_ready: p.pnl_management_ready })),
+          });
+        }
+        pgNotify("meridian_tick", json); // fire-and-forget
+      }
+    } catch (e) {
+      log("cron_warn", `tick notify build error (ignored): ${e.message}`);
+    }
+  };
 
   // Opportunity poller — catches strong pools between the (slow) screening cycles.
   // Reuses the getTopCandidates pipeline (discovery + holder audit + filters + score);
@@ -4195,7 +4436,7 @@ export function startCronJobs() {
   // time). Minutes ≡1 (mod 3) never collide with a management-cycle start; the
   // busy-retry covers screening overlap.
   const runReconciliation = async (attempt = 0) => {
-    if (_managementBusy || _screeningBusy) {
+    if (_managementBusy || (_screeningBusy && !_alwaysOn)) {
       if (attempt < 3) {
         setTimeout(() => { runReconciliation(attempt + 1).catch(() => {}); }, 45_000);
       } else {
@@ -4205,7 +4446,8 @@ export function startCronJobs() {
     }
     try {
       const { reconcileStateWithChain } = await import("./state.js");
-      await reconcileStateWithChain();
+      // With the always-on poller a close can run beside this: its account is gone before its record is written.
+      await reconcileStateWithChain(reconcileDeps());
     } catch (e) {
       log("cron_error", `State reconciliation failed: ${e.message}`);
     }
@@ -4215,7 +4457,7 @@ export function startCronJobs() {
   // Daily: reclaim rent from empty token accounts (closed positions leave ~0.002
   // SOL stranded per ATA). Skipped while busy to avoid concurrent wallet txs.
   const ataSweepTask = cron.schedule(`30 3 * * *`, async () => {
-    if (_managementBusy || _screeningBusy || busy) return;
+    if (_managementBusy || _screeningBusy || busy || (_alwaysOn && walletOps.busy())) return;
     try {
       const { sweepEmptyTokenAccounts } = await import("./tools/wallet.js");
       const r = await sweepEmptyTokenAccounts();
@@ -6291,7 +6533,10 @@ async function runLimitOrderClose({ pool, order, source, onProgress = null }) {
   _commandCloseInFlight = true;
   try {
     log("command", `[LIMIT_ORDER_CLOSE] requested via ${source}: order ${order} pool ${pool}`);
-    return await closeLimitOrder({ pool_address: pool, order_address: order, onProgress });
+    return await walletOps.run(
+      { kind: "limit_order", label: "limit-order close", keys: [CAPITAL], maxWaitMs: 30_000, refuse: (why) => ({ success: false, code: "busy", error: `${why}; try again in a minute` }) },
+      () => closeLimitOrder({ pool_address: pool, order_address: order, onProgress }),
+    );
   } finally {
     _commandCloseInFlight = false;
   }
@@ -7258,6 +7503,10 @@ async function handlePositionMenuCallback(msg) {
 const fmtSkimSol = (v) => (Number.isFinite(Number(v)) ? `◎${Number(v).toFixed(4)}` : "—");
 const maskSkimSig = (s) => (String(s).length > 12 ? `${String(s).slice(0, 6)}…${String(s).slice(-6)}` : String(s));
 
+/** Always-on poller: exits and other wallet operations run without the flags a skim looks at. */
+function exitWorkRunning() { return _alwaysOn != null && (_exitWatch.jobs() > 0 || walletOps.busy()); }
+walletOps.addExternal((key) => (key === CAPITAL && _skimSendInFlight ? "a skim" : null)); // a deploy or straddle waits for it
+
 /** Why a skim must wait right now (cycles, the poller tick, closes, straddle flows, deferred swaps). */
 function skimInFlightReasons({ holdingCloseSlot = false } = {}) {
   let positions = [];
@@ -7268,7 +7517,7 @@ function skimInFlightReasons({ holdingCloseSlot = false } = {}) {
     deferredSwapPending = hasRecentDeferredExitSwap(getDeferredExitSwaps());
   } catch { positionsUnreadable = true; }
   return skimBusyReasons({
-    managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive,
+    managementBusy: _managementBusy, screeningBusy: _screeningBusy, chatBusy: busy, pollerTick: _pnlPollTickActive || exitWorkRunning(),
     closeInFlight: _commandCloseInFlight, holdingCloseSlot,
     positions, deferredSwapPending, positionsUnreadable,
   }).concat(_agentHooks.stopPending({ stuck: true }) ? ["a stop loss is waiting for the position agent"] : []);
@@ -7325,7 +7574,7 @@ const _skimFlow = createSkimFlow({
   reasons: (opts) => skimInFlightReasons(opts),
   claim: () => claimSkimSlot(),
   unclaim: () => unclaimSkimSlot(),
-  pollerTickActive: () => _pnlPollTickActive,
+  pollerTickActive: () => _pnlPollTickActive || exitWorkRunning(),
   resolvePending: async () => { const r = await resolvePendingSkims({ getBaseline: getBaselineState, saveBaseline: saveBaselineState }); notifySkimResolved(r); return r; },
   pendingSkims: () => { try { return getSkims().filter((s) => s.status === "pending"); } catch { return []; } },
   log,
@@ -8298,7 +8547,16 @@ async function handleTelegramHoldControl(text) {
   return true;
 }
 
-async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
+/**
+ * The message loop's entry. With the always-on poller the loop goes on as soon as a free-text turn has begun, so the
+ * next message or button is handled while the model still thinks (and a second question is asked beside the first).
+ */
+function handleTelegramMessage(msg) {
+  if (!_alwaysOn) return telegramHandler(msg);
+  return new Promise((resolve, reject) => { telegramHandler(msg, { onTurn: resolve }).then(resolve, reject); });
+}
+
+async function telegramHandler(msg, { drained = false, queuedAt = null, onTurn = null } = {}) {
   const text = msg?.text?.trim();
   if (!text) return;
 
@@ -8447,7 +8705,10 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
     return;
   }
   // A NEW message never overtakes queued ones (FIFO); a message the drainer is delivering passes this clause.
-  if (_managementBusy || _screeningBusy || busy || (!drained && _telegramQueue.length > 0)) {
+  // With the always-on poller nothing is queued: a cycle or another question never holds up the chat, and what a
+  // command would do to the wallet waits by itself for what conflicts (wallet-ops.js).
+  if (!_alwaysOn && (_managementBusy || _screeningBusy || busy || (!drained && _telegramQueue.length > 0))) {
+    _exitRulesShadow?.kept("chat", _managementBusy ? "management cycle" : _screeningBusy ? "screening cycle" : "chat or a close");
     if (drained && Number.isFinite(queuedAt)) {
       // A drained message that meets a busy flag in the window before this gate goes back to the FRONT with its
       // original age: no cap (it was already counted), no second notice (its 'Running' notice is sent again when it really runs).
@@ -8598,10 +8859,11 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
     // Instant adoption of manually-created positions (operator deployed via wallet UI).
     // Bypasses the reconcile cron's 5-min age grace — the busy-guard covers the only
     // genuine race (a bot deploy whose trackPosition write is seconds behind its tx).
-    if (_managementBusy || _screeningBusy) {
+    const deployMayRun = () => (_alwaysOn ? walletOps.holds(CAPITAL) : _managementBusy || _screeningBusy);
+    if (deployMayRun()) {
       await sendHTML("⏳ <i>A cycle is running (a bot deploy could be in flight) — retrying adoption in ~20s...</i>").catch(() => {});
       await new Promise((r) => setTimeout(r, 20_000));
-      if (_managementBusy || _screeningBusy) {
+      if (deployMayRun()) {
         await sendHTML("⚠️ <i>Still busy — run <code>/adopt</code> again in a minute, or wait for the reconciliation cron (:07/:22/:37/:52).</i>").catch(() => {});
         return;
       }
@@ -8609,7 +8871,7 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
     try {
       const before = getTrackedPositions(true).length;
       const { reconcileStateWithChain } = await import("./state.js");
-      await reconcileStateWithChain({ minAgeMinutes: 0 });
+      await reconcileStateWithChain({ minAgeMinutes: 0, ...reconcileDeps() });
       const after = getTrackedPositions(true).length;
       const delta = after - before;
       await sendHTML(
@@ -9162,6 +9424,7 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
   const releaseBusy = _busyFlag.take("telegram_agent");
   let liveMessage = null;
   try {
+    onTurn?.();
     log("telegram", `Incoming: ${skimSafeLogText(text)}`);
     const agentRole = chatRole(text); // a deploy request → SCREENER; a question about one → GENERAL
     const agentModel = agentRole === "SCREENER" ? config.llm.screeningModel : config.llm.generalModel;
@@ -9276,7 +9539,7 @@ if (isMain && isTTY) {
   launchCron();
   maybeRunMissedBriefing().catch(() => { });
 
-  startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
+  startPolling(handleTelegramMessage, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();
 
   console.log(`
@@ -9512,7 +9775,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
   startCronJobs();
   void settlePendingRunupEntries(); // a purchase a killed process left open; never throws
   maybeRunMissedBriefing().catch(() => { });
-  startPolling(telegramHandler, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
+  startPolling(handleTelegramMessage, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();
   (async () => {
     try {

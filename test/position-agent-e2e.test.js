@@ -113,6 +113,35 @@ test("discretionary close of a HELD position: two agreeing looks, one close, thr
   assert.equal(holdOverrideActive(w.row(), config.management, "position_agent"), false);
 });
 
+test("the decision feed tells what became of the agent's close: done, handed back, refused at its turn, or closed by another one", async () => {
+  const tool = h.tool;
+  const feed = () => JSON.parse(fs.readFileSync(path.join(process.env.MERIDIAN_DATA_DIR, "llm-decisions.json"), "utf8")).entries;
+  try {
+    for (const [result, why] of [
+      [null, null],
+      [{ success: false, deferred: true, error: "put off after waiting 13 s; the exit rules judge the position again" }, /put off after waiting 13 s/],
+      [{ success: false, blocked: true, error: "the position changed while its close waited", reason: "the position changed while its close waited" }, /changed while its close waited/],
+      [{ success: false, already_closed: true, error: "Position is already closed and recorded" }, /already closed/],
+    ]) {
+      reset();
+      await mode("on");
+      const w = open({ pnl: 6 });
+      await settle();
+      h.tool = async (name, args) => {
+        if (!result || name !== "close_position") return tool.call(h, name, args);
+        if (result.already_closed) S.recordClose(args.position_address, "stop loss");
+        return result;
+      };
+      h.answer = () => ({ action: "close", reason: "volume is gone" });
+      S.setPositionInstruction(w.position, "watch it");
+      await ticks(22);
+      const e = feed().find((x) => x.position === w.position && x.action === "close" && !/second_look/.test(x.not_executed_why ?? ""));
+      assert.equal(e?.executed, result == null, JSON.stringify(e));
+      if (why) assert.match(e.not_executed_why, why); else assert.equal(e.not_executed_why, null);
+    }
+  } finally { h.tool = tool; }
+});
+
 test("hands-off and positionAgentOnHold=false keep the agent away; a stamp of its own would not open the guard", async () => {
   await mode("on");
   const w = open({ pnl: 6, held: true });

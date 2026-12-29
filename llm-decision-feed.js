@@ -448,7 +448,7 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
       id: r.decision_id, at: r.asked_at, kind: "position_agent", action: answered ? r.action : "no_answer", decided_by: answered ? "model" : "rule",
       pair: r.pair, pool: r.pool_address, position: r.position_address, reason: answered ? r.reason : null, model, fallback_from: model && first !== model ? first : null,
       latency_s: num(r.latency_ms) == null ? null : r.latency_ms / 1000, size_sol: getRow(r.position_address)?.amount_sol, pnl_pct: r.pnl_pct_at_ask,
-      executed: !answered || !acts ? null : r.action === "close" ? r.closed === true : r.executed === true || (r.action === "defer" && r.accepted === true) ? true : r.accepted === true ? null : false,
+      executed: !answered || !acts ? null : r.action === "close" ? r.closed === true : r.executed === true || (r.action === "defer" && r.accepted === true) ? true : r.accepted === true && !r.why_not ? null : false,
       not_executed_why: answered && !acts ? null : r.why_not ?? (answered && r.action === "close" && r.closed !== true ? "the close did not complete" : null),
       facts: facts([
         ["Asked because", r.trigger_kind?.replace(/_/g, " ")], ["Rule", r.family?.replace(/_/g, " ")], ["Deferred", r.minutes == null ? null : `${r.minutes} min`], ["Loss limit", pct(r.floor_pnl_pct, 1)], ["Mode", r.mode === "shadow" ? "shadow (log only)" : null],

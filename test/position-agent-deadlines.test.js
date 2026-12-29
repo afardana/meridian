@@ -245,8 +245,8 @@ test("the alert of a HOLD rule says closing only when it closes", async () => {
 test("index.js: the management cycle runs what is due first and gives up its model step while a stop waits", async () => {
   const fs = await import("node:fs");
   const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.match(src, /writeHeartbeat\("management"\);\n\s+\/\/[^\n]*\n\s+if \(_agentHooks\.running\(\)\) await _closeRunner\.runDue\(getTrackedPositions\(true\)\);/);
-  assert.match(src, /if \(llmPositions\.length > 0 && _agentHooks\.stopPending\(\)\) \{[\s\S]{0,500}?\} else if \(llmPositions\.length > 0\) \{/);
+  assert.match(src, /writeHeartbeat\("management"\);\n\s+\/\/[^\n]*\n\s+if \(_agentHooks\.running\(\)\) await \(alwaysOn \? atMost\(_closeRunner\.runDue\(getTrackedPositions\(true\)\), 5_000\) : _closeRunner\.runDue\(getTrackedPositions\(true\)\)\);/);
+  assert.match(src, /if \(llmPositions\.length > 0 && !_alwaysOn && _agentHooks\.stopPending\(\)\) \{[\s\S]{0,500}?\} else if \(llmPositions\.length > 0\) \{/);
   assert.match(src, /_opportunityPollBusy \|\| _agentHooks\.stopPending\(\)\) return;/);
   assert.ok(config && S);
 });

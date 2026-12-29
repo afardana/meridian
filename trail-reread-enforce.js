@@ -206,6 +206,7 @@ export function createTrailRereadEnforcer(deps = {}) {
         safeLog("trail_reread", `[TRAIL_REREAD] ${pair}: the close on the re-read did not complete (${String(rpt || "not closed").slice(0, 160)}) — the live rule decides from the next reading (trailRereadShadowMode=enforce)`);
         return { fired: false, closeFailed: true };
       },
+      addr,
     );
     if (!res?.ran) return decline(addr, firstAt, pair, ep, res?.reason || "the poller or management flag is held");
     if (res.result?.declined) return decline(addr, firstAt, pair, ep, res.result.declined);

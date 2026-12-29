@@ -26,8 +26,9 @@ const node = (args, env) => new Promise((resolve, reject) => {
   c.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`driver exit ${code}: ${err}`))));
 });
 /** Runs `books` through `root` in segments (a new process each: a restart) → [{ out, records }, …]. */
-export async function runTree(root, books, { steps = 144, segments = 2, agent = null } = {}) {
+export async function runTree(root, books, { steps = 144, segments = 2, agent = null, userConfig = null } = {}) {
   const dir = tmp("psdrv-");
+  if (userConfig) { fs.mkdirSync(path.join(dir, "data"), { recursive: true }); fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify(userConfig)); }
   const res = [];
   for (let i = 0; i < segments; i++) {
     const cfg = path.join(dir, `cfg${i}.json`), out = path.join(dir, `out${i}.json`);
@@ -36,6 +37,16 @@ export async function runTree(root, books, { steps = 144, segments = 2, agent = 
     res.push(JSON.parse(fs.readFileSync(out, "utf8")));
   }
   return res;
+}
+/** startCronJobs of `root` for `minutes` simulated minutes (test/cron-jobs-driver.js) → its events. Memory lines vary by themselves. */
+export async function runCron(root, seed, userConfig, minutes = 20) {
+  const dir = tmp("cron-");
+  fs.mkdirSync(path.join(dir, "data"));
+  fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify({ pnlPollIntervalSec: 5, managementIntervalMin: 2, solMode: false, stopLossPct: -15, opportunityEnabled: false, dustSweepEnabled: false, ...userConfig }));
+  const out = path.join(dir, "out.json");
+  fs.writeFileSync(path.join(dir, "cfg.json"), JSON.stringify({ root, out, seed, minutes }));
+  await node([path.join(WT, "test/cron-jobs-driver.js"), path.join(dir, "cfg.json")], { ...process.env, MERIDIAN_DATA_DIR: path.join(dir, "data"), NODE_TEST_CONTEXT: "" });
+  return JSON.parse(fs.readFileSync(out, "utf8")).filter((e) => !(e[1] === "log" && e[2] === "memory"));
 }
 /** Without the agent's own log lines and those of candle reads, which it makes too (what is left must equal a run without the agent). */
 export const withoutAgentLog = (runs) => runs.map((r) => ({ ...r, out: r.out.filter((o) => !(o[0] === "log" && /^(position_agent|candle_error)/.test(o[1]))) }));

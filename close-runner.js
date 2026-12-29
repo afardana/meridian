@@ -34,7 +34,7 @@ const clip = (v, n) => Array.from(String(v ?? "").replace(/\s+/g, " ").trim()).s
  * deps: mgmt(), hooks (position-agent-hooks.js), getRow(addr), updateFields(addr, fn), getBook(), saveBook(b),
  *   isDraining(), handsOff(row), unsettled(row), operationInFlight(addr), busyElsewhere(addr) (a straddle decision or a close back-off),
  *   reRange(addr) → { since, endedAt } | null (the bot's own straddle / rebalance of it),
- *   waitBlocker(), processBlocker(addr, { owned }), runExclusive(check, work), latchedBlocker(addr), runLatched(check, work),
+ *   waitBlocker(), processBlocker(addr, { owned }), runExclusive(check, work, addr), latchedBlocker(addr), runLatched(check, work, addr),
  *   claimWorthIt(p) (the bot's own claim minimum), bootId, readRow(addr),
  *   buildExitAction(p, exit, extra), execute(p, action) → report, clearHistory(addr), finalizeExit(exit),
  *   onEvent(event), now, sleep, setTimer, clearTimer, log
@@ -97,6 +97,17 @@ export function createCloseRunner(deps) {
   const unstamp = (addr) => { if (deps.getRow(addr)?.agent_stamp) deps.updateFields(addr, () => ({ agent_stamp: undefined })); };
 
   /**
+   * The close has waited (wallet-ops.js) and is about to be sent: the stamp's 60 s start now, if the position is
+   * still the one it was written for. → why not, or null.
+   */
+  function restamp(addr) {
+    const row = deps.getRow(addr);
+    if (!row?.agent_stamp || row.agent_stamp.seq !== row.agent_seq) return "the position changed while its close waited";
+    deps.updateFields(addr, (r) => ({ agent_stamp: { ...r.agent_stamp, at: iso(now()) } }));
+    return null;
+  }
+
+  /**
    * Runs `work(exit)` for a close of ours; on a held position with the position agent's HOLD override
    * (stamp right before, cleared after). The poller uses it for a latched exit it closes itself.
    */
@@ -116,7 +127,7 @@ export function createCloseRunner(deps) {
       if (gone) return { ran: false, reason: gone };
       const wait = (due.size ? "a rule's exit goes first" : null) || deps.waitBlocker() || deps.processBlocker(addr);
       if (!wait) {
-        const res = await deps.runExclusive(() => (due.size ? "a rule's exit goes first" : null) || deps.processBlocker(addr) || check(), work);
+        const res = await deps.runExclusive(() => (due.size ? "a rule's exit goes first" : null) || deps.processBlocker(addr) || check(), work, addr);
         if (res?.ran) return res;
       }
       if (now() - t0 >= waitMs) return { ran: false, reason: wait || "the flags were taken", busy: true };
@@ -127,10 +138,14 @@ export function createCloseRunner(deps) {
   async function runClose(p, exit, id, extra) {
     return withStamp(p.position, exit, id, async (e) => {
       const action = await deps.buildExitAction(p, e, extra);
+      // What became of this close itself: handed back, refused at its turn, not tried, or done by another one before.
+      let tried = false, why = null;
+      action.on_close = { before: () => { tried = true; }, after: (text, res) => { if (text != null) why = res?.already_closed ? "the position was already closed" : text; } };
       const report = await deps.execute(p, action);
       deps.clearHistory(p.position);
       const closed = deps.getRow(p.position)?.closed === true;
-      return { closed, report };
+      if (!tried) why = clip(report, 160) || "not tried";
+      return { closed: closed && why == null, report, why };
     });
   }
 
@@ -155,7 +170,7 @@ export function createCloseRunner(deps) {
             const p = last ? { ...last } : { position: addr, pool: deps.getRow(addr).pool, pair: pairOf(addr) };
             log("position_agent", `[AGENT_DEFER] ${p.pair}: closing — ${exit.reason}`);
             return runClose(p, exit, id, { exit_context: exit.agent_exit_context });
-          });
+          }, addr);
           if (res?.ran) return res;
         }
         await sleep(AGENT_RUNNER.stepMs);
@@ -338,8 +353,9 @@ export function createCloseRunner(deps) {
     try {
       noteDecision(d, "claim");
       deps.updateFields(addr, (r) => ({ agent_claimed_at: iso(now()), agent_seq: r.agent_seq + 1 }));
-      await deps.execute({ ...hooks.lastRow(addr).row }, { action: "CLAIM" });
-      return { accepted: true, executed: true };
+      let failed = null;
+      await deps.execute({ ...hooks.lastRow(addr).row }, { action: "CLAIM", on_claim: (why) => { failed = why; } });
+      return failed == null ? { accepted: true, executed: true } : { accepted: true, executed: false, not_done_why: clip(failed, 160) };
     } finally { busy.delete(addr); }
   }
 
@@ -392,7 +408,7 @@ export function createCloseRunner(deps) {
         return runClose(p, exit, d.decision_id, {});
       }, d.lane === "urgent" ? AGENT_RUNNER.waitUrgentMs : AGENT_RUNNER.waitMs);
       if (!res.ran || refused) return no(refused || res.reason);
-      return { accepted: true, executed: true, closed: res.result?.closed === true };
+      return { accepted: true, executed: true, closed: res.result?.closed === true, ...(res.result?.why ? { not_done_why: clip(res.result.why, 160) } : {}) };
     } finally { busy.delete(addr); }
   }
 
@@ -405,7 +421,7 @@ export function createCloseRunner(deps) {
   }
 
   return {
-    submit, armWindow, finishWindow, withStamp, watchDeferral,
+    submit, armWindow, finishWindow, withStamp, restamp, watchDeferral,
     /** After a start: the timers of what the rows still carry. */
     resume(rows) {
       for (const row of rows) {

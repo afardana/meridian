@@ -1108,6 +1108,10 @@ export const config = {
     // Operator only: read from user-config.json at startup (restart to change), deliberately NOT
     // an update_config key (a model must not change when positions are monitored).
     screeningPollerMode: modeFor("screeningPollerMode", u.screeningPollerMode),
+    // The exit rules run at all times (exit-watch.js, wallet-ops.js, 2026-12-29): enforce = the poller never
+    // pauses, exits run beside it and wait only for operations that really conflict; implies the enforce
+    // behaviour of screeningPollerMode. shadow = log only. Operator only, read at startup, not an update_config key.
+    exitRulesAlwaysOn: modeFor("exitRulesAlwaysOn", u.exitRulesAlwaysOn),
     // Full owner/program discovery is reserved for manual-position adoption and
     // reconciliation. Fast ticks read known accounts only.
     // Background owner discovery is deliberately slower than the 3-5s PnL

@@ -1,4 +1,5 @@
 import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
+import { paceSend } from "../wallet-ops.js";
 import {
   Connection,
   PublicKey,
@@ -1282,6 +1283,7 @@ async function closeEmptyTokenAccountInner(mintAddress) {
     const withheld = await readWithheldTransferFee(conn, ata, programId);
     log("wallet", `Closing empty token account ${ata.toString()} for mint ${mintStr}${withheld > 0n ? ` (harvesting ${withheld} withheld transfer-fee units to the mint first)` : ""}`);
     const tx = new Transaction().add(...buildCloseInstructions({ account: ata, mint, owner: wallet.publicKey, programId, withheld }));
+    await paceSend(); // wallet-ops.js: a no-op unless exitRulesAlwaysOn is enforce
     const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
     tx.recentBlockhash = blockhash;
     tx.feePayer = wallet.publicKey;
@@ -1369,6 +1371,7 @@ async function burnAndCloseTokenAccountInner(mintAddress) {
     log("wallet", `Closing token account ${ata.toString()} for mint ${mintStr}${withheld > 0n ? ` (harvesting ${withheld} withheld transfer-fee units first)` : ""}`);
     tx.add(...buildCloseInstructions({ account: ata, mint, owner: wallet.publicKey, programId, withheld }));
 
+    await paceSend(); // wallet-ops.js: a no-op unless exitRulesAlwaysOn is enforce
     const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
     tx.recentBlockhash = blockhash;
     tx.feePayer = wallet.publicKey;
@@ -1489,6 +1492,7 @@ async function sweepEmptyTokenAccountsInner({ max = 25 } = {}) {
     }
     const harvested = batch.filter((e) => e.withheld > 0n).length;
     if (harvested > 0) log("wallet", `Harvesting withheld transfer fees to the mint on ${harvested} Token-2022 account(s) before closing`);
+    await paceSend(); // wallet-ops.js: a no-op unless exitRulesAlwaysOn is enforce
     const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
     tx.recentBlockhash = blockhash;
     tx.feePayer = owner;

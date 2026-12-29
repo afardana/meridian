@@ -53,6 +53,19 @@ test("the next sweep sells what a finished close left; a close that throws leave
   assert.equal(isMintClosing(MINT), false);
 });
 
+test("the check is asked again right before the token account is closed", async () => {
+  const sim = createPosition(bot, { lower: 0, upper: 9 });
+  await executeTool("close_position", { position_address: sim.position, reason: "x", skip_swap: true });
+  for (const r of bot.S.getTrackedPositions(true)) bot.S.recordClose(r.position, "test"); // a token of an open position is never dust
+  const asked = [];
+  const swept = await sweepWalletDust({ skipMint: (m) => { asked.push(sim.base); return sim.base === 0; } }); // a close of the token begins during the sale
+  assert.equal(swept.swept.length, 1);
+  assert.ok(asked.includes(10) && asked.includes(0), JSON.stringify(asked));
+  const src = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
+  assert.match(src, /if \(!skipMint\(t\.mint\)\) await closeEmptyTokenAccount\(t\.mint\);/);
+  assert.match(src, /for \(const e of batch\) \{\n\s+if \(skipMint\(e\.mint\)\) continue;[^\n]*\n\s+const res = await closeEmptyTokenAccount\(e\.mint\);/);
+});
+
 test("index.js: every sweep has the check, whatever the agent's mode", () => {
   assert.equal(bot.config.management.positionAgentMode ?? "off", "off", "the cases above ran with the agent off");
   const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");

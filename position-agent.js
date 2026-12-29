@@ -391,7 +391,7 @@ export function createPositionAgent(deps = {}) {
     const id = `pa-${randomUUID()}`;
     const res = cfg.mode === "shadow" ? { accepted: false, why: "shadow" }
       : await ports.submit(toDecision({ id, position: s.addr, view: d.view, answer: d.answer, lane: d.lane, trigger: d.trigger, model: d.model, askedAt: d.askedAt, answeredAt: d.answeredAt, look: d.look }));
-    note(s, { ...d, id, accepted: res.accepted === true, executed: res.executed === true, closed: res.closed === true, clamped: res.clamped ?? d.answer.clamped, why: res.accepted ? null : res.why ?? "refused", outcome: "answered" });
+    note(s, { ...d, id, accepted: res.accepted === true, executed: res.executed === true, closed: res.closed === true, clamped: res.clamped ?? d.answer.clamped, why: res.accepted ? res.not_done_why ?? null : res.why ?? "refused", outcome: "answered" });
     return res;
   }
 

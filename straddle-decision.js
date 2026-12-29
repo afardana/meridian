@@ -345,6 +345,7 @@ export function createStraddleDecider(deps) {
         const res = await deps.runExclusive(
           () => deps.processBlocker(addr) || deps.stateBlocker(addr, askedOn, null),
           () => perform(),
+          addr,
         );
         if (res?.ran) return;
       }
@@ -366,9 +367,11 @@ export function createStraddleDecider(deps) {
       line(`${pair}: ${actionText(entry)} — ${entry.source === "llm" ? `model (${entry.model}, ${(entry.latency_ms / 1000).toFixed(1)} s): ${entry.reason || "no reason given"}` : `trend rule (${entry.source})`}${entry.base_share != null ? `; ${Math.round(entry.base_share * 100)}% of the SOL to base` : ""}${entry.clamped ? `; ${entry.clamped}` : ""} (rule would ${entry.rule_would === "straddle" ? "straddle" : "cash out"}, harvestStraddleDecisionMode=llm)`);
       announce(entry, row);
       if (cash.has(addr)) cash.get(addr).announced = true;
+      let already = false; // another close was first
       let refused = false; // the straddle was refused or stopped and the same action goes on to close
       const failed = (text) => { entry = { ...entry, executed: false, not_executed_why: plainText(text, 200) }; note(addr, entry); };
       const report = await deps.execute(row, spec, {
+        onAlreadyClosed: () => { already = true; },
         // Called right after rebalance_position answered, before a refused straddle is closed to cash.
         onStraddleResult: (res) => {
           if (res?.success === true) {
@@ -382,7 +385,7 @@ export function createStraddleDecider(deps) {
           if (q.source === "llm" && !res?.pre_check && !res?.deferred && res?.changed !== true) ruleUntil.set(addr, now() + STRADDLE_RANGE_FAIL_COOLDOWN_MS);
         },
       });
-      if (deps.isClosed(addr)) cash.delete(addr);
+      if (deps.isClosed(addr)) { cash.delete(addr); if (already) failed("the position was already closed"); }
       else if (!straddle) failed(`the close did not complete: ${report || "no report"}`);
       else if (refused) cash.set(addr, { asked: askedOn, seen: now(), entry: null, announced: true }); // closing to cash was already the outcome
       if (cash.has(addr)) { const k = cash.get(addr); k.seen = now(); if (k.entry) k.entry = entry; }
@@ -417,7 +420,10 @@ export function createStraddleDecider(deps) {
             ...closeAction(exit, extra),
             on_close: {
               before: () => mark(true, null),
-              after: (error) => { if (!deps.isClosed(addr)) mark(false, plainText(`the close did not complete: ${error || "sent, not confirmed closed"}`, 200)); },
+              after: (error, res) => {
+                if (res?.already_closed) mark(false, "the position was already closed");
+                else if (!deps.isClosed(addr)) mark(false, plainText(`the close did not complete: ${error || "sent, not confirmed closed"}`, 200));
+              },
             },
           };
         }

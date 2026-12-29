@@ -76,6 +76,7 @@ const KEYS = {
   redepositBasisMode:              [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   jupiterBuildShadowMode:          [["off", "shadow"],                   "off",       "off",      false],
   screeningPollerMode:             [["off", "shadow", "enforce"],        "off",       "off",      false],
+  exitRulesAlwaysOn:               [["off", "shadow", "enforce"],        "off",       "off",      false],
   singleInstanceLockMode:          [["off", "warn", "enforce"],          "warn",      "warn",     false],
   rugFilterMode:                   [["off", "log_only", "enforce"],      "off",       "log_only", true],
   criFilterMode:                   [["off", "log_only", "enforce"],      "log_only",  "log_only", true],
@@ -153,6 +154,7 @@ const LEGACY = {
   singleInstanceLockMode: (x) => (["off", "warn", "enforce"].includes(x) ? x : "warn"),
   // added 2026-12-01 (screening-poller.js, efficiency review Q1): no earlier parse; anything outside the set → off
   screeningPollerMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "off"),
+  exitRulesAlwaysOn: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "off"),
   // added 2026-12-06 (hold-take-profit.js): no earlier parse; absent → off, any other unknown → shadow
   holdTakeProfitMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : (x == null ? "off" : "shadow")),
   pumpGateMode: (x) => effOSE(String(x ?? "shadow")),

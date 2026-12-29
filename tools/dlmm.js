@@ -1,5 +1,6 @@
 import { withActivity } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { createPositionOpGuard } from "../position-op-guard.js"; // one wallet operation per position
+import { walletOps, ownSolProceeds, paceSend } from "../wallet-ops.js"; // exitRulesAlwaysOn: closes run beside a straddle
 import { noteAgentOperation } from "../state.js";
 import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
 import { exitFeeFloorSettings, selectExitFee, buildLbPairIndexTable, exitFeePoolKey, exitFeeFloorShadowLine, providerFeeEstimate } from "../exit-fee-floor.js"; // exit fee floor (efficiency S4)
@@ -50,7 +51,7 @@ import {
   dropRevokedCloseResume,
   takeOverCloseInProgress,
 } from "../state.js";
-import { recordPerformance, getAllPerformance, recordExitBaseline, amendHoldLimitBounceShadow } from "../lessons.js";
+import { recordPerformance, closeAlreadyRecorded, getAllPerformance, recordExitBaseline, amendHoldLimitBounceShadow } from "../lessons.js";
 import { holdLimitBounceConfig, isBounceShadowOpen, endBounceShadow, bounceShadowEndLine } from "../hold-limit-bounce-shadow.js";
 import { startBounceFollower } from "../hold-limit-bounce-follower.js";
 import { exitFamilyFromReason } from "../exit-family.js";
@@ -94,7 +95,7 @@ import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
 import { runupLandedAmounts, runupTrackedFields } from "../runup-entry-books.js"; // two-sided run-up entry (2026-12-28)
-import { straddleStageFlow, stageCLeftover } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
+import { straddleStageFlow, stageCLeftover, simulatedFlowRaw } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
 import { deploySlippagePctFrom, slippageToleranceBins, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
 
@@ -588,6 +589,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       // with a fresh blockhash and the SAME signed bytes are sent again until it is confirmed
       // or expired (tx-resend.js). Off (default): the web3.js call, as before.
       const resend = closeResendSettings(config.tx);
+      await paceSend(); // exitRulesAlwaysOn: one send per second across operations running side by side
       let txHash;
       let slot = null;
       if (resendApplies(tx, urgency, resend)) {
@@ -1948,17 +1950,24 @@ function restrictPositionResultToTracked(result) {
   const positions = (result?.positions || []).filter((position) => tracked.has(position.position));
   // C4: the read's slot fields are non-enumerable (the spread drops them): carry them over so a
   // known caller sharing a rebuilt discovery read still has its slot for the poller gate.
-  return attachSlotFields({
+  return stampReadStart(attachSlotFields({
     ...result,
     total_positions: positions.length,
     positions,
-  }, result);
+  }, result), result?.read_started_at);
+}
+/** exitRulesAlwaysOn: when the read began, NON-enumerable like the slot fields (nothing serialised carries it). */
+function stampReadStart(result, at) {
+  if (at != null && result && typeof result === "object") Object.defineProperty(result, "read_started_at", { value: at, enumerable: false, configurable: true });
+  return result;
 }
 /** Tests only (C4): the copy a known caller gets from a shared discovery read. */
 export const restrictPositionResultToTrackedForTests = (result) => restrictPositionResultToTracked(result);
 
 function persistLocalPositionResult(result, startSeq = null) {
   if (result?.error) return result;
+  // Reads can overlap with exitRulesAlwaysOn: one that began earlier never replaces a newer one's rows.
+  if (result?.read_started_at < _positionsCache?.read_started_at) return result;
   syncOpenPositions((result?.positions || []).map((position) => position.position));
   _positionsCache = result;
   _positionsCacheAt = Date.now();
@@ -1977,6 +1986,8 @@ function localPositionCacheDecision({ force = false, maxAgeMs = null } = {}) {
 }
 
 /** Test/diagnostic view of the cache bookkeeping (L2 follow-up). */
+/** No transaction of the bot has changed a position since the cached read began. */
+export const positionsCacheCurrent = () => !!_positionsCache && _positionsCacheSeq === _positionsMutationSeq;
 export function _positionCacheStateForTesting() {
   return { cacheAt: _positionsCacheAt, mutationSeq: _positionsMutationSeq, cacheSeq: _positionsCacheSeq, hasCache: !!_positionsCache };
 }
@@ -2707,7 +2718,7 @@ function deriveLpAgentPnlPct(lpData, solMode = false) {
 }
 
 // ─── Get My Positions ──────────────────────────────────────────
-export async function getMyPositions({ force = false, silent = false, wallet_address = null, discovery = false, persist = true, maxAgeMs = null } = {}) {
+export async function getMyPositions({ force = false, silent = false, wallet_address = null, discovery = false, persist = true, maxAgeMs = null, independentAfterMs = null } = {}) {
   await ensureStateInitialized();
   let walletOverride = null;
   try {
@@ -2732,7 +2743,8 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
   // read that straddles a mutation is not current for a maxAgeMs caller (L2 follow-up).
   const loadPositions = async (requestedDiscovery = discovery) => {
     const startSeq = _positionsMutationSeq;
-    const result = await loadPositionsInner(requestedDiscovery);
+    const startedAt = walletOps.enforced() ? Date.now() : null;
+    const result = stampReadStart(await loadPositionsInner(requestedDiscovery), startedAt);
     if (result && typeof result === "object") _readStartSeq.set(result, startSeq);
     return result;
   };
@@ -3008,7 +3020,7 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
 
   // Sharing rules (who may join which read) live in position-read-coordinator.js. C2: a fast
   // caller no longer receives a discovery scan's reused result.
-  return _positionReads.request({ discovery, load: loadPositions, deliver });
+  return _positionReads.request({ discovery, load: loadPositions, deliver, independentAfterMs });
 }
 
 // ─── Get Positions for Any Wallet ─────────────────────────────
@@ -3277,6 +3289,9 @@ export function positionReRange(position_address) {
   if (position_address == null) return null;
   try { return _positionOps.reRange(normalizeMint(position_address)); } catch { return _positionOps.reRange(String(position_address)); }
 }
+/** The operation in flight on this position with its start ({ kind, since }), and when its last one ended. Read only (exit-watch.js). */
+export const positionOperation = (position_address) => _positionOps.current(position_address);
+export const positionOperationEndedAt = (position_address) => _positionOps.endedAt(position_address);
 /** Is a close of this position in flight right now (any caller)? Read only (trail-reread-enforce.js). */
 export function isPositionCloseInFlight(position_address) {
   return positionOperationInFlight(position_address) === "close";
@@ -3318,12 +3333,18 @@ export { startHoldLimitBounceFollowerAfterClose as _startHoldLimitBounceFollower
 
 export async function closePosition(args) {
   const addr = normalizeMint(args.position_address);
-  return _positionOps.run(addr, "close", () => closePositionUnchecked(args), (error) => ({ success: false, error }));
+  return _positionOps.run(addr, "close", () => closePositionUnchecked(args), (error) => ({ success: false, error }), walletOps.enforced() ? { closeWaitMs: 0 } : undefined);
 }
 
 async function closePositionUnchecked({ position_address, reason, urgent = false, exit_context = null, _operator_override = false, hold_override = null, skip_claim = false, skip_swap = false, onProgress = null, on_close_landed = null }) {
   position_address = normalizeMint(position_address);
   const tracked = getTrackedPosition(position_address);
+  // Closed and recorded already (a model's late answer, a straddle that ended after its close): nothing to do, no
+  // second record. The base mint goes back so that tokens a stopped straddle left are still sold (executor).
+  if (tracked?.closed === true && closeAlreadyRecorded(tracked)) {
+    log("close", `${tracked.pool_name || position_address.slice(0, 8)}: already closed and recorded — nothing sent (${reason || "no reason"})`);
+    return { success: false, already_closed: true, error: "Position is already closed and recorded", position: position_address, pool: tracked.pool ?? null, pool_name: tracked.pool_name ?? null, base_mint: tracked.base_mint ?? null };
+  }
   // HOLD blocks every automatic close except a confirmed TVL exit / thin-pool hold limit (hold-override.js).
   if (tracked?.hold_mode === true && _operator_override !== true && !holdOverrideActive(tracked, config.management, hold_override)) {
     const blockReason = "Position is On Hold; automatic and LLM closes are disabled. Use explicit /close to override.";
@@ -3901,7 +3922,8 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       // S-C: the early path's baseline read was started before our sale; await that same promise.
       const exitMarket = landed.baseline ? await landed.baseline : await fetchExitMarket();
 
-      await recordPerformance(closePositionPerfRecord({
+      if (closeAlreadyRecorded(tracked)) log("close_warn", `${tracked.pool_name || position_address.slice(0, 8)}: this close is already in the performance records — no second record`);
+      else await recordPerformance(closePositionPerfRecord({
         tracked, position_address, poolAddress, poolMeta, closeBaseMint, pnlSol, pnlTrueUsd, feesSolTrue,
         feesUsdTrue, depSolTrue, depUsdTrue, adoptionLifetime, realizedPnlSource, adoptionRebaseSkipped,
         feesUsd, finalValueUsd, initialUsd, minutesHeld, minutesOOR, reason, signalSnapshot, close_gas_sol,
@@ -4158,6 +4180,10 @@ async function rebalancePositionUnchecked({
 
     let rebalanceGasLamports = 0;
     const txHashes = [];
+    // exitRulesAlwaysOn: what this leg returned is read from its own transactions (closes run beside a rebalance).
+    const closeTxs = [];
+    let straddleSpentSol = 0;
+    const legSol = (measured) => (walletOps.enforced() ? ownSolProceeds({ txs: closeTxs, measured: measured + straddleSpentSol, expected: Number(preValueSol) > 0 ? Number(preValueSol) : NaN }) - straddleSpentSol : measured);
 
     // Plan #15 item 3: proceeds-only sizing. Snapshot the wallet BEFORE the close so
     // the re-deposit can be sized from what this leg actually returned (the old
@@ -4203,7 +4229,8 @@ async function rebalancePositionUnchecked({
         shouldClaimAndClose: true,
       });
       for (const tx of Array.isArray(removeTx) ? removeTx : [removeTx]) {
-        const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "rebalance:removeLiquidity");
+        const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "rebalance:removeLiquidity", undefined, walletOps.enforced() ? { keepTx: true } : undefined);
+        closeTxs.push(landedTx);
         txHashes.push(txHash);
         rebalanceGasLamports += fee;
       }
@@ -4214,7 +4241,8 @@ async function rebalancePositionUnchecked({
         position: { publicKey: positionPubKey },
       });
       for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
-        const { txHash, fee } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "rebalance:closeEmpty");
+        const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], "rebalance:closeEmpty", undefined, walletOps.enforced() ? { keepTx: true } : undefined);
+        closeTxs.push(landedTx);
         txHashes.push(txHash);
         rebalanceGasLamports += fee;
       }
@@ -4232,7 +4260,7 @@ async function rebalancePositionUnchecked({
       const wm = await import("./wallet.js");
       const b0 = await wm.getWalletBalances({});
       const straddleBaseMint = pool.lbPair.tokenXMint.toString();
-      const proceedsSol = Math.max(0, Number(b0.sol || 0) - preSol) || Math.max(0, Number(preValueSol) || 0);
+      const proceedsSol = legSol(Math.max(0, Number(b0.sol || 0) - preSol)) || Math.max(0, Number(preValueSol) || 0);
       const capSol = rootSolPre > 0 ? Math.min(rootSolPre, proceedsSol) : proceedsSol;
       const ratio = Math.min(0.8, Math.max(0.2, Number(straddle_ratio) || 0.5));
       const swapSol = Math.floor(capSol * ratio * 1e4) / 1e4;
@@ -4251,6 +4279,7 @@ async function rebalancePositionUnchecked({
       const sw = await wm.swapToken({ input_mint: config.tokens.SOL, output_mint: straddleBaseMint, amount: swapSol, slippage_bps: 300 });
       if (!sw || sw.error || sw.success === false) throw new StraddleAbort(`buy swap failed: ${sw?.error || "unknown"}`);
       straddleBought = true;
+      straddleSpentSol = swapSol;
       log("rebalance", `[STRADDLE] ${tracked?.pool_name || position_address.slice(0, 8)}: bought ~${outBase.toFixed(4)} base with ◎${swapSol.toFixed(4)} of ◎${capSol.toFixed(4)} proceeds (quoted impact ${impactPct.toFixed(2)}%) for a two-sided ${target_strategy} range`);
       await new Promise((r) => setTimeout(r, 3000));
     }
@@ -4281,7 +4310,7 @@ async function rebalancePositionUnchecked({
     if (isQuoteSol) {
       const maxAvailableSol = Math.max(0, balances.sol - Number(config.management?.gasReserve ?? 0.05));
       const rootSol = rootSolPre;
-      const solDelta = Math.max(0, Number(balances.sol || 0) - preSol);
+      const solDelta = Math.max(0, legSol(Number(balances.sol || 0) - preSol));
       // What this leg returned in SOL (measured), falling back to the pre-close
       // valuation when the delta is unreadable (e.g. balance read lag).
       const legProceedsSol = solDelta > 0 ? solDelta : Math.max(0, Number(preValueSol) || 0);
@@ -4608,6 +4637,12 @@ export async function straddlePositionInPlace(args) {
   return _positionOps.run(normalizeMint(args.position_address), "straddle", () => straddlePositionInPlaceUnchecked(args), (error, kind) => rebalanceRefused(args, true, error, kind));
 }
 
+/** SOL stage A handed to the wallet: from its own transaction, else the measured change but never more than simulated. */
+export function straddleProceedsSol({ tx, resp, measured, rentBackSol = 0, rentPaidSol = 0 }) {
+  const rent = rentBackSol - rentPaidSol;
+  return Math.max(0, ownSolProceeds({ txs: tx ? [tx] : null, measured: measured + rent, expected: simulatedFlowRaw(resp).outYRaw / 1e9 + rent }) - rent);
+}
+
 async function straddlePositionInPlaceUnchecked({
   position_address,
   target_strategy = "spot",
@@ -4683,7 +4718,7 @@ async function straddlePositionInPlaceUnchecked({
       const tx = new Transaction().add(...initBinArrayInstructions, ...rebalancePositionInstruction);
       tx.feePayer = wallet.publicKey;
       noteOwnPositionTx(position_address); // tx-unindexed guard: a straddle stage is the bot's own
-      const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl, undefined, { keepTx: true });
+      const { txHash, fee, tx: landedTx } = await sendAndConfirmWithRetry(getConnection(), tx, [wallet], lbl, undefined, walletOps.enforced() ? ownTxSendOpts(position_address, { keepTx: true }) : { keepTx: true });
       noteOwnPositionTx(position_address);
       txHashes.push(txHash);
       gasLamports += fee;
@@ -4964,7 +4999,9 @@ async function straddlePositionInPlaceUnchecked({
     // proceeds, so stage B does not spend it. The flows are booked from the pool's reserves and
     // never contain it.
     const rentBackSol = chosen ? sr.shrinkRentRefundSol(respA) : 0;
-    const withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol - rentBackSol + rentPaidSol);
+    let withdrawnSol = Math.max(0, Number(mid.sol || 0) - preSol - rentBackSol + rentPaidSol);
+    // exitRulesAlwaysOn: a close of another position may have paid into the wallet between the two reads.
+    if (walletOps.enforced()) withdrawnSol = straddleProceedsSol({ tx: landedTxFor.get(respA), resp: respA, measured: withdrawnSol, rentBackSol, rentPaidSol });
     if (rentPaidSol > 0) log("rebalance", `[STRADDLE] ${label}: the account grew from ${widthBefore} bins — ◎${rentPaidSol.toFixed(4)} of rent paid from the wallet (refunded at the close), not taken from the proceeds`);
     if (rentBackSol > 0) log("rebalance", `[STRADDLE] ${label}: the account shrank from ${widthBefore} bins — ◎${rentBackSol.toFixed(4)} of rent back in the wallet, not counted as proceeds`);
     // Base stage A handed back (its X headroom), read before the buy so it is not booked as bought.

@@ -377,7 +377,7 @@ const WRITABLE = [
 // Operator-only: set in user-config.json or by their own commands, never from the dashboard's page.
 const OPERATOR_ONLY = [
   "trailRereadShadowMode", "graceBackstopStopMode", "graceBackstopStopPct", "redepositBasisMode",
-  "flowGuardMode", "flowGuardShadowMode", "exitSwapEarly", "screeningPollerMode", "jupiterBuildShadowMode",
+  "flowGuardMode", "flowGuardShadowMode", "exitSwapEarly", "screeningPollerMode", "exitRulesAlwaysOn", "jupiterBuildShadowMode",
   "holdTakeProfitMode", "holdTakeProfitPct", "closeResendEnabled", "closeResendIntervalMs", "postCloseTrackPollSec", "autoSkim", "autoSkimEnabled", "holdThinPoolLimitMode", "harvestStraddleMode",
   "claudeCliFallbackModel",
 ];

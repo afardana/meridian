@@ -460,7 +460,9 @@ test("the poller: slot gate after the stale check, counted as its own poll-gap c
   const gate = poller.indexOf('if (pollerSlotGate(result)) { _pollGap.noteRefused("slot_regression"); return; }');
   assert.ok(stale > 0 && gate > stale);
   assert.ok(gate < poller.indexOf("_pollGap.noteRead(pollReadStartedAt)"), "a skipped tick is not a read for the gap clock");
-  assert.ok(gate < poller.indexOf("publishReportTracked"));
+  assert.ok(gate < poller.indexOf("publishNewPositions(result)"));
+  // exitRulesAlwaysOn = enforce asks the same two questions before it uses a reading
+  assert.match(index, /usable: \(result\) => \{\n\s+const age = snapshotAgeMs\(result\);\n\s+if \(age != null && age > Math\.max\(2 \* pnlPollMs, 15_000\)\) return "stale_snapshot";\n\s+return pollerSlotGate\(result\) \? "slot_regression" : null;/);
   const gap = fs.readFileSync(new URL("../poll-gap.js", import.meta.url), "utf8");
   assert.match(gap, /\["stale_snapshot", "stale snapshot"\],\n\s+\["slot_regression", "slot regression"\],/);
 });

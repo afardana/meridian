@@ -262,7 +262,7 @@ test("wiring: the operator paths use the call context, and nothing passes the fl
   const agent = fs.readFileSync(path.join(WT, "agent.js"), "utf8");
   const calls = [...agent.matchAll(/executeTool\(([^)]*)\)/g)].map((m) => m[1]);
   // the only call context the loop passes: a deploy whose range the goal left to the bot (runup-entry.js)
-  assert.deepEqual(calls, ["functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}", "functionName, functionArgs"]);
+  assert.deepEqual(calls, ["functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}", "functionName, functionArgs, { atTurn }"]); // atTurn: a function of the caller's toolGate
   // and the pool figures the code fills in for a deploy (deploy-facts.js, 2026-12-29)
-  assert.match(agent, /functionName === "deploy_position"\n\s+\? executeTool\(functionName, functionArgs, \{ \.\.\.\(defaultRangeDeploys \? \{ defaultRange: true \} : \{\}\), modelCall: \{ poolFacts: candidateFacts\?\.\(functionArgs\.pool_address\) \?\? null \} \}\)/);
+  assert.match(agent, /functionName === "deploy_position"\n\s+\? executeTool\(functionName, functionArgs, \{ \.\.\.\(defaultRangeDeploys \? \{ defaultRange: true \} : \{\}\), modelCall: \{ poolFacts: candidateFacts\?\.\(functionArgs\.pool_address\) \?\? null \}, atTurn \}\)/);
 });

@@ -473,6 +473,16 @@ function findPerfByPosition(data, position) {
 }
 
 /**
+ * Does the present lifetime of this tracked row already have its performance record? A row wrongly marked closed
+ * and reopened (adoptOrphanPosition) starts a new lifetime at its new `adopted_at`. Unreadable times = no.
+ */
+export function closeAlreadyRecorded(tracked) {
+  const since = Date.parse(tracked?.adopted_at ?? tracked?.deployed_at ?? "");
+  const rec = tracked?.position && Number.isFinite(since) ? findPerfByPosition(load(), tracked.position) : null;
+  return rec != null && Date.parse(rec.recorded_at) >= since;
+}
+
+/**
  * Efficiency review Q2 (2026-12-01): the post-close maintenance (close audits, group audit, probes,
  * max-hold counterfactual) now runs while the PnL poller can close a position, so between a pass's
  * reads and its write a NEW record of the same position address can be pushed (a false close

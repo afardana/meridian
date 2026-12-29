@@ -16,6 +16,7 @@ import {
   trackLandedRunup,
   straddleBuyPreCheck,
   requestPositionDiscovery,
+  waitForPositionReadsIdle,
 } from "./dlmm.js";
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, tokenHistoryHas } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
@@ -79,6 +80,8 @@ import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintClose, beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
+import { mintKey, toolSpec, walletOps } from "../wallet-ops.js"; // operations that conflict run one after the other (exitRulesAlwaysOn)
+import { exitRulesMode } from "../exit-watch.js";
 import { settleTx, withDeadline } from "../tx-settle.js";
 import { PublicKey } from "@solana/web3.js";
 import { degenLaneConfig, degenSizeCap, isValidDegenValue, tvlLaneOf } from "../tvl-lane.js";
@@ -2165,7 +2168,7 @@ async function sweepWalletDustInner({ skipMint = () => false } = {}) {
       try {
         await sleep(2000);
         const { closeEmptyTokenAccount } = await import("./wallet.js");
-        await closeEmptyTokenAccount(t.mint);
+        if (!skipMint(t.mint)) await closeEmptyTokenAccount(t.mint); // a close of this token may have begun meanwhile
       } catch (e) {
         log("executor_warn", `Dust sweep: ATA rent reclaim failed for ${t.symbol}: ${e.message}`);
       }
@@ -2194,6 +2197,7 @@ async function sweepWalletDustInner({ skipMint = () => false } = {}) {
       const batch = candidates.slice(0, 5);
       let reclaimedLamports = 0;
       for (const e of batch) {
+        if (skipMint(e.mint)) continue; // asked again: the closes before it took time
         const res = await closeEmptyTokenAccount(e.mint);
         if (res?.success) {
           out.reclaimed_atas++;
@@ -2237,9 +2241,41 @@ export async function executeTool(name, args = {}, opts = {}) {
     return { error: "The bot is shutting down: no new transaction is started", tool };
   }
   const mint = tool === "close_position" ? peekTrackedPosition(args?.position_address)?.base_mint : null;
+  if (walletOps.mode() !== "off") return executeWalletTool(tool, mint, () => executeToolInner(name, args, opts), args, opts);
   if (!mint) return withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts));
   const closed = beginMintClose(mint); // mint-reservation.js: the after-close swap is part of the call
   try { return await withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts)); } finally { closed(); }
+}
+
+walletOps.setMode(exitRulesMode(config.pnl));
+walletOps.logTo((line) => log("wallet_ops", line));
+walletOps.addExternal((key) => {
+  if (!key.startsWith("mint:")) return null;
+  const mint = key.slice(5);
+  return isMintReserved(mint) ? "a run-up entry in this token" : isMintBeingSold(mint) ? "a sale of this token" : null;
+});
+/** exitRulesAlwaysOn shadow | enforce: the same call through wallet-ops.js. Waiting is not yet a wallet operation in flight. */
+async function executeWalletTool(tool, mint, work, args, opts) {
+  const addr = args?.position_address;
+  const enforced = walletOps.enforced();
+  if (enforced && tool === "close_position" && walletOps.closing(addr)) return { success: false, error: `A close for ${String(addr).slice(0, 8)}… is already in progress` };
+  const closed = mint ? beginMintClose(mint) : () => {}; // from here on, waiting included, the dust sweep leaves the token alone
+  try {
+    const rowNow = () => peekTrackedPosition(addr);
+    return await walletOps.run(toolSpec(tool, args, { row: rowNow(), rowNow, isDraining, operator: opts.operatorOverride === true, soft: opts.softExit === true }), async () => {
+      // The deploy check must not join a position read that began before this deploy's turn.
+      // In flight from here on: a shutdown waits for it, and one that began during the wait stops it.
+      return withActivity(`tool:${tool}`, async () => {
+        if (enforced && tool === "deploy_position") {
+          await waitForPositionReadsIdle(5_000);
+          if (isDraining()) return { error: "The bot is shutting down: no new transaction is started", tool };
+        }
+        const changed = enforced ? opts.atTurn?.() : null; // the caller's decision may be out of date by now
+        if (changed) { log("safety_block", `${tool} not run: ${changed}`); return { success: false, blocked: true, error: changed, reason: changed }; }
+        return work();
+      });
+    });
+  } finally { closed(); }
 }
 
 // Call context, never arguments. defaultRange: the caller left a deploy's range to the bot. modelCall
@@ -2342,6 +2378,12 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
         const shadowPos = earlyExitSwap.hint()?.position;
         if (shadowPos) settleBuildShadowSwap(shadowPos, { recorded: false });
       }
+    }
+
+    // Closed and recorded before: only what is left of its token in the wallet is sold (a straddle that stopped late).
+    if (result?.already_closed && result.base_mint && !args.skip_swap) {
+      const left = await afterCloseSwapCall({ base_mint: result.base_mint, pool_name: result.pool_name }, args).catch((e) => { log("executor_warn", `Leftover of a closed position not sold: ${e.message}`); return null; });
+      if (left?.swapped) result.leftover_sold = true;
     }
 
     logAction({
@@ -3026,6 +3068,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         log("executor_warn", `[DUP_TOKEN] ${args.pool_name || args.pool_address}: base mint unknown (pool detail has no token X mint, no base_mint argument) — duplicate-token check skipped`);
       }
       if (dupToken.refuse) return { pass: false, reason: dupToken.reason };
+      // Its last position is being closed or sold right now: the token's account and balance are in use.
+      if (walletOps.enforced() && poolThresholds.baseMint && walletOps.holds(mintKey(poolThresholds.baseMint))) {
+        return { pass: false, reason: "Another operation in this token is running right now; try again on the next cycle." };
+      }
 
       // Same-token pool preference (same-token-pool.js): a caller may name any pool, so this only
       // logs, from the last admission's eligible pools (in memory, ≤ 15 min old; no request).

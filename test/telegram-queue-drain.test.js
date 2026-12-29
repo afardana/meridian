@@ -11,7 +11,8 @@ import fs from "node:fs";
 
 const { createBusyFlag } = await import("../busy-flag.js");
 const { createQueueDrainer } = await import("../telegram-queue-drain.js");
-const IDX = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
+import { withoutAlwaysOn } from "./index-source.js";
+const IDX = withoutAlwaysOn(fs.readFileSync(new URL("../index.js", import.meta.url), "utf8"));
 
 /** Manual macrotask queue: nothing runs until flush(). */
 function sched() {

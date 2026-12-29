@@ -14,7 +14,8 @@ export function createPollerPositionStep(deps) {
     _managementFlag, _straddleDecider, _screenPollShadow, _lastSmartMoneyExodusCheck, checkGmgnSmartExodus, sendHTML, tagPair, escapeHTML, ownerOf, fmtPct,
     _agentHooks, _closeRunner, // position agent (position-agent-hooks.js): returns its input at once while the mode is off
   } = deps;
-  return async function pollerPositionStep(p, { confirmTicks, screenFirstTick, tickReadSlots }) {
+  // `dispatch(p, exit, run)` and `onEvaluated(p, exit, registration)`: only with exitRulesAlwaysOn (exit-watch.js).
+  return async function pollerPositionStep(p, { confirmTicks, screenFirstTick, tickReadSlots, dispatch = null, onEvaluated = null }) {
     // Silent-subscription detector (socket-monitor.js): the poller's active bin for this pool.
     // O(1), never throws, no allocation unless the bin moved; HOLD positions included.
     notePollerActiveBin(p.pool, p.active_bin, p.pair);
@@ -28,6 +29,8 @@ export function createPollerPositionStep(deps) {
       if (holdLimitExit && _agentHooks.onConfirmed(p, holdLimitExit, { held: true }) === "wait") holdLimitExit = null;
       holdLimitExit?.announce?.(); // the rule's "closing" alert, held back while the agent could still defer
       if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: holdLimitExit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!holdLimitExit, fired: !!holdLimitExit });
+      onEvaluated?.(p, holdLimitExit, { fire: !!holdLimitExit, count: 1 });
+      if (dispatch && holdLimitExit) return dispatch(p, holdLimitExit, { held: true });
       if (holdLimitExit) {
         const actionSpec = await buildExitAction(p, holdLimitExit);
         log("state", `[PnL poll] ${holdLimitExit.action} confirmed: ${p.pair} — ${holdLimitExit.reason} — closing directly`);
@@ -133,6 +136,7 @@ export function createPollerPositionStep(deps) {
     readingGuardAfter(p, rgBefore, valuation, { exit, registration, source: "poller" });
     if (screenFirstTick) _screenPollShadow.noteEvaluation({ family: exit?.family ?? null, pnl_pct: p.pnl_pct, registered: !!exit?.action && Number(registration?.count) >= 1, fired: !!(exit?.action && registration?.fire) });
     trailRereadAfter(p, { exit, registration, valuation, source: "poller", readSlots: tickReadSlots }); // log only (trail-reread-shadow.js)
+    onEvaluated?.(p, exit, registration);
     const firstContext = registration.first_context || signalContext;
     if (exit?.action === "TRAILING_TP" && registration.count === 1) {
       log(
@@ -189,6 +193,7 @@ export function createPollerPositionStep(deps) {
     // later (straddle-decision.js); this tick goes on with the other positions.
     const taken = _straddleDecider.intercept(p, exit, { exit_context: exitContext });
     if (taken === true) return;
+    if (dispatch) return dispatch(p, exit, { exitContext, taken, confirmTicks: effectiveConfirm });
     const actionSpec = taken || await buildExitAction(p, exit, { exit_context: exitContext }); // taken: a cash-out already decided, its close retried
     log("state", `[PnL poll] ${exit.action} confirmed (${effectiveConfirm} ticks${exit.bypass_confirmation ? "; overshoot-immediate" : ""}): ${p.pair} — ${exit.reason} — ${actionSpec.action === "STRADDLE" ? "straddling" : "closing directly"}`);
     // Hold the management lock so the cron cycle can't double-act on this position.
@@ -215,7 +220,9 @@ export function createManagementExitStep(deps) {
     applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles, noteGraceReleaseCheck, noteGraceReleaseShadow,
     _agentHooks,
   } = deps;
-  return async function managementExitStep(p, { exitMap, tvlFloorCfg, tvlLiqReads, positionData, flowInputs }) {
+  // `watch` (exitRulesAlwaysOn): this cycle's view of exit-watch.js, see runManagementCycle.
+  return async function managementExitStep(p, { exitMap, tvlFloorCfg, tvlLiqReads, positionData, flowInputs, watch = null }) {
+    if (watch) p = watch.newest(p);
     const heldRow = getTrackedPosition(p.position);
     if (heldRow?.close_in_progress) {
       // Half-finished close (close-resume.js): no rule judges what is left, the close is re-issued.
@@ -244,6 +251,12 @@ export function createManagementExitStep(deps) {
       log("state", `Exit alert for ${p.pair}: ${flowGuardExit.reason}`);
       return;
     }
+    if (watch) { // after the awaits above
+      p = watch.newest(p);
+      const by = watch.taken(p, operatorHold); // "exit": being closed by now; "poller": its PnL rules are the poller's
+      if (by === "poller") void runGraceReleaseShadow({ p, tracked: getTrackedPosition(p.position), mgmt: config.management, fetchCandles: fetchPoolCandles, noteCheck: noteGraceReleaseCheck, noteShadow: noteGraceReleaseShadow, log });
+      if (by) return;
+    } // end of watch
     if (operatorHold) {
       // Hold branch (hold-observer.js): record-only trackers, the thin-pool hold limit (its second
       // caller; the 5 s poller is the first), the give-back alert and the downside shadow.

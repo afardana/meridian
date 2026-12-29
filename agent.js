@@ -973,10 +973,11 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         // the call are the formula's and the executor may open its own shape (runup-entry.js).
         // modelCall: the pool's figures are not in the tool's schema; the executor fills them, first from the
         // candidate row this loop's goal showed (deploy-facts.js).
-        const execute = () => (functionName === "deploy_position"
-          ? executeTool(functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}), modelCall: { poolFacts: candidateFacts?.(functionArgs.pool_address) ?? null } })
-          : executeTool(functionName, functionArgs));
-        const result = typeof toolGate === "function" ? await toolGate(functionName, execute) : await execute();
+        // atTurn: the toolGate's last question before the tool really runs (wallet-ops.js); nothing else gets through.
+        const execute = ({ atTurn } = {}) => (functionName === "deploy_position"
+          ? executeTool(functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}), modelCall: { poolFacts: candidateFacts?.(functionArgs.pool_address) ?? null }, atTurn })
+          : executeTool(functionName, functionArgs, { atTurn }));
+        const result = typeof toolGate === "function" ? await toolGate(functionName, execute, functionArgs) : await execute();
         if (TX_TOOLS.has(functionName)) decisionTrace?.tool({ name: functionName, args: functionArgs, result });
         await onToolFinish?.({
           name: functionName,

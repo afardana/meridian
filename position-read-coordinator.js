@@ -43,7 +43,7 @@ export function createPositionReadCoordinator({ maxReusedRetries = 3 } = {}) {
   let inflight = null; // { kind, promise, upgradePromise }
 
   function start(kind, load) {
-    const entry = { kind, promise: null, upgradePromise: null };
+    const entry = { kind, promise: null, upgradePromise: null, startedAt: Date.now() };
     let running;
     try {
       running = Promise.resolve(load(kind === "discovery")); // started synchronously, as the inline version did
@@ -58,13 +58,18 @@ export function createPositionReadCoordinator({ maxReusedRetries = 3 } = {}) {
   /**
    * @param {object} req
    * @param {boolean} req.discovery   the caller wants the owner scan
+   * @param {number|null} [req.independentAfterMs]  (exitRulesAlwaysOn) a known caller that waits for nobody: it
+   *        joins only a known read younger than this, else it reads for itself, unshared
    * @param {(discovery: boolean) => Promise<any>} req.load     runs the read (used only when this
    *        call starts one)
    * @param {(result: any, underlyingKind: "known"|"discovery", requestedDiscovery: boolean) => any} req.deliver
    *        shapes the shared result for this caller
    */
-  function request({ discovery = false, load, deliver }, attempt = 0) {
+  function request({ discovery = false, load, deliver, independentAfterMs = null }, attempt = 0) {
     const current = inflight;
+    if (current && independentAfterMs != null && !discovery && (current.kind === "discovery" || Date.now() - current.startedAt > independentAfterMs)) {
+      return Promise.resolve().then(() => load(false)).then((own) => deliver(own, "known", false));
+    }
     if (current) {
       if (discovery && current.kind !== "discovery") {
         // Do not run owner discovery in parallel with a fast/management read. Upgrade the

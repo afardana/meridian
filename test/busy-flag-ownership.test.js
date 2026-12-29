@@ -621,6 +621,22 @@ test("index.js readers are unchanged: they read the mirrored booleans, nothing e
   assert.ok(!/_managementFlag\.isBusy\(\)|_busyFlag\.isBusy\(\)/.test(IDX), "readers stay on the booleans");
 });
 
+test("index.js with the exitRulesAlwaysOn branches left in: the same structural guards hold", tsOpt, () => {
+  const RAW = indexSource({ alwaysOn: true });
+  assert.match(RAW, /_alwaysOn/);
+  checkFlagWrites(RAW);
+  checkTakePairing(RAW);
+  checkAtomicCheckTake(RAW);
+  checkScreeningRelease(RAW);
+  checkCloseSlot(RAW);
+  assert.match(RAW, /if \(_managementBusy \|\| \(!alwaysOn && \(_commandCloseInFlight \|\| busy\)\)\) return null;\n(\s*\/\/[^\n]*\n)*\s*const releaseManagementFlag = /);
+  const m = RAW.replace("  if (_managementBusy || (!alwaysOn && (_commandCloseInFlight || busy))) return null;\n", (x) => `${x}  await sleep(1);\n`);
+  assert.notEqual(m, RAW);
+  assert.throws(() => checkAtomicCheckTake(m), /await \/ yield between the check and the take/);
+  // the switch itself: set and cleared in one place each, never awaited on
+  assert.equal(RAW.match(/\b_alwaysOn = /g).length, 3, "let, startCronJobs, the scheduler stop");
+});
+
 // ─── (5) property test: old vs new over seeded random schedules ──────────────
 function mulberry32(seed) {
   let a = seed >>> 0;

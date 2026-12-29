@@ -355,6 +355,59 @@ test("agentLoop: a second close in one run reaches the trace as blocked, a secon
   assert.deepEqual(seen.map((s) => s[1]), [POOL]);
 });
 
+test("a close that was handed back, refused or came too late ends as not executed, with the reason", async () => {
+  // management: agent.js reports what the toolGate answered (index.js createJudgmentGate, wallet-ops.js)
+  const call = (name, args) => ({ body: { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "a", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] } });
+  for (const [result, why] of [
+    [{ success: false, blocked: true, error: "the position has changed since the question. Nothing was executed; it is judged again next cycle." }, /has changed since the question/],
+    [{ success: false, already_closed: true, error: "Position is already closed and recorded" }, /already closed/],
+    [{ success: false, deferred: true, error: "put off after waiting 13 s; the exit rules judge the position again" }, /put off after waiting 13 s/],
+  ]) {
+    const x = rig();
+    let got;
+    replies = [call("close_position", { position_address: POS }), { body: { choices: [{ message: { role: "assistant", content: "ALFA-SOL: closed, volume is gone" } }] } }];
+    await agentLoop("judge", 4, [], "MANAGER", "vendor/plain-model", 200, {
+      decisionTrace: x.feed.managementTrace({ positions: [{ position: POS, pair: "ALFA-SOL", pool: POOL }], actions: new Map([[POS, { action: "REVIEW", reason: "volume" }]]) }),
+      toolGate: async (name, run, args) => { got = [name, typeof run, args.position_address]; return result; },
+    });
+    assert.deepEqual(got, ["close_position", "function", POS]);
+    const e = x.top();
+    assert.deepEqual([e.action, e.executed], ["close", false]);
+    assert.match(e.not_executed_why, why);
+  }
+  // a harvest cashed out by the model: its close was put off, or another close was first
+  for (const [other, why] of [[false, /put off after waiting 13 s/], [true, /already closed/]]) {
+    const x = rig();
+    let closed = false;
+    const row = { position: POS, pool: POOL, pair: "ALFA-SOL", pnl_pct: 3.2, active_bin: -420, lower_bin: -500, upper_bin: -431, bin_step: 100, total_value_sol: 1.03 };
+    const d = D.createStraddleDecider({
+      mgmt: () => ({ harvestStraddleMode: "enforce", harvestStraddleDecisionMode: "llm", rebalanceMaxCount: 2, harvestStraddleMinProceedsSol: 0.3 }),
+      running: () => true, isDraining: () => false, getTracked: () => ({ position: POS, amount_sol: 1 }), closing: () => null,
+      ruleDecide: async () => ({ trend_usable: true, enforce: true, eligible: true, reason: "up", params: { shape: "spot", bins: 34, ratio: 0.5, inPlace: true } }),
+      gather: async () => ({}), ask: async () => ({ text: '{"action":"cash_out","reason":"fading"}', model: "gateway/default" }), stateBlocker: () => null, processBlocker: () => null,
+      runExclusive: async (check, work) => ({ ran: true, result: await work() }), readRow: async () => row,
+      execute: async (r, action, opts) => { if (!other) return "ALFA-SOL: close put off after waiting 13 s"; closed = true; opts.onAlreadyClosed(); return "ALFA-SOL: already closed"; },
+      isClosed: () => closed, notify() {}, log() {}, sleep: async () => {}, note: x.feed.noteStraddle,
+    });
+    const harvest = { action: "ROUND_TRIP_HARVEST", rule: "r", family: "harvest", reason: "x" };
+    d.intercept(row, harvest);
+    for (let i = 0; d.stats().pending; i++) { assert.ok(i < 2000); await new Promise((r) => setTimeout(r, 2)); }
+    assert.deepEqual([x.top().action, x.top().executed], ["cash_out", false]);
+    assert.match(x.top().not_executed_why, why);
+    if (!other) { // the decided cash-out is tried again by the next signal, and another close is first
+      const again = d.intercept(row, harvest);
+      again.on_close.before();
+      closed = true;
+      again.on_close.after("Position is already closed and recorded", { already_closed: true });
+      assert.deepEqual([x.top().executed, x.top().not_executed_why], [false, "the position was already closed"]);
+    }
+  }
+  // the position agent's claim that did not run
+  const x = rig();
+  x.feed.noteAgent({ decision_id: "a1", asked_at: "2026-12-29T03:00:00Z", outcome: "answered", action: "claim", position_address: POS, pool_address: POOL, pair: "ALFA-SOL", accepted: true, executed: false, why_not: "a close is running" });
+  assert.deepEqual([x.top().executed, x.top().not_executed_why], [false, "a close is running"]);
+});
+
 test("the texts agent.js returns in the model's place are known; no model and no rule reads the document", () => {
   const root = path.resolve(import.meta.dirname, "..");
   const agent = fs.readFileSync(path.join(root, "agent.js"), "utf8");

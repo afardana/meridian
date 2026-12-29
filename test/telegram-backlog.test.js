@@ -244,8 +244,8 @@ test("poll loop: backlog phase short-polls, ignores old / in-flight / taps, ackn
 
 test("wiring: both startPolling call sites pass the /skim sanitiser; the phase cap is bounded", () => {
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.equal(idx.split("startPolling(telegramHandler, { sanitize: skimSafeLogText });").length - 1, 2);
-  assert.doesNotMatch(idx, /startPolling\(telegramHandler\);/);
+  assert.equal(idx.split("startPolling(handleTelegramMessage, { sanitize: skimSafeLogText });").length - 1, 2);
+  assert.doesNotMatch(idx, /startPolling\((?:telegramHandler|handleTelegramMessage)\);/);
   assert.ok(BACKLOG_MAX_BATCHES >= 1 && BACKLOG_MAX_BATCHES <= 100);
   const tg = fs.readFileSync(new URL("../telegram.js", import.meta.url), "utf8");
   // the steady-state request is the old one

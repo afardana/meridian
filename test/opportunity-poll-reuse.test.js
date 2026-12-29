@@ -358,7 +358,7 @@ test("S2 wiring: every cache zeroing goes through markPositionsMutated; reads ca
   assert.equal(zeroings.length, 2, "only the declaration and markPositionsMutated itself");
   assert.match(src, /function markPositionsMutated\(\) \{\n  _positionsCacheAt = 0;\n  _positionsMutationSeq\+\+;/);
   assert.ok((src.match(/markPositionsMutated\(\);/g) || []).length >= 8);
-  assert.match(src, /const startSeq = _positionsMutationSeq;\n    const result = await loadPositionsInner\(requestedDiscovery\);/);
+  assert.match(src, /const startSeq = _positionsMutationSeq;\n    const startedAt = [^\n]+\n    const result = stampReadStart\(await loadPositionsInner\(requestedDiscovery\), startedAt\);/);
   assert.match(src, /persistLocalPositionResult\(visible, _readStartSeq\.get\(result\)\)/);
   assert.match(src, /cacheCurrent: _positionsCacheSeq === _positionsMutationSeq/);
 });
