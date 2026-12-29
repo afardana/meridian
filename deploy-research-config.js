@@ -27,17 +27,10 @@ export const RESEARCH_LIMITS = Object.freeze({
 });
 
 /**
- * Do the exit rules keep running while a screening cycle asks the model? The one place that knows:
- * pnl.exitRulesAlwaysOn = enforce (absent in a tree without that feature), or the cycle's screeningPollerMode = enforce.
+ * Why this cycle may not research, or null. Research takes time in which the exit rules could pause, so it needs
+ * pnl.exitRulesAlwaysOn = enforce (absent in a tree without that feature), however many positions are open.
  */
-export const exitsRunDuringScreening = ({ pnl, cycleMode } = {}) => pnl?.exitRulesAlwaysOn === "enforce" || cycleMode === "enforce";
-
-/** Why this cycle may not research, or null. An unknown number of open positions counts as open ones. */
-export function researchBlocked({ openPositions, exitsRun }) {
-  if (exitsRun === true || openPositions === 0) return null;
-  const n = Number.isInteger(openPositions) && openPositions > 0 ? `${openPositions} open position(s)` : "the open positions are not known";
-  return `${n} and the exit rules pause while screening runs`;
-}
+export const researchBlocked = ({ exitRulesAlwaysOn } = {}) => (exitRulesAlwaysOn === "enforce" ? null : "exitRulesAlwaysOn is not enforce, so the exit rules can pause while screening runs");
 
 const POOL = { type: "string", description: "Address of a pool of this message: after pool_address: in a candidate block, or from get_token_pools." };
 const tool = (name, description, properties = {}) => Object.freeze({

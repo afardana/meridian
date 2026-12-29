@@ -81,7 +81,7 @@ const DNS_ERROR = /\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|
 const WORD = /[\p{L}\p{N}%]+(?:[.,']\p{N}+%?)*/gu;
 const OPERATOR = "[operator text]";
 /** Texts agent.js returns in the model's place. */
-const NOT_THE_MODEL = /^(?:No action this cycle — the model|Max steps reached\. Review logs|The model returned no final answer)/;
+const NOT_THE_MODEL = /^(?:No action this cycle — the model|Max steps reached\. Review logs|The model returned no final answer|The model kept asking for data)/;
 
 let _names = null; // kept for one put(), so an entry reads the environment once
 /** The internal gateway's hostname, and its first label when that is no ordinary word (it has a digit or a hyphen). */

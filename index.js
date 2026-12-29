@@ -50,7 +50,7 @@ import { assembleContext, auditRead, createDecisionMemory, createDossierCandles,
 import { contextManifest } from "./env-snapshot.js";
 import { createDeployResearch, createResearchCandles, createResearchReads, researchForCycle } from "./deploy-research.js"; // llm.deployResearchMode
 import { deploySlippagePctFrom } from "./deploy-slippage.js";
-import { exitsRunDuringScreening, researchBlocked, researchPrompt } from "./deploy-research-config.js";
+import { researchBlocked, researchPrompt } from "./deploy-research-config.js";
 import { currentContextMode, quickContext, roleContext, straddleNow } from "./env-readers.js";
 import { tokenStory } from "./token-story.js";
 import { getPoolActiveBinFresh, peekPositionsResult, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange, positionOperation, positionOperationEndedAt, positionsCacheCurrent } from "./tools/dlmm.js";
@@ -803,13 +803,10 @@ const researchCandles = createResearchCandles({
 });
 const _poolDecisions = createDecisionMemory();
 
-/** Why the screener may not research now, or null: positions are open and nothing watches them meanwhile. */
-const deployResearchBlocked = (listed) => researchBlocked({ openPositions: Math.max(getTrackedPositions(true).length, listed.length), exitsRun: exitsRunDuringScreening({ pnl: config.pnl, cycleMode: _screeningCycleMode }) });
-
 /** The cycle's session for optional reads before the deploy decision (deploy-research.js), or null: no research. */
 function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHostRefused, onKeptBack }) {
   const say = (text) => log("research", text);
-  const allowed = () => deployResearchBlocked(facts.positions);
+  const allowed = () => researchBlocked(config.pnl); // asked again at the first read: a reload can change it
   return researchForCycle({
     mode: config.llm.deployResearchMode, blocked: allowed(), log: say,
     create: () => createDeployResearch({

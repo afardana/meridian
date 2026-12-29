@@ -1066,6 +1066,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         if (note) messages.push(providerMode === "system" ? { role: "system", content: note } : { role: "user", content: `[SYSTEM REMINDER]\n${note}` });
         if (research.exhausted()) {
           log("agent", "Giving up: the model still asks for data after its research was over");
+          if (sawTxCall) return { content: "The model kept asking for data after its tool calls and gave no final answer. Review logs for what was done.", userMessage: goal };
           return { content: "No action this cycle — the model kept asking for data after its research was over. Will retry on the next cycle.", userMessage: goal, noToolFallback: true };
         }
       }

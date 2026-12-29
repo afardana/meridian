@@ -172,7 +172,7 @@ const LABEL = {
 /**
  * passing: the cycle's candidates; checks: Map pool → previewDeploy result and bins: active bins in their order, both as
  * shown to the model. reads: createResearchReads(). allowed(): null, or why research may not start (asked at the first
- * read: a position can have opened meanwhile). onKeptBack(why, pool): the model wanted a pool and the system did not deploy it.
+ * read: a setting can have changed meanwhile). onKeptBack(why, pool): the model wanted a pool and the system did not deploy it.
  * onDeployed(position, stamp): a researched deploy landed. freshCheck(row): { check, bin }. tolerancePct: the deploy's price tolerance.
  */
 export function createDeployResearch({ passing, checks = new Map(), bins = [], reads, refusedHosts = [], budgetMs, allowed = () => null, freshCheck, tolerancePct = 5, limits = RESEARCH_LIMITS, onKeptBack = () => {}, onDeployed = () => {}, now = Date.now, log = () => {} }) {
@@ -279,15 +279,18 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
 
   /**
    * Before a deploy call goes to the executor. null = go on. Else { result, final }: the answer the model gets
-   * instead; `final` = the cycle's attempt is used. Without a research round only the address is checked.
+   * instead; `final` = the cycle's attempt is used. Without a research round only the address is checked. A call that
+   * goes on ends research.
    */
   async function beforeDeploy(address, step) {
     const target = pools.get(address);
     if (!target?.candidate) {
       const final = ++wrong > L.wrongPools;
+      // The attempt is used without the model having judged the candidates: no declined mark for them.
+      if (final) onKeptBack("the model named no candidate pool in its deploy calls", address);
       return { final, result: { blocked: true, attempt_used: final, reason: "This pool is not one of the candidates above. Nothing was executed.", next: final ? "Report NO DEPLOY." : "Call deploy_position with the pool_address of a candidate block, or answer NO DEPLOY." } };
     }
-    if (!rounds) return null;
+    if (!rounds) { close("a pool is chosen"); told = true; return null; }
     if (heldStep === step) return { final: false, result: { blocked: true, attempt_used: false, reason: "Not executed: read the update on your first deploy call in this answer." } };
     close("a pool is chosen");
     told = true;

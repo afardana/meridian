@@ -46,10 +46,11 @@ test("the switch: off unless exactly shadow / on, reloaded, never within a model
   for (const k of ["deployResearchMode", "deployResearchBudgetSec"]) assert.ok(!defs.includes(k) && !exec.includes(k), k);
 });
 
-test("research only while the exit rules run, or with no position open", () => {
-  const run = (pnl, cycleMode) => C.exitsRunDuringScreening({ pnl, cycleMode });
-  for (const [pnl, mode, want] of [[{}, "off", false], [{}, "shadow", false], [{}, "enforce", true], [{ exitRulesAlwaysOn: "enforce" }, "off", true], [{ exitRulesAlwaysOn: "shadow" }, "off", false], [{ exitRulesAlwaysOn: true }, "off", false], [undefined, undefined, false]]) assert.equal(run(pnl, mode), want, JSON.stringify([pnl, mode]));
-  for (const [openPositions, exitsRun, blocked] of [[0, false, false], [0, true, false], [2, true, false], [1, false, true], [null, false, true], [NaN, false, true], [undefined, false, true], [NaN, true, false]]) assert.equal(C.researchBlocked({ openPositions, exitsRun }) != null, blocked, `${openPositions} ${exitsRun}`);
+test("research only with exitRulesAlwaysOn = enforce", () => {
+  for (const [pnl, blocked] of [[{ exitRulesAlwaysOn: "enforce" }, false], [{ exitRulesAlwaysOn: "shadow" }, true], [{ exitRulesAlwaysOn: true }, true], [{}, true], [undefined, true]]) assert.equal(C.researchBlocked(pnl) != null, blocked, JSON.stringify(pnl));
+  // neither the screening poller's mode nor an empty book permits it
+  assert.match(C.researchBlocked({ screeningPollerMode: "enforce", openPositions: 0 }), /exitRulesAlwaysOn is not enforce/);
+  assert.match(fs.readFileSync(`${ROOT}index.js`, "utf8"), /const allowed = \(\) => researchBlocked\(config\.pnl\);/);
   const cycle = (mode, blocked) => { const log = []; let made = 0; const s = D.researchForCycle({ mode, blocked, create: () => { made++; return "S"; }, log: (t) => log.push(t) }); return [s, made, log.join()]; };
   assert.deepEqual(cycle("off", null), [null, 0, ""]); assert.deepEqual(cycle(undefined, null), [null, 0, ""]);
   assert.deepEqual(cycle("shadow", null), [null, 0, "[RESEARCH] would be offered (deployResearchMode=shadow)"]);
@@ -59,10 +60,10 @@ test("research only while the exit rules run, or with no position open", () => {
   assert.equal(D.researchForCycle({ mode: "on", blocked: null, create: () => { throw new Error("x"); } }), null);
 });
 
-test("a position that opened after the question stops research before its first read", async () => {
+test("a condition lost after the question stops research before its first read", async () => {
   let blocked = null, asked = 0;
   const s = session({ allowed: () => blocked, reads: { ...ALL, get_pool_memory: async () => { asked++; return { ok: true, data: {} }; } } });
-  blocked = "1 open position(s) and the exit rules pause while screening runs";
+  blocked = "exitRulesAlwaysOn is not enforce";
   const { r, note } = await answer(s, [["get_pool_memory", { pool_address: A }]]);
   assert.deepEqual([r.n, asked, s.open(), s.record()], [0, 0, false, null]); assert.match(r.why, /not possible now/); assert.match(note, /Research is over/);
   assert.equal(await s.beforeDeploy(A, 1), null, "nothing was researched: the deploy goes on as always");
@@ -318,6 +319,34 @@ test("loop: a session handed to any other loop is ignored", async () => {
     assert.deepEqual([o.research[0].record, o.research[0].asked], [null, []], JSON.stringify(run));
     assert.ok(offered(o).every((l) => !l.includes("get_price_history"))); assert.ok(o.logs.some((l) => l.includes("refused get_price_history")));
   }
+});
+
+test("a deploy call without research ends it: no read is granted afterwards", async () => {
+  const s = session();
+  assert.equal(await s.beforeDeploy(A, 0), null);
+  const { r, note } = await answer(s, [["get_pool_memory", { pool_address: A }]]);
+  assert.deepEqual([r.n, s.open(), note, s.record()], [0, false, null, null]); assert.match(r.why, /research is over \(a pool is chosen\)/);
+  const o = await drive({ ...GW, primary: [calls(deploy()), calls(call("get_pool_memory", { pool_address: A })), say("NO DEPLOY: it failed.")], runs: [{ ...RUN, tools: { deploy_position: { result: { success: false, error: "x" } } }, research: RESEARCH }] });
+  assert.deepEqual([o.research[0].asked, o.research[0].record, offered(o)[1]], [[], null, ["deploy_position"]]);
+  assert.match(JSON.stringify(o.requests[2].body.messages), /research is over \(a pool is chosen\)/);
+});
+
+test("loop: asking on after a deploy was made is not reported as no action", async () => {
+  const more = calls(call("get_pool_memory", { pool_address: B }));
+  const o = await drive({ ...GW, primary: [calls(call("get_pool_memory", { pool_address: A })), calls(deploy()), more, more], runs: [{ ...RUN, research: RESEARCH }] });
+  assert.equal(o.tools.filter((t) => t.at === "start").length, 1);
+  assert.doesNotMatch(o.results[0], /No action/); assert.match(o.results[0], /Review logs for what was done/); assert.equal(o.finals[0].noToolFallback, undefined);
+});
+
+test("a final refusal of a pool that was no candidate leaves no declined mark on the candidates", async () => {
+  const { screeningOutcomeBookkeeping } = await import("../screening-poller.js");
+  const s = session();
+  for (const i of [0, 1]) await s.beforeDeploy(OTHER, i);
+  assert.deepEqual(s.kept, [], "two tries leave the attempt");
+  assert.equal((await s.beforeDeploy(OTHER, 2)).final, true); assert.equal(s.kept.length, 1);
+  // what runScreeningCycle does with it (onKeptBack sets gateRefusal), then NO DEPLOY
+  const out = screeningOutcomeBookkeeping({ deploySucceeded: false, deployAttempted: false, gateRefused: s.kept.length > 0, candidateFp: "fp", verdictCacheEnabled: true, passing: [pool(A), pool(B)], content: "NO DEPLOY: x" });
+  assert.deepEqual([out.declined, out.verdictEntries], ["keep", []]);
 });
 
 // ── Mode off ─────────────────────────────────────────────────────────────────
