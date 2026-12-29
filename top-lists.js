@@ -49,20 +49,22 @@ export function tokenAgeAllowed(createdAt, { minHours = null, maxHours = null },
 }
 
 /**
- * One entry per pool over the lists: { pool_address, row, window, lists, from24h }. `row` comes from the
- * list whose window is the screening window, else from the shortest one.
+ * One entry per pool over the lists: { pool_address, row, window, lists, from24h, fee24h }. `row` comes from
+ * the list whose window is the screening window, else from the shortest one; fee24h = fee/TVL (%) on the 24h list.
  */
 export function mergeTopLists(lists, timeframe) {
   const rank = (w) => (w === timeframe ? -1 : TOP_WINDOWS.indexOf(w));
-  const byPool = new Map();
+  const byPool = new Map(), fee24h = new Map();
   for (const { window, rows } of [...lists].sort((a, b) => rank(a.window) - rank(b.window))) {
     for (const row of rows) {
+      const fee = row.fee_active_tvl_ratio;
+      if (window === "24h" && fee != null && Number.isFinite(Number(fee))) fee24h.set(row.pool_address, Number(fee));
       const e = byPool.get(row.pool_address);
       if (e) e.lists.push(window);
       else byPool.set(row.pool_address, { pool_address: row.pool_address, row, window, lists: [window] });
     }
   }
-  return [...byPool.values()].map((e) => ({ ...e, lists: TOP_WINDOWS.filter((w) => e.lists.includes(w)), from24h: e.lists.includes("24h") }));
+  return [...byPool.values()].map((e) => ({ ...e, lists: TOP_WINDOWS.filter((w) => e.lists.includes(w)), from24h: e.lists.includes("24h"), fee24h: fee24h.get(e.pool_address) ?? null }));
 }
 
 // Where a pool was last listed, for the deploy's record: pool → { lists, only, at }.

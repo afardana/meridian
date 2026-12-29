@@ -97,6 +97,12 @@ test("slots, duplicates and the texts of the line", async () => {
   current = row({ swap_count: 79 });
   current.token_x = { ...current.token_x, created_at: Date.now() - 30 * 60_000 };
   assert.equal((await at()).reason ?? null, null);
+  // the same rule as at admission for every age: 30 minutes at least
+  for (const [min, swaps, tx] of [[6, 13, "0.43"], [6, 59, "1.97"], [6, 61, null], [20, 59, "1.97"], [20, 61, null], [30, 61, null], [45, 79, "1.76"], [45, 91, null], [120, 79, "1.32"]]) {
+    current = row({ swap_count: swaps }); current.token_x = { ...current.token_x, created_at: Date.now() - min * 60_000 };
+    const reason = (await at()).reason ?? null;
+    if (tx) assert.match(String(reason), new RegExp(`tx/min ${tx.replace(".", "\\.")} is below`), `${min} min, ${swaps} swaps`); else assert.equal(reason, null, `${min} min, ${swaps} swaps`);
+  }
   current = row({ tvl: 14_708 });
   assert.equal((await at()).reason, "Pool TVL $14,708 is below the $15,000 minimum of the degen lane (the normal lane starts at minTvl $100,000).");
 });

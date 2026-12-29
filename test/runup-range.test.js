@@ -42,7 +42,8 @@ test("range: bounds, skew kept, one missing side, unusable answers, mode fixed",
   assert.deepEqual(at(49, 20), [49, 20, "llm", undefined], "70 bins with the active one");
   assert.deepEqual(at(20, 40), [35, 20, "llm", "below raised to 35, above lowered to 20"]);
   assert.deepEqual(at(64, 20), [53, 16, "llm", "narrowed to 70 bins"]);
-  assert.deepEqual(at(200, 0), [68, 1, "llm", "above raised to 1, narrowed to 70 bins"]);
+  assert.deepEqual(at(200, 0), [64, 1, "llm", "below lowered to 64, above raised to 1"]);
+  for (const [b, a] of [[65, 1], [66, 3], [68, 1]]) assert.deepEqual(at(b, a), [64, a, "llm", "below lowered to 64"], "no more than the 64 the text names");
   assert.deepEqual(at(undefined, 9), [54, 9, "llm", undefined], "the side left out is the settings'");
   assert.deepEqual(at(40, undefined), [40, 5, "llm", undefined]);
   assert.deepEqual(at(undefined, undefined), [54, 5, "settings", undefined]);
@@ -52,7 +53,7 @@ test("range: bounds, skew kept, one missing side, unusable answers, mode fixed",
   let seed = 5; const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return Math.floor((seed / 2 ** 31) * n); };
   for (let i = 0; i < 5000; i++) {
     const [b, a, bs] = [rnd(120), rnd(60), [80, 100, 125][rnd(3)]], x = R.resolveRunupRange({ below: b, above: a }, cfg(), bs);
-    assert.ok(x.below >= 35 && x.above >= 1 && x.above <= 20 && x.below + x.above + 1 <= 70, `${b}/${a} → ${x.below}/${x.above}`);
+    assert.ok(x.below >= 35 && x.below <= 64 && x.above >= 1 && x.above <= 20 && x.below + x.above + 1 <= 70, `${b}/${a} → ${x.below}/${x.above}`);
     if (b >= 35 && b <= 64 && a >= 1 && a <= 20 && a + b < 70) assert.deepEqual([x.below, x.above], [b, a]);
   }
 });

@@ -145,7 +145,7 @@ export function resolveRunupRange(asked, cfg, binStep) {
   const B = RUNUP_BOUNDS;
   const c = clampStraddleRange({
     below: want.below ?? cfg.below, above: want.above ?? cfg.above, binStep,
-    limits: { minSide: B.above[0], minBelow: B.below[0], minAbove: B.above[0], maxAbove: B.above[1], minTotal: B.below[0] + B.above[0] + 1, maxTotal: B.maxTotal, maxBaseShare: STRADDLE_RANGE_HARD.maxBaseShare },
+    limits: { minSide: B.above[0], minBelow: B.below[0], maxBelow: B.below[1], minAbove: B.above[0], maxAbove: B.above[1], minTotal: B.below[0] + B.above[0] + 1, maxTotal: B.maxTotal, maxBaseShare: STRADDLE_RANGE_HARD.maxBaseShare },
   });
   // Model-written: only short scalars reach the record.
   const said = Object.fromEntries(Object.entries(want).map(([k, v]) => [k, typeof v === "number" ? v : v == null ? null : String(v).slice(0, 20)]));

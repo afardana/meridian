@@ -93,6 +93,12 @@ test("merge: one row per pool with the lists it came from; figures at the screen
   assert.deepEqual([f.by.A.metrics_window, f.by.B.metrics_window, f.by.B.tx_per_min, f.by.C.metrics_window], ["1h", "2h", 20, "24h"]);
 });
 
+test("the 24h list's fee/TVL is carried when the row comes from the 1h list, a new-list pool has none", async () => {
+  const old = { token_x: { symbol: "O", address: "MO", market_cap: 1e6, created_at: Date.now() - 40 * H } };
+  const { by } = await broad({ lists: { "1h": [row("A", { ...old, fee_active_tvl_ratio: 0.5 }), row("N", old), row("Y", { fee_active_tvl_ratio: 0.5 })], "24h": [row("A", { ...old, fee_active_tvl_ratio: 9 }), row("Y", { fee_active_tvl_ratio: 9 })] } });
+  assert.deepEqual(["A", "N", "Y"].map((k) => by[k].fee_active_tvl_ratio_24h), [9, null, null], "Y is 10 h old");
+});
+
 test("limits of the new lists: token age (unknown too), SOL quote, rug minimum, before the cut to ten", async () => {
   const bad = [row("Y1", young(1.9)), row("Y2", young(null)), row("OLD", young(721)), row("FUT", young(-1)), row("USDC", { token_y: { symbol: "USDC", address: "EPjF" } }), row("DUST", { tvl: 9_999 }), row("NOTVL", { tvl: null })];
   const good = Array.from({ length: 12 }, (_, i) => row(`G${i}`));

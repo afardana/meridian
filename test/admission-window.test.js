@@ -144,23 +144,38 @@ test("no second request when nothing is new or the screening timeframe is 24h", 
   assert.deepEqual([day.by.TOP.metrics_window, day.by.TOP.tx_per_min], ["24h", 1]);
 });
 
-test("a token younger than the window is measured over its own age, in admission, fee rate and degen score", async () => {
+test("a token younger than the window is measured over its own age, 30 minutes at least, in admission, fee rate and degen score", async () => {
   const aged = (min) => ({ token_x: { symbol: "Y", address: `M${min}`, created_at: Date.now() - min * 60_000, market_cap: 1e6 }, token_y: { address: SOL }, tvl: 200_000, active_tvl: 200_000, volume: 400_000, volume_active_tvl_ratio: 2, unique_lps: 10, positions_created: 10, base_token_holders: 900, dlmm_params: { bin_step: 100 } });
-  const { by, scr, config } = await broad({ list: [row("HALF", 90), row("OLD", 90), row("NEW", 90)], reread: () => answer([row("HALF", 90, aged(30)), row("OLD", 90, aged(125)), row("NEW", 90, aged(2))]) });
-  assert.deepEqual([by.HALF.tx_per_min, by.HALF.rate_minutes, by.HALF.swap_count], [3, 30, 90]);
-  assert.deepEqual([by.OLD.tx_per_min, "rate_minutes" in by.OLD], [1.5, false]);
-  assert.equal(by.NEW.rate_minutes, 5, "never under the API's shortest window");
-  assert.ok(scr.degenScore(by.HALF) > scr.degenScore(by.OLD));
-  const r = scr.admitByFeeRate([by.HALF, by.OLD], { screening: { ...config.screening, timeframe: "1h", minTxPerMin: 5, minVolumeTvlRatio: 0.05, minTvl: 100_000, maxTvl: 800_000, minBinStep: 80, maxBinStep: 125 }, limit: 5 });
-  assert.deepEqual(r.admitted.map((x) => x.address), ["HALF"]);
-  assert.ok(Math.abs(r.admitted[0].feeRate - 0.9 * 48) < 0.5);
+  const ages = [6, 20, 30, 45, 120], id = (m) => `P${m}`;
+  const at = async (swaps) => broad({ list: ages.map((m) => row(id(m), swaps)), reread: () => answer(ages.map((m) => row(id(m), swaps, aged(m)))) });
+  const { by, scr, config } = await at(90);
+  assert.deepEqual(ages.map((m) => [by[id(m)].tx_per_min, by[id(m)].rate_minutes]), [[3, 30], [3, 30], [3, 30], [2, 45], [1.5, undefined]]);
+  const screening = { ...config.screening, timeframe: "1h", minTxPerMin: 5, minVolumeTvlRatio: 0.05, minTvl: 100_000, maxTvl: 800_000, minBinStep: 80, maxBinStep: 125 };
+  const admit = (rows) => scr.admitByFeeRate(ages.map((m) => rows[id(m)]), { screening, limit: 9 });
+  const r = admit(by);
+  assert.deepEqual(r.admitted.map((x) => x.address).sort(), ["P20", "P30", "P45", "P6"]);
   assert.match(r.rejected[0].reason, /tx\/min 1\.50 < 2/);
+  const rate = Object.fromEntries(r.admitted.map((x) => [x.address, x.feeRate]));
+  assert.ok(Math.abs(rate.P6 - 0.9 * 48) < 0.5 && rate.P6 === rate.P30 && Math.abs(rate.P45 - 0.9 * 32) < 0.5, "a 6-minute-old token does not outrank a 30-minute-old one");
+  const degen = ages.map((m) => scr.degenScore(by[id(m)]));
+  assert.ok(degen[0] === degen[2] && degen[2] > degen[3] && degen[3] > degen[4]);
+  // the review's case: 13 swaps of a 6-minute-old token are 0.43 a minute, not 2.17
+  const few = await at(13);
+  assert.equal(few.by.P6.tx_per_min, 0.43); assert.deepEqual(admit(few.by).admitted, []);
+});
+
+test("the list's own 24h fee/TVL stays on a re-read row, as on a steady one, unless the token is younger than a day", async () => {
+  const born = (h) => ({ token_x: { created_at: h == null ? null : Date.now() - h * 3_600_000 } });
+  const list = [["D30", 30], ["D24", 24.01], ["D23", 23.9], ["UNK", null], ["GONE", 30]].map(([a, h]) => row(a, 2400, { fee_active_tvl_ratio: 12.5, ...born(h) }));
+  const { by, scr } = await broad({ list, reread: () => answer(list.slice(0, 4).map((p) => ({ ...p, fee_active_tvl_ratio: 0.1 }))) });
+  assert.deepEqual(["D30", "D24", "D23", "UNK", "GONE"].map((k) => [by[k].fee_active_tvl_ratio, by[k].fee_active_tvl_ratio_24h, by[k].fee_tvl_24h]), [[0.1, 12.5, 12.5], [0.1, 12.5, 12.5], [0.1, null, null], [0.1, null, null], [12.5, null, null]]);
+  assert.deepEqual([scr.feeRate24hEq(by.D30, 60), Math.round(scr.feeRate24hEq(by.D23, 60) * 10) / 10], [12.5, 2.4]);
 });
 
 test("rateMinutes: the window unless the token is younger; unknown or future creation times change nothing", async () => {
   const { rateMinutes, condensePool } = await import("../tools/screening.js");
   const at = (min) => NOW - min * 60_000;
-  assert.deepEqual([[60, at(61)], [60, at(60)], [60, at(20)], [60, at(0)], [60, null], [60, undefined], [60, NOW + 9e5], [60, "x"], [5, at(3)], [1440, at(120)]].map(([w, c]) => rateMinutes(w, c, NOW)), [60, 60, 20, 5, 60, 60, 60, 60, 5, 120]);
+  assert.deepEqual([[60, at(61)], [60, at(60)], [60, at(20)], [60, at(0)], [60, null], [60, undefined], [60, NOW + 9e5], [60, "x"], [5, at(3)], [1440, at(120)]].map(([w, c]) => rateMinutes(w, c, NOW)), [60, 60, 30, 30, 60, 60, 60, 60, 5, 120]);
   // a row kept on its 24h figures is divided as before
   assert.equal(condensePool({ ...row("X", 60), _windowTimeframe: "24h", token_x: { created_at: Date.now() - 20 * 60_000 } }).tx_per_min, condensePool(row("X", 60)).tx_per_min);
 });

@@ -19,6 +19,8 @@ globalThis.fetch = async (url) => {
   const u = decodeURIComponent(String(url));
   if (!u.includes("pool-discovery-api")) throw new Error("no network in tests");
   const at1h = (a) => ({ ...U.pools.find((p) => p.pool_address === a), ...U.hour[a] });
+  // The list's own 24h fee/TVL stays on a re-read row, unless the token is younger than that day.
+  const withDay = (a) => { const p = U.pools.find((q) => q.pool_address === a); return { ...at1h(a), ...(now - p.token_x.created_at >= 24 * 3_600_000 ? { fee_active_tvl_ratio_24h: p.fee_active_tvl_ratio } : {}) }; };
   const batch = /filter_by=pool_address=\[([^\]]*)\]/.exec(u)?.[1];
   if (batch) {
     rereads.push(u);
@@ -32,7 +34,7 @@ globalThis.fetch = async (url) => {
   const hour = u.includes("timeframe=1h") || u.includes("timeframe=5m");
   let data;
   if (one) data = U.pools.filter((p) => p.pool_address === one).map((p) => ({ ...p, ...(hour ? U.hour[one] : {}) }));
-  else if (u.includes("filter_by=pool_type=dlmm")) data = U.top.map((a) => (oracle && !U.missing.includes(a) ? at1h(a) : U.pools.find((p) => p.pool_address === a))); // Top Performers, 24h
+  else if (u.includes("filter_by=pool_type=dlmm")) data = U.top.map((a) => (oracle && !U.missing.includes(a) ? withDay(a) : U.pools.find((p) => p.pool_address === a))); // Top Performers, 24h
   else if (hour) data = U.envelope.map((a) => ({ ...U.pools.find((p) => p.pool_address === a), ...U.hour[a] }));
   else data = U.steady.map((a) => U.pools.find((p) => p.pool_address === a));
   return { ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => ({ data: structuredClone(data) }) };

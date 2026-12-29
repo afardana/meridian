@@ -96,7 +96,7 @@ export function straddleBaseShare(below, above, binStep) {
  * its direction and skew (the part that carries the judgment), while refusing would throw both away
  * for a rounding matter. Anything that is not a pair of plain non-negative integers of a plausible
  * size is not a range at all → ok:false (the caller lets the trend rule decide).
- * `limits` may carry minBelow / minAbove / maxAbove (runup-entry.js); without them both sides share minSide.
+ * `limits` may carry minBelow / maxBelow / minAbove / maxAbove (runup-entry.js); without them both sides share minSide.
  * → { ok, below, above, total, share, changed: [reasons] } | { ok:false, reason }
  */
 export function clampStraddleRange({ below, above, binStep, proceedsSol = null, limits = straddleRangeLimits() }) {
@@ -106,15 +106,16 @@ export function clampStraddleRange({ below, above, binStep, proceedsSol = null, 
   }
   if (!(Number(binStep) > 0)) return { ok: false, reason: "bin step unknown" };
   const { minSide, minTotal, maxTotal, maxBaseShare, minConvertSol } = limits;
-  const { minBelow = minSide, minAbove = minSide, maxAbove = Infinity } = limits;
+  const { minBelow = minSide, maxBelow = Infinity, minAbove = minSide, maxAbove = Infinity } = limits;
   const changed = [];
   let b = below, a = above;
   if (b < minBelow) { b = minBelow; changed.push(`below raised to ${minBelow}`); }
+  if (b > maxBelow) { b = maxBelow; changed.push(`below lowered to ${maxBelow}`); }
   if (a < minAbove) { a = minAbove; changed.push(`above raised to ${minAbove}`); }
   if (a > maxAbove) { a = maxAbove; changed.push(`above lowered to ${maxAbove}`); }
   const scaleTo = (total) => {
     const sides = total - 1; // the active bin is the last one
-    b = Math.min(sides - minAbove, Math.max(minBelow, Math.round((sides * b) / (b + a))));
+    b = Math.min(sides - minAbove, maxBelow, Math.max(minBelow, Math.round((sides * b) / (b + a))));
     a = sides - b;
   };
   if (b + a + 1 < minTotal) { scaleTo(minTotal); changed.push(`widened to ${minTotal} bins`); }

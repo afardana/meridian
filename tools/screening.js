@@ -59,12 +59,12 @@ const DEGEN_REFERENCE_MINUTES = 30;
 const PVP_SHORTLIST_LIMIT = 2;
 
 // ── Minutes behind a windowed count ─────────────────────────────────────────
-/** Shortest divisor for a rate: the API's own shortest window. */
-const MIN_RATE_MINUTES = 5;
+/** Shortest divisor for a rate: a few swaps of a token minutes old are not a trading pace. */
+export const MIN_RATE_MINUTES = 30;
 /**
  * The minutes a windowed count (swaps, fees, volume) really covers. A token younger than the window has
  * only traded for its own life: 60 swaps of a 30-minute-old token in the 1h window are 2 a minute, not 1.
- * So: the window, or the token's age when that is shorter (never under MIN_RATE_MINUTES; an unknown or
+ * So: the window, or the token's age when that is shorter (never under MIN_RATE_MINUTES, nor over the window; an unknown or
  * future creation time → the window). For RATES only: a total over the window (volume/TVL) needs no divisor.
  */
 export function rateMinutes(windowMinutes, tokenCreatedAt, now = Date.now()) {
@@ -595,9 +595,13 @@ async function discoverTopPerformers(s, byAddr) {
         for (const p of await fetchPoolsAtTimeframe(again, s.timeframe)) reread.set(p.pool_address, p);
       } catch (err) { why = err.message; }
     }
-    const kept = [];
+    const kept = [], now = Date.now();
     for (const t of extra) {
       const row = reread.get(t.pool_address) ?? t.row;
+      // The 24h list's own fee/TVL, under the field a steady row has it in (ranking takes the better of the
+      // two rates; the flow line compares them). Not for a token under 24 h old: its figure covers only its
+      // life, reads too low as a day's, and would make any current pace look like an acceleration.
+      if (t.fee24h != null && (row !== t.row || t.window === s.timeframe) && tokenAgeAllowed(row.token_x?.created_at ?? t.row.token_x?.created_at, { minHours: 24 }, now)) row.fee_active_tvl_ratio_24h = t.fee24h;
       if (t.from24h) row._isTopPerformer = true;
       if (!only24h) row._topLists = t.lists;
       if (row === t.row && t.window !== s.timeframe) {
