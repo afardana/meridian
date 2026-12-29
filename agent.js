@@ -17,6 +17,7 @@ import { config, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL, FALLBACK_LLM_MODEL, no
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
+import { loopContext } from "./env-readers.js"; // the situation every role reads (llm.contextSnapshotMode)
 import { jsonForModel } from "./market-pnl.js";
 import { toolResultForModel } from "./model-view.js";
 import { createPromptCapture } from "./prompt-capture.js";
@@ -367,7 +368,7 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
 export async function singleCompletion(opts) {
   const { role = "MANAGER", system, user, label = "single", usageRole = role, maxTokens = 600 } = opts;
   const record = (answer, model) => promptCapture.capture({
-    role: usageRole, label, model, params: { max_tokens: maxTokens, temperature: config.llm.temperature },
+    role: usageRole, label, model, ...(opts.snapshot ? { snapshot: opts.snapshot } : {}), params: { max_tokens: maxTokens, temperature: config.llm.temperature },
     messages: [{ role: "system", content: system }, { role: "user", content: user }], answer,
   });
   try {
@@ -510,7 +511,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // its exclusive section). Absent → executeTool is called directly, exactly as before.
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
-  const { defaultRangeDeploys = false, candidateFacts = null } = options;
+  // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js).
+  const { defaultRangeDeploys = false, candidateFacts = null, context = null } = options;
   // The provider order: a gateway/default role starts on the gateway (llm-router.js); a claude-cli/ or
   // plain id behaves as it always has.
   const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, agentType);
@@ -523,7 +525,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const lessons = getLessonsForPrompt({ agentType });
   const perfSummary = getPerformanceSummary();
   const decisionSummary = getDecisionSummary();
-  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, decisionSummary);
+  const env = context ?? loopContext(agentType, { wallet: portfolio, positions });
+  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, decisionSummary, context ? null : env?.text);
 
   let providerMode = "system";
   let messages = buildMessages(systemPrompt, sessionHistory, goal, providerMode);
@@ -544,7 +547,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // judgment on the candidates, so the next cycle shows them again (screening-poller.js).
   const deployNeverTried = () => agentType === "SCREENER" && deployAddressRefusals > 0 && !firedOnce.has("deploy_position");
   let noToolRetryCount = 0;
-  const captureStep = promptCapture.loop({ role: agentType });
+  const captureStep = promptCapture.loop({ role: agentType, snapshot: env });
   let deployRefusal = null; // why this loop's deploy attempt was refused: a repeated call is told the same
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
   

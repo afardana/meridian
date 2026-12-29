@@ -32,6 +32,8 @@ export function createCandleCache({ now = Date.now } = {}) {
       const e = entries.get(key(pool, timeframe));
       return e && now() - e.at < CANDLE_CACHE_MS && e.limit >= limit ? e.candles.slice(-limit) : null;
     },
+    /** When the held list was fetched, or null. */
+    at: (pool, timeframe) => entries.get(key(pool, timeframe))?.at ?? null,
     paused: () => now() - failedAt < CANDLE_PAUSE_MS,
   };
 }
@@ -41,16 +43,19 @@ export const candleCache = createCandleCache();
 export function createAgentCandles({ fetchCandles, cache = candleCache, perMin = AGENT_CANDLE_REQUESTS_PER_MIN, now = Date.now }) {
   let sent = [];
   const pending = new Map();
-  return async (pool, { timeframe, limit }) => {
+  const inLastMinute = () => { sent = sent.filter((t) => now() - t < 60_000); return sent.length; };
+  // reserve: requests a less urgent caller leaves to the others (candidate-dossier.js)
+  const read = async (pool, { timeframe, limit, reserve = 0 }) => {
     const hit = cache.get(pool, timeframe, limit);
     if (hit) return hit;
     const k = `${pool}|${timeframe}|${limit}`;
     if (pending.has(k)) return pending.get(k);
-    sent = sent.filter((t) => now() - t < 60_000);
-    if (cache.paused() || sent.length >= perMin) return null;
+    if (cache.paused() || inLastMinute() >= perMin - reserve) return null;
     sent.push(now());
     const p = Promise.resolve().then(() => fetchCandles(pool, { timeframe, limit })).then((c) => (c?.length ? c : null), () => null).finally(() => pending.delete(k));
     pending.set(k, p);
     return p;
   };
+  read.room = (reserve = 0) => inLastMinute() < perMin - reserve;
+  return read;
 }

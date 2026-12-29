@@ -1907,6 +1907,9 @@ let _positionsCacheSeq = -1;
 // between callers; restrictPositionResultToTracked builds a new object, so look up the raw one).
 const _readStartSeq = new WeakMap();
 
+/** The last position result as it is, or null: no read, no freshness rule (its `snapshot_at` says how old). Do not mutate. */
+export const peekPositionsResult = () => _positionsCache;
+
 /** Zero the position-cache stamp after an on-chain mutation (see _positionsMutationSeq). */
 function markPositionsMutated() {
   _positionsCacheAt = 0;

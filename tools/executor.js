@@ -340,6 +340,11 @@ function rememberPoolRefusal(args, { mint, feePct }, reason) {
   if (note) log("executor", note);
 }
 
+/** The fee floor over 24 h that replaces the window's when that is not met. */
+function feeFloor24hPct() {
+  return numberOrNull(config.screening?.rankSteadyMinFeeTvl24h) ?? numberOrNull(config.management?.minFeePerTvl24h) ?? 1.0;
+}
+
 /**
  * The pool half of the deploy check. `preview` (previewDeploy, the candidate block's deploy_check line):
  * the same reads and decisions, no log line, stopped before the captures; `unverified` marks a refusal that
@@ -452,7 +457,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
     try {
       const d24 = await fetchFreshPoolDetail(args.pool_address, "24h", deadline);
       const fee24 = poolDetailFeeActiveTvlRatio(d24);
-      const floor24 = numberOrNull(config.screening?.rankSteadyMinFeeTvl24h) ?? numberOrNull(config.management?.minFeePerTvl24h) ?? 1.0;
+      const floor24 = feeFloor24hPct();
       if (fee24 != null && fee24 >= floor24) {
         dailyOk = true;
         say("executor", `fee floor satisfied on the 24h window for ${args.pool_name || args.pool_address.slice(0, 8)}: ${fee24.toFixed(2)}%/24h >= ${floor24}% (window reading ${feeActiveTvlRatio ?? "?"}% < ${minFeeActiveTvlRatio}%)`);
@@ -2713,9 +2718,10 @@ function deploySlotDecision(positions, poolAddress) {
   return { reason, counted, max };
 }
 
+const scoutSizeSol = () => Math.max(0.05, Number(config.screening.scoutSizeSol ?? 0.12));
 /** Scout tier: concurrency cap and size clamp. */
 function scoutDecision(requested) {
-  const scoutSize = Math.max(0.05, Number(config.screening.scoutSizeSol ?? 0.12));
+  const scoutSize = scoutSizeSol();
   const scoutMax = Math.max(1, Number(config.screening.scoutMaxPositions ?? 1));
   const openScouts = getTrackedPositions(true).filter((t) => t.scout).length;
   if (openScouts >= scoutMax) return { reason: `Scout limit reached (${openScouts}/${scoutMax} open). One history-building position at a time.`, scoutSize, amount: null };
@@ -2743,6 +2749,21 @@ function openRunupRefusal(poolAddress, baseMint) {
   }
   const open = pendingEntries().find((e) => isOpenOutcome(e) && (e.pool === poolAddress || e.mint === baseMint));
   return open ? { reason: `An earlier run-up entry in this token (${open.at}) is not settled yet: its position may exist. The bot settles it in the next management cycles (/runup shows it).` } : null;
+}
+
+/** The limits the deploy check applies to a NEW deploy now, through the readers it uses (env-snapshot.js shows them). */
+export function entryLimitsInForce() {
+  const s = config.screening;
+  const degen = degenLaneConfig(s), cool = postStopCooldownConfig(s);
+  return {
+    window: s.timeframe || "1h", minTvl: numberOrNull(s.minTvl), maxTvl: numberOrNull(s.maxTvl),
+    degen: degen.mode === "enforce" ? { minTvlUsd: degen.minTvlUsd, sharePct: degen.sharePct } : null,
+    scoutSol: s.scoutTierEnabled ? scoutSizeSol() : null,
+    minTx: getMinTxPerMinForTimeframe(s.timeframe || "1h", s.minTxPerMin),
+    minFee: numberOrNull(s.minFeeActiveTvlRatio), minFee24h: feeFloor24hPct(), minVolumeTvl: numberOrNull(s.minVolumeTvlRatio),
+    minBinStep: numberOrNull(s.minBinStep), maxBinStep: numberOrNull(s.maxBinStep),
+    postStopHours: cool.mode === "enforce" ? cool.hours : null,
+  };
 }
 
 const NO_FRESH_READING = "no fresh reading";

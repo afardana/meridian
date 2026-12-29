@@ -106,6 +106,7 @@ export function buildStraddleContext({ p = {}, tracked = {}, cfg = {}, m = {}, n
     straddles_left: Math.max(0, Number(cfg.rebalanceMaxCount ?? 2) - used),
     profit_exits_paused_after_straddle_min: num(m.grace_min, 0),
     past_closes_this_pool: (Array.isArray(m.history) ? m.history : []).slice(-5).map((h) => ({ pnl_pct: num(h?.pnl_pct), held_min: num(h?.minutes_held, 0), h_ago: Number.isFinite(Date.parse(h?.closed_at ?? "")) ? num((now - Date.parse(h.closed_at)) / 3_600_000, 1) : null })),
+    ...(m.env || {}), // `now`: wallet, last closes and services down (env-readers.js), only with contextSnapshotMode on
     allowed: { min_bins_per_side: lim.minSide, min_total_bins: lim.minTotal, max_total_bins: lim.maxTotal, total: "bins_below + bins_above + 1" },
   };
 }

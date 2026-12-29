@@ -1,0 +1,101 @@
+
+SCREENING CYCLE
+DEPLOY STRATEGY: spot
+Positions: 1/3 | SOL: 2.413 | Deploy: 1.1 SOL
+deploy_check = the executor's own deploy checks, run on a fresh read of the pool just before this message; the executor runs them again at the call. Not checkable ahead: a deploy is also refused when the price moves more than 5 % before it lands.
+
+ENV #e5b5a5 | Tue 29 Dec 04:35 WIB (21:35 UTC) | facts read by code
+wallet (4 s old): ◎2.413 free | gas reserve ◎0.05 | deploy size now ◎1.1 | slots 2/5 used, HOLD not counted
+open (4 s old): 2027-SOL bot +0.4% above range 12m, open 3h | TWO-SOL bot -3.1% in range, open 2h | SOLC-SOL operator HOLD -18.3% below range 2d, open 9d
+bot closes 24h: 3 | net ◎+0.123 | worst NIFE-SOL -20.5% young stop 5h ago
+last closes (context, not a rule): PCT-SOL bot +1.3% harvest 42 s ago | SOLC-SOL operator -4.2% manual 2h ago | NIFE-SOL bot -20.5% young stop 5h ago
+entry limits: TVL ≥ $15,000 (under $100,000: size ≤ 2% of pool TVL) | TVL ≤ $800,000 | tx/min ≥ 2 | fee/TVL ≥ 0.05% per 1h or ≥ 1.5% per 24h | volume/TVL ≥ 0.1 per 1h | bin step 80-125
+one deploy attempt per cycle, a refused one counts; refused too if the price moves > 5% before it lands
+exit rules run by code: stop -22.5%, young-token stop -10% (token < 12h at entry), trailing from +2% drop 1, take-profit +45%, harvest above range (re-centre or cash: asks the model), below range 60m, above range 720m, > 50 bins above range, never filled and > 25 bins above, low yield < 1%/24h, TVL exit < $5000, take-profit on HOLD +45%, position agent may defer a rule | not in force: thin-pool HOLD, max hold, first-entry stop, stop in grace
+services: LP study DOWN (chain scan: HTTP 500, 3m ago) | token stories NONE (0 of the last 6 lookups, 9 s ago) | prices ok (3 s) | RPC ok (4 of 4 endpoints usable) | model ok (6m)
+CONTEXT: 11 of 20 parts present. NOT AVAILABLE: story of all candidates (the service gives none); top-LPer study of all candidates (no study); deploy check of TOP-SOL (no fresh reading); audit figures of TOP-SOL (token lookup failed); price history of TOP-SOL (request limit); trades of TOP-SOL (HTTP 500); active bin of TOP-SOL (pool read failed). An unknown audit figure is a reason for caution, never a pass; any missing or stale part other than that says nothing about any candidate: do not count it for or against one.
+
+PRE-LOADED CANDIDATES (2 pools):
+POOL: 2027-SOL | pool_address: ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd
+  deploy_check (12 s old): OK | TVL $21,300 ≥ $15,000 | tx/min 4.2 ≥ 2 | free slots 2 | size ◎0.98 (2 % of pool TVL)
+  metrics: bin_step=100, fee_pct=2%, fee_tvl=0.7924% per 1h, vol_1h=$84000, tvl=$21300, volatility_1h=2.4, mcap=$910000, organic=78, age=31h
+  sim: rar=30.441 irf24h=0.99 il=-1.23% aprE=6838% (range -47.1%, ballpark) edge=15.23x (fees vs vol-premium)
+  audit: top10=21.40%, fees=88.5SOL, launchpad=pump.fun
+  tvl_lane: degen — TVL $21,300, size capped at 2 % of pool TVL
+  pool_price_change: 1h +4.2% (Meteora pool price)
+  active_bin: -410
+  1h: price+3.1%, net_buyers=40
+  prices (USD, 20 s old): 5m x13 net -5.7%, last 6 (%): 0.6 0 -1.8 -0.8 0.7 -0.7 | 15m x9 net -9.8% | 1h x25 net -13.4%, last 6 (%): 3.6 0 -2.1 -2.6 -4.3 -4.7 | -14.1% from the 24h high
+  trades (whole token, 8 s old): 5m bought $1210 sold $930, 14 buys 9 sells, 12 traders | 1h bought $84.2k sold $70.3k, 412 buys 388 sells, 233 traders
+  last decision on this pool: declined 22m ago; since then mcap $880k to $910k (+3%), TVL $20k to $21.3k (+6%), holders 1100 to 1200 (+9%), fee/TVL 0.8% to 0.79%
+
+POOL: TOP-SOL | pool_address: 3Ey68w4bi12Ko3Aq71TE4B6GuxLmeTjwgUCQrcXCGaeh
+  deploy_check: not checked (no fresh reading)
+  metrics: bin_step=100, fee_pct=2%, fee_tvl=0.7924% per 1h, vol_1h=$84000, tvl=$21300, volatility_1h=2.4, mcap=$910000, organic=78, age=31h
+  sim: rar=30.441 irf24h=0.99 il=-1.23% aprE=6838% (range -47.1%, ballpark) edge=15.23x (fees vs vol-premium)
+  audit: top10=?%, fees=?SOL
+  tvl_lane: degen — TVL $21,300, size capped at 2 % of pool TVL
+  pool_price_change: 1h +4.2% (Meteora pool price)
+  last decision on this pool: declined 22m ago; since then mcap $880k to $910k (+3%), TVL $20k to $21.3k (+6%), holders 1100 to 1200 (+9%), fee/TVL 0.8% to 0.79%
+
+STEPS:
+1. Decide whether any candidate is worth deploying. A single remaining candidate is the NORMAL state in this thin universe (most cycles surface 0–1 pools) — it is not evidence that nothing is good enough, and not automatically good either. Judge it on its own merits.
+2. Deploy the best candidate when it has strong degen/pool-metric conviction. Skip when that does not hold or a safety flag is present.
+   LOWER CONVICTION: if the best candidate is safety-clean but you are less sure, call deploy_position with conviction="low" instead of NO DEPLOY — the executor sizes it at 0.4 SOL whatever amount you pass. Use it for conviction gaps only, never to get around a safety flag or a hard skip rule.
+   DEGEN LANE: a candidate with a "tvl_lane: degen" line comes from a pool with TVL $15,000–$100,000, admitted on purpose by the operator although it is under the normal minimum; the executor caps its size at 2 % of pool TVL, and it is a normal candidate otherwise: apply the usual conviction bar, not the scout rule.
+3. If a pool qualifies, call deploy_position with pool_address = the address after "pool_address:" in its block, never the pool's name (active_bin is pre-fetched above — no need to call get_active_bin).
+   strategy = spot (always use this, never change it).
+   shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
+   playstyle = balanced → range [60, 69] bins.
+   bins_below = round(60 + (candidate volatility/5)*9) clamped to [60,69].
+   bins_above = 0. Single-side SOL only: set amount_y, keep amount_x = 0.
+4. Report in this exact format (no tables, no extra sections):
+   🚀 DEPLOYED
+
+   <pool name>
+   <pool address>
+
+   ◎ <deploy amount> SOL | <strategy> | bin <active_bin>
+   Range: <minPrice> → <maxPrice>
+   Range cover: <downside %> downside | <upside %> upside | <total width %> total
+
+   IMPORTANT:
+   - Do NOT calculate the range percentages yourself.
+   - Use the actual deploy_position tool result:
+     strategy (the actual resolved strategy deployed, e.g. spot or bid_ask)
+     range_coverage.downside_pct
+     range_coverage.upside_pct
+     range_coverage.width_pct
+   - Copy the market figures as they stand in the block, with their unit and window; never convert them.
+
+   MARKET
+   Fee/TVL: <x>% per <window>
+   Volume: $<x> per <window>
+   TVL: $<x>
+   Volatility: <x>
+   Organic: <x>
+   Mcap: $<x>
+   Age: <x>h
+
+   AUDIT
+   Top10: <x>%
+   Fees paid: <x> SOL
+
+   WHY THIS WON
+   <2-4 concise sentences on why this pool won, key risks, and why it still beat the alternatives>
+5. If no pool qualifies, report in this exact format instead:
+   ⛔ NO DEPLOY
+
+   Cycle finished with no valid entry.
+
+   BEST LOOKING CANDIDATE
+   <name or none>
+
+   WHY SKIPPED
+   <2-4 concise sentences explaining why nothing was good enough>
+
+   REJECTED
+   <short flat list of top candidate names and why they were skipped>
+IMPORTANT:
+- Keep the whole report compact and highly scannable for Telegram.
+      

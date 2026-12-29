@@ -1,6 +1,7 @@
 import { config } from "../config.js";
 import { getGmgnTokenFees, hasGmgnApiKey } from "./gmgn.js";
 import { fetchWithDeadline } from "../http-deadline.js";
+import { noteStoryLookup, tokenStory } from "../token-story.js";
 
 const DATAPI_BASE = "https://datapi.jup.ag/v1";
 // 8 s per Jupiter token request (2026-12-01, efficiency review T1). These are screening and LLM
@@ -25,14 +26,20 @@ async function resolveGlobalFeesSol(mint, jupiterFees) {
  * Useful for understanding if a token has a real community/theme vs nothing.
  */
 export async function getTokenNarrative({ mint }) {
-  const res = await jup(`${DATAPI_BASE}/chaininsight/narrative/${mint}`, "Jupiter narrative");
-  if (!res.ok) throw new Error(`Narrative API error: ${res.status}`);
-  const data = await res.json();
-  return {
-    mint,
-    narrative: data.narrative || null,
-    status: data.status,
-  };
+  try {
+    const res = await jup(`${DATAPI_BASE}/chaininsight/narrative/${mint}`, "Jupiter narrative");
+    if (!res.ok) throw new Error(`Narrative API error: ${res.status}`);
+    const data = await res.json();
+    noteStoryLookup(tokenStory(data) ? "story" : "none");
+    return {
+      mint,
+      narrative: data.narrative || null,
+      status: data.status,
+    };
+  } catch (e) {
+    noteStoryLookup("error");
+    throw e;
+  }
 }
 
 /**

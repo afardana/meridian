@@ -275,6 +275,13 @@ export function buildJupiterOrderQuery({ inputMint, outputMint, amountRaw, taker
  * force-fresh fetch (so the cache is seconds old and the rescan would be
  * pure duplicate RPC load).
  */
+// Successful snapshots → when their SOL balance was asked for (env-snapshot.js; the result's shape is unchanged).
+const _snapshotAskedAt = new WeakMap();
+let _lastSnapshot = null;
+export const walletReadAt = (snapshot) => (snapshot && typeof snapshot === "object" ? _snapshotAskedAt.get(snapshot) ?? null : null);
+/** The newest successful snapshot of this process, or null. No request. */
+export const peekWalletSnapshot = () => _lastSnapshot;
+
 export async function getWalletBalances({ freshPositions = true, mintOverride = null } = {}) {
   let walletAddress;
   try {
@@ -288,6 +295,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
   const maxRetries = 1;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
+      const askedAt = Date.now();
       const data = await fetchRpcWalletSnapshot(walletAddress, { mintOverride });
       const balances = data.balances || [];
 
@@ -479,7 +487,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
       const totalSol = idleSol + deployedSol + unclaimedFeesSol + rentSol + recoverableRentSol + heldTokensSol;
       const totalUsdVal = (data.totalUsdValue || 0) + deployedUsd + unclaimedFeesUsd + rentUsd + recoverableRentUsd;
 
-      return {
+      const snapshot = {
         wallet: walletAddress,
         sol: Math.round(solBalance * 1e6) / 1e6,
         sol_price: Math.round(solPrice * 100) / 100,
@@ -510,6 +518,9 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
         },
         total_usd: Math.round(totalUsdVal * 100) / 100,
       };
+      _snapshotAskedAt.set(snapshot, askedAt);
+      _lastSnapshot = snapshot;
+      return snapshot;
     } catch (error) {
       log("wallet_error", `Attempt ${attempt}/${maxRetries} failed: ${error.message}`);
       if (attempt === maxRetries) {

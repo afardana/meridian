@@ -28,6 +28,7 @@ import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.
 import { wideRangeMaxTotal } from "./wide-range.js";
 import { fallbackTimeoutFrom } from "./llm-fallback.js";
 import { GATEWAY_ROLE_ID, isGatewayRoleModel, routerConfig } from "./llm-router.js";
+import { contextMode } from "./env-snapshot.js";
 import { lowYieldMinutes, lowYieldCooldownHours, LOW_YIELD_CLAIM_QUIET_DEFAULT_MIN, LOW_YIELD_PERSIST_DEFAULT_MIN, LOW_YIELD_VERIFY_DEFAULT_MIN } from "./low-yield-guard.js";
 
 export { REPO_ROOT, repoPath };
@@ -991,6 +992,9 @@ export const config = {
     // Requests and answers of every model step kept in local files for offline replay
     // (prompt-capture.js). Default on; false switches it off. Operator only, no update_config key.
     promptCaptureEnabled: u.promptCaptureEnabled !== false && u.promptCaptureEnabled !== "false",
+    // The environment snapshot and the candidate dossier (env-snapshot.js, candidate-dossier.js): off | shadow
+    // (built and logged) | on (the models read them). Unknown = off. Operator only, no update_config key.
+    contextSnapshotMode: contextMode(u.contextSnapshotMode),
   },
 
   // ─── Darwinian Signal Weighting ───────
@@ -1234,6 +1238,7 @@ export function reloadScreeningThresholds(overrides = null) {
     const fresh = overrides || readJsonIfExists(USER_CONFIG_PATH);
     const s = config.screening;
     if (fresh.promptCaptureEnabled !== undefined) config.llm.promptCaptureEnabled = fresh.promptCaptureEnabled !== false && fresh.promptCaptureEnabled !== "false";
+    if (!overrides || fresh.contextSnapshotMode !== undefined) config.llm.contextSnapshotMode = contextMode(fresh.contextSnapshotMode);
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = Number(fresh.minFeeActiveTvlRatio);
     if (fresh.minVolumeTvlRatio != null) s.minVolumeTvlRatio = Number(fresh.minVolumeTvlRatio);
     if (fresh.minTxPerMin      != null) s.minTxPerMin      = Number(fresh.minTxPerMin);

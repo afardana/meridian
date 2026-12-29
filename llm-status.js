@@ -409,6 +409,20 @@ function routerChainText(src, claude = "Claude") {
   ].join(" → ");
 }
 
+/** The models' state in our own words, without a model name or an error text (env-snapshot.js). `roleModel` = the role's setting. */
+export function llmServiceState(roleModel = null) {
+  const s = _status;
+  const claudeWhy = (kind) => ({ login: "Claude login rejected", rate_limit: "Claude rate-limited" }[kind] ?? "Claude CLI failing");
+  if (s.state === "down") return { state: "down", why: "no model answered the last step", at: s.since };
+  if (isGatewayRoleModel(roleModel)) {
+    const src = routerState();
+    if (!src || src.problem) return { state: "degraded", why: "gateway model not configured, using Claude" };
+    if (src.open) return { state: "degraded", why: "gateway model not answering, using Claude", at: src.since ?? null };
+    if (_standby.broken) return { state: "degraded", why: `the fallback is out: ${claudeWhy(_standby.kind)}` };
+  } else if (s.state === "degraded") return { state: "degraded", why: `${claudeWhy(s.reason)}, using the fallback`, at: s.since };
+  return s.lastCall ? { state: "ok", at: s.lastCall.at } : { state: "unknown", why: "not asked since the start" };
+}
+
 /** One line for the rolling management/screening messages. */
 export function formatLlmStatusLine({ roleModel = null } = {}) {
   const s = _status;

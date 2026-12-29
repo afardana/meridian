@@ -38,7 +38,7 @@ import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
 import { flowGuardRecordField } from "./flow-guard.js";
 import { exitFamilyFromReason } from "./exit-family.js";
-import { ownerTag } from "./owner-tag.js";
+import { isManualOwner, ownerTag } from "./owner-tag.js";
 import { straddleLeftoverRecordField } from "./straddle-flow.js";
 import { runupRecordFields } from "./runup-entry.js";
 import { topSourceFields } from "./top-lists.js";
@@ -92,6 +92,9 @@ export function closeScoringStamp(source, tracked, { rebaseSkipped = null } = {}
   if (rebaseSkipped) stamp.adoption_rebase_skipped = rebaseSkipped;
   return stamp;
 }
+
+/** Was this closed record the operator's position? Older records carry no `owner` (owner-tag.js reads those). */
+export const isOperatorRecord = (r) => (r?.owner ? r.owner === "operator" : isManualOwner(r));
 
 /**
  * Record-only identity fields (2026-11-25) so analytics need not infer them: owner "bot" |

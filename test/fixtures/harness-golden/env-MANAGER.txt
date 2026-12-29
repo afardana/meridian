@@ -1,0 +1,4 @@
+ENV #e5b5a5 | Tue 29 Dec 04:35 WIB (21:35 UTC) | facts read by code
+open (4 s old): 2027-SOL bot +0.4% above range 12m, open 3h | TWO-SOL bot -3.1% in range, open 2h | SOLC-SOL operator HOLD -18.3% below range 2d, open 9d
+exit rules run by code: stop -22.5%, young-token stop -10% (token < 12h at entry), trailing from +2% drop 1, take-profit +45%, harvest above range (re-centre or cash: asks the model), below range 60m, above range 720m, > 50 bins above range, never filled and > 25 bins above, low yield < 1%/24h, TVL exit < $5000, take-profit on HOLD +45%, position agent may defer a rule | not in force: thin-pool HOLD, max hold, first-entry stop, stop in grace
+services: LP study DOWN (chain scan: HTTP 500, 3m ago) | token stories NONE (0 of the last 6 lookups, 9 s ago) | prices ok (3 s) | RPC ok (4 of 4 endpoints usable) | model ok (6m)

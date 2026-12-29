@@ -77,7 +77,7 @@ function runupRange(pool, amountSol, now) {
  * One candidate's block. ctx: { deployUsd, lpStudy, activeBin, evidence, comparable } — comparable = every
  * candidate's figures cover the same window, so the fee_efficiency ranking means something.
  */
-export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploySol = null, lpStudy = null, activeBin = null, evidence, comparable = true, check = null, now = Date.now() }) {
+export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploySol = null, lpStudy = null, activeBin = null, evidence, comparable = true, check = null, extra = [], now = Date.now() }) {
   const s = config.screening;
   const window = rowWindow(pool);
   const sameWindow = window === screeningWindow();
@@ -126,6 +126,7 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
     evidence.wallets ? `smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map((w) => w.name).join(", ")})` : ""}` : null,
     activeBin != null ? `active_bin: ${activeBin}` : null,
     priceChange != null ? `1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${ti?.stats_1h?.net_buyers ?? "?"}` : null,
+    ...extra, // candidate-dossier.js, only with contextSnapshotMode on
     story ? `narrative_untrusted: ${sanitizeUntrustedPromptText(story, 500)}` : evidence.story ? `story: ${NO_STORY}` : null,
     mem ? `memory_untrusted: ${sanitizeUntrustedPromptText(mem, 700)}` : null,
   ];
@@ -133,9 +134,9 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
 }
 
 /** All blocks. `checks` = Map pool address → previewDeploy result; `activeBins` in candidate order. */
-export function candidateBlocks(passing, { deployUsd, deploySol = null, lpStudies = {}, activeBins = [], evidence, checks = new Map(), now = Date.now() }) {
+export function candidateBlocks(passing, { deployUsd, deploySol = null, lpStudies = {}, activeBins = [], evidence, checks = new Map(), extras = new Map(), now = Date.now() }) {
   const comparable = new Set(passing.map((c) => rowWindow(c.pool))).size <= 1;
-  return passing.map((c, i) => candidateBlock(c, { deployUsd, deploySol, lpStudy: lpStudies[c.pool.pool], activeBin: activeBins[i] ?? null, evidence, comparable, check: checks.get(c.pool.pool), now }));
+  return passing.map((c, i) => candidateBlock(c, { deployUsd, deploySol, lpStudy: lpStudies[c.pool.pool], activeBin: activeBins[i] ?? null, evidence, comparable, check: checks.get(c.pool.pool), extra: extras.get(c.pool.pool), now }));
 }
 
 function missingLine(evidence) {
@@ -148,8 +149,8 @@ function missingLine(evidence) {
 
 const or = (list) => (list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")}, or ${list.at(-1)}`);
 
-/** The goal text of one screening cycle. */
-export function screeningGoal({ strategyBlock, positionsLine, sol, deployAmount, timingAdvisory = null, blocks, evidence, hasDegen = false }) {
+/** The goal text of one screening cycle. `env`: the environment snapshot and the completeness line (it replaces missingLine). */
+export function screeningGoal({ strategyBlock, positionsLine, sol, deployAmount, timingAdvisory = null, blocks, evidence, hasDegen = false, env = null }) {
   const { strategy: st, screening: s, management: m } = config;
   const legs = [evidence.story ? "narrative quality" : null, "strong degen/pool-metric conviction", evidence.flow ? "ACCELERATING flow with a clean safety profile" : null].filter(Boolean);
   const degen = hasDegen ? degenPromptSentence(s) : null;
@@ -157,7 +158,7 @@ export function screeningGoal({ strategyBlock, positionsLine, sol, deployAmount,
 SCREENING CYCLE
 ${strategyBlock}
 Positions: ${positionsLine} | SOL: ${sol.toFixed(3)} | Deploy: ${deployAmount} SOL${timingAdvisory ? `\n${timingAdvisory}` : ""}
-${missingLine(evidence)}${deployCheckNote({ slippagePct: deploySlippagePctFrom(config.tx?.deploySlippagePct, { warn: null }) })}
+${env ? "" : missingLine(evidence)}${deployCheckNote({ slippagePct: deploySlippagePctFrom(config.tx?.deploySlippagePct, { warn: null }) })}${env ? `\n\n${env}` : ""}
 
 PRE-LOADED CANDIDATES (${blocks.length} pools):
 ${blocks.join("\n\n")}

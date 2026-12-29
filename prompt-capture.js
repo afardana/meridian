@@ -190,14 +190,16 @@ export function createPromptCapture({ enabled, privateNames = () => [], dir = da
   }
 
   /** One agent loop: each step's line carries only the messages added since the last one. */
-  function loop({ role, id = `${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }) {
+  function loop({ role, snapshot = null, id = `${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }) {
     let sent = 0;
     return ({ messages, answer, ...rest }) => {
       try {
         const list = Array.isArray(messages) ? messages : [];
         const from = list.length >= sent ? sent : 0;
         sent = list.length;
-        capture({ loop: id, role, ...rest, from, messages: list.slice(from), answer: answer ? { content: answer.content ?? null, ...(answer.tool_calls ? { tool_calls: answer.tool_calls.map((t) => t.function) } : {}) } : null });
+        // The environment snapshot the loop ran with (env-snapshot.js); its text once, when the model did not see it.
+        const env = snapshot ? { snapshot: snapshot.id, ...(snapshot.hidden && !from ? { snapshot_text: snapshot.hidden } : {}) } : {};
+        capture({ loop: id, role, ...env, ...rest, from, messages: list.slice(from), answer: answer ? { content: answer.content ?? null, ...(answer.tool_calls ? { tool_calls: answer.tool_calls.map((t) => t.function) } : {}) } : null });
       } catch { /* capture only */ }
     };
   }

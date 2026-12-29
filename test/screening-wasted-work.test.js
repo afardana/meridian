@@ -69,9 +69,9 @@ test("A: agentLoop takes its prompt inputs from loadPromptPortfolio; nothing els
   const loop = agent.slice(agent.indexOf("export async function agentLoop("));
   assert.match(loop, /const \[portfolio, positions\] = await loadPromptPortfolio\(agentType\);/);
   assert.doesNotMatch(loop, /getWalletBalances\(|getMyPositions\(/);
-  // portfolio / positions appear only in the read and the buildSystemPrompt call
-  assert.equal((loop.match(/\bportfolio\b/g) || []).length, 2);
-  assert.equal((loop.match(/\bpositions\b/g) || []).length, 2);
+  // portfolio / positions appear only in the read, the environment snapshot (which never reads itself) and the buildSystemPrompt call
+  assert.equal((loop.match(/\bportfolio\b/g) || []).length, 3);
+  assert.equal((loop.match(/\bpositions\b/g) || []).length, 3);
   // The CLI backend's prompt is built from the role and the tool list only.
   assert.match(agent, /const systemPrompt = buildClaudeSystemPrompt\(agentType, toolSummaries\);/);
 });

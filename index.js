@@ -45,7 +45,11 @@ import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
 import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
-import { createAgentCandles } from "./candle-cache.js";
+import { candleCache, createAgentCandles } from "./candle-cache.js";
+import { assembleContext, auditRead, candleRead, createDecisionMemory, flowRead, DOSSIER_SETTLE_MS, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
+import { contextManifest } from "./env-snapshot.js";
+import { currentContextMode, quickContext, roleContext, straddleNow } from "./env-readers.js";
+import { tokenStory } from "./token-story.js";
 import { getPoolActiveBinFresh, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange } from "./tools/dlmm.js";
 import { getTokenFlowAsset } from "./tools/token-flow.js";
 import { recordFlowReading, flushFlowReadings } from "./db/flow-reading-store.js";
@@ -63,7 +67,7 @@ import { chatRole } from "./chat-routing.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
 import "./signal-weights.js"; // registers its doc store before initAllDocStores(); lessons.js loads it only when it recalculates
-import { configKeySaves, executeTool, markPreviewRefusals, previewDeploys, previewRefusedPools, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { configKeySaves, DEPLOY_PREVIEW_BUDGET_MS, executeTool, markPreviewRefusals, previewDeploys, previewRefusedPools, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -275,7 +279,7 @@ import { extractRugSignals, evaluateRugFilter, getRugFilterConfig, formatRugTrip
 import { checkGmgnSmartExodus } from "./tools/gmgn.js";
 import { computeDevScore } from "./dev-scoring.js";
 import { bootstrapHiveMind, ensureAgentId, getHiveMindPullMode, isHiveMindEnabled, pullHiveMindLessons, pullHiveMindPresets, registerHiveMindAgent, startHiveMindBackgroundSync } from "./hivemind.js";
-import { appendDecision } from "./decision-log.js";
+import { appendDecision, getRecentDecisions } from "./decision-log.js";
 import { recordSolPrice, checkSolVolatility, getSolVolatilityStatus } from "./sol-volatility.js";
 import { formatRpcHealth, callRpcMethod } from "./tools/rpc.js";
 import { createFreshLane, startFreshLaneTimer } from "./fresh-lane-paper.js";
@@ -684,7 +688,7 @@ const _straddleDecider = createStraddleDecider({
   gather: (o) => gatherStraddleContext(o),
   // Gateway reasoning off for this question (2026-12-29 replay, scripts/harness): with it 23 of 45 answers
   // missed the time limit, some never finished; without it all 45 took under 1 s, with matching decisions.
-  ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none" }),
+  ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none", snapshot: quickContext()?.id }),
   stateBlocker: (addr, asked, row) => straddleDecisionBlocker(addr, asked, row, config.management),
   processBlocker: (addr, opts) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
   runExclusive: (check, work) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
@@ -777,9 +781,21 @@ export function installPositionAgentCore(core) {
   _agentHooks.install(core);
 }
 
+// One request budget for GeckoTerminal candles: the position agent's looks and the screener's candidate dossier.
+const agentCandles = createAgentCandles({ fetchCandles: fetchPoolCandles });
+const _poolDecisions = createDecisionMemory();
+
+/** The candidates' extra facts, fetched beside the cycle's other reads; null with contextSnapshotMode off. */
+function startCandidateDossier(passing, openPositions) {
+  if (currentContextMode() === "off") return null;
+  // A position over its range is about to be harvested; that decision fetches candles from the same source.
+  const harvestNear = () => (openPositions || []).some((p) => p.active_bin > p.upper_bin && peekTrackedPosition(p.position)?.hold_mode !== true);
+  const candles = candleRead({ reader: agentCandles, cache: candleCache, blocked: harvestNear });
+  return startDossier({ passing, reads: { prices: (c) => candles(c.pool.pool), trades: flowRead(getTokenFlowAsset), audit: auditRead(getTokenInfo) } });
+}
+
 /** Everything the agent core may read and call (position-agent-contract.md §8). */
 export function positionAgentCoreDeps() {
-  const agentCandles = createAgentCandles({ fetchCandles: fetchPoolCandles });
   const handsOff = (row) => handsOffActive(row);
   return {
     config: () => positionAgentConfig(config.management),
@@ -804,7 +820,7 @@ const AGENT_ASK = Object.freeze({ gatewayMs: 14_000, marginMs: 300 });
 function agentCompletion({ system, user, label, timeoutMs, maxTokens, urgent = false, effort, signal }) {
   const budget = Math.max(500, timeoutMs - AGENT_ASK.marginMs);
   return singleCompletion({
-    role: "MANAGER", usageRole: "AGENT", model: config.llm.managementModel, system, user, label, maxTokens, timeoutMs: budget, signal,
+    role: "MANAGER", usageRole: "AGENT", model: config.llm.managementModel, system, user, label, maxTokens, timeoutMs: budget, signal, snapshot: quickContext()?.id,
     ...(urgent ? { gatewayOnly: true, gatewayMs: budget, effort: "none" } : { gatewayMs: Math.round(Math.min(AGENT_ASK.gatewayMs, budget * 0.7)), ...(effort ? { effort } : {}) }),
   });
 }
@@ -955,7 +971,7 @@ async function gatherStraddleContext({ p, tracked, quote, proceeds }) {
   ]);
   const row = h1 || h24 || {};
   return {
-    c5, c15, c1h, quote: buy, history: getPoolDeploys(p.pool), grace_min: graceMinutesFor(tracked, cfg, "straddle"),
+    env: straddleNow(), c5, c15, c1h, quote: buy, history: getPoolDeploys(p.pool), grace_min: graceMinutesFor(tracked, cfg, "straddle"),
     pool: {
       tvl: row.tvl, volume_1h: h1?.volume, fee_tvl_1h: h1?.fee_active_tvl_ratio, volume_24h: h24?.volume, fee_tvl_24h: h24?.fee_active_tvl_ratio,
       dynamic_fee_pct: row.dynamic_fee_pct, mcap: row.token_x?.market_cap, holders: row.base_token_holders,
@@ -2944,6 +2960,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
 
+    const dossier = startCandidateDossier(passing, prePositions.positions); // not awaited: collected after the deploy checks
+
     // Pre-fetch active_bin for all passing candidates in parallel
     const activeBinResults = await Promise.allSettled(
       passing.map(({ pool }) => getActiveBin({ pool_address: pool.pool }))
@@ -2964,6 +2982,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     const timingAdvisory = formatDeployTimingAdvisory();
 
     let deployAttempted = false;
+    let attemptedPool = null;
     let deploySucceeded = false;
     let gateRefusal = null; // Q1: set when the exclusive section deferred a deploy (enforce only)
     candidatesReachedLLM = true; // ≥1 candidate survived the funnel and is being evaluated by the LLM
@@ -3002,9 +3021,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
     screenPollPhase("llm"); // Q1 shadow bookkeeping
     // The deploy check of each candidate, on a fresh pool read right before the question: in parallel, 4 s
     // for all of them. It marks a block; no candidate is dropped, and the check at the call decides.
-    const checks = await previewDeploys(passing.map((c) => c.pool), {
-      amountSol: deployAmount, positions: prePositions.positions, balanceSol: currentBalance.sol, solPriceUsd: currentBalance.sol_price,
-    });
+    const previewFacts = { amountSol: deployAmount, positions: prePositions.positions, balanceSol: currentBalance.sol, solPriceUsd: currentBalance.sol_price };
+    const activeBins = activeBinResults.map((r) => (r.status === "fulfilled" ? r.value?.binId : null));
+    const previewUntil = Date.now() + DEPLOY_PREVIEW_BUDGET_MS;
+    const checks = await previewDeploys(passing.map((c) => c.pool), previewFacts);
+    if (dossier && currentContextMode() === "on") {
+      await retryMissing({ passing, checks, bins: activeBins, untilMs: previewUntil, rerunChecks: (pools, budgetMs) => (_discoveryRateGate.isPaused(Date.now()) ? [] : previewDeploys(pools, previewFacts, { budgetMs })), readBin: (pool) => getActiveBin({ pool_address: pool }) });
+    }
     // Third and last "do not ask again" check, on the fresh deploy checks: a refused pool the model has already
     // been shown is no reason to ask again, nor to ask again about the pools it declined beside it.
     const preview = previewSkipDecision({
@@ -3019,24 +3042,33 @@ export async function runScreeningCycle({ silent = false } = {}) {
       return screenReport;
     }
     const evidence = cycleEvidence(passing, { lpStudies, trackedWallets: trackedLpWalletCount() });
+    // The situation and each candidate's dossier (null: mode off). Shadow waits for nothing: what is there is logged.
+    let context = dossier ? roleContext("SCREENER", { wallet: currentBalance, positions: prePositions, sizeSol: deployAmount }) : null;
+    let told = null;
+    if (context) try {
+      told = assembleContext({
+        context, manifest: contextManifest, passing, checks, lpStudies, bins: activeBins, memory: _poolDecisions, decisions: getRecentDecisions(100),
+        parts: await dossier.collect(context.shown ? Math.min(DOSSIER_SETTLE_MS, previewUntil - Date.now()) : 0), hasStory: (c) => tokenStory(c.n) != null,
+        lpAsked: new Set(config.screening.lpStudyEnabled ? passing.slice(0, config.screening.lpStudyMaxPools ?? 4).map((c) => c.pool.pool) : []),
+      });
+      log("context", told.line);
+    } catch (e) { context = told = null; log("context_warn", `[CONTEXT] role=SCREENER: not built (${e?.name || "error"}), asking without it`); }
     const goal = screeningGoal({
       strategyBlock,
       positionsLine: `${positionsTowardCap(prePositions.positions)}/${config.risk.maxPositions}${config.risk.maxPositionsExcludeHold === true ? ` (held positions excluded; ${prePositions.total_positions} open in total)` : ""}`,
-      sol: currentBalance.sol, deployAmount, timingAdvisory, evidence,
-      blocks: candidateBlocks(passing, {
-        deployUsd, deploySol: deployAmount, lpStudies, evidence, checks,
-        activeBins: activeBinResults.map((r) => (r.status === "fulfilled" ? r.value?.binId : null)),
-      }),
+      sol: currentBalance.sol, deployAmount, timingAdvisory, evidence, env: told?.env,
+      blocks: candidateBlocks(told?.passing ?? passing, { deployUsd, deploySol: deployAmount, lpStudies, evidence, checks, activeBins, extras: told?.extras }),
       hasDegen: passing.some((c) => c.pool?._degenLane),
     });
     const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
         candidateFacts: (addr) => factsOfCandidate(passing.find((c) => c.pool?.pool === addr)?.pool),
+        context,
         defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
         // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
         ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
         onToolStart: async ({ name, args: input }) => {
           if (TX_TOOLS.has(name)) screenPollPhase("deploy"); // Q1 shadow bookkeeping
-          if (name === "deploy_position") deployAttempted = true;
+          if (name === "deploy_position") { deployAttempted = true; attemptedPool = input?.pool_address ?? attemptedPool; }
           let poolName = null;
           if (input?.pool_address) {
             poolName = passing.find(c => c.pool?.pool === input.pool_address)?.pool?.name;
@@ -3077,6 +3109,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     rememberRefusals({ passing, checks, memory: _refusalMemory, declined: outcome.declined !== "keep" && !deploySucceeded, now: Date.now() });
     if (outcome.clearVerdictCache) _verdictCache.clear(); // the book changed — stale NO-DEPLOY judgments no longer apply
     for (const [k, v] of outcome.verdictEntries) _verdictCache.set(k, v);
+    if (deployAttempted || !noToolFallback) _poolDecisions.note(passing, { attempted: attemptedPool, deployed: deploySucceeded ? attemptedPool : null });
     const funnelAppend = buildFunnelReport(funnelStageCounts, funnelAllFiltered);
     if (noToolFallback) {
       // Model declined to emit a tool call this cycle — present as a calm info

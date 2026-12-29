@@ -4893,8 +4893,8 @@ function applyTwapWickGuard(pos, currentPnlPct, mgmtConfig) {
 //
 // Unknown age (null) → NOT young → never tightens (fail open). Firing routes
 // through the same confirm-tick + gateExit TWAP wick guard as the plain stop.
-const DEFAULT_YOUNG_STOP_PCT = -10;
-const DEFAULT_YOUNG_STOP_MAX_AGE_HOURS = 12;
+export const DEFAULT_YOUNG_STOP_PCT = -10;
+export const DEFAULT_YOUNG_STOP_MAX_AGE_HOURS = 12;
 const YOUNG_STOP_SHADOW_LOG_INTERVAL_MS = 60 * 60 * 1000; // rate-limit shadow would-close to 1/hr per position
 
 /**

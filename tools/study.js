@@ -44,12 +44,19 @@ const _cache = new Map();   // pool → { at, ttl, render }
 const _running = new Map(); // pool → promise
 const _pauses = new Map();  // source (or "chain scan:<pool>") → { until, error }
 const _logged = new Map();  // cause → time
+let _lastRun = null;          // the newest finished study: { at, ok, degraded, why }
 let _chainTimeouts = 0;
 let _active = 0;
 const _waiting = [];
 
 export function resetStudyForTests() {
-  _cache.clear(); _running.clear(); _pauses.clear(); _logged.clear(); _chainTimeouts = 0;
+  _cache.clear(); _running.clear(); _pauses.clear(); _logged.clear(); _chainTimeouts = 0; _lastRun = null;
+}
+
+/** How the last study of this process went (env-snapshot.js). No request. */
+export function lpStudyState() {
+  if (!_lastRun) return { state: "unknown", why: "not asked since the start" };
+  return { state: !_lastRun.ok ? "down" : _lastRun.degraded ? "degraded" : "ok", why: _lastRun.why, at: _lastRun.at };
 }
 
 /** The operator's own key, or null; the example file's placeholder is not a key. */
@@ -139,6 +146,7 @@ async function study(pool, budget) {
   const fail = (e) => { failures.push(e); if (!e.paused) noteFailure(e, pool); };
   const finish = (render, degraded) => {
     cost.elapsed_ms = Date.now() - startedAt;
+    _lastRun = { at: Date.now(), ok: true, degraded, why: degraded && failures.length ? `${failures.at(-1).source}: ${failures.at(-1).why}` : null };
     const full = (limit) => ({
       ...render(limit),
       ...(degraded ? { degraded: true } : {}),
@@ -202,6 +210,8 @@ async function study(pool, budget) {
     if (!key) failures.unshift(new StudySourceError("LPAgent", "not asked: LPAGENT_API_KEY is not set"));
     cost.elapsed_ms = Date.now() - startedAt;
     const tried = failures.map((e) => ({ source: e.source, why: e.why }));
+    const cause = failures.find((e) => e.source === "chain scan") ?? failures.at(-1);
+    if (!failures.some((e) => e.budget)) _lastRun = { at: Date.now(), ok: false, degraded: true, why: `${cause.source}: ${cause.why}` };
     return () => ({
       pool,
       error: `LP study failed, there is no data on this pool's LPs: ${tried.map((t) => `${t.source}: ${t.why}`).join("; ")}. Do not guess what top LPs do here.`,

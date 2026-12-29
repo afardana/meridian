@@ -548,7 +548,7 @@ test("shadow wiring in index.js: refusal note, first tick hooks, phases (source-
   assert.match(IDX, /const registration = registerExitSignal\([^\n]+\n\s+readingGuardAfter\([^\n]+\n\s+if \(screenFirstTick\) _screenPollShadow\.noteEvaluation\(\{ family: exit\?\.family \?\? null, pnl_pct: p\.pnl_pct, registered: !!exit\?\.action && Number\(registration\?\.count\) >= 1, fired: !!\(exit\?\.action && registration\?\.fire\) \}\);/);
   assert.match(IDX, /\} finally \{\n(?:\s+\/\/[^\n]*\n)+\s+if \(resumeCloses\) await finishHalfClosed\(\)[^\n]*\n\s+if \(screenFirstTick\) _screenPollShadow\.finishFirstTick\(\);[^\n]*\n\s+_pnlPollBusy = false;\n\s+_pnlPollTickActive = false;/);
   assert.match(IDX, /function screenPollPhase\(phase\) \{\n\s+if \(_screeningCycleMode === "shadow"\) _screenPollShadow\.setPhase\(phase\);\n\}/);
-  assert.match(IDX, /screenPollPhase\("llm"\);[\s\S]{0,3400}?const \{ content, noToolFallback \} = await agentLoop\(goal, /);
+  assert.match(IDX, /screenPollPhase\("llm"\);[\s\S]{0,4200}?const \{ content, noToolFallback \} = await agentLoop\(goal, /);
   assert.match(IDX, /if \(TX_TOOLS\.has\(name\)\) screenPollPhase\("deploy"\);/);
   assert.match(IDX, /if \(TX_TOOLS\.has\(name\)\) screenPollPhase\("llm"\);/);
   assert.match(IDX, /\}\);\n\s+screenPollPhase\("other"\);[^\n]*\n(\s+\/\/[^\n]*\n)+\s+const outcome = screeningOutcomeBookkeeping\(\{/);
