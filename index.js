@@ -682,7 +682,9 @@ const _straddleDecider = createStraddleDecider({
     return retry && Date.now() < retry.retryAt ? "a failed close of this position is backing off" : null;
   },
   gather: (o) => gatherStraddleContext(o),
-  ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision" }),
+  // Gateway reasoning off for this question (2026-12-29 replay, scripts/harness): with it 23 of 45 answers
+  // missed the time limit, some never finished; without it all 45 took under 1 s, with matching decisions.
+  ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none" }),
   stateBlocker: (addr, asked, row) => straddleDecisionBlocker(addr, asked, row, config.management),
   processBlocker: (addr, opts) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
   runExclusive: (check, work) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),

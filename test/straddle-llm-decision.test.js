@@ -571,3 +571,9 @@ test("a retried cash-out end to end: executed is true only once the position is 
   assert.equal(got.close_retry.tracked.closed, true); assert.equal(got.close_retry.html.length, 1, "one decision message");
   assert.deepEqual(got.close_unconfirmed.after[1], [false, "the close did not complete: sent, not confirmed closed"]);
 });
+
+test("index.js asks the straddle question without gateway reasoning; no other question changes", () => {
+  const src = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
+  assert.match(src, /label: "straddle_decision", effort: "none" \}\)/);
+  assert.equal(src.match(/effort: "none"/g).length, 2, "this one and the position agent at a rule breach");
+});
