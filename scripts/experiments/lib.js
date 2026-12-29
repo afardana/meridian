@@ -1466,7 +1466,27 @@ function reportTopLists(def, records, { now = Date.now() } = {}) {
   };
 }
 
+/** Deploys the screener researched first, beside the bot's other deploys of the same period (docs/experiments/deploy-research.md). Report only. */
+function reportDeployResearch(def, records, { now = Date.now() } = {}) {
+  const bot = records.filter((r) => !isRebalanceLeg(r) && recordOwner(r) === "bot");
+  const mine = bot.filter((r) => r.deploy_research);
+  const openedAt = (r) => tsOf(r) - (num(r.minutes_held) ?? 0) * 60_000;
+  const since = mine.length ? Math.min(...mine.map(openedAt)) : null;
+  const others = since == null ? [] : bot.filter((r) => !r.deploy_research && openedAt(r) >= since);
+  const side = (list) => {
+    const net = list.reduce((a, r) => a + (netSol(r) ?? 0), 0), pcts = list.map((r) => num(r.pnl_pct)).filter((v) => v != null);
+    return { n: list.length, net_sol: r6(net), net_sol_without_best: list.length ? r6(net - Math.max(...list.map((r) => netSol(r) ?? 0))) : null, mean_pct: pcts.length ? r4(pcts.reduce((a, b) => a + b, 0) / pcts.length) : null, disasters: list.filter(isDisaster).length };
+  };
+  const days = since == null ? null : (now - since) / DAY_MS;
+  return {
+    n: mine.length, days: days == null ? null : r4(days), researched: side(mine), not_researched_same_period: side(others), changed_after_check: mine.filter((r) => r.deploy_research.changed_after_check === true).length,
+    review_due: mine.length >= 20 || (days != null && days >= 30),
+    note: "report at 20 closes of researched deploys or 30 days after the first; the model chooses when to research, so the two groups differ from the start and the comparison proves nothing — the operator decides, never automatic",
+  };
+}
+
 const REPORTERS = {
+  report_deploy_research: reportDeployResearch,
   report_top_lists: reportTopLists,
   report_position_agent: (def, records, { now }) => gradePositionAgent({ records, now }),
   report_runup_entry: reportRunupEntry,

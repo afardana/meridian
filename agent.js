@@ -17,6 +17,7 @@ import { config, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL, FALLBACK_LLM_MODEL, no
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
+import { RESEARCH_TOOL_NAMES, RESEARCH_TOOLS } from "./deploy-research-config.js"; // options.research (llm.deployResearchMode)
 import { loopContext } from "./env-readers.js"; // the situation every role reads (llm.contextSnapshotMode)
 import { jsonForModel } from "./market-pnl.js";
 import { toolResultForModel } from "./model-view.js";
@@ -211,11 +212,11 @@ function routeFor(model, role) {
 const failureLine = (gw, t0) => `after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${gw.reason}${gw.detail ? ` — ${gw.detail}` : ""}${gw.outage ? "" : " (no outage)"}`;
 
 /** One attempt on the gateway as primary, in the request shape of llm-router.js. Never throws. */
-function askPrimaryGateway({ route, role, messages, tools, toolChoice, maxTokens, gateway = primaryGateway, signal }) {
+function askPrimaryGateway({ route, role, messages, tools, toolChoice, maxTokens, gateway = primaryGateway, signal, parallelReads = false }) {
   return gateway.attempt({
     model: route.gatewayModel, messages: gatewayMessages(messages, role), tools, toolChoice,
     temperature: config.llm.temperature, maxTokens: primaryOutputTokens(maxTokens, route.effort),
-    optional: primaryOptionalFields({ role, effort: route.effort, hasTools: !!tools?.length }), signal,
+    optional: primaryOptionalFields({ role, effort: route.effort, hasTools: !!tools?.length, parallelReads }), signal,
   });
 }
 
@@ -514,9 +515,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const trace = options.decisionTrace;
   try {
     const result = await runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, options);
+    options.research?.finish(result.noToolFallback ? "no decision" : "no deploy call after it"); // nothing when a deploy call ended it
     trace?.done(result);
     return result;
   } catch (error) {
+    options.research?.finish("the loop failed");
     trace?.error();
     throw error;
   }
@@ -530,6 +533,9 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
   // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
   // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js); false = none at all.
   const { defaultRangeDeploys = false, candidateFacts = null, context = null, decisionTrace = null } = options;
+  // research (deploy-research.js): the screening cycle's session for optional reads before the deploy decision.
+  // Only a SCREENER loop that is no chat takes one; every other question runs as if none had been passed.
+  const research = agentType === "SCREENER" && !interactive ? options.research ?? null : null;
   // The provider order: a gateway/default role starts on the gateway (llm-router.js); a claude-cli/ or
   // plain id behaves as it always has.
   const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, agentType);
@@ -555,8 +561,8 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
   const NO_RETRY_TOOLS = new Set(["deploy_position"]);
   const firedOnce = new Set();
   const mustUseRealTool = shouldRequireRealToolUse(goal, agentType, interactive);
-  const offeredTools = getToolsForRole(agentType, goal); // the schemas every provider is sent
-  const permitted = permittedTools(agentType); // what may run
+  let offeredTools = getToolsForRole(agentType, goal); // the schemas every provider is sent
+  const permitted = permittedTools(agentType, { research: !!research }); // what may run
   let sawToolCall = false; // a permitted tool was called (a refused one is not tool use)
   let sawTxCall = false; // a transaction tool was called (executed or refused by its checks)
   let deployAddressRefusals = 0; // deploy_position calls answered without using the attempt
@@ -564,7 +570,8 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
   // judgment on the candidates, so the next cycle shows them again (screening-poller.js).
   const deployNeverTried = () => agentType === "SCREENER" && deployAddressRefusals > 0 && !firedOnce.has("deploy_position");
   let noToolRetryCount = 0;
-  const captureStep = promptCapture.loop({ role: agentType, snapshot: env });
+  const captureLoop = promptCapture.loop({ role: agentType, snapshot: env });
+  const captureStep = research ? (line) => captureLoop({ ...line, label: "deploy_research" }) : captureLoop;
   let deployRefusal = null; // why this loop's deploy attempt was refused: a repeated call is told the same
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
   
@@ -585,6 +592,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
   for (let step = 0; step < maxSteps; step++) {
     log("agent", `Step ${step + 1}/${maxSteps}`);
     decisionTrace?.step();
+    if (research) offeredTools = getToolsForRole(agentType, goal, { research: research.open() ? "open" : "over" });
     let fromGateway = false; // the internal gateway answered this step, first or as a fallback
 
     try {
@@ -616,7 +624,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           // provider-neutral (gatewayMessages / buildTranscript / plain OpenAI fields).
           if (viaRouter && usedModel === activeModel) {
             const t0 = Date.now();
-            const gw = await askPrimaryGateway({ route, role: agentType, messages, tools: offeredTools, toolChoice, maxTokens: maxOutputTokens ?? config.llm.maxTokens });
+            const gw = await askPrimaryGateway({ route, role: agentType, messages, tools: offeredTools, toolChoice, maxTokens: maxOutputTokens ?? config.llm.maxTokens, parallelReads: research?.open() === true });
             if (gw.ok) {
               response = { choices: [{ message: gw.message }] };
               fromGateway = true;
@@ -871,7 +879,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           }
           messages.push({
             role: providerMode === "system" ? "system" : "user",
-            content: providerMode === "system"
+            content: research?.rounds() ? `${providerMode === "system" ? "" : "[SYSTEM REMINDER]\n"}That is neither a deploy_position call nor an answer that begins with NO DEPLOY. Give one of the two now.` : providerMode === "system"
               ? "You have not used any tool yet. This request requires real tool execution or live tool-backed data. Do not answer from memory or inference. Call the appropriate tool first, then report only the real result."
               : "[SYSTEM REMINDER]\nYou have not used any tool yet. This request requires real tool execution or live tool-backed data. Do not answer from memory or inference. Call the appropriate tool first, then report only the real result.",
           });
@@ -893,6 +901,18 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           tool_call_id: toolCall.id,
           content: JSON.stringify({ error: `Tool ${name} is not available to this role. Nothing was executed.` }),
         };
+      };
+
+      // One read of the research phase: answered by its session, never by the executor. It is not "tool use" for the
+      // guard above, so a text that claims a deploy is still refused.
+      const runResearchRead = async (toolCall, allowed, why) => {
+        const name = toolNameOf(toolCall);
+        let args = {};
+        try { args = JSON.parse(toolCall.function.arguments || "{}"); } catch { /* the session refuses it */ }
+        const sanitized = sanitizeModelToolArgs(name, args, RESEARCH_TOOLS);
+        if (sanitized.dropped.length) log("agent", droppedArgsLogLine(name, sanitized.dropped));
+        const result = allowed ? await research.read(name, sanitized.args) : { not_available: why };
+        return { role: "tool", tool_call_id: toolCall.id, content: jsonForModel(result) };
       };
 
       const firedBefore = new Set(firedOnce); // once-per-session tools used up before this answer
@@ -934,6 +954,18 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
               reason: "pool_address must be the pool's address (base58, 32-44 characters, no spaces), not its name. Nothing was executed and the deploy attempt is not used. Call deploy_position again with the address given for that pool (in a candidate block: pool_address on the POOL line).",
             }),
           };
+        }
+        // After research the chosen pool is read again; what changed goes to the model once (deploy-research.js).
+        if (research && functionName === "deploy_position" && !firedOnce.has(functionName)) {
+          const held = await research.beforeDeploy(functionArgs.pool_address, step);
+          if (held) {
+            if (held.final) {
+              firedOnce.add(functionName);
+              deployRefusal = held.result.reason;
+              decisionTrace?.tool({ name: functionName, args: functionArgs, result: held.result });
+            }
+            return { role: "tool", tool_call_id: toolCall.id, content: JSON.stringify(held.result) };
+          }
         }
         sawToolCall = true;
         if (TX_TOOLS.has(functionName)) sawTxCall = true;
@@ -979,6 +1011,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           : executeTool(functionName, functionArgs, { atTurn }));
         const result = typeof toolGate === "function" ? await toolGate(functionName, execute, functionArgs) : await execute();
         if (TX_TOOLS.has(functionName)) decisionTrace?.tool({ name: functionName, args: functionArgs, result });
+        if (functionName === "deploy_position" && result?.position) research?.deployed(result.position);
         await onToolFinish?.({
           name: functionName,
           args: functionArgs,
@@ -1015,14 +1048,27 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
       // Tools that send transactions run one at a time in the order of the calls, so each one's
       // checks (free slots, duplicates, balance) see what the previous one did. The rest run in parallel.
       let lastTx = null;
+      const reads = research ? msg.tool_calls.filter((t) => RESEARCH_TOOL_NAMES.includes(toolNameOf(t))) : [];
+      const round = research?.startRound(reads, { withDeploy: msg.tool_calls.some((t) => toolNameOf(t) === "deploy_position") });
+      const readsBefore = research?.readsSoFar();
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
         if (!permitted.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
+        if (reads.includes(toolCall)) return runResearchRead(toolCall, reads.indexOf(toolCall) < round.n, round.why);
         if (!TX_TOOLS.has(toolNameOf(toolCall))) return usedModel === GATEWAY_ROLE_ID ? limitReads(() => runToolCall(toolCall)) : runToolCall(toolCall);
         lastTx = lastTx ? lastTx.then(() => runToolCall(toolCall)) : runToolCall(toolCall);
         return lastTx;
       }));
 
       messages.push(...toolResults);
+      if (reads.length) {
+        if (round.n) research.logRound(readsBefore);
+        const note = research.afterRound();
+        if (note) messages.push(providerMode === "system" ? { role: "system", content: note } : { role: "user", content: `[SYSTEM REMINDER]\n${note}` });
+        if (research.exhausted()) {
+          log("agent", "Giving up: the model still asks for data after its research was over");
+          return { content: "No action this cycle — the model kept asking for data after its research was over. Will retry on the next cycle.", userMessage: goal, noToolFallback: true };
+        }
+      }
     } catch (error) {
       log("error", `Agent loop error at step ${step}: ${error.message}`);
 

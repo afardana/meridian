@@ -22,7 +22,7 @@ import { getTrackedPositions, peekTrackedPosition } from "./state.js";
 import { isAddressShaped } from "./tool-args.js";
 import { fmtWib } from "./wib-time.js";
 
-export const FEED_LIMITS = Object.freeze({ entries: 150, bytes: 290_000, reason: 1500, candidates: 8, facts: 8, short: 160, label: 40 });
+export const FEED_LIMITS = Object.freeze({ entries: 150, bytes: 290_000, reason: 1500, candidates: 8, facts: 8, short: 160, label: 40, reads: 6 });
 const KINDS = ["deploy", "straddle", "management", "position_agent"];
 const ACTIONS = ["deployed", "declined", "refused", "cash_out", "recentre", "close", "claim", "hold", "defer", "let_rule_act", "note", "no_answer"];
 const MODELS = ["Gateway model", "Claude Fable", "Claude Opus", "Claude Sonnet", "Claude Haiku", "Fallback model"];
@@ -205,6 +205,16 @@ const oneOf = (list, v) => (list.includes(v) ? v : null);
 const address = (v) => (isAddressShaped(v) ? v : null);
 const newId = () => `d_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
 
+/** What the screener read before it decided (deploy-research.js), or null. */
+function researchOf(r, line) {
+  if (!r || !(num(r.rounds, 0) > 0)) return null;
+  return {
+    rounds: num(r.rounds, 0),
+    reads: (Array.isArray(r.reads) ? r.reads : []).slice(0, FEED_LIMITS.reads).map((x) => ({ what: line(x?.what, FEED_LIMITS.label), pair: line(x?.pair, FEED_LIMITS.label), ok: x?.ok === true, ms: num(x?.ms, 0) })).filter((x) => x.what),
+    seconds: num(r.seconds, 1), changed_after_check: r.changed_after_check === true,
+  };
+}
+
 /** Exactly the contract's fields, each cleaned; null when it is no entry. `own` = operator texts to leave out. */
 export function buildEntry(e, own = []) {
   const at = isoOf(e.at ?? Date.now());
@@ -223,7 +233,7 @@ export function buildEntry(e, own = []) {
       pair: line(c.pair, FEED_LIMITS.label), pool: address(c.pool), chosen: c.chosen === true, check: oneOf(["ok", "refused", "unknown"], c.check) ?? "unknown", check_why: line(c.check_why),
     })),
     facts: (e.facts ?? []).map((f) => ({ label: line(f.label, FEED_LIMITS.label), value: line(f.value, 80) })).filter((f) => f.label && f.value).slice(0, FEED_LIMITS.facts),
-    research: null, context: null,
+    research: researchOf(e.research, line), context: null,
   };
 }
 
@@ -255,7 +265,10 @@ export function feedProblems(doc) {
     at([null, "full", "low"].includes(e.conviction), "conviction"); at([null, true, false].includes(e.executed), "executed");
     at(Array.isArray(e.candidates) && e.candidates.length <= FEED_LIMITS.candidates && e.candidates.every((c) => text(c.pair, FEED_LIMITS.label) && (c.pool === null || isAddressShaped(c.pool)) && typeof c.chosen === "boolean" && ["ok", "refused", "unknown"].includes(c.check) && text(c.check_why, FEED_LIMITS.short)), "candidates");
     at(Array.isArray(e.facts) && e.facts.length <= FEED_LIMITS.facts && e.facts.every((f) => f.label && f.value && text(f.label, FEED_LIMITS.label) && text(f.value, 80)), "facts");
-    at(e.research === null && e.context === null, "research/context");
+    const r = e.research;
+    at(r === null || (JSON.stringify(Object.keys(r)) === '["rounds","reads","seconds","changed_after_check"]' && Number.isInteger(r.rounds) && r.rounds > 0 && number(r.seconds) && typeof r.changed_after_check === "boolean" && Array.isArray(r.reads) && r.reads.length <= FEED_LIMITS.reads
+      && r.reads.every((x) => JSON.stringify(Object.keys(x)) === '["what","pair","ok","ms"]' && !!x.what && text(x.what, FEED_LIMITS.label) && text(x.pair, FEED_LIMITS.label) && typeof x.ok === "boolean" && number(x.ms))), "research");
+    at(e.context === null, "context");
   });
   return out;
 }
@@ -348,8 +361,8 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
     };
   }
 
-  /** A screening cycle that asked the model: one entry. */
-  function screeningTrace({ passing = [], checks = new Map() } = {}) {
+  /** A screening cycle that asked the model: one entry. `research()`: what it read before deciding, or null. */
+  function screeningTrace({ passing = [], checks = new Map(), research = null } = {}) {
     return trace(({ content, failed, tools, by }) => {
       const call = tools.find((t) => t.name === "deploy_position");
       const bare = (s) => String(s ?? "").replace(/[*_`]/g, "").replace(/\s+[(—–:-].*$/, "").replace(/^[^\p{L}\p{N}]+/u, "").replace(/[\s.,:;]+$/, "").replace(/-SOL$/i, "").toLowerCase();
@@ -366,7 +379,7 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
       const best = bare(/BEST LOOKING CANDIDATE[^\p{L}\p{N}]*([^\n]+)/iu.exec(content ?? "")?.[1]);
       const about = chosen ?? (passing.length === 1 ? passing[0] : e.action === "declined" ? passing.find((c) => best && bare(c.pool?.name) === best) : null);
       put([{
-        ...e, ...(about && !chosen ? { pair: about.pool?.name, pool: about.pool?.pool } : {}), facts: candidateFacts(about),
+        ...e, ...(about && !chosen ? { pair: about.pool?.name, pool: about.pool?.pool } : {}), facts: candidateFacts(about), research: research?.() ?? null,
         candidates: passing.map((c) => { const k = checks.get(c.pool?.pool); return { pair: c.pool?.name, pool: c.pool?.pool, chosen: c === chosen, check: k?.status, check_why: k?.status === "ok" ? null : k?.reason }; }),
       }]);
     });

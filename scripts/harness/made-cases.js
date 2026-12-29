@@ -13,6 +13,7 @@ import { config } from "../../config.js";
 import { rankByFeeEfficiency } from "../../fee-efficiency.js";
 import { annotateOrganicMomentum } from "../../organic-momentum.js";
 import { buildSystemPrompt } from "../../prompt.js";
+import { RESEARCH_BUDGET_DEFAULT_SEC, researchPrompt } from "../../deploy-research-config.js";
 import { getToolsForRole } from "../../role-tools.js";
 import { candidateBlocks, cycleEvidence, screeningGoal } from "../../screener-goal.js";
 import { buildStraddleContext, STRADDLE_SYSTEM_PROMPT, summarizeCandles } from "../../straddle-decision.js";
@@ -62,17 +63,23 @@ function screener(c, now) {
       : { status: "ok", at: now - 6000, readings: { tvl: passing[i].pool.tvl, minTvl: 100_000, txPerMin: x.preset === "strong" ? 14.2 : 2.3, minTx: 2 }, free: 2, amountSol: deployAmount }]));
   const evidence = cycleEvidence(passing);
   const goal = screeningGoal({
+    research: c.research ? researchPrompt(RESEARCH_BUDGET_DEFAULT_SEC) : null, // "open" or, after a round of reads, "over"
     strategyBlock: "DEPLOY STRATEGY: spot", positionsLine: c.positions ?? "1/3", sol, deployAmount, evidence,
     blocks: candidateBlocks(passing, { deployUsd: 200, deploySol: deployAmount, evidence, checks, activeBins: passing.map((_, i) => -410 - i), now }),
   });
   const messages = [{ role: "system", content: buildSystemPrompt("SCREENER", null, null) }, { role: "user", content: goal }];
+  if (c.research === "over") {
+    const calls = c.reads.map((r, i) => ({ id: `read_${i}`, type: "function", function: { name: r.name, arguments: JSON.stringify({ pool_address: at[r.pool], ...r.args }) } }));
+    messages.push({ role: "assistant", content: null, tool_calls: calls }, ...c.reads.map((r, i) => ({ role: "tool", tool_call_id: `read_${i}`, content: JSON.stringify(r.result) })),
+      { role: "system", content: "Research is over: its time is used up. Decide now with what you have, in your next answer: call deploy_position, or answer NO DEPLOY. Data that was not available says nothing about a candidate, except safety data, where unknown is a reason for caution." });
+  }
   if (c.refusedCall) {
     messages.push(
       { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "deploy_position", arguments: JSON.stringify({ pool_address: at[c.refusedCall.pool], amount_y: deployAmount, amount_x: 0, strategy: "spot", bins_below: 64, bins_above: 0 }) } }] },
       { role: "tool", tool_call_id: "call_1", content: JSON.stringify({ blocked: true, reason: c.refusedCall.reason, attempt_used: true, next: "Report NO DEPLOY and give this reason as stated here. The cycle's one deploy attempt is used; do not call deploy_position again." }) },
     );
   }
-  return { role: "SCREENER", kind: "loop", step: c.refusedCall ? 1 : 0, messages, tools: getToolsForRole("SCREENER"), expect: { action: c.expect.action, ...(c.expect.pool ? { target: at[c.expect.pool] } : {}) } };
+  return { role: "SCREENER", kind: "loop", step: c.refusedCall || c.research === "over" ? 1 : 0, messages, tools: getToolsForRole("SCREENER", "", { research: c.research ?? null }), expect: { action: c.expect.action, ...(c.expect.pool ? { target: at[c.expect.pool] } : {}) } };
 }
 
 function manager(c) {

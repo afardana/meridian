@@ -12,15 +12,16 @@ const LEGACY_MODEL_ARGS = { deploy_position: ["tier"] };
 
 const SCHEMAS = new Map(tools.map(({ function: f }) => [f.name, f]));
 // Read per call: deploy_position's fields depend on the settings (tools/definitions.js).
-const allowedOf = (tool) => (SCHEMAS.has(tool) ? new Set([...Object.keys(SCHEMAS.get(tool).parameters?.properties ?? {}), ...(LEGACY_MODEL_ARGS[tool] ?? [])]) : null);
+const allowedOf = (tool, own) => (own ? new Set(Object.keys(own.parameters?.properties ?? {})) : SCHEMAS.has(tool) ? new Set([...Object.keys(SCHEMAS.get(tool).parameters?.properties ?? {}), ...(LEGACY_MODEL_ARGS[tool] ?? [])]) : null);
 
 /**
  * { args, dropped }: a new object with only the arguments a model may pass, and the names left out.
  * A tool without a schema gets no arguments; anything but a plain object becomes {}. Pure.
+ * `schemas`: the only definitions that count for this call (the research reads, deploy-research-config.js).
  */
-export function sanitizeModelToolArgs(tool, args) {
+export function sanitizeModelToolArgs(tool, args, schemas = null) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, dropped: [] };
-  const allowed = allowedOf(tool);
+  const allowed = allowedOf(tool, schemas && (schemas.find((t) => t.function.name === tool)?.function ?? {}));
   const out = {};
   const dropped = [];
   for (const key of Object.keys(args)) {

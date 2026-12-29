@@ -79,7 +79,7 @@ export function harvestNear(p, tracked = null) {
  */
 export function createDossierCandles({ fetchCandles, agentSent = () => 0, refused = () => false, blocked = () => false, now = Date.now, cache = createCandleCache({ now }) }) {
   let sent = [];
-  return async (pool) => {
+  const read = async (pool) => {
     let candles = cache.get(pool, "5m", DAY_OF_5M);
     if (!candles) {
       if (blocked()) return { ok: false, why: "left to a harvest that is near" };
@@ -94,6 +94,8 @@ export function createDossierCandles({ fetchCandles, agentSent = () => 0, refuse
     const data = candles?.length ? priceHistory(candles, at) : null;
     return data ? { ok: true, data, at } : { ok: false, why: "no usable candles" };
   };
+  read.sentLastMinute = () => sent.filter((t) => now() - t < 60_000).length;
+  return read;
 }
 
 // ── The cycle's reads ────────────────────────────────────────────────────────

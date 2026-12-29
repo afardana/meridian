@@ -349,7 +349,7 @@ const HAS_DOTENV = fs.existsSync(path.join(ROOT, ".env")); // it would win over 
 test("--dry-run and a run without --yes ask nothing", { skip: HAS_DOTENV }, async () => {
   const dry = await run(["--dry-run", "--variant", "effort-none", "--repeats", "2"]);
   assert.deepEqual([dry.code, dry.hits, dry.files.length], [0, 0, 0], dry.stderr);
-  assert.match(dry.stdout, /Calls: 72 = 18 cases × 2 variant\(s\) \(current, effort-none\) × 2 repeat\(s\) × 1 provider\(s\) \(gateway\), all at once/);
+  assert.match(dry.stdout, /Calls: 84 = 21 cases × 2 variant\(s\) \(current, effort-none\) × 2 repeat\(s\) × 1 provider\(s\) \(gateway\), all at once/);
   assert.match(dry.stdout, /Prompt tokens, estimated: \d+,\d+/);
   const unsure = await run(["--kind", "straddle_decision", "--repeats", "1"]);
   assert.deepEqual([unsure.code, unsure.hits], [2, 0]); assert.match(unsure.stdout, /Calls: 3 =[\s\S]*Add --yes/);
@@ -363,11 +363,11 @@ test("a real run: result file 0600 in the data folder; no model id, host or key 
   fs.writeFileSync(variant, "export function transform(r) { r.messages[0].content = r.messages[0].content.slice(0, 500); return r; }\n");
   const r = await run(["--yes", "--repeats", "2", "--variant", `short=${variant}`]);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.hits, 18 * 2 * 2 + 1, "each once, the 429 once more");
+  assert.equal(r.hits, 21 * 2 * 2 + 1, "each once, the 429 once more");
   assert.equal(r.files.length, 1);
   assert.equal(fs.statSync(r.files[0]).mode & 0o777, 0o600);
   const raw = fs.readFileSync(r.files[0], "utf8"), result = JSON.parse(raw);
-  assert.deepEqual([result.runs.length, result.runs.reduce((n, x) => n + x.rate_limited, 0), result.runs.filter((x) => !x.answered).length], [72, 1, 1]);
+  assert.deepEqual([result.runs.length, result.runs.reduce((n, x) => n + x.rate_limited, 0), result.runs.filter((x) => !x.answered).length], [84, 1, 1]);
   assert.match(r.stdout, /== SCREENER[\s\S]*== straddle_decision[\s\S]*== all/);
   assert.ok(result.runs.some((x) => /NO DEPLOY: <model>/.test(x.answer?.content)));
   for (const secret of [REAL, KEY, "127.0.0.1", r.port]) for (const [where, t] of Object.entries({ stdout: r.stdout, stderr: r.stderr, file: raw })) if (!(secret === r.port && where === "file")) assert.ok(!t.includes(secret), `${secret} in ${where}`);

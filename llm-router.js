@@ -119,11 +119,12 @@ export function primaryOutputTokens(requested, effort) {
 }
 
 /** Fields a gateway may refuse; each is dropped (and remembered) when it does. */
-export function primaryOptionalFields({ role, effort, hasTools }) {
+export function primaryOptionalFields({ role, effort, hasTools, parallelReads = false }) {
   return {
     ...(effort ? { reasoning_effort: effort } : {}),
     // A screening answer is one decision; the code allows one deploy per cycle anyway.
-    ...(hasTools && role === "SCREENER" ? { parallel_tool_calls: false } : {}),
+    // While it researches (deploy-research.js) one answer can carry several reads.
+    ...(hasTools && role === "SCREENER" ? { parallel_tool_calls: parallelReads } : {}),
   };
 }
 

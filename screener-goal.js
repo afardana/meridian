@@ -149,8 +149,8 @@ function missingLine(evidence) {
 
 const or = (list) => (list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")}, or ${list.at(-1)}`);
 
-/** The goal text of one screening cycle. `env`: the environment snapshot and the completeness line (it replaces missingLine). */
-export function screeningGoal({ strategyBlock, positionsLine, sol, deployAmount, timingAdvisory = null, blocks, evidence, hasDegen = false, env = null }) {
+/** The goal text of one screening cycle. `env`: the environment snapshot and the completeness line (it replaces missingLine). `research`: the paragraph that offers optional reads (deploy-research-config.js), or null. */
+export function screeningGoal({ strategyBlock, positionsLine, sol, deployAmount, timingAdvisory = null, blocks, evidence, hasDegen = false, env = null, research = null }) {
   const { strategy: st, screening: s, management: m } = config;
   const legs = [evidence.story ? "narrative quality" : null, "strong degen/pool-metric conviction", evidence.flow ? "ACCELERATING flow with a clean safety profile" : null].filter(Boolean);
   const degen = hasDegen ? degenPromptSentence(s) : null;
@@ -162,7 +162,7 @@ ${env ? "" : missingLine(evidence)}${deployCheckNote({ slippagePct: deploySlippa
 
 PRE-LOADED CANDIDATES (${blocks.length} pools):
 ${blocks.join("\n\n")}
-
+${research ? `\n${research}\n` : ""}
 STEPS:
 1. Decide whether any candidate is worth deploying. A single remaining candidate is the NORMAL state in this thin universe (most cycles surface 0–1 pools) — it is not evidence that nothing is good enough, and not automatically good either. Judge it on its own merits.
 2. Deploy the best candidate when it has ${legs.length > 1 ? `real conviction from at least one of: ${or(legs)}` : legs[0]}.${evidence.wallets ? ` Smart wallets are a CONFIDENCE BOOST, never a requirement — "zero smart wallets" is not a reason to skip.` : ""} Skip when ${legs.length > 1 ? "none of those hold" : "that does not hold"} or a safety flag is present.

@@ -448,6 +448,22 @@ export const EXPERIMENTS = Object.freeze([
     tagField: "top_lists",
   },
   {
+    id: "deploy-research",
+    title: "Optional research by the screener before a deploy",
+    configKey: "deployResearchMode",
+    codeDefault: "off",
+    modeKind: "mode",
+    grader: "report_deploy_research",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's switch, never the grader's
+    kind: "report",
+    shadowSince: "2026-12-29",
+    registeredAt: "2026-12-29",
+    ruleSource: "docs/experiments/deploy-research.md, Review rule (2026-12-29)",
+    rule: "report only, at 20 closes of researched deploys or 30 days after the first: results of researched and other bot deploys of the same period side by side; the operator decides (never automatic).",
+    tagField: "deploy_research",
+  },
+  {
     id: "position-agent",
     title: "Position agent (defers rule closes, closes on its own)",
     configKey: "positionAgentMode",

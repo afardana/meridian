@@ -43,11 +43,14 @@ import { holdTakeProfitConfig, holdTakeProfitReading, advanceTpChain, advanceTpA
 import { flowGuardMode, parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRefusal, flowGuardMintOf, flowGuardRowSuffix, flowGuardSummary, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
-import { setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
+import { noteDeployResearch, setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
 import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
 import { candleRefusals, createAgentCandles } from "./candle-cache.js";
 import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, harvestNear, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
 import { contextManifest } from "./env-snapshot.js";
+import { createDeployResearch, createResearchCandles, createResearchReads, researchForCycle } from "./deploy-research.js"; // llm.deployResearchMode
+import { deploySlippagePctFrom } from "./deploy-slippage.js";
+import { exitsRunDuringScreening, researchBlocked, researchPrompt } from "./deploy-research-config.js";
 import { currentContextMode, quickContext, roleContext, straddleNow } from "./env-readers.js";
 import { tokenStory } from "./token-story.js";
 import { getPoolActiveBinFresh, peekPositionsResult, waitForPositionReadsIdle, isPositionCloseInFlight, positionOperationInFlight, positionReRange, positionOperation, positionOperationEndedAt, positionsCacheCurrent } from "./tools/dlmm.js";
@@ -162,12 +165,12 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { formatMgmtWalletHeader } from "./mgmt-header.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
-import { getLpStudiesForCycle, peekCachedLpStudy, lperConsensusStyle } from "./lper-signal.js";
+import { getCachedLpStudy, getLpStudiesForCycle, peekCachedLpStudy, lperConsensusStyle } from "./lper-signal.js";
 import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache, previewSkipDecision, rememberRefusals } from "./screening-skip.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolMemory, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
-import { checkPositionsPvp, formatPvpAlert } from "./pvp.js";
-import { getPoolDetail, fetchAdoptionPoolDetail, isPoolNotFoundError, TIMEFRAME_MINUTES } from "./tools/screening.js";
+import { checkPositionsPvp, formatPvpAlert, listPoolsOfMint } from "./pvp.js";
+import { getPoolDetail, fetchAdoptionPoolDetail, fetchPoolsAtTimeframe, isPoolNotFoundError, TIMEFRAME_MINUTES } from "./tools/screening.js";
 import { isHttpDeadlineError } from "./http-deadline.js";
 
 // Young-token exemption (2026-11-28), per process: positions a management cycle has passed
@@ -276,7 +279,7 @@ function noteFreshLaneOperatorAdoption(positionAddress, poolAddress, row) {
   }
 }
 import { checkSmartWalletsOnPool, trackedLpWalletCount } from "./smart-wallets.js";
-import { getTokenNarrative, getTokenInfo } from "./tools/token.js";
+import { getTokenHolders, getTokenNarrative, getTokenInfo } from "./tools/token.js";
 import { stageSignals } from "./signal-tracker.js";
 import { extractRugSignals, evaluateRugFilter, getRugFilterConfig, formatRugTrips, computeClusterRiskIndex, evaluateClusterRisk, formatClusterRisk } from "./rug-signals.js";
 import { checkGmgnSmartExodus } from "./tools/gmgn.js";
@@ -791,10 +794,37 @@ const candlesFor = (caller, extra) => (pool, o) => fetchPoolCandles(pool, { ...o
 const agentCandles = createAgentCandles({ fetchCandles: candlesFor("position_agent") });
 // The candidate dossier's own list and share of the source; the harvest's trend gate comes first (candidate-dossier.js).
 const dossierCandles = createDossierCandles({
-  fetchCandles: candlesFor("dossier", { shared: false }), agentSent: agentCandles.sentLastMinute, refused: () => candleRefusals.recent(),
+  fetchCandles: candlesFor("dossier", { shared: false }), agentSent: () => agentCandles.sentLastMinute() + researchCandles.sentLastMinute(), refused: () => candleRefusals.recent(),
   blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position))), // the newest reading there is
 });
+const researchCandles = createResearchCandles({
+  fetchCandles: candlesFor("research", { shared: false }), sentByOthers: () => agentCandles.sentLastMinute() + dossierCandles.sentLastMinute(), refused: () => candleRefusals.recent(),
+  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position))),
+});
 const _poolDecisions = createDecisionMemory();
+
+/** Why the screener may not research now, or null: positions are open and nothing watches them meanwhile. */
+const deployResearchBlocked = (listed) => researchBlocked({ openPositions: Math.max(getTrackedPositions(true).length, listed.length), exitsRun: exitsRunDuringScreening({ pnl: config.pnl, cycleMode: _screeningCycleMode }) });
+
+/** The cycle's session for optional reads before the deploy decision (deploy-research.js), or null: no research. */
+function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHostRefused, onKeptBack }) {
+  const say = (text) => log("research", text);
+  const allowed = () => deployResearchBlocked(facts.positions);
+  return researchForCycle({
+    mode: config.llm.deployResearchMode, blocked: allowed(), log: say,
+    create: () => createDeployResearch({
+      passing, checks, bins, allowed, onKeptBack, onDeployed: noteDeployResearch, log: say, budgetMs: config.llm.deployResearchBudgetSec * 1000, refusedHosts: tokenHostRefused ? ["jupiter"] : [], tolerancePct: deploySlippagePctFrom(config.tx?.deploySlippagePct, { warn: null }),
+      reads: createResearchReads({
+        candles: researchCandles, holders: (mint) => getTokenHolders({ mint, limit: 100 }), poolsOfMint: listPoolsOfMint, poolRows: fetchPoolsAtTimeframe, memory: (pool) => getPoolMemory({ pool_address: pool }),
+        lpStudy: (pool, budgetMs) => getCachedLpStudy(pool, { budgetMs }), depositUsd: () => depositUsd, screeningWindow: config.screening.timeframe || "1h",
+      }),
+      freshCheck: async (pool) => {
+        const [again, bin] = await Promise.all([_discoveryRateGate.isPaused(Date.now()) ? new Map() : previewDeploys([pool], { ...facts, positions: peekPositionsResult()?.positions ?? facts.positions }), getPoolActiveBinFresh(pool.pool)]);
+        return { check: again.get(pool.pool), bin: bin.ok ? bin.active_bin : null };
+      },
+    }),
+  });
+}
 
 /** The candidates' extra facts, fetched beside the cycle's other reads; null with contextSnapshotMode off. */
 function startCandidateDossier(passing, { tokenHostRefused }) {
@@ -3253,7 +3283,9 @@ export async function runScreeningCycle({ silent = false } = {}) {
       });
       log("context", told.line);
     } catch (e) { context = told = null; log("context_warn", `[CONTEXT] role=SCREENER: not built (${e?.name || "error"}), asking without it`); }
+    const research = startDeployResearch({ passing, checks, bins: activeBins, facts: previewFacts, depositUsd: deployUsd, tokenHostRefused, onKeptBack: (reason, pool) => { gateRefusal = { reason }; attemptedPool = pool; } });
     const goal = screeningGoal({
+      research: research ? researchPrompt(config.llm.deployResearchBudgetSec) : null,
       strategyBlock,
       positionsLine: `${positionsTowardCap(prePositions.positions)}/${config.risk.maxPositions}${config.risk.maxPositionsExcludeHold === true ? ` (held positions excluded; ${prePositions.total_positions} open in total)` : ""}`,
       sol: currentBalance.sol, deployAmount, timingAdvisory, evidence, env: told?.env,
@@ -3261,7 +3293,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
       hasDegen: passing.some((c) => c.pool?._degenLane),
     });
     const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
-        decisionTrace: decisionFeed.screeningTrace({ passing, checks }),
+        decisionTrace: decisionFeed.screeningTrace({ passing, checks, research: () => research?.record() ?? null }),
+        research, // null: no research this cycle (deploy-research.js)
         candidateFacts: (addr) => factsOfCandidate(passing.find((c) => c.pool?.pool === addr)?.pool),
         context: dossier ? context ?? false : null, // false: it could not be built, the loop goes without one
         defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
@@ -3322,6 +3355,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       // Display only: remember the model's answer so later "skipped" reports can show it.
       noteScreenVerdict({ at: Date.now(), text: content, deployed: deployedThisCycle, candidates: passing });
     }
+    if (gateRefusal?.reason && outcome.decision) Object.assign(outcome.decision, { summary: "Deploy kept back by the system", reason: gateRefusal.reason });
     if (outcome.decision) {
       appendDecision({
         type: outcome.decision.type,

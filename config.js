@@ -19,6 +19,7 @@ import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquid
 import { straddleDecisionMode } from "./straddle-decision.js";
 import { degenLaneConfig, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
 import { parseTopWindows, setTopListsWarn } from "./top-lists.js";
+import { researchBudgetSec, researchMode } from "./deploy-research-config.js";
 import { setRunupEntryWarn, runupEntryConfig, RUNUP_DEFAULTS } from "./runup-entry.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
@@ -998,6 +999,10 @@ export const config = {
     // The environment snapshot and the candidate dossier (env-snapshot.js, candidate-dossier.js): off | shadow
     // (built and logged) | on (the models read them). Unknown = off. Operator only, no update_config key.
     contextSnapshotMode: contextMode(u.contextSnapshotMode),
+    // Optional read-only research of the SCREENER before a deploy decision (deploy-research.js): off | shadow (logs what
+    // it would have allowed) | on. Unknown = off. Its time in seconds, 20 … 90. Operator only, no update_config key.
+    deployResearchMode: researchMode(u.deployResearchMode),
+    deployResearchBudgetSec: researchBudgetSec(u.deployResearchBudgetSec),
   },
 
   // ─── Darwinian Signal Weighting ───────
@@ -1246,6 +1251,8 @@ export function reloadScreeningThresholds(overrides = null) {
     const s = config.screening;
     if (fresh.promptCaptureEnabled !== undefined) config.llm.promptCaptureEnabled = fresh.promptCaptureEnabled !== false && fresh.promptCaptureEnabled !== "false";
     if (!overrides || fresh.contextSnapshotMode !== undefined) config.llm.contextSnapshotMode = contextMode(fresh.contextSnapshotMode);
+    if (!overrides || fresh.deployResearchMode !== undefined) config.llm.deployResearchMode = researchMode(fresh.deployResearchMode);
+    if (!overrides || fresh.deployResearchBudgetSec !== undefined) config.llm.deployResearchBudgetSec = researchBudgetSec(fresh.deployResearchBudgetSec);
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = Number(fresh.minFeeActiveTvlRatio);
     if (fresh.minVolumeTvlRatio != null) s.minVolumeTvlRatio = Number(fresh.minVolumeTvlRatio);
     if (fresh.minTxPerMin      != null) s.minTxPerMin      = Number(fresh.minTxPerMin);

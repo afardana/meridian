@@ -13,7 +13,7 @@ cd /opt/meridian
 # 1. What would be asked (no call is made)
 sudo -u angga node scripts/harness/replay.mjs --capture prompt-capture --limit 60 --dry-run
 
-# 2. Made cases only, gateway: the cheapest first run (90 calls, about 0.6M prompt tokens)
+# 2. Made cases only, gateway: the cheapest first run (105 calls, about 0.7M prompt tokens)
 sudo -u angga node scripts/harness/replay.mjs --yes
 
 # 3. The 60 newest captured requests + the made cases

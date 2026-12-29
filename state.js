@@ -209,6 +209,17 @@ export function noteStraddleGate(position_address, gate) {
   return true;
 }
 
+/** What the screener read before this deploy (deploy-research.js researchStamp) → perf record; record only. */
+export function noteDeployResearch(position_address, stamp) {
+  if (!position_address || !stamp) return false;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos) return false;
+  pos.deploy_research = { ...stamp };
+  save(state);
+  return true;
+}
+
 /** Add or update (same `at`) one harvest straddle decision (straddle-decision.js; last 6). Closed rows too. */
 export function noteStraddleDecision(position_address, entry) {
   if (!position_address || !entry?.at) return false;

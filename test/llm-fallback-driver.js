@@ -11,6 +11,8 @@
 // Without run.tools the real executor runs (DRY_RUN); sc.state = the state.json it reads.
 // sc.primaryRefuses = { field, status, message }: a request that carries the field gets this error
 // instead of the next answer. sc.timers = { "90000": 300 }: such a timer fires early. cli "hang": never answers.
+// run.research = { candidates: [{ pool, name }], bins, reads: { name: { ms?, hang?, data?, why?, refused? } }, fresh: [{ bin, check }],
+// budgetMs, limits }: a session of deploy-research.js with these reads; out.research = [{ record, asked, kept }].
 // An answer is { status?, body?, hang?, hangBody? }; the last one repeats. No live endpoint is used.
 import fs from "node:fs";
 import http from "node:http";
@@ -113,11 +115,31 @@ const at = (f) => import(pathToFileURL(path.join(root, f)).href);
 const status = await at("llm-status.js");
 status.setLlmStatusNotifier((html) => { out.alerts.push(html); });
 const { agentLoop, singleCompletion } = await at("agent.js");
+/** A research session whose reads and fresh checks are scripted. */
+async function sessionOf(spec) {
+  if (!spec) return null;
+  const { createDeployResearch } = await at("deploy-research.js");
+  const seen = { asked: [], kept: null };
+  const reads = Object.fromEntries(Object.entries(spec.reads ?? {}).map(([name, f]) => [name, async (pool, args) => {
+    seen.asked.push([name, pool.pool, args]);
+    if (f.hang) return new Promise(() => {});
+    await new Promise((done) => realSetTimeout(done, f.ms ?? 5));
+    return f.data ? { ok: true, data: f.data } : { ok: false, why: f.why ?? "x", refused: f.refused };
+  }]));
+  const fresh = [...(spec.fresh ?? [])];
+  seen.session = createDeployResearch({
+    passing: spec.candidates.map((c) => ({ pool: { bin_step: 100, base: { mint: "m" }, ...c } })), bins: spec.bins ?? [], reads, budgetMs: spec.budgetMs ?? 45_000, limits: spec.limits, tolerancePct: 5,
+    freshCheck: async () => fresh.shift() ?? {}, onKeptBack: (why) => { seen.kept = why; }, onDeployed: (...a) => { seen.deployed = a; }, log: (text) => out.logs.push(text),
+  });
+  return seen;
+}
 for (const run of sc.runs) {
   if (run.shiftMs) clockShift += run.shiftMs;
   const t0 = realNow();
+  const research = await sessionOf(run.research);
   try {
     const r = run.single ? { content: await singleCompletion({ role: run.role, model: run.model, system: "SYS", user: "Q", label: "single", ...run.single }) } : await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, run.history ?? [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5", run.maxOutputTokens ?? null, {
+      ...(research ? { research: research.session } : {}), ...(run.interactive ? { interactive: true } : {}),
       onToolStart: async ({ name, args }) => { out.callbacks.push({ at: "start", name, args }); },
       onToolFinish: async ({ name, args, result, success }) => { out.callbacks.push({ at: "finish", name, args, result, success }); },
       ...(run.tools ? { toolGate: async (name) => {
@@ -135,6 +157,7 @@ for (const run of sc.runs) {
     out.results.push(`THROWN ${e.message}`);
   }
   out.walls.push(realNow() - t0);
+  if (research) (out.research ??= []).push({ record: research.session.record(), asked: research.asked, kept: research.kept, deployed: research.deployed ?? null });
 }
 if (fs.existsSync(cliLog)) out.cliInputs = fs.readFileSync(cliLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const roleModel = sc.config?.screeningModel;

@@ -34,12 +34,17 @@ export async function searchAssetsBySymbol(symbol) {
   return Array.isArray(data) ? data : [data];
 }
 
-export async function findRivalPool(mint) {
+/** The token's DLMM pools with more than PVP_MIN_ACTIVE_TVL, largest first, as the API gives them. */
+export async function listPoolsOfMint(mint) {
   const url = `https://dlmm.datapi.meteora.ag/pools?query=${encodeURIComponent(mint)}&sort_by=${encodeURIComponent("tvl:desc")}&filter_by=${encodeURIComponent(`tvl>${PVP_MIN_ACTIVE_TVL}`)}`;
   const res = await fetchWithDeadline(url, {}, { timeoutMs: PVP_TIMEOUT_MS, label: "Rival pool search" });
   if (!res.ok) throw new Error(`rival pool search ${res.status}`);
   const data = await res.json();
-  const pools = Array.isArray(data?.data) ? data.data : [];
+  return Array.isArray(data?.data) ? data.data : [];
+}
+
+export async function findRivalPool(mint) {
+  const pools = await listPoolsOfMint(mint);
   return pools.find((pool) => pool?.token_x?.address === mint || pool?.token_y?.address === mint) || null;
 }
 

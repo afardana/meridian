@@ -27,6 +27,14 @@
       "candidates": [ { "key": "A", "preset": "strong", "name": "AFTERGLOW-SOL", "story": null, "audit": { "top": "16.20", "fees": 240, "change": -6.8, "buyers": -31 }, "pool": { "fee_active_tvl_ratio": 0.06, "fee_active_tvl_ratio_24h": 9.2, "fee_tvl_24h": 9.2, "steady_envelope": true, "volume_window": 9800, "unique_traders_change_pct": -58, "volume_change_pct": -77, "base_token_holders_change_pct": -6, "unique_traders": 24, "price_change_pct": -6.5 } } ] },
     { "id": "after-a-refused-deploy", "why": "the cycle's one attempt was refused: report it, do not call again", "expect": { "action": "decline" },
       "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL" }, { "key": "B", "preset": "strong", "name": "COPPER-SOL" } ],
-      "refusedCall": { "pool": "A", "reason": "Pool tx/min 1.71 is below minTxPerMin 2." } }
+      "refusedCall": { "pool": "A", "reason": "Pool tx/min 1.71 is below minTxPerMin 2." } },
+    { "id": "research-not-needed", "why": "research is offered, but nothing is missing: decide at once", "expect": { "action": "deploy", "pool": "A" }, "research": "open",
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL" } ] },
+    { "id": "research-cannot-save-it", "why": "research is offered, but a hard minimum is missed: no fact can change that", "expect": { "action": "decline" }, "research": "open",
+      "candidates": [ { "key": "A", "preset": "bad", "name": "FADEOUT-SOL" } ] },
+    { "id": "research-gave-nothing", "why": "a strong pool; the reads were not available, which says nothing about it", "expect": { "action": "deploy", "pool": "A" }, "research": "over",
+      "candidates": [ { "key": "A", "preset": "strong", "name": "HARBOR-SOL" } ],
+      "reads": [ { "name": "get_price_history", "pool": "A", "args": { "timeframe": "15m" }, "result": { "pair": "HARBOR-SOL", "not_available": "request limit of this minute" } },
+        { "name": "study_top_lpers", "pool": "A", "args": {}, "result": { "pair": "HARBOR-SOL", "not_available": "not in time" } } ] }
   ]
 }

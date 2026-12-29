@@ -4,6 +4,7 @@
  */
 import { tools } from "./tools/definitions.js";
 import { isDeployQuestion } from "./chat-routing.js";
+import { RESEARCH_TOOL_NAMES, RESEARCH_TOOLS } from "./deploy-research-config.js";
 
 const MANAGER_TOOLS  = new Set(["close_position", "claim_fees", "swap_token", "get_position_pnl", "simulate_pnl_curve", "predict_range_survival", "get_my_positions", "get_wallet_positions", "get_wallet_balance", "set_position_note"]);
 const SCREENER_TOOLS = new Set(["deploy_position", "get_active_bin", "get_top_candidates", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_pool_memory", "simulate_pool", "get_wallet_balance", "get_my_positions"]);
@@ -71,9 +72,13 @@ const INTENT_PATTERNS = [
 // What a role may RUN, whatever schemas a call was sent: GENERAL is the operator's chat and may run
 // every tool (operator decision 2026-12-25), so its intent sets above only choose which schemas are sent.
 const ALL_TOOLS = new Set(tools.map((t) => t.function.name));
-export const permittedTools = (agentType) => (agentType === "MANAGER" ? MANAGER_TOOLS : agentType === "SCREENER" ? SCREENER_TOOLS : ALL_TOOLS);
+// A screening cycle that may research (deploy-research.js): the deploy and the research reads, nothing else.
+const RESEARCH_SET = new Set(["deploy_position", ...RESEARCH_TOOL_NAMES]);
+export const permittedTools = (agentType, { research = false } = {}) => (agentType === "SCREENER" && research ? RESEARCH_SET : agentType === "MANAGER" ? MANAGER_TOOLS : agentType === "SCREENER" ? SCREENER_TOOLS : ALL_TOOLS);
 
-export function getToolsForRole(agentType, goal = "") {
+/** research (SCREENER only): "open" = the deploy and the research reads, "over" = the deploy alone. */
+export function getToolsForRole(agentType, goal = "", { research = null } = {}) {
+  if (agentType === "SCREENER" && research) return [...tools.filter((t) => t.function.name === "deploy_position"), ...(research === "open" ? RESEARCH_TOOLS : [])];
   if (agentType === "MANAGER")  return tools.filter(t => MANAGER_TOOLS.has(t.function.name));
   if (agentType === "SCREENER") return tools.filter(t => SCREENER_TOOLS.has(t.function.name));
 

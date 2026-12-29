@@ -197,6 +197,15 @@
       "on_met_kind": "operator_decision", "operator_question": null,
       "config_keys": ["topPerformersWindows", "topPerformersEnabled", "topPerformersLimit"]
     },
+    "deploy-research": {
+      "by": "records", "recheck_days": 7,
+      "how": "grade.js on the daily export (report_deploy_research). report_by = 30 days after the registration: move it to 30 days after the first researched deploy",
+      "need": { "metric": "bot closes of deploys the screener researched first (deploy_research)", "target": 20 },
+      "time_arm": null, "report_by": "2027-01-28",
+      "on_met": "report to the operator: keep the research, or a proposal for deployResearchMode off (never automatic)",
+      "on_met_kind": "operator_decision", "operator_question": null,
+      "config_keys": ["deployResearchMode", "deployResearchBudgetSec"]
+    },
     "position-agent": {
       "by": "records", "recheck_days": 7,
       "how": "node scripts/experiments/position-agent-table.js --input <export> --pg (or --journal agent-decisions.jsonl); pass rule and tripwires in docs/experiments/position-agent.md. report_by = 21 days after the registration: move it to 14 days after the first decision in mode on",
