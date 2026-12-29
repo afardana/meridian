@@ -102,7 +102,7 @@ test("no slot cap, no switch, no size exemption left in the executor", () => {
   }
   assert.match(exec, /stripCallerDeployTags\(args\);/);
   assert.match(exec, /applyLowConvictionSize\(args, minDeploySol, \{ skip: !!poolThresholds\.scoutTier \}\)/);
-  assert.match(exec, /const minDeploy = poolThresholds\.scoutTier \? 0\.05 : minDeploySol;/);
+  assert.match(exec, /const minDeploy = scoutTier \? 0\.05 : minDeploySol;/);
   assert.match(exec, /\[MIN_SIZE\] /);
   // The helper takes no position list, so several open lower-conviction positions cannot block another.
   const open = [{ low_conviction: true }, { low_conviction: true }, { probe: true }];
@@ -116,7 +116,7 @@ test("tool schema and both prompts say the same thing", () => {
   const defs = read("../tools/definitions.js");
   assert.match(defs, /conviction: \{\s+type: "string",\s+enum: \["full", "low"\]/);
   assert.ok(!defs.includes('"probe"'));
-  for (const f of ["../prompt.js", "../index.js"]) {
+  for (const f of ["../prompt.js", "../screener-goal.js"]) {
     const src = read(f);
     assert.ok(!/PROBE TIER|tier="probe"|probeTierEnabled|probeSizeSol/.test(src), `${f} still mentions the probe tier`);
     assert.match(src, /LOWER CONVICTION: if the best candidate is safety-clean but you are less sure, /);
@@ -151,7 +151,8 @@ test("timing size-down never goes below the minimum, nor above the un-reduced si
   assert.match(idx, /timingSizeDownAmount\(deployAmount, timingGate\.sizeMultiplier, minDeploySol\)/);
   assert.match(idx, /floored at the \$\{minDeploySol\} SOL minimum/);
   // The goal line is built after the gate, from the same variable.
-  assert.ok(idx.indexOf("deployAmount = sized.amount;") < idx.indexOf("| Deploy: ${deployAmount} SOL"));
+  assert.ok(idx.indexOf("deployAmount = sized.amount;") < idx.indexOf("sol: currentBalance.sol, deployAmount, timingAdvisory"));
+  assert.match(read("../screener-goal.js"), /\| Deploy: \$\{deployAmount\} SOL/);
 });
 
 test("low_conviction travels deploy → position row → the three perf-record sites; probe is still read", () => {

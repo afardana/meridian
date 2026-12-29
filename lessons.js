@@ -1097,6 +1097,15 @@ export function getExitQualitySummary({ limit = 30 } = {}) {
   return { total_probed: probed.length, families };
 }
 
+/** Out of range ABOVE is a sold-out ladder, BELOW is a held token: a wider range below only helps the second. */
+function oorSideAdvice(perf) {
+  const above = Number(perf.max_bins_above) || 0;
+  const below = Number(perf.max_bins_below) || 0;
+  if (above > 0 && below === 0) return ", always ABOVE the range (all SOL, no fees there; a wider range below would not have changed it).";
+  if (below > 0 && above === 0) return ", always BELOW the range. Consider wider bin_range or bid_ask strategy.";
+  return ". Consider wider bin_range or bid_ask strategy.";
+}
+
 /**
  * Derive a lesson from a closed position's performance.
  * Only generates a lesson if the outcome was clearly good or bad.
@@ -1137,7 +1146,7 @@ export function derivLesson(perf) {
 
   if (outcome === "good" || outcome === "bad") {
     if (perf.range_efficiency < 30 && outcome === "bad") {
-      rule = `AVOID: ${perf.pool_name}-type pools (volatility=${perf.volatility}, bin_step=${perf.bin_step}) with strategy="${perf.strategy}" — went OOR ${100 - perf.range_efficiency}% of the time. Consider wider bin_range or bid_ask strategy.`;
+      rule = `AVOID: ${perf.pool_name}-type pools (volatility=${perf.volatility}, bin_step=${perf.bin_step}) with strategy="${perf.strategy}" — went OOR ${100 - perf.range_efficiency}% of the time${oorSideAdvice(perf)}`;
       tags.push("oor", perf.strategy, `volatility_${Math.round(perf.volatility)}`);
     } else if (perf.range_efficiency > 80 && outcome === "good") {
       const entryNote = perf.entry_mcap != null ? ` Entry: mcap=${fmtNum(perf.entry_mcap)}, tvl=${fmtNum(perf.entry_tvl)}, vol=${fmtNum(perf.entry_volume)}.` : "";
@@ -2085,9 +2094,16 @@ export function getSimilarDeploys(candidate, { k = 3 } = {}) {
     pnl_pct: Number.isFinite(rec.pnl_pct) ? Math.round(rec.pnl_pct * 10) / 10 : null,
     minutes_held: Number.isFinite(rec.minutes_held) ? Math.round(rec.minutes_held) : null,
     close_reason: trimCloseReason(rec.close_reason),
+    exit_family: exitFamilyOf(rec),
     similarity: Math.round((1 / (1 + rawDist)) * 100) / 100,
   }));
 }
+
+const EXIT_FAMILY_WORDS = {
+  young_stop: "young-token stop", low_yield: "low yield", oor_below: "out of range below", oor_above: "out of range above",
+  oor_above_unfilled: "never filled, price above", oor_other: "out of range", tvl_floor: "pool TVL exit", hold_limit: "hold limit",
+  probation_stop: "first-entry stop", manual: "closed by the operator", external: "closed outside the bot", llm: "closed by the model", other: "other reason",
+};
 
 /**
  * Compact 1-2 line render for the candidate block — the FinMem-style episodic
@@ -2107,16 +2123,12 @@ export function formatSimilarDeploysLine(candidate, { k = 3 } = {}) {
   const counts = { success: 0, failure: 0, neutral: 0 };
   for (const s of similar) counts[s.outcome] = (counts[s.outcome] || 0) + 1;
 
-  const feeDeathLike = similar.filter((s) =>
-    s.outcome === "failure" && /yield|volume|oor|below|out of range/i.test(s.close_reason || "")
-  );
-  const avgMinutesFeeDeath = feeDeathLike.length
-    ? Math.round(feeDeathLike.reduce((a, s) => a + (s.minutes_held || 0), 0) / feeDeathLike.length)
-    : null;
-
   const parts = [];
   if (counts.failure) {
-    parts.push(`${counts.failure} fee-death${avgMinutesFeeDeath != null ? ` (~${avgMinutesFeeDeath}m)` : ""}`);
+    // How they ended, by exit family. Every failure used to be called "fee-death", stop losses included.
+    const how = new Map();
+    for (const s of similar) if (s.outcome === "failure") how.set(s.exit_family, (how.get(s.exit_family) || 0) + 1);
+    parts.push(`${counts.failure} failure${counts.failure > 1 ? "s" : ""} (${[...how].map(([f, n]) => `${n > 1 ? `${n}x ` : ""}${EXIT_FAMILY_WORDS[f] || String(f).replace(/_/g, " ")}`).join(", ")})`);
   }
   if (counts.success) {
     const successPnls = similar.filter((s) => s.outcome === "success").map((s) => s.pnl_pct).filter((n) => Number.isFinite(n));
@@ -2210,6 +2222,9 @@ export function getPerformanceSummary() {
   return {
     total_positions_closed: p.length,
     total_pnl_usd: Math.round(totalPnl * 100) / 100,
+    // Records that state their SOL result (pnl_usd holds SOL or USD depending on the record's age).
+    total_pnl_sol: Math.round(p.reduce((s, x) => s + (isFiniteNum(x.pnl_sol) ? x.pnl_sol : 0), 0) * 1e4) / 1e4,
+    total_pnl_sol_records: p.filter((x) => isFiniteNum(x.pnl_sol)).length,
     avg_pnl_pct: Math.round(avgPnlPct * 100) / 100,
     avg_range_efficiency_pct: Math.round(avgRangeEfficiency * 10) / 10,
     win_rate_pct: Math.round((wins / p.length) * 100), // legacy pnl-sign rate

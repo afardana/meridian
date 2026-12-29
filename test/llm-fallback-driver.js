@@ -139,5 +139,6 @@ if (sc.settings) {
   out.settings = [(await at("settings-menu.js")).renderSettingsMenu("llm"), (await at("settings-command.js")).buildSettingsDoc(config)];
 }
 await new Promise((r) => { process.stdout.write(JSON.stringify(out) + "\n", r); });
-fs.rmSync(dir, { recursive: true, force: true });
+// The prompt capture may still be writing into the data directory.
+fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 process.exit(0);

@@ -1,0 +1,85 @@
+
+SCREENING CYCLE
+DEPLOY STRATEGY: spot
+Positions: 0/3 | SOL: 2.000 | Deploy: 1 SOL
+NOT AVAILABLE THIS CYCLE: the top-LPer study. The service gave nothing, which says nothing about any candidate: do not count it for or against one.
+deploy_check = the executor's own deploy checks, run on a fresh read of the pool just before this message; the executor runs them again at the call. Not checkable ahead: a deploy is also refused when the price moves more than 5 % before it lands.
+
+PRE-LOADED CANDIDATES (1 pools):
+POOL: 2027-SOL | pool_address: ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd
+  deploy_check: not checked (this says nothing about the pool)
+  metrics: bin_step=100, fee_pct=2%, fee_tvl=0.2% per 1h, vol_1h=$84000, tvl=$21300, volatility_1h=2.4, mcap=$910000, organic=78, age=31h
+  sim: rar=7.683 irf24h=0.99 il=-1.23% aprE=1726% (range -47.1%, ballpark) edge=3.84x (fees vs vol-premium)
+  flow: live fee velocity 0.20%/hr vs 24h-avg 0.10%/hr → ACCELERATING (x2.0)
+  audit: top10=21.40%, bots=33.10%, fees=88.5SOL, launchpad=pump.fun
+  tvl_lane: degen — TVL $21,300, size capped at 2 % of pool TVL
+  steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the 1h burst floor — fee/TVL 24h 2.40% (own hourly avg 0.100%/hr) vs this 1h window 0.200%.
+  pool_price_change: 1h +4.2% (Meteora pool price)
+  smart_wallets: 1 present → CONFIDENCE BOOST (alpha-1)
+  active_bin: -410
+  1h: price+3.1%, net_buyers=40
+  narrative_untrusted: "A real cat from a viral clip"
+
+STEPS:
+1. Decide whether any candidate is worth deploying. A single remaining candidate is the NORMAL state in this thin universe (most cycles surface 0–1 pools) — it is not evidence that nothing is good enough, and not automatically good either. Judge it on its own merits.
+2. Deploy the best candidate when it has real conviction from at least one of: narrative quality, strong degen/pool-metric conviction, or ACCELERATING flow with a clean safety profile. Smart wallets are a CONFIDENCE BOOST, never a requirement — "zero smart wallets" is not a reason to skip. Skip when none of those hold or a safety flag is present.
+   LOWER CONVICTION: if the best candidate is safety-clean but you are less sure, call deploy_position with conviction="low" instead of NO DEPLOY — the executor sizes it at 0.4 SOL whatever amount you pass. Use it for conviction gaps only, never to get around a safety flag or a hard skip rule.
+3. If a pool qualifies, call deploy_position with pool_address = the address after "pool_address:" in its block, never the pool's name (active_bin is pre-fetched above — no need to call get_active_bin).
+   strategy = spot (always use this, never change it).
+   shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
+   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE; judge the pool on current conditions. A FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.
+   playstyle = balanced → range [60, 69] bins.
+   bins_below = round(60 + (candidate volatility/5)*9) clamped to [60,69].
+   bins_above = 0. Single-side SOL only: set amount_y, keep amount_x = 0.
+4. Report in this exact format (no tables, no extra sections):
+   🚀 DEPLOYED
+
+   <pool name>
+   <pool address>
+
+   ◎ <deploy amount> SOL | <strategy> | bin <active_bin>
+   Range: <minPrice> → <maxPrice>
+   Range cover: <downside %> downside | <upside %> upside | <total width %> total
+
+   IMPORTANT:
+   - Do NOT calculate the range percentages yourself.
+   - Use the actual deploy_position tool result:
+     strategy (the actual resolved strategy deployed, e.g. spot or bid_ask)
+     range_coverage.downside_pct
+     range_coverage.upside_pct
+     range_coverage.width_pct
+   - Copy the market figures as they stand in the block, with their unit and window; never convert them.
+
+   MARKET
+   Fee/TVL: <x>% per <window>
+   Volume: $<x> per <window>
+   TVL: $<x>
+   Volatility: <x>
+   Organic: <x>
+   Mcap: $<x>
+   Age: <x>h
+
+   AUDIT
+   Top10: <x>%
+   Bots: <x>%
+   Fees paid: <x> SOL
+   Smart wallets: <names or none>
+
+   WHY THIS WON
+   <2-4 concise sentences on why this pool won, key risks, and why it still beat the alternatives>
+5. If no pool qualifies, report in this exact format instead:
+   ⛔ NO DEPLOY
+
+   Cycle finished with no valid entry.
+
+   BEST LOOKING CANDIDATE
+   <name or none>
+
+   WHY SKIPPED
+   <2-4 concise sentences explaining why nothing was good enough>
+
+   REJECTED
+   <short flat list of top candidate names and why they were skipped>
+IMPORTANT:
+- Keep the whole report compact and highly scannable for Telegram.
+      

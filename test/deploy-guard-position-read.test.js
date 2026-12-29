@@ -79,10 +79,9 @@ test("wiring: the executor and the screening pre-check test the read before they
   const exec = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
   const read = exec.indexOf("const positions = await getMyPositions({ force: true });");
   const guard = exec.indexOf("const positionsProblem = positionReadProblem(positions);", read);
-  const count = exec.indexOf("countPositionsTowardCap(positions.positions", read);
-  const dupPool = exec.indexOf("positions.positions.some(", read);
+  const count = exec.indexOf("deploySlotDecision(positions.positions, args.pool_address)", read);
   const dupToken = exec.indexOf("duplicateBaseTokenDecision({", read);
-  assert.ok(read > 0 && guard > read && guard < count && count < dupPool && dupPool < dupToken);
+  assert.ok(read > 0 && guard > read && guard < count && count < dupToken);
   assert.match(exec.slice(guard, count), /pass: false,\s*reason: `Position read unavailable \(\$\{positionsProblem\}\) — deploy refused`/);
 
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");

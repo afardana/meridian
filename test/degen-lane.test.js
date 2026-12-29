@@ -163,7 +163,7 @@ test("deploy_position: the floor holds in off / shadow, the band passes it in en
     for (const mode of ["off", "shadow"]) assert.match(await run(mode, 50_000), /below configured minTvl/);
     assert.match(await run("enforce", 15_000), /bin_step 1/);
     assert.match(await run("enforce", 99_999), /bin_step 1/);
-    assert.match(await run("enforce", 14_999), /below configured minTvl/);
+    assert.match(await run("enforce", 14_999), /\$14,999 is below the \$15,000 minimum of the degen lane/);
     assert.match(await run("enforce", 100_000), /bin_step 1/);
   } finally { globalThis.fetch = real; }
 });
@@ -452,9 +452,9 @@ test("wiring: row, report and index.js use the lane pieces", () => {
   assert.match(src("tools/pnl.js"), /^\s+\.\.\.laneCardFields\(tracked, config\.management, profitGraceMinutes\(tracked, config\.management\)\),$/m);
   assert.match(src("report.js"), /^\s+\.\.\.\(p\.tvl_lane !== undefined \? \{ tvl_lane: p\.tvl_lane \?\? null, profit_grace_minutes: p\.profit_grace_minutes \?\? null \} : \{\}\),$/m);
   const idx = src("index.js");
-  assert.match(idx, /const degenLine = pool\._degenLane \? degenCandidateLine\(/);
-  assert.match(idx, /^\s+scoutLine,\n\s+degenLine,$/m);
-  assert.match(idx, /passing\.some\(\(c\) => c\.pool\?\._degenLane\) && degenPromptSentence\(config\.screening\)/);
+  assert.match(src("screener-goal.js"), /pool\._degenLane \? degenCandidateLine\(/);
+  assert.match(src("screener-goal.js"), /const degen = hasDegen \? degenPromptSentence\(s\) : null;/);
+  assert.match(idx, /hasDegen: passing\.some\(\(c\) => c\.pool\?\._degenLane\)/);
   const cycle = idx.slice(idx.indexOf("export async function runManagementCycle"));
   const at = cycle.indexOf("try { stampOpenTvlLanes(); }");
   assert.ok(at > 0 && at < cycle.indexOf("const livePositions = await getMyPositions({ force: true })"), "stamped before the cycle reads the positions");

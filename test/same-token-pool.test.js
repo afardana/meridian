@@ -117,7 +117,7 @@ test("candidate line and token score", () => {
   assert.equal(P.tokenBestScore(p, (x) => x.s), 60);
   assert.equal(P.tokenBestScore({ s: 10 }, (x) => x.s), 10);
   const idx = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
-  assert.match(idx, /choiceLine \? `  \$\{choiceLine\}` : null/);
+  assert.match(fs.readFileSync(path.join(ROOT, "screener-goal.js"), "utf8"), /^\s+poolChoiceLine\(pool\),$/m);
   assert.equal((idx.match(/tokenBestScore\(/g) || []).length, 2);
 });
 

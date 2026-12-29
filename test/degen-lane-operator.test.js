@@ -221,7 +221,7 @@ test("deploy_position under the lane minimum is refused, whatever the args claim
     return { ok: true, status: 200, json: async () => ({ data: [{ pool_address: POOL, name: "X-SOL", token_x: { symbol: "X", address: "XMint" }, token_y: { symbol: "SOL", address: SOL }, tvl, volume: 4e5, fee_active_tvl_ratio: 0.9, swap_count: 6000, volatility: 2.1, dlmm_params: { bin_step: 1 } }] }) };
   };
   try {
-    for (tvl of [5_000, 14_999]) assert.match((await ex.executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: 0.4, bins_below: 62, bins_above: 0, adopted: true, owner: "operator" })).reason, /below configured minTvl/);
+    for (tvl of [5_000, 14_999]) assert.match((await ex.executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: 0.4, bins_below: 62, bins_above: 0, adopted: true, owner: "operator" })).reason, /is below the \$15,000 minimum of the degen lane/);
   } finally { globalThis.fetch = real; }
 });
 

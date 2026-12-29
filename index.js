@@ -57,12 +57,12 @@ import { renderOrdersMenu, renderOrderCard, renderConfirmOrderCard, renderOrderC
 import { getTopCandidates, degenScore, quoteTokenRejectReason, effectiveAdmitLimit, recheckSharedCandidates } from "./tools/screening.js";
 import { createCandidateShare } from "./candidate-share.js";
 import { readSlotState, opportunityPositionMaxAgeMs } from "./opportunity-poll.js";
-import { formatFeeEfficiency } from "./fee-efficiency.js";
-import { formatPoolSimLine } from "./pool-simulator.js";
-import { formatOrganicMomentum } from "./organic-momentum.js";
+import { candidateBlocks, cycleEvidence, screeningGoal } from "./screener-goal.js"; // what the screener reads
+import { factsOfCandidate } from "./deploy-facts.js";
+import { chatRole } from "./chat-routing.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
-import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, formatSimilarDeploysLine, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
-import { configKeySaves, executeTool, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
+import { configKeySaves, executeTool, previewDeploy, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -134,10 +134,10 @@ import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { ownerTag, tagPair } from "./owner-tag.js";
-import { poolChoiceLine, tokenBestScore, tokenScoreText } from "./same-token-pool.js";
+import { tokenBestScore, tokenScoreText } from "./same-token-pool.js";
 import { isMintClosing } from "./mint-reservation.js";
-import { runupCandidateLine, runupEntryConfig, runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
-import { botHolderExcess, botHolderLimitFor, degenBotHolderLimit, degenCandidateLine, degenLaneConfig, degenPromptSentence, graceMinutesFor } from "./tvl-lane.js";
+import { runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
+import { botHolderExcess, botHolderLimitFor, degenBotHolderLimit, degenLaneConfig, graceMinutesFor } from "./tvl-lane.js";
 import { showSettingsMenu as showSettingsMenuView, handleSettingsCallback, handleSettingsInput, pendingInputVerdict, settingValue, storedSettingValue, fmtValueWithUnit } from "./settings-menu.js";
 import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
@@ -154,7 +154,7 @@ import { getSolPriceUsd } from "./sol-price.js";
 import { formatMgmtWalletHeader } from "./mgmt-header.js";
 import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGate } from "./deploy-timing.js";
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
-import { getLpStudiesForCycle, peekCachedLpStudy, formatTopLperStyle, lperConsensusStyle } from "./lper-signal.js";
+import { getLpStudiesForCycle, peekCachedLpStudy, lperConsensusStyle } from "./lper-signal.js";
 import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache } from "./screening-skip.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
@@ -265,13 +265,12 @@ function noteFreshLaneOperatorAdoption(positionAddress, poolAddress, row) {
     log("fresh_lane", `[FRESH_LANE] operator capture skipped for ${String(positionAddress).slice(0, 8)}: ${e?.message || e}`);
   }
 }
-import { checkSmartWalletsOnPool } from "./smart-wallets.js";
+import { checkSmartWalletsOnPool, trackedLpWalletCount } from "./smart-wallets.js";
 import { getTokenNarrative, getTokenInfo } from "./tools/token.js";
 import { stageSignals } from "./signal-tracker.js";
 import { extractRugSignals, evaluateRugFilter, getRugFilterConfig, formatRugTrips, computeClusterRiskIndex, evaluateClusterRisk, formatClusterRisk } from "./rug-signals.js";
 import { checkGmgnSmartExodus } from "./tools/gmgn.js";
 import { computeDevScore } from "./dev-scoring.js";
-import { getWeightsSummary } from "./signal-weights.js";
 import { bootstrapHiveMind, ensureAgentId, getHiveMindPullMode, isHiveMindEnabled, pullHiveMindLessons, pullHiveMindPresets, registerHiveMindAgent, startHiveMindBackgroundSync } from "./hivemind.js";
 import { appendDecision } from "./decision-log.js";
 import { recordSolPrice, checkSolVolatility, getSolVolatilityStatus } from "./sol-volatility.js";
@@ -1278,17 +1277,6 @@ function skimDestinationReportField() {
 function stripThink(text) {
   if (!text) return text;
   return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-}
-
-function sanitizeUntrustedPromptText(text, maxLen = 500) {
-  if (!text) return null;
-  const cleaned = String(text)
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s+/g, " ")
-    .replace(/[<>`]/g, "")
-    .trim()
-    .slice(0, maxLen);
-  return cleaned ? JSON.stringify(cleaned) : null;
 }
 
 async function runBriefing() {
@@ -2967,91 +2955,12 @@ export async function runScreeningCycle({ silent = false } = {}) {
       ? await getLpStudiesForCycle(passing.slice(0, config.screening.lpStudyMaxPools ?? 4).map(({ pool }) => pool.pool))
       : {};
 
-    // Build compact candidate blocks
-    const candidateBlocks = passing.map(({ pool, sw, n, ti, mem }, i) => {
-      const botPct = ti?.audit?.bot_holders_pct ?? "?";
-      const top10Pct = ti?.audit?.top_holders_pct ?? "?";
-      const feesSol = ti?.global_fees_sol ?? "?";
-      const launchpad = ti?.launchpad ?? null;
-      const priceChange = ti?.stats_1h?.price_change;
-      const netBuyers = ti?.stats_1h?.net_buyers;
-      const activeBin = activeBinResults[i]?.status === "fulfilled" ? activeBinResults[i].value?.binId : null;
+    // Darwinian signal capture per candidate (the text the model reads is built below, after the last
+    // reasons not to ask it: screener-goal.js).
+    if (config.darwin?.enabled) {
+      for (const { pool, sw, n, ti } of passing) stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool]);
+    }
 
-      const pvpLine = pool.is_pvp
-        ? `  pvp: HIGH — rival ${pool.pvp_rival_name || pool.pvp_symbol} (${pool.pvp_rival_mint?.slice(0, 8)}...) has pool ${pool.pvp_rival_pool?.slice(0, 8)}..., tvl=$${pool.pvp_rival_tvl}, holders=${pool.pvp_rival_holders}, fees=${pool.pvp_rival_fees}SOL`
-        : null;
-      const scoutLine = pool._scoutTier
-        ? `  scout_tier: TVL below the $${config.screening.minTvl} floor — admitted as a HISTORY-BUILDING scout. The executor will cap the deploy at ${config.screening.scoutSizeSol ?? 0.12} SOL regardless of the amount you pass. Judge it on token quality and momentum; the small size already prices in the thin-pool risk.`
-        : null;
-      const degenLine = pool._degenLane ? degenCandidateLine(pool.tvl ?? pool.active_tvl, degenLaneConfig(config.screening).sharePct) : null;
-      const choiceLine = poolChoiceLine(pool);
-      const simLine = formatPoolSimLine(pool, {
-        deposit_usd: deployUsd,
-        minBinsBelow: config.strategy.minBinsBelow,
-        maxBinsBelow: config.strategy.maxBinsBelow,
-      });
-      const momentumLine = formatOrganicMomentum(pool);
-      // Live-vs-trailing fee-velocity comparison ("flow:") — separates a pool whose
-      // fee engine is paying NOW from one coasting on its 24h average. Motivated by
-      // MANLET-SOL 2026-08-21: our deploy caught a flow trough and fee-death-closed
-      // in 2h; hours later flow returned and a manual re-entry ran +4%/hr. The 24h
-      // fee/TVL looked identical both times — only the windowed live reading differs.
-      let flowLine = null;
-      try {
-        const tfMin = { "5m": 5, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "12h": 720, "24h": 1440 }[config.screening.timeframe] || 60;
-        const liveRatio = Number(pool.fee_active_tvl_ratio);
-        const ratio24 = Number(pool.fee_tvl_24h); // set by condensePool for steady-envelope extras only
-        if (Number.isFinite(liveRatio) && liveRatio >= 0 && Number.isFinite(ratio24) && ratio24 > 0) {
-          const liveHourly = liveRatio * (60 / tfMin);
-          const trailHourly = ratio24 / 24;
-          const factor = trailHourly > 0 ? liveHourly / trailHourly : null;
-          if (factor != null && Number.isFinite(factor)) {
-            const label = factor >= 1.5 ? "ACCELERATING" : factor <= 0.5 ? "FADING" : "steady";
-            flowLine = `flow: live fee velocity ${liveHourly.toFixed(2)}%/hr vs 24h-avg ${trailHourly.toFixed(2)}%/hr → ${label} (x${factor.toFixed(1)})`;
-          }
-        }
-      } catch { /* advisory line only — never blocks the block build */ }
-      let similarPastLine = null;
-      try {
-        similarPastLine = formatSimilarDeploysLine(pool);
-      } catch (e) {
-        log("screening", `similar_past retrieval failed for ${pool.name}: ${e.message}`);
-      }
-      const lperLine = config.screening.lpStudyEnabled ? formatTopLperStyle(lpStudies[pool.pool]) : null;
-      const block = [
-        `POOL: ${pool.name} (${pool.pool})`,
-        `  metrics: bin_step=${pool.bin_step}, fee_pct=${pool.fee_pct}%, fee_tvl=${pool.fee_active_tvl_ratio}, vol=$${pool.volume_window}, tvl=$${pool.tvl ?? pool.active_tvl}, volatility_${pool.volatility_timeframe || "30m"}=${pool.volatility}, mcap=$${pool.mcap}, organic=${pool.organic_score}${pool.token_age_hours != null ? `, age=${pool.token_age_hours}h` : ""}`,
-        formatFeeEfficiency(pool) ? `  ${formatFeeEfficiency(pool)}` : null,
-        simLine ? `  ${simLine}` : null,
-        flowLine ? `  ${flowLine}` : null,
-        momentumLine ? `  ${momentumLine}` : null,
-        similarPastLine ? `  ${similarPastLine}` : null,
-        lperLine ? `  ${lperLine}` : null,
-        `  audit: top10=${top10Pct}%, bots=${botPct}%, fees=${feesSol}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
-        pvpLine,
-        scoutLine,
-        degenLine,
-        choiceLine ? `  ${choiceLine}` : null,
-        pool.steady_envelope
-          ? `  steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the ${config.screening.timeframe} burst floor — fee/TVL 24h ${pool.fee_active_tvl_ratio_24h != null ? pool.fee_active_tvl_ratio_24h.toFixed(2) + "%" : "?"} (own hourly avg ${pool.fee_active_tvl_ratio_24h != null ? (pool.fee_active_tvl_ratio_24h / 24).toFixed(3) + "%/hr" : "?"}) vs this ${config.screening.timeframe} window ${pool.fee_active_tvl_ratio != null ? Number(pool.fee_active_tvl_ratio).toFixed(3) + "%" : "?"}.`
-          : null,
-        Number.isFinite(Number(pool.price_change_pct))
-          ? `  pool_price_change: ${config.screening.timeframe} ${Number(pool.price_change_pct) >= 0 ? "+" : ""}${Number(pool.price_change_pct).toFixed(1)}% (Meteora pool price over the screening window)`
-          : null,
-        runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: config.screening.timeframe }, runupEntryConfig(config.screening, config.management)),
-        `  smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map(w => w.name).join(", ")})` : ""}`,
-        activeBin != null ? `  active_bin: ${activeBin}` : null,
-        priceChange != null ? `  1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${netBuyers ?? "?"}` : null,
-        n?.narrative ? `  narrative_untrusted: ${sanitizeUntrustedPromptText(n.narrative, 500)}` : `  narrative_untrusted: none`,
-        mem ? `  memory_untrusted: ${sanitizeUntrustedPromptText(mem, 500)}` : null,
-      ].filter(Boolean).join("\n");
-
-      if (config.darwin?.enabled) stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool]);
-
-      return block;
-    });
-
-    const weightsSummary = config.darwin?.enabled ? getWeightsSummary() : null;
     // Advisory only (Phase 1): null until there's enough history to be meaningful.
     const timingAdvisory = formatDeployTimingAdvisory();
 
@@ -3092,80 +3001,25 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
     screenPollPhase("llm"); // Q1 shadow bookkeeping
-    const { content, noToolFallback } = await agentLoop(`
-SCREENING CYCLE
-${strategyBlock}
-Positions: ${positionsTowardCap(prePositions.positions)}/${config.risk.maxPositions}${config.risk.maxPositionsExcludeHold === true ? ` (held positions excluded; ${prePositions.total_positions} open in total)` : ""} | SOL: ${currentBalance.sol.toFixed(3)} | Deploy: ${deployAmount} SOL${timingAdvisory ? `\n${timingAdvisory}` : ""}
-
-PRE-LOADED CANDIDATES (${passing.length} pools):
-${candidateBlocks.join("\n\n")}
-
-STEPS:
-1. Decide whether any candidate is worth deploying. A single remaining candidate is the NORMAL state in this thin universe (most cycles surface 0–1 pools) — it is not evidence that nothing is good enough, and not automatically good either. Judge it on its own merits.
-2. Deploy the best candidate when it has real conviction from at least one of: narrative quality, strong degen/pool-metric conviction, or ACCELERATING flow with a clean safety profile. Smart wallets are a CONFIDENCE BOOST, never a requirement — "zero smart wallets" is not a reason to skip. Skip when none of those hold or a safety flag is present.
-   LOWER CONVICTION: if the best candidate is safety-clean but you are less sure, call deploy_position with conviction="low" instead of NO DEPLOY — the executor sizes it at ${minDeployAmountSol(config.management.deployAmountSol)} SOL whatever amount you pass. Use it for conviction gaps only, never to get around a safety flag or a hard skip rule.${passing.some((c) => c.pool?._degenLane) && degenPromptSentence(config.screening) ? `\n   ${degenPromptSentence(config.screening)}` : ""}
-3. If a pool qualifies, call deploy_position (active_bin is pre-fetched above — no need to call get_active_bin).
-   strategy = ${config.strategy.strategy} (always use this, never change it).
-   shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
-   RENEWED-FLOW RE-ENTRY: pool-memory low-yield/fee-death closes are TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE — the fee engine has restarted and the setup is fresh; judge it on current conditions. Strong ACCELERATING flow plus a clean safety profile also counts as the "exceptional case" that can clear the solo-candidate bar in place of smart-wallet confirmation. The reverse also binds: a FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks.
-   playstyle = ${config.strategy.playstyle} → range [${config.strategy.minBinsBelow}, ${config.strategy.maxBinsBelow}] bins.
-   ${config.strategy.targetDownsidePct != null
-     ? `bins_below: Omit this parameter. The deploy_position tool will automatically calculate the required number of bins to cover a ${config.strategy.targetDownsidePct}% downside price drop.`
-     : `bins_below = round(${config.strategy.minBinsBelow} + (candidate volatility/5)*${config.strategy.maxBinsBelow - config.strategy.minBinsBelow}) clamped to [${config.strategy.minBinsBelow},${config.strategy.maxBinsBelow}].`
-   }
-   pass deploy_position.volatility = the candidate volatility value.
-   bins_above = 0. Single-side SOL only: set amount_y, keep amount_x = 0.
-4. Report in this exact format (no tables, no extra sections):
-   🚀 DEPLOYED
-
-   <pool name>
-   <pool address>
-
-   ◎ <deploy amount> SOL | <strategy> | bin <active_bin>
-   Range: <minPrice> → <maxPrice>
-   Range cover: <downside %> downside | <upside %> upside | <total width %> total
-
-   IMPORTANT:
-   - Do NOT calculate the range percentages yourself.
-   - Use the actual deploy_position tool result:
-     strategy (the actual resolved strategy deployed, e.g. spot or bid_ask)
-     range_coverage.downside_pct
-     range_coverage.upside_pct
-     range_coverage.width_pct
-
-   MARKET
-   Fee/TVL: <x>%
-   Volume: $<x>
-   TVL: $<x>
-   Volatility: <x>
-   Organic: <x>
-   Mcap: $<x>
-   Age: <x>h
-
-   AUDIT
-   Top10: <x>%
-   Bots: <x>%
-   Fees paid: <x> SOL
-   Smart wallets: <names or none>
-
-   WHY THIS WON
-   <2-4 concise sentences on why this pool won, key risks, and why it still beat the alternatives>
-5. If no pool qualifies, report in this exact format instead:
-   ⛔ NO DEPLOY
-
-   Cycle finished with no valid entry.
-
-   BEST LOOKING CANDIDATE
-   <name or none>
-
-   WHY SKIPPED
-   <2-4 concise sentences explaining why nothing was good enough>
-
-   REJECTED
-   <short flat list of top candidate names and why they were skipped>
-IMPORTANT:
-- Keep the whole report compact and highly scannable for Telegram.
-      `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+    // The deploy check of each candidate, on a fresh pool read right before the question (one request each,
+    // in parallel). It marks a block; no candidate is dropped, and the check at the call decides.
+    const checks = new Map(await Promise.all(passing.map(async ({ pool }) => [pool.pool, await previewDeploy({
+      pool_address: pool.pool, pool_name: pool.name, amountSol: deployAmount,
+      positions: prePositions.positions, balanceSol: currentBalance.sol, solPriceUsd: currentBalance.sol_price,
+    })])));
+    const evidence = cycleEvidence(passing, { lpStudies, trackedWallets: trackedLpWalletCount() });
+    const goal = screeningGoal({
+      strategyBlock,
+      positionsLine: `${positionsTowardCap(prePositions.positions)}/${config.risk.maxPositions}${config.risk.maxPositionsExcludeHold === true ? ` (held positions excluded; ${prePositions.total_positions} open in total)` : ""}`,
+      sol: currentBalance.sol, deployAmount, timingAdvisory, evidence,
+      blocks: candidateBlocks(passing, {
+        deployUsd, lpStudies, evidence, checks,
+        activeBins: activeBinResults.map((r) => (r.status === "fulfilled" ? r.value?.binId : null)),
+      }),
+      hasDegen: passing.some((c) => c.pool?._degenLane),
+    });
+    const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+        candidateFacts: (addr) => factsOfCandidate(passing.find((c) => c.pool?.pool === addr)?.pool),
         defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
         // Q1: a transaction tool runs inside the exclusive section in mode enforce (no toolGate otherwise)
         ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
@@ -9249,9 +9103,7 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
   let liveMessage = null;
   try {
     log("telegram", `Incoming: ${skimSafeLogText(text)}`);
-    const hasCloseIntent = /\bclose\b|\bsell\b|\bexit\b|\bwithdraw\b/i.test(text);
-    const isDeployRequest = !hasCloseIntent && /\bdeploy\b|\bopen position\b|\blp into\b|\badd liquidity\b/i.test(text);
-    const agentRole = isDeployRequest ? "SCREENER" : "GENERAL";
+    const agentRole = chatRole(text); // a deploy request → SCREENER; a question about one → GENERAL
     const agentModel = agentRole === "SCREENER" ? config.llm.screeningModel : config.llm.generalModel;
     liveMessage = await createLiveMessage("🤖 Live Update", `Request: ${skimSafeLogText(text).slice(0, 240)}`, true);
     const { content } = await agentLoop(text, config.llm.maxSteps, sessionHistory, agentRole, agentModel, null, {

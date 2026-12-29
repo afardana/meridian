@@ -984,6 +984,9 @@ export const config = {
     //   <role>ClaudeFallbackModel  claude-cli/ id behind the gateway (screening: Opus, others: Sonnet)
     //   <role>GatewayEffort   none|minimal|low|medium|high; null or unknown → field not sent
     ...routerConfig(u),
+    // Requests and answers of every model step kept in local files for offline replay
+    // (prompt-capture.js). Default on; false switches it off. Operator only, no update_config key.
+    promptCaptureEnabled: u.promptCaptureEnabled !== false && u.promptCaptureEnabled !== "false",
   },
 
   // ─── Darwinian Signal Weighting ───────
@@ -1226,6 +1229,7 @@ export function reloadScreeningThresholds(overrides = null) {
   try {
     const fresh = overrides || readJsonIfExists(USER_CONFIG_PATH);
     const s = config.screening;
+    if (fresh.promptCaptureEnabled !== undefined) config.llm.promptCaptureEnabled = fresh.promptCaptureEnabled !== false && fresh.promptCaptureEnabled !== "false";
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = Number(fresh.minFeeActiveTvlRatio);
     if (fresh.minVolumeTvlRatio != null) s.minVolumeTvlRatio = Number(fresh.minVolumeTvlRatio);
     if (fresh.minTxPerMin      != null) s.minTxPerMin      = Number(fresh.minTxPerMin);

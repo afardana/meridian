@@ -1,6 +1,6 @@
 // The "do not chase a pump" sentences removed from the screener's texts on 2026-12-28 (operator).
 // `prompt` were in prompt.js, `candidate` in the candidate block of index.js. test/runup-entry.test.js
-// keeps them from coming back; the whole-tree prompt comparisons use withoutChaseRule on the old text.
+// keeps them from coming back.
 export const REMOVED = {
   prompt: [
     ", NOT mid-vertical-pump",
@@ -16,9 +16,3 @@ export const REMOVED = {
     "; persisted as entry_price_change_pct so the ANTI-LVR threshold can be backtested — weigh a large positive value against the ANTI-LVR rule: bins_above=0 means a continued move earns nothing",
   ],
 };
-/** An older tree's text as it reads today; `json: true` for text inside a JSON string. */
-export function withoutChaseRule(text, { json = false } = {}) {
-  let out = text;
-  for (const s of REMOVED.prompt) out = out.replaceAll(json ? JSON.stringify(s).slice(1, -1) : s, "");
-  return out;
-}

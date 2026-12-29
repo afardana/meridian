@@ -334,11 +334,10 @@ test("what the deploy re-validates at send time (source-level: executor.js has n
   // pool thresholds read live (config.screening at check time), fresh position count + duplicates, fresh balance
   assert.match(deployCase, /await validateDeployPoolThresholds\(\{ \.\.\.args, existing_position: false \}\)/);
   assert.match(deployCase, /const positions = await getMyPositions\(\{ force: true \}\);/);
-  assert.match(deployCase, /countedPositions >= config\.risk\.maxPositions/);
-  assert.match(deployCase, /const alreadyInPool = positions\.positions\.some\(/);
+  assert.match(deployCase, /const slots = deploySlotDecision\(positions\.positions, args\.pool_address\);\n\s+if \(slots\.reason\) return/);
   assert.match(deployCase, /duplicateBaseTokenDecision\(\{/);
-  assert.match(deployCase, /const balance = await getWalletBalances\(\);\n\s+const gasReserve = config\.management\.gasReserve;\n\s+const minRequired = amountY \+ gasReserve;/);
-  assert.match(deployCase, /if \(amountY > config\.risk\.maxDeployAmount\)/);
+  assert.match(deployCase, /const balance = await getWalletBalances\(\);\n\s+const balanceProblem = deployBalanceRefusal\(amountY, balance\.sol\);/);
+  assert.match(deployCase, /const amountProblem = deployAmountRefusal\(amountY, /);
   // the amount itself is the model's argument (from the goal text's Deploy: figure); it is bounded,
   // not recomputed from the fresh balance (positionSizePct)
   assert.ok(!deployCase.includes("computeDeployAmount"));
@@ -353,7 +352,7 @@ test("what the deploy re-validates at send time (source-level: executor.js has n
 test("index.js / agent.js wiring: the gate only in enforce, the whole executeTool inside it, the flag still spans the cycle (source-level)", () => {
   const ag = read("agent.js");
   assert.match(ag, /const \{ interactive = false, onToolStart = null, onToolFinish = null, toolGate = null \} = options;/);
-  assert.match(ag, /const execute = \(\) => \(defaultRangeDeploys && functionName === "deploy_position"\n\s+\? executeTool\(functionName, functionArgs, \{ defaultRange: true \}\)\n\s+: executeTool\(functionName, functionArgs\)\);\n\s+const result = typeof toolGate === "function" \? await toolGate\(functionName, execute\) : await execute\(\);/);
+  assert.match(ag, /const execute = \(\) => \(functionName === "deploy_position"\n\s+\? executeTool\(functionName, functionArgs, \{ \.\.\.\(defaultRangeDeploys \? \{ defaultRange: true \} : \{\}\), modelCall: [^\n]+\}\)\n\s+: executeTool\(functionName, functionArgs\)\);\n\s+const result = typeof toolGate === "function" \? await toolGate\(functionName, execute\) : await execute\(\);/);
   assert.equal((ag.match(/executeTool\(functionName, functionArgs/g) || []).length, 2);
   // index.js: toolGate only in enforce; the gate runs transaction tools in the section
   assert.match(IDX, /\.\.\.\(_screeningCycleMode === "enforce" \? \{ toolGate: \(name, run\) => screeningToolGate\(name, run, \(r\) => \{ gateRefusal = r; \}\) \} : \{\}\),/);
@@ -549,7 +548,7 @@ test("shadow wiring in index.js: refusal note, first tick hooks, phases (source-
   assert.match(IDX, /const registration = registerExitSignal\([^\n]+\n\s+readingGuardAfter\([^\n]+\n\s+if \(screenFirstTick\) _screenPollShadow\.noteEvaluation\(\{ family: exit\?\.family \?\? null, pnl_pct: p\.pnl_pct, registered: !!exit\?\.action && Number\(registration\?\.count\) >= 1, fired: !!\(exit\?\.action && registration\?\.fire\) \}\);/);
   assert.match(IDX, /\} finally \{\n(?:\s+\/\/[^\n]*\n)+\s+if \(resumeCloses\) await finishHalfClosed\(\)[^\n]*\n\s+if \(screenFirstTick\) _screenPollShadow\.finishFirstTick\(\);[^\n]*\n\s+_pnlPollBusy = false;\n\s+_pnlPollTickActive = false;/);
   assert.match(IDX, /function screenPollPhase\(phase\) \{\n\s+if \(_screeningCycleMode === "shadow"\) _screenPollShadow\.setPhase\(phase\);\n\}/);
-  assert.match(IDX, /screenPollPhase\("llm"\);[^\n]*\n\s+const \{ content, noToolFallback \} = await agentLoop\(`/);
+  assert.match(IDX, /screenPollPhase\("llm"\);[\s\S]{0,1900}?const \{ content, noToolFallback \} = await agentLoop\(goal, /);
   assert.match(IDX, /if \(TX_TOOLS\.has\(name\)\) screenPollPhase\("deploy"\);/);
   assert.match(IDX, /if \(TX_TOOLS\.has\(name\)\) screenPollPhase\("llm"\);/);
   assert.match(IDX, /\}\);\n\s+screenPollPhase\("other"\);[^\n]*\n(\s+\/\/[^\n]*\n)+\s+const outcome = screeningOutcomeBookkeeping\(\{/);

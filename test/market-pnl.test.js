@@ -20,7 +20,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { withoutChaseRule } from "./removed-chase-rule.js";
 
 const M = await import("../market-pnl.js");
 const pnl = await import("../tools/pnl.js");
@@ -535,35 +534,21 @@ describe("(f) the model never sees the market fields", () => {
   });
   test("agent.js sends every tool result through jsonForModel; prompt.js writes the positions JSON through it", () => {
     const agent = src("agent.js");
-    assert.match(agent, /content: jsonForModel\(result\),/);
+    assert.match(agent, /content: jsonForModel\(next \? \{ \.\.\.shown, \.\.\.next \} : shown\),/);
+    assert.match(agent, /const shown = toolResultForModel\(functionName, result, /);
     assert.doesNotMatch(agent, /content: JSON\.stringify\(result\)/);
     assert.match(src("prompt.js"), /Open Positions: \$\{jsonForModel\(positions, 2\)\}/);
     assert.doesNotMatch(src("prompt.js"), /JSON\.stringify\(positions/);
   });
-  test("the real prompt builder: every role's prompt equals the parent's for the same rows without the fields", async (t) => {
-    if (!hasGit()) { t.skip("no git"); return; }
-    const wt = fileURLToPath(new URL("..", import.meta.url));
-    const parentSrc = gitAt(wt, ["show", `${PARENT_COMMIT}:prompt.js`]).toString();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mktprompt-"));
-    for (const e of fs.readdirSync(wt)) if (e !== "prompt.js" && e !== ".git") fs.symlinkSync(path.join(wt, e), path.join(dir, e));
-    fs.writeFileSync(path.join(dir, "prompt.js"), parentSrc);
-    after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const parent = await import(path.join(dir, "prompt.js"));
-    const cur = await import("../prompt.js");
+  test("the real prompt builder: every role's prompt is the same for rows with and without the fields", async () => {
+    const { buildSystemPrompt } = await import("../prompt.js");
     mock.timers.enable({ apis: ["Date"], now: NOW });
     try {
       const portfolio = { wallet: "W", sol: 1.2, tokens: [] };
       const positions = values[0];
       for (const role of ["GENERAL", "MANAGER", "SCREENER", undefined]) {
-        const a = cur.buildSystemPrompt(role, portfolio, positions, { open: 2 }, "lesson", null);
-        // 2026-12-06: the hold-override line no longer lists "crash" among the automatic actions
-        // (the crash / rug exit rules were removed); that is the only other text change since the parent.
-        const b0 = parent.buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null);
-        // 2026-12-28: the "do not chase a pump" sentences were removed from the screener's text.
-        const b = withoutChaseRule(b0).replace("TP/SL/trailing/OOR/crash/health", "TP/SL/trailing/OOR/health")
-          // The parent serialises today's config: the five degen-lane entries and the five of the harvest straddle decision (2026-12-27) are left out of the prompt now.
-          .replace(/\s*"(?:degenLaneMode|degenMinTvlUsd|degenMaxPoolSharePct|degenMaxBotHoldersPct|sameTokenPoolPreference|runupEntry(?:Mode|MinChangePct|BinsBelow|BinsAbove|MaxImpactPct)|degenGraceMinutes|harvestStraddleDecisionMode|harvestStraddleDecisionTimeoutSec|harvestStraddleLlmM(?:inSide|in|ax)Bins)":\s*(?:"[a-z_]+"|[\d.]+|null),(?=\s*")/g, "").replace(/,\s*"degenLaneMode":\s*"[a-z]+"(?=\s*\})/g, "");
-        assert.equal(a, b, String(role));
+        const a = buildSystemPrompt(role, portfolio, positions, { open: 2 }, "lesson", null);
+        assert.equal(a, buildSystemPrompt(role, portfolio, strip(positions), { open: 2 }, "lesson", null), String(role));
         for (const k of M.MARKET_PNL_FIELDS) assert.ok(!a.includes(`"${k}"`), `${role} ${k}`);
       }
     } finally {

@@ -663,7 +663,7 @@ test("the poller receives the slot through the real getMyPositions path (fresh r
     assert.equal(jsonForModel(viaTool), JSON.stringify(stripped), "otherwise byte-identical");
   });
   const agent = fs.readFileSync(new URL("../agent.js", import.meta.url), "utf8");
-  assert.match(agent, /content: jsonForModel\(result\),/, "tool results go to the model through jsonForModel (JSON.stringify without the market fields)");
+  assert.match(agent, /content: jsonForModel\(next \? \{ \.\.\.shown, \.\.\.next \} : shown\),/, "tool results go to the model through jsonForModel (JSON.stringify without the market fields)");
 });
 
 test("E4 trailing re-read (readPositionValuationIsolated): no effect on the result / row shape, the cache, the gate or the read counters", async () => {

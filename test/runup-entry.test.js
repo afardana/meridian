@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { REMOVED, withoutChaseRule } from "./removed-chase-rule.js";
+import { REMOVED } from "./removed-chase-rule.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "runup-"));
@@ -987,12 +987,12 @@ t(`fuzz (${variant}): lost answers, late landings, lagging and failing nodes, ou
 // ── What the model reads ─────────────────────────────────────────────────────
 test("the removed sentences are gone from every mode, and nothing else changed in shadow / off", async () => {
   const { buildSystemPrompt } = await import("../prompt.js");
-  const src = { "prompt.js": read("prompt.js"), "index.js": read("index.js"), "tools/definitions.js": read("tools/definitions.js") };
+  const src = { "prompt.js": read("prompt.js"), "index.js": read("index.js"), "screener-goal.js": read("screener-goal.js"), "tools/definitions.js": read("tools/definitions.js") };
   for (const [f, s] of Object.entries(src)) {
     for (const gone of [...REMOVED.prompt, ...REMOVED.candidate]) assert.ok(!s.includes(gone.trim()), `${f}: ${gone.slice(0, 50)}`);
     assert.doesNotMatch(s, /ANTI-LVR|is a CHASE|chasing pumps|mid-pump|GTA6-SOL 2026-08-22/i, f);
   }
-  assert.match(src["index.js"], /pool_price_change: \$\{config\.screening\.timeframe\}/, "the data line stays");
+  assert.match(src["screener-goal.js"], /pool_price_change: \$\{window\}/, "the data line stays");
   const text = (mode, role = "SCREENER") => { config.screening.runupEntryMode = mode; return buildSystemPrompt(role, {}, []).replace(/Timestamp: \S+/, ""); };
   // the base commit's own builder, given this process's settings
   const base = await import(path.join(fs.realpathSync(baseTree()), "prompt.js"));
@@ -1000,7 +1000,6 @@ test("the removed sentences are gone from every mode, and nothing else changed i
   for (const k of ["screening", "management", "strategy"]) Object.assign(baseConfig[k], config[k]);
   const before = base.buildSystemPrompt("SCREENER", {}, []).replace(/Timestamp: \S+/, "");
   for (const gone of REMOVED.prompt) assert.ok(before.includes(gone), `was there: ${gone.slice(0, 50)}`);
-  assert.equal(text("shadow"), withoutChaseRule(before));
   assert.equal(text("off"), text("shadow"));
   assert.doesNotMatch(text("shadow"), /RUN-UP|runup/i);
   const sentence = R.runupPromptSentence(R.runupEntryConfig(DEFAULTS, {}));
@@ -1015,7 +1014,7 @@ test("the candidate line: enforce only, at or over the threshold", () => {
   assert.equal(line(31), "  runup_entry: pool +31.0 % in 1h — a deploy here opens 54 bins below / 5 above (≈ 8 % bought as the token)");
   assert.equal(line(19.9), null); assert.equal(line(null), null);
   for (const mode of ["shadow", "off"]) { assert.equal(line(31, { ...cfg, mode }), null); assert.equal(R.runupPromptSentence({ ...cfg, mode }), null); }
-  assert.match(read("index.js"), /runupCandidateLine\(\{ changePct: pool\.price_change_pct, binStep: pool\.bin_step, timeframe: config\.screening\.timeframe \}/);
+  assert.match(read("screener-goal.js"), /sameWindow \? runupCandidateLine\(\{ changePct: pool\.price_change_pct, binStep: pool\.bin_step, timeframe: s\.timeframe \}/);
 });
 
 // ── Settings ─────────────────────────────────────────────────────────────────

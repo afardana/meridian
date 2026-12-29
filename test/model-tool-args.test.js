@@ -82,7 +82,7 @@ for (const via of Object.keys(PATHS)) {
 
   test(`${via}: normal calls are passed on unchanged and log nothing`, async () => {
     const normal = {
-      deploy_position: { pool_address: POOL, amount_y: 0.5, strategy: "spot", bins_below: 60, bins_above: 0, pool_name: "A-SOL", base_mint: MINT, bin_step: 100, base_fee: 1, volatility: 2.5, fee_tvl_ratio: 0.4, organic_score: 80, initial_value_usd: 100, conviction: "full" },
+      deploy_position: { pool_address: POOL, amount_y: 0.5, strategy: "spot", bins_below: 60, bins_above: 0, pool_name: "A-SOL", conviction: "full" },
       close_position: { position_address: POS, reason: "yield gone", skip_swap: false },
       swap_token: { input_mint: MINT, output_mint: SOL, amount: 12.5 },
       update_config: { changes: { minTvl: 100000, notAKey: { x: 1 } }, reason: "test" },
@@ -262,6 +262,7 @@ test("wiring: the operator paths use the call context, and nothing passes the fl
   const agent = fs.readFileSync(path.join(WT, "agent.js"), "utf8");
   const calls = [...agent.matchAll(/executeTool\(([^)]*)\)/g)].map((m) => m[1]);
   // the only call context the loop passes: a deploy whose range the goal left to the bot (runup-entry.js)
-  assert.deepEqual(calls, ["functionName, functionArgs, { defaultRange: true }", "functionName, functionArgs"]);
-  assert.match(agent, /defaultRangeDeploys && functionName === "deploy_position"\n\s+\? executeTool/);
+  assert.deepEqual(calls, ["functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}", "functionName, functionArgs"]);
+  // and the pool figures the code fills in for a deploy (deploy-facts.js, 2026-12-29)
+  assert.match(agent, /functionName === "deploy_position"\n\s+\? executeTool\(functionName, functionArgs, \{ \.\.\.\(defaultRangeDeploys \? \{ defaultRange: true \} : \{\}\), modelCall: \{ poolFacts: candidateFacts\?\.\(functionArgs\.pool_address\) \?\? null \} \}\)/);
 });

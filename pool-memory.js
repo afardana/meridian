@@ -570,8 +570,11 @@ export function getPoolMemory({ pool_address }) {
     base_mint: entry.base_mint,
     total_deploys: entry.total_deploys,
     avg_pnl_pct: entry.avg_pnl_pct,
-    win_rate: entry.win_rate,
-    adjusted_win_rate: entry.adjusted_win_rate ?? 0,
+    // Both rates in percent: the store keeps win_rate as a fraction (1 = every close won) and
+    // adjusted_win_rate as a percent, which read side by side as "1 %" and "100 %".
+    win_rate_pct: winCount(entry).pct,
+    win_rate_closes: winCount(entry).n,
+    adjusted_win_rate_pct: entry.adjusted_win_rate_sample_count > 0 ? entry.adjusted_win_rate : null,
     adjusted_win_rate_sample_count: entry.adjusted_win_rate_sample_count ?? 0,
     last_deployed_at: entry.last_deployed_at,
     last_outcome: entry.last_outcome,
@@ -580,8 +583,32 @@ export function getPoolMemory({ pool_address }) {
     base_mint_cooldown_until: entry.base_mint_cooldown_until || null,
     base_mint_cooldown_reason: entry.base_mint_cooldown_reason || null,
     notes: entry.notes,
-    history: entry.deploys.slice(-10), // last 10 deploys
+    // Last 10 closes. pnl_usd / fees_earned_usd are left out: they hold SOL or USD depending on the record's age.
+    history: entry.deploys.slice(-10).map(({ pnl_usd: _p, fees_earned_usd: _f, ...d }) => d),
   };
+}
+
+/** Closes with a known result and how many ended at or above zero (the store's own win rule). */
+function winCount(entry) {
+  const known = (entry?.deploys || []).filter((d) => d.pnl_pct != null);
+  const wins = known.filter((d) => d.pnl_pct >= 0).length;
+  return { n: known.length, wins, pct: known.length ? Math.round((wins / known.length) * 100) : null };
+}
+
+const agoText = (iso, now) => {
+  const min = (now - Date.parse(iso)) / 60_000;
+  if (!(min >= 0)) return null;
+  return min < 90 ? `${Math.round(min)}m ago` : min < 48 * 60 ? `${Math.round(min / 60)}h ago` : `${Math.round(min / 1440)}d ago`;
+};
+const signedNum = (n, digits = 2) => `${n >= 0 ? "+" : ""}${Number(n.toFixed(digits))}`;
+
+/** Where a position's last reading was: out of range has two directions that mean opposite things. */
+function rangeExitText(snap) {
+  if (snap.in_range !== false) return "in range";
+  const [bin, lo, hi] = [snap.active_bin, snap.lower_bin, snap.upper_bin].map((v) => (v == null ? NaN : Number(v)));
+  if (bin > hi) return "price ABOVE its range (sold out into SOL)";
+  if (bin < lo) return "price BELOW its range (holding the token)";
+  return "out of range, side unknown";
 }
 
 // Per-position snapshot cap (~4h at 5min intervals) and a total-per-pool
@@ -752,7 +779,7 @@ export function getPoolSnapshots(poolAddress) {
  * Recall focused context for a specific pool — used before screening or management.
  * Returns a short formatted string ready for injection into the agent goal.
  */
-export function recallForPool(poolAddress) {
+export function recallForPool(poolAddress, now = Date.now()) {
   if (!poolAddress) return null;
   const db = load();
   const entry = db[poolAddress];
@@ -762,7 +789,13 @@ export function recallForPool(poolAddress) {
 
   // Deploy history summary
   if (entry.total_deploys > 0) {
-    lines.push(`POOL MEMORY [${entry.name}]: ${entry.total_deploys} past deploy(s), avg PnL ${entry.avg_pnl_pct}%, win rate ${entry.win_rate}%, last outcome: ${entry.last_outcome}`);
+    const w = winCount(entry);
+    const last = entry.deploys?.at(-1);
+    lines.push(`POOL MEMORY [${entry.name}]: ${entry.total_deploys} past close(s), avg PnL ${entry.avg_pnl_pct}%, win rate ${w.n ? `${w.pct}% (${w.wins} of ${w.n})` : "unknown"}`);
+    if (last) {
+      const ago = agoText(last.closed_at, now);
+      lines.push(`LAST CLOSE: ${last.pnl_pct != null ? `${signedNum(last.pnl_pct)}%` : "PnL unknown"}${ago ? ` ${ago}` : ""}${last.close_reason ? `, reason: ${String(last.close_reason).slice(0, 80)}` : ""}`);
+    }
   }
 
   if (entry.cooldown_until && new Date(entry.cooldown_until) > new Date()) {
@@ -773,16 +806,20 @@ export function recallForPool(poolAddress) {
     lines.push(`TOKEN COOLDOWN: active until ${entry.base_mint_cooldown_until}${entry.base_mint_cooldown_reason ? ` (${entry.base_mint_cooldown_reason})` : ""}`);
   }
 
-  // Recent snapshot trend (last 6 = ~30min)
-  const snaps = (entry.snapshots || []).slice(-6);
+  // The last position here, from its own last readings (up to 6; before 2026-12-29 the last 6 of the
+  // pool were taken, whichever position they belonged to, and out of range was shown without a side).
+  const all = entry.snapshots || [];
+  const lastPosition = all.at(-1)?.position;
+  const snaps = all.slice(-6).filter((s) => s.position === lastPosition);
   if (snaps.length >= 2) {
     const first = snaps[0];
     const last = snaps[snaps.length - 1];
     const pnlTrend = last.pnl_pct != null && first.pnl_pct != null
       ? (last.pnl_pct - first.pnl_pct).toFixed(2)
       : null;
-    const oorCount = snaps.filter(s => s.in_range === false).length;
-    lines.push(`RECENT TREND: PnL drift ${pnlTrend !== null ? (pnlTrend >= 0 ? "+" : "") + pnlTrend + "%" : "unknown"} over last ${snaps.length} cycles, OOR in ${oorCount}/${snaps.length} cycles`);
+    const span = Math.round((Date.parse(last.ts) - Date.parse(first.ts)) / 60_000);
+    const ago = agoText(last.ts, now);
+    lines.push(`LAST POSITION HERE: last reading${ago ? ` ${ago}` : ""}: ${rangeExitText(last)}; PnL ${pnlTrend !== null ? `${pnlTrend >= 0 ? "+" : ""}${pnlTrend} points` : "change unknown"} over its last ${snaps.length} readings${span > 0 ? ` (${span}m)` : ""}`);
   }
 
   // Notes

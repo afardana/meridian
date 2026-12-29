@@ -18,6 +18,8 @@ import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
 import { jsonForModel } from "./market-pnl.js";
+import { toolResultForModel } from "./model-view.js";
+import { createPromptCapture } from "./prompt-capture.js";
 import {
   isClaudeCliModel,
   runClaudeCliDetailed,
@@ -97,6 +99,11 @@ function lastResortFor(cfgFb) {
   if (fallbackGateway || !cfgFb || isClaudeCliModel(cfgFb) || sameId(cfgFb, config.llm.gatewayModel)) return FALLBACK_LLM_MODEL;
   return cfgFb;
 }
+// Requests and answers of every role, for offline replay (prompt-capture.js): local files, masked.
+const promptCapture = createPromptCapture({
+  enabled: () => config.llm.promptCaptureEnabled !== false,
+  privateNames: () => [config.llm.gatewayModel, config.llm.claudeCliFallbackModel].filter(isPrivateId),
+});
 let _noCacheRefused = false; // shared by both uses of the gateway below
 const gatewayNoCache = () => config.llm.gatewayNoCache !== false && !_noCacheRefused;
 const onNoCacheRefused = () => {
@@ -353,7 +360,23 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
  * answered step writes one [LLM_USAGE] line with step=`label`.
  * → { text, model } ; throws when no provider gave a usable text in time.
  */
-export async function singleCompletion({
+export async function singleCompletion(opts) {
+  const { role = "MANAGER", system, user, label = "single", usageRole = role, maxTokens = 600 } = opts;
+  const record = (answer, model) => promptCapture.capture({
+    role: usageRole, label, model, params: { max_tokens: maxTokens, temperature: config.llm.temperature },
+    messages: [{ role: "system", content: system }, { role: "user", content: user }], answer,
+  });
+  try {
+    const done = await completeOnce(opts);
+    record({ content: done.text }, done.model);
+    return done;
+  } catch (error) {
+    record(null, null);
+    throw error;
+  }
+}
+
+async function completeOnce({
   role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600,
   // Position agent (2026-12-28), a gateway/… role only: the gateway's share of the time (default half), no provider
   // after it, another reasoning effort, the name its [LLM_USAGE] lines carry (AGENT: also its own gateway breaker),
@@ -482,7 +505,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // screening cycle passes one only with screeningPollerMode=enforce, to run transaction tools in
   // its exclusive section). Absent → executeTool is called directly, exactly as before.
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
-  const { defaultRangeDeploys = false } = options;
+  // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
+  const { defaultRangeDeploys = false, candidateFacts = null } = options;
   // The provider order: a gateway/default role starts on the gateway (llm-router.js); a claude-cli/ or
   // plain id behaves as it always has.
   const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, agentType);
@@ -495,15 +519,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const lessons = getLessonsForPrompt({ agentType });
   const perfSummary = getPerformanceSummary();
   const decisionSummary = getDecisionSummary();
-  let weightsSummary = null;
-  if (agentType === "SCREENER") {
-    try {
-      const { getWeightsSummary } = await import("./signal-weights.js");
-      const { config } = await import("./config.js");
-      if (config.darwin?.enabled) weightsSummary = getWeightsSummary();
-    } catch { /* signal-weights not critical */ }
-  }
-  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, weightsSummary, decisionSummary);
+  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, decisionSummary);
 
   let providerMode = "system";
   let messages = buildMessages(systemPrompt, sessionHistory, goal, providerMode);
@@ -524,6 +540,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   // judgment on the candidates, so the next cycle shows them again (screening-poller.js).
   const deployNeverTried = () => agentType === "SCREENER" && deployAddressRefusals > 0 && !firedOnce.has("deploy_position");
   let noToolRetryCount = 0;
+  const captureStep = promptCapture.loop({ role: agentType });
+  let deployRefusal = null; // why this loop's deploy attempt was refused: a repeated call is told the same
   let cliCallCounter = 0; // disambiguates synthesized claude-cli tool_call ids
   
   const initialModel = resolvedModel || config.llm?.generalModel || DEFAULT_LLM_MODEL; // fallback for cache check
@@ -712,6 +730,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             await new Promise((r) => setTimeout(r, wait));
             continue;
           }
+          captureStep({ step, model: publicModel(usedModel), messages, tools: offeredTools, answer: null });
           recordProviderFailure({ role: agentType, model: publicModel(usedModel), error });
           throw error;
         }
@@ -740,6 +759,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         throw new Error(`API returned no choices: ${publicText(response.error?.message || JSON.stringify(response))}`);
       }
       const msg = response.choices[0].message;
+      captureStep({
+        step, model: publicModel(usedModel), messages, tools: offeredTools, answer: msg,
+        params: { temperature: config.llm.temperature, max_tokens: maxOutputTokens ?? config.llm.maxTokens, tool_choice: toolChoice },
+      });
       const fromClaude = isClaudeCliModel(usedModel);
       // Checked before any argument repair below. Claude's wrapper serialises the arguments itself
       // (actionToMessage), so they are always valid there; a gateway answer was checked already.
@@ -876,7 +899,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             tool_call_id: toolCall.id,
             content: JSON.stringify({
               blocked: true,
-              reason: "pool_address must be the pool's address (base58, 32-44 characters, no spaces), not its name. Nothing was executed and the deploy attempt is not used. Call deploy_position again with the address given for that pool (in a candidate block: the value in parentheses after the name on the POOL line).",
+              reason: "pool_address must be the pool's address (base58, 32-44 characters, no spaces), not its name. Nothing was executed and the deploy attempt is not used. Call deploy_position again with the address given for that pool (in a candidate block: pool_address on the POOL line).",
             }),
           };
         }
@@ -899,7 +922,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           return {
             role: "tool",
             tool_call_id: toolCall.id,
-            content: JSON.stringify({ blocked: true, reason: `${functionName} already attempted this session — do not retry. If it failed, report the error and stop.` }),
+            content: JSON.stringify({
+              blocked: true, reason: `${functionName} already attempted this session — do not retry. If it failed, report the error and stop.`,
+              ...(functionName === "deploy_position" && deployRefusal ? { first_refusal: deployRefusal } : {}),
+            }),
           };
         }
 
@@ -911,8 +937,10 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
         // defaultRangeDeploys: the goal left the range to the bot (a screening cycle), so the bins in
         // the call are the formula's and the executor may open its own shape (runup-entry.js).
-        const execute = () => (defaultRangeDeploys && functionName === "deploy_position"
-          ? executeTool(functionName, functionArgs, { defaultRange: true })
+        // modelCall: the pool's figures are not in the tool's schema; the executor fills them, first from the
+        // candidate row this loop's goal showed (deploy-facts.js).
+        const execute = () => (functionName === "deploy_position"
+          ? executeTool(functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}), modelCall: { poolFacts: candidateFacts?.(functionArgs.pool_address) ?? null } })
           : executeTool(functionName, functionArgs));
         const result = typeof toolGate === "function" ? await toolGate(functionName, execute) : await execute();
         await onToolFinish?.({
@@ -926,11 +954,25 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         // For close/swap: only lock on success so genuine failures can be retried
         if (ONCE_PER_SESSION.has(functionName) && result.success === true) firedOnce.add(functionName);
 
+        // A deploy that did not happen: what is left to do, so the model does not have to guess it.
+        let next = null;
+        if (functionName === "deploy_position" && (result?.blocked || result?.error || result?.success === false)) {
+          deployRefusal = String(result.reason ?? result.error ?? "the deploy failed").slice(0, 300);
+          next = {
+            attempt_used: true,
+            next: agentType === "SCREENER" && !interactive
+              ? "Report NO DEPLOY and give this reason as stated here. The cycle's one deploy attempt is used; do not call deploy_position again."
+              : "Tell the operator this reason as stated here. Do not call deploy_position again; another attempt needs a new message.",
+          };
+        }
+
+        const shown = toolResultForModel(functionName, result, { solMode: !!config.management.solMode });
         return {
           role: "tool",
           tool_call_id: toolCall.id,
           // jsonForModel: the display-only market-price fields (market-pnl.js) never reach a model.
-          content: jsonForModel(result),
+          // toolResultForModel: fields named *_usd that hold SOL are named *_sol (model-view.js).
+          content: jsonForModel(next ? { ...shown, ...next } : shown),
         };
       };
       // Tools that send transactions run one at a time in the order of the calls, so each one's

@@ -28,7 +28,7 @@ const POS = "PosPosPosPosPosPosPosPosPosPosPosPos", POOL = "POOL1";
 const SITES = {
   "a screening cycle that deploys": { marker: "defaultRangeDeploys: true", tool: "deploy_position", args: { pool_address: POOL, amount_y: 0.4 }, notify: () => T.notifyDeploy({ pair: "HEDWIG-SOL", amountSol: 0.4, position: POS, pool: POOL, tx: "tx" }), want: /^🚀/ },
   "a close by the management model": { marker: "After evaluating, write a brief one-line result per position.", tool: "close_position", args: { position_address: POS }, notify: async () => { await T.notifyClose({ pair: "HEDWIG-SOL", pnlSol: 0.01, pnlPct: 1, deployedSol: 1, position: POS, reason: "x", tx: "t" }); await T.notifySwap({ inputSymbol: "HEDWIG", outputSymbol: "SOL", amountIn: 1, amountOut: 1, tx: "s" }); }, want: /^🏁/ },
-  "a deploy asked for in the chat": { marker: "const isDeployRequest =", tool: "deploy_position", args: { pool_address: POOL, pool_name: "HEDWIG-SOL", amount_y: 0.4 }, notify: () => T.notifyDeploy({ pair: "HEDWIG-SOL", amountSol: 0.4, position: POS, pool: POOL, tx: "tx" }), want: /^🚀/ },
+  "a deploy asked for in the chat": { marker: "const agentRole = chatRole(text);", tool: "deploy_position", args: { pool_address: POOL, pool_name: "HEDWIG-SOL", amount_y: 0.4 }, notify: () => T.notifyDeploy({ pair: "HEDWIG-SOL", amountSol: 0.4, position: POS, pool: POOL, tx: "tx" }), want: /^🚀/ },
 };
 
 async function run(site, named) {

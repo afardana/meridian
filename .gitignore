@@ -81,6 +81,8 @@ flow-readings.jsonl
 runup-pending.json
 runup-pending.json.corrupt-*
 .runup-pending.json.*.tmp
+# Model requests and answers for offline replay (prompt-capture.js)
+prompt-capture/
 # Journal of the position agent (db/agent-decision-store.js, json backend or pg fallback)
 agent-decisions.jsonl
 skim-ledger.json

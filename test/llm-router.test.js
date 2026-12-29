@@ -1,6 +1,7 @@
 // The gateway as the FIRST provider of a role (llm-router.js, 2026-12-28): the resolution table, the
 // real agentLoop / singleCompletion on fake endpoints and a fake `claude`, and the unchanged paths
 // against the base commit. The gateway's "real" model id is a sentinel that may appear in requests only.
+import { withoutPromptText } from "./prompt-text.js";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
@@ -651,7 +652,8 @@ test("claude-cli/ and plain roles equal the base commit: requests, waits, result
     single_cli: { ...fb, cli: [cliSay("x")], runs: [{ role: "MANAGER", model: SONNET, single: { timeoutMs: 9000 } }] },
     single_gateway: { ...fb, primary: [say("x"), err(500)], runs: [{ role: "MANAGER", model: SONNET, single: { timeoutMs: 9000 } }, { role: "MANAGER", model: SONNET, single: { timeoutMs: 9000 } }] },
   };
-  const norm = (o) => JSON.parse(JSON.stringify({ ...o, walls: null })
+  const norm = (o) => JSON.parse(JSON.stringify({ ...withoutPromptText(o), walls: null })
+    .replace(/,"get_performance_history"(?=\])/g, "") // offered with a "why did you" question since 2026-12-29
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM").replace(/(wall_ms=)\d+/g, "$1N").replace(/after \d+\.\ds/g, "after Ns")
     .replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)").replace(/gateway\.example:\d+/g, "GW"));
   let gatewayRequests = 0;

@@ -64,6 +64,9 @@ const TIMEFRAME_MINUTES = {
   "24h": 1440,
 };
 import { log, logAction } from "../logger.js";
+import { isBaseMintOnCooldown, isPoolOnCooldown } from "../pool-memory.js";
+import { fillDeployFacts, factsOfPoolRow } from "../deploy-facts.js";
+import { narrativeForModel } from "../token-story.js";
 import { marketPnlJsonReplacer } from "../market-pnl.js";
 import { normalizeReauditSince, isSolMint } from "../close-audit.js";
 import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first-entry-probation.js";
@@ -104,6 +107,8 @@ function redactAppliedConfig(applied) {
     Object.entries(applied || {}).map(([key, value]) => [key, redactConfigValue(key, value)]),
   );
 }
+
+const usd = (n) => `$${Math.floor(n).toLocaleString("en-US")}`; // down: a TVL just under a minimum must not read as equal to it
 
 function numberOrNull(value) {
   const n = Number(value);
@@ -329,7 +334,13 @@ function rememberPoolRefusal(args, { mint, feePct }, reason) {
   if (note) log("executor", note);
 }
 
-async function validateDeployPoolThresholds(args) {
+/**
+ * The pool half of the deploy check. `preview` (previewDeploy, the candidate block's deploy_check line):
+ * the same reads and decisions, no log line, stopped before the captures; `unverified` marks a refusal that
+ * only says a read failed.
+ */
+async function validateDeployPoolThresholds(args, { preview = false } = {}) {
+  const say = preview ? () => {} : log;
   let detail;
   try {
     detail = await fetchFreshPoolDetail(args.pool_address);
@@ -337,6 +348,7 @@ async function validateDeployPoolThresholds(args) {
   } catch (error) {
     return {
       pass: false,
+      unverified: true,
       reason: `Could not verify pool screening thresholds before deploy: ${error.message}`,
     };
   }
@@ -368,11 +380,11 @@ async function validateDeployPoolThresholds(args) {
     if (postStop?.wouldSkip) {
       const label = args.pool_name || detail?.name || args.pool_address.slice(0, 8);
       if (postStop.mode === "enforce") {
-        log("executor", `[POST_STOP_COOLDOWN] refusing ${label}: ${postStop.reason}`);
+        say("executor", `[POST_STOP_COOLDOWN] refusing ${label}: ${postStop.reason}`);
         return { pass: false, reason: postStop.reason };
       }
       if (postStop.mode === "shadow") {
-        log("executor", `[POST_STOP_COOLDOWN_SHADOW] deploying ${label} inside the cooldown — tagged post_stop_gate_would_skip: ${postStop.reason} (postStopCooldownMode=shadow)`);
+        say("executor", `[POST_STOP_COOLDOWN_SHADOW] deploying ${label} inside the cooldown — tagged post_stop_gate_would_skip: ${postStop.reason} (postStopCooldownMode=shadow)`);
       }
     }
   }
@@ -395,15 +407,21 @@ async function validateDeployPoolThresholds(args) {
   const degenCfg = degenLaneConfig(config.screening);
   const inDegenBand = degenCfg.mode === "enforce" && tvlLaneOf(tvl, config.screening) === "degen";
   const tvlFloor = tvlFloorDecision(tvl, minTvl, { existingPosition, degenLane: inDegenBand, scoutTierEnabled: !!config.screening.scoutTierEnabled });
-  if (!tvlFloor.pass) return { pass: false, reason: tvlFloor.reason };
+  if (!tvlFloor.pass) {
+    // Name the minimum that applied: with the degen lane in force a new deploy may go down to its floor.
+    const reason = !existingPosition && degenCfg.mode === "enforce" && minTvl != null && tvl < minTvl
+      ? `Pool TVL ${usd(tvl)} is below the ${usd(degenCfg.minTvlUsd)} minimum of the degen lane, the lowest TVL a new deploy may have (the normal lane starts at minTvl ${usd(minTvl)}).`
+      : tvlFloor.reason;
+    return { pass: false, reason };
+  }
   // One rule (audit 01 §5 Q3, 2026-09-26): full size at/above minTvl, scout size below.
   // No clean-history exemption, no Top-Performer branch — the executor is the size and
   // concurrency guard (scoutSizeSol / scoutMaxPositions in the deploy safety block).
   const scoutTier = tvlFloor.scout;
   if (scoutTier) {
-    log("executor", `[SCOUT] deploy below minTvl $${minTvl} (TVL $${tvl}) treated as scout — size will be capped at ${config.screening.scoutSizeSol ?? 0.15} SOL`);
+    say("executor", `[SCOUT] deploy below minTvl $${minTvl} (TVL $${tvl}) treated as scout — size will be capped at ${config.screening.scoutSizeSol ?? 0.15} SOL`);
   } else if (tvlFloor.exempt) {
-    log("executor", `[TVL_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: TVL $${tvl} is below minTvl $${minTvl} — entry rule only, not applied to a position already held (rug floor $${RUG_FLOOR_TVL} passed)`);
+    say("executor", `[TVL_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: TVL $${tvl} is below minTvl $${minTvl} — entry rule only, not applied to a position already held (rug floor $${RUG_FLOOR_TVL} passed)`);
   }
   if (tvlAboveCap(tvl, maxTvl, { existingPosition })) {
     return {
@@ -431,10 +449,10 @@ async function validateDeployPoolThresholds(args) {
       const floor24 = numberOrNull(config.screening?.rankSteadyMinFeeTvl24h) ?? numberOrNull(config.management?.minFeePerTvl24h) ?? 1.0;
       if (fee24 != null && fee24 >= floor24) {
         dailyOk = true;
-        log("executor", `fee floor satisfied on the 24h window for ${args.pool_name || args.pool_address.slice(0, 8)}: ${fee24.toFixed(2)}%/24h >= ${floor24}% (window reading ${feeActiveTvlRatio ?? "?"}% < ${minFeeActiveTvlRatio}%)`);
+        say("executor", `fee floor satisfied on the 24h window for ${args.pool_name || args.pool_address.slice(0, 8)}: ${fee24.toFixed(2)}%/24h >= ${floor24}% (window reading ${feeActiveTvlRatio ?? "?"}% < ${minFeeActiveTvlRatio}%)`);
       }
     } catch (e) {
-      log("executor_warn", `24h fee check failed (keeping block): ${e.message}`);
+      say("executor_warn", `24h fee check failed (keeping block): ${e.message}`);
     }
     if (!dailyOk) {
       return {
@@ -459,9 +477,14 @@ async function validateDeployPoolThresholds(args) {
   const effectiveMinTx = getMinTxPerMinForTimeframe(config.screening.timeframe || "1h", config.screening.minTxPerMin);
   const txPerMin = poolDetailTxPerMin(detail, config.screening.timeframe || "1h");
   const txFloor = txFloorDecision(txPerMin, effectiveMinTx, { existingPosition });
-  if (!txFloor.pass) return { pass: false, reason: txFloor.reason, poolRefusal };
+  if (!txFloor.pass) {
+    const configuredTx = numberOrNull(config.screening.minTxPerMin);
+    const window = config.screening.timeframe || "1h";
+    const note = configuredTx != null && configuredTx !== effectiveMinTx ? ` (${effectiveMinTx} is the minimum over the ${window} window; the configured ${configuredTx} applies to 5m)` : "";
+    return { pass: false, reason: `${txFloor.reason}${note}`, poolRefusal };
+  }
   if (txFloor.exempt) {
-    log("executor", `[TX_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} is below minTxPerMin ${effectiveMinTx} — entry rule only, not applied to a position already held`);
+    say("executor", `[TX_FLOOR] ${args.pool_name || args.pool_address.slice(0, 8)}: tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} is below minTxPerMin ${effectiveMinTx} — entry rule only, not applied to a position already held`);
   }
 
 
@@ -473,6 +496,7 @@ async function validateDeployPoolThresholds(args) {
     } catch (error) {
       return {
         pass: false,
+        unverified: true,
         reason: `Could not verify pool ${volatilityTimeframe} volatility before deploy: ${error.message}`,
       };
     }
@@ -492,7 +516,7 @@ async function validateDeployPoolThresholds(args) {
   const binStepCheck = binStepDecision({ binStep: actualBinStep, minBinStep: minStep, maxBinStep: maxStep, existingPosition });
   if (binStepCheck.refuse) return { pass: false, reason: binStepCheck.reason, poolRefusal };
   if (binStepCheck.entryRuleOnly) {
-    log("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
+    say("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
   }
 
   // Token X mint of THIS pool — used by the deploy block's duplicate-token check. A row that
@@ -501,6 +525,13 @@ async function validateDeployPoolThresholds(args) {
   const baseMint = detailPool && String(detailPool) !== String(args.pool_address)
     ? null
     : (detail?.token_x?.address || detail?.base_token_address || null);
+  if (preview) {
+    return {
+      pass: true, baseMint, scoutTier, binStep: actualBinStep,
+      readings: { tvl, minTvl: inDegenBand ? degenCfg.minTvlUsd : minTvl, txPerMin, minTx: effectiveMinTx },
+      ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}),
+    };
+  }
   const baseTokenCreatedAt = tokenCreatedFromPoolRow(detail, { pool: args.pool_address });
   const entryMarketData = {
     entry_mcap: numberOrNull(detail?.token_x?.market_cap ?? detail?.base_token_market_cap),
@@ -593,7 +624,8 @@ async function validateDeployPoolThresholds(args) {
   // fresh pool detail we already fetched, so it costs nothing extra. Read by the
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
-  return { pass: true, entryMarketData, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
+  const poolFacts = factsOfPoolRow({ binStep: actualBinStep, volatility, feeTvlRatio: feeActiveTvlRatio, organicScore: numberOrNull(detail?.token_x?.organic_score) });
+  return { pass: true, entryMarketData, poolFacts, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
 /**
@@ -755,7 +787,7 @@ const toolMap = {
   search_pools: searchPools,
   get_token_info: getTokenInfo,
   get_token_holders: getTokenHolders,
-  get_token_narrative: getTokenNarrative,
+  get_token_narrative: async (args) => narrativeForModel(await getTokenNarrative(args)),
   add_smart_wallet: addSmartWallet,
   remove_smart_wallet: removeSmartWallet,
   list_smart_wallets: listSmartWallets,
@@ -2172,8 +2204,9 @@ export async function executeTool(name, args = {}, opts = {}) {
   try { return await withActivity(`tool:${tool}`, () => executeToolInner(name, args, opts)); } finally { closed(); }
 }
 
-// defaultRange (call context, never an argument): the caller left a deploy's range to the bot.
-async function executeToolInner(name, args = {}, { operatorOverride = false, defaultRange = false } = {}) {
+// Call context, never arguments. defaultRange: the caller left a deploy's range to the bot. modelCall
+// ({ poolFacts }): the call came from a model, whose schema has no pool figures (agent.js).
+async function executeToolInner(name, args = {}, { operatorOverride = false, defaultRange = false, modelCall = null } = {}) {
   const startTime = Date.now();
 
   // Strip model artifacts like "<|channel|>commentary" appended to tool names
@@ -2226,7 +2259,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
   // ─── Pre-execution safety checks ──────────
   if (PROTECTED_TOOLS.has(name)) {
     // Operator provenance is visible to the safety cases (rebalance_position uses it).
-    const safetyCheck = await runSafetyChecks(name, args, { operatorOverride, defaultRange });
+    const safetyCheck = await runSafetyChecks(name, args, { operatorOverride, defaultRange, modelCall });
     if (!safetyCheck.pass) {
       log("safety_block", `${name} blocked: ${safetyCheck.reason}`);
       return {
@@ -2648,14 +2681,112 @@ export function _setRunupDepsForTests(deps) {
   return () => { _runupDepsForTests = null; };
 }
 
+// ── Decisions of the deploy check that need no request ──────────────────────────────────────
+// Shared by deploy_position's safety check and previewDeploy, so the line a model reads and the refusal it
+// would get come from one place.
+
+/** Free slot and "not twice in this pool": { reason | null, counted, max }. */
+function deploySlotDecision(positions, poolAddress) {
+  const excludeHold = config.risk.maxPositionsExcludeHold === true;
+  const counted = countPositionsTowardCap(positions, { excludeHold, isHeld: (addr) => getTrackedPosition(addr)?.hold_mode === true });
+  const max = config.risk.maxPositions;
+  const reason = counted >= max
+    ? `Max positions (${counted}/${max}${excludeHold ? " managed, held positions excluded" : ""}) reached. Close a position first.`
+    : positions.some((p) => p.pool === poolAddress)
+      ? `Already have an open position in pool ${poolAddress}. Cannot open duplicate.`
+      : null;
+  return { reason, counted, max };
+}
+
+/** Scout tier: concurrency cap and size clamp. */
+function scoutDecision(requested) {
+  const scoutSize = Math.max(0.05, Number(config.screening.scoutSizeSol ?? 0.12));
+  const scoutMax = Math.max(1, Number(config.screening.scoutMaxPositions ?? 1));
+  const openScouts = getTrackedPositions(true).filter((t) => t.scout).length;
+  if (openScouts >= scoutMax) return { reason: `Scout limit reached (${openScouts}/${scoutMax} open). One history-building position at a time.`, scoutSize, amount: null };
+  return { reason: null, scoutSize, amount: Math.min(requested > 0 ? requested : scoutSize, scoutSize) };
+}
+
+/** Size limits; scouts deploy deliberately below the normal floor, theirs is the 0.05 clamp minimum. */
+function deployAmountRefusal(amountY, { scoutTier, minDeploySol }) {
+  const minDeploy = scoutTier ? 0.05 : minDeploySol;
+  if (amountY < minDeploy) return `Amount ${amountY} SOL is below the minimum deploy amount (${minDeploy} SOL). Use at least ${minDeploy} SOL.`;
+  if (amountY > config.risk.maxDeployAmount) return `SOL amount ${amountY} exceeds maximum allowed per position (${config.risk.maxDeployAmount}).`;
+  return null;
+}
+
+function deployBalanceRefusal(amountY, sol) {
+  const gasReserve = config.management.gasReserve;
+  const minRequired = amountY + gasReserve;
+  return sol < minRequired ? `Insufficient SOL: have ${sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve).` : null;
+}
+
+/** An earlier run-up entry that is not settled, or records that cannot be read (enforce writes them). */
+function openRunupRefusal(poolAddress, baseMint) {
+  if (runupEntryConfig(config.screening, config.management).mode === "enforce" && pendingProblem()) {
+    return { damaged: true, reason: `No deploys while ${pendingProblem()}: an unsettled run-up entry may be in it. Repair or delete runup-pending.json in the bot's data folder (no restart needed), or set runupEntryMode to shadow.` };
+  }
+  const open = pendingEntries().find((e) => isOpenOutcome(e) && (e.pool === poolAddress || e.mint === baseMint));
+  return open ? { reason: `An earlier run-up entry in this token (${open.at}) is not settled yet: its position may exist. The bot settles it in the next management cycles (/runup shows it).` } : null;
+}
+
+/**
+ * What the deploy check would say about this pool NOW, for the candidate block (deploy-check.js): one fresh
+ * pool read (two when the window's fee is under its floor), then the decisions above in the check's own
+ * order. Changes nothing, logs nothing, never throws. Not covered: the call's own arguments, and what only
+ * the deposit can meet (price tolerance, bin arrays, a failed send).
+ *   positions / balanceSol / solPriceUsd: the caller's own recent reads (the check reads them again)
+ * → { status: "ok" | "refused" | "unknown", reason?, at, readings?, free?, amountSol?, cap? }
+ */
+export async function previewDeploy({ pool_address, pool_name = null, amountSol, positions = [], balanceSol = null, solPriceUsd = 0 }) {
+  try {
+    const t = await validateDeployPoolThresholds({ pool_address, pool_name, existing_position: false }, { preview: true });
+    const at = Date.now();
+    const refused = (reason) => ({ status: "refused", reason, at });
+    if (!t.pass) return t.unverified ? { status: "unknown", reason: t.reason, at } : refused(t.reason);
+    const slots = deploySlotDecision(positions, pool_address);
+    if (slots.reason) return refused(slots.reason);
+    const dup = duplicateBaseTokenDecision({ positions, poolBaseMint: t.baseMint });
+    if (dup.refuse) return refused(dup.reason);
+    const minDeploySol = minDeployAmountSol(config.management.deployAmountSol);
+    let amount = Number(amountSol);
+    let cap = null;
+    if (t.scoutTier) {
+      const scout = scoutDecision(amount);
+      if (scout.reason) return refused(scout.reason);
+      if (scout.amount < amount) cap = "scout size";
+      amount = scout.amount;
+    }
+    if (t.degenLane) {
+      const c = degenSizeCap({ requestedSol: amount, ...t.degenLane, solPriceUsd, minDeploySol });
+      if (!c.ok) return c.capSol == null ? { status: "unknown", reason: "no SOL price to size it", at } : refused(c.reason);
+      if (c.capped) cap = `${t.degenLane.sharePct} % of pool TVL`;
+      amount = c.amount;
+    }
+    const amountProblem = deployAmountRefusal(amount, { scoutTier: t.scoutTier, minDeploySol });
+    if (amountProblem) return refused(amountProblem);
+    const live = process.env.DRY_RUN !== "true";
+    const balanceProblem = live && balanceSol != null ? deployBalanceRefusal(amount, balanceSol) : null;
+    if (balanceProblem) return refused(balanceProblem);
+    const runup = openRunupRefusal(pool_address, t.baseMint);
+    if (runup) return refused(runup.reason);
+    if (live && isPoolOnCooldown(pool_address)) return refused("Pool on cooldown.");
+    if (live && isBaseMintOnCooldown(t.baseMint)) return refused("Token on cooldown.");
+    return { status: "ok", at, readings: t.readings, free: slots.max - slots.counted, amountSol: amount, cap };
+  } catch (e) {
+    return { status: "unknown", reason: `check failed: ${e?.message || e}`, at: Date.now() };
+  }
+}
+
 /**
  * Run safety checks before executing write operations.
  */
-async function runSafetyChecks(name, args, { operatorOverride = false, defaultRange = false } = {}) {
+async function runSafetyChecks(name, args, { operatorOverride = false, defaultRange = false, modelCall = null } = {}) {
   switch (name) {
     case "deploy_position": {
       // Before anything below fills in defaults (runup-entry.js).
       const botsRange = rangeIsBotsChoice(args, defaultRange, config.strategy.strategy);
+      if (modelCall) fillDeployFacts(args, modelCall.poolFacts);
       // existing_position is set only by the rebalance check below — never taken from tool args.
       const poolThresholds = await validateDeployPoolThresholds({ ...args, existing_position: false });
       if (!poolThresholds.pass) {
@@ -2663,6 +2794,8 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         return poolThresholds;
       }
       if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
+      // A model's call: the pool's figures are the code's to know, not the model's to copy (2026-12-29).
+      if (modelCall) fillDeployFacts(args, poolThresholds.poolFacts);
       // scout/probe/low_conviction are executor-derived only — never trust them from
       // the caller (an LLM passing scout:true on a normal pool would falsely tag the
       // position). The LLM's only sizing input is the `conviction` param, applied below.
@@ -2771,26 +2904,8 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
           reason: `Position read unavailable (${positionsProblem}) — deploy refused`,
         };
       }
-      const excludeHold = config.risk.maxPositionsExcludeHold === true;
-      const countedPositions = countPositionsTowardCap(positions.positions, {
-        excludeHold,
-        isHeld: (addr) => getTrackedPosition(addr)?.hold_mode === true,
-      });
-      if (countedPositions >= config.risk.maxPositions) {
-        return {
-          pass: false,
-          reason: `Max positions (${countedPositions}/${config.risk.maxPositions}${excludeHold ? " managed, held positions excluded" : ""}) reached. Close a position first.`,
-        };
-      }
-      const alreadyInPool = positions.positions.some(
-        (p) => p.pool === args.pool_address
-      );
-      if (alreadyInPool) {
-        return {
-          pass: false,
-          reason: `Already have an open position in pool ${args.pool_address}. Cannot open duplicate.`,
-        };
-      }
+      const slots = deploySlotDecision(positions.positions, args.pool_address);
+      if (slots.reason) return { pass: false, reason: slots.reason };
 
       // Block same base token across different pools. The pool's own token X mint (from the
       // fresh pool detail validateDeployPoolThresholds read) is checked whether or not the caller
@@ -2824,20 +2939,12 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       // (>=3 closes, avg >= +1%), not yield; bounded worst case ≈ scoutSizeSol ×
       // worst-band loss. Scouts still consume a maxPositions slot (conservative).
       if (poolThresholds.scoutTier) {
-        const scoutSize = Math.max(0.05, Number(config.screening.scoutSizeSol ?? 0.12));
-        const scoutMax = Math.max(1, Number(config.screening.scoutMaxPositions ?? 1));
-        const openScouts = getTrackedPositions(true).filter((t) => t.scout).length;
-        if (openScouts >= scoutMax) {
-          return {
-            pass: false,
-            reason: `Scout limit reached (${openScouts}/${scoutMax} open). One history-building position at a time.`,
-          };
-        }
         const requested = Number(args.amount_y ?? args.amount_sol ?? 0);
+        const { reason, scoutSize, amount: clamped } = scoutDecision(requested);
+        if (reason) return { pass: false, reason };
         if (requested > scoutSize) {
           log("executor", `[SCOUT] clamping deploy size ${requested} SOL → ${scoutSize} SOL (scout tier cap)`);
         }
-        const clamped = Math.min(requested > 0 ? requested : scoutSize, scoutSize);
         if (args.amount_y != null || args.amount_sol == null) args.amount_y = clamped;
         if (args.amount_sol != null) args.amount_sol = clamped;
         args.scout = true;
@@ -2879,43 +2986,19 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         };
       }
 
-      // Scouts deploy deliberately below the normal floor — their own floor is the
-      // 0.05 clamp minimum above.
-      const minDeploy = poolThresholds.scoutTier ? 0.05 : minDeploySol;
-      if (amountY < minDeploy) {
-        return {
-          pass: false,
-          reason: `Amount ${amountY} SOL is below the minimum deploy amount (${minDeploy} SOL). Use at least ${minDeploy} SOL.`,
-        };
-      }
-      if (amountY > config.risk.maxDeployAmount) {
-        return {
-          pass: false,
-          reason: `SOL amount ${amountY} exceeds maximum allowed per position (${config.risk.maxDeployAmount}).`,
-        };
-      }
+      const amountProblem = deployAmountRefusal(amountY, { scoutTier: poolThresholds.scoutTier, minDeploySol });
+      if (amountProblem) return { pass: false, reason: amountProblem };
 
       // Check SOL balance
       if (process.env.DRY_RUN !== "true") {
         const balance = await getWalletBalances();
-        const gasReserve = config.management.gasReserve;
-        const minRequired = amountY + gasReserve;
-        if (balance.sol < minRequired) {
-          return {
-            pass: false,
-            reason: `Insufficient SOL: have ${balance.sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve).`,
-          };
-        }
+        const balanceProblem = deployBalanceRefusal(amountY, balance.sol);
+        if (balanceProblem) return { pass: false, reason: balanceProblem };
       }
 
-      // The records cannot be read: an open purchase or position could be in any token (enforce writes them).
-      if (runupEntryConfig(config.screening, config.management).mode === "enforce" && pendingProblem()) {
-        tellPendingProblem();
-        return { pass: false, reason: `No deploys while ${pendingProblem()}: an unsettled run-up entry may be in it. Repair or delete runup-pending.json in the bot's data folder (no restart needed), or set runupEntryMode to shadow.` };
-      }
-      // An earlier run-up entry whose purchase or deposit is not settled: its position may exist.
-      const open = pendingEntries().find((e) => isOpenOutcome(e) && (e.pool === args.pool_address || e.mint === poolThresholds.baseMint));
-      if (open) return { pass: false, reason: `An earlier run-up entry in this token (${open.at}) is not settled yet: its position may exist. The bot settles it in the next management cycles (/runup shows it).` };
+      const runupProblem = openRunupRefusal(args.pool_address, poolThresholds.baseMint);
+      if (runupProblem?.damaged) tellPendingProblem();
+      if (runupProblem) return { pass: false, reason: runupProblem.reason };
 
       // Run-up entry (runup-entry.js): decided last, on the final size. The range is the executor's
       // own; a caller asking for bins above the price was refused earlier.

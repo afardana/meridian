@@ -39,7 +39,7 @@ const POSITIONS = { wallet: "W111", total_positions: 2, positions: [{ position: 
 
 test("A: the SCREENER system prompt is byte-identical with and without the portfolio / positions", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T05:00:00Z") });
-  const rest = [{ open: 2 }, "- lesson one\n- lesson two", { total: 9, win_rate: 0.5 }, "WEIGHTS: fee_tvl 1.2", "decision summary"];
+  const rest = [{ open: 2 }, "- lesson one\n- lesson two", { total: 9, win_rate: 0.5 }, "decision summary"];
   const withReads = buildSystemPrompt("SCREENER", PORTFOLIO, POSITIONS, ...rest);
   const without = buildSystemPrompt("SCREENER", null, null, ...rest);
   assert.equal(without, withReads);
@@ -395,7 +395,8 @@ test("B: the early check sits after the lone-candidate skip and before the activ
     "stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool])",
     "const declinedLate = declinedSetDecision({",
     "verdictCacheDecision({",
-    "await agentLoop(`",
+    "previewDeploy({",
+    "await agentLoop(goal, ",
   ];
   for (let i = 1; i < order.length; i++) assert.ok(at(order[i - 1]) < at(order[i]), `${order[i - 1]} before ${order[i]}`);
   // the early branch keeps the late branch's bookkeeping and capture

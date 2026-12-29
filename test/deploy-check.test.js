@@ -1,0 +1,157 @@
+// The deploy_check line (2026-12-29): it says what deploy_position's own check says, for random pools and
+// books; and the figures a model no longer copies reach the deploy unchanged (against 3ce3f40).
+import { Keypair } from "@solana/web3.js";
+import bs58 from "bs58";
+Object.assign(process.env, { OPENAI_API_KEY: "x", DRY_RUN: "true", PERSIST_BACKEND: "json", WALLET_PRIVATE_KEY: bs58.encode(Keypair.generate().secretKey), RPC_URL: "http://127.0.0.1:9" });
+delete process.env.TELEGRAM_BOT_TOKEN;
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { config } = await import("../config.js");
+const { executeTool, previewDeploy, _setToolForTests } = await import("../tools/executor.js");
+const { setSolPriceUsd } = await import("../sol-price.js");
+const { deployCheckLine } = await import("../deploy-check.js");
+const { condensePool } = await import("../tools/screening.js");
+const { fillDeployFacts, factsOfCandidate } = await import("../deploy-facts.js");
+
+const SOL = "So11111111111111111111111111111111111111112";
+const POOL = "ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd";
+const MINT = "XMint1111111111111111111111111111111111111";
+const row = (over = {}) => ({
+  pool_address: POOL, name: "X-SOL", pool_type: "dlmm", fee_pct: 2, token_x: { symbol: "X", address: MINT, market_cap: 1e6, organic_score: 81.4 }, token_y: { symbol: "SOL", address: SOL },
+  tvl: 150_000, active_tvl: 150_000, volume: 300_000, fee_active_tvl_ratio: 0.4, swap_count: 600, base_token_holders: 1500, volatility: 2.123456, dlmm_params: { bin_step: 100 }, ...over,
+});
+let current = row(), day = null, fail = false, requests = 0;
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  if (!String(url).includes("pool-discovery-api")) throw new Error("no network in tests");
+  requests++;
+  if (fail) throw new Error("fetch failed");
+  const r = String(url).includes("timeframe=24h") ? day ?? current : current;
+  return { ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => ({ data: r ? [r] : [] }) };
+};
+let called = null;
+const restore = _setToolForTests("deploy_position", async (a) => { called = { ...a }; return { success: true, dry_run: true }; });
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "deploycheck-"));
+after(() => { restore?.(); globalThis.fetch = realFetch; fs.rmSync(TMP, { recursive: true, force: true }); });
+
+const S = { timeframe: "1h", minTvl: 100_000, maxTvl: 800_000, minFeeActiveTvlRatio: 0.05, minVolumeTvlRatio: 0.1, minTxPerMin: 5, minBinStep: 80, maxBinStep: 125, scoutTierEnabled: false, scoutSizeSol: 0.15, degenLaneMode: "enforce", degenMinTvlUsd: 15_000, degenMaxPoolSharePct: 2, postStopCooldownMode: "off", runupEntryMode: "off", pumpGateMode: "off", reentryGateMode: "off" };
+Object.assign(config.screening, S);
+Object.assign(config.management, { deployAmountSol: 0.4 });
+config.risk.maxDeployAmount = 50; config.risk.maxPositions = 3;
+
+let seed = 7;
+const rnd = () => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed / 2 ** 31; };
+const pick = (list) => list[Math.floor(rnd() * list.length)];
+
+test("the line agrees with the executor over 1,500 random pools and settings", async () => {
+  const seen = { ok: 0, refused: new Set() };
+  for (let i = 0; i < 1500; i++) {
+    const tvl = pick([9_000, 14_708, 15_000, 40_000, 99_999, 100_000, 300_000, 900_000]) * (0.98 + rnd() * 0.04);
+    current = row({
+      tvl, volume: tvl * pick([0.05, 0.5, 2]), fee_active_tvl_ratio: pick([0.01, 0.4, 0.4]), swap_count: pick([7, 79, 119, 120, 600, 600, null]),
+      volatility: pick([0, null, 1.5, 2.2, 2.2, 2.2]), dlmm_params: { bin_step: pick([50, 80, 100, 100, 125, 200]) },
+      token_y: rnd() < 0.05 ? { symbol: "USDC", address: "USDC" } : { symbol: "SOL", address: SOL },
+    });
+    day = row({ fee_active_tvl_ratio: pick([0.2, 5]) });
+    Object.assign(config.screening, { degenLaneMode: pick(["enforce", "shadow", "off"]), scoutTierEnabled: rnd() < 0.3, minTxPerMin: pick([5, 1, 0]) });
+    const price = pick([90, 150, 1200]);
+    setSolPriceUsd(price);
+    const amount = pick([0.2, 0.4, 1, 5, 60]);
+    const check = await previewDeploy({ pool_address: POOL, pool_name: "X-SOL", amountSol: amount, positions: [], balanceSol: 100, solPriceUsd: price });
+    called = null;
+    const res = await executeTool("deploy_position", { pool_address: POOL, pool_name: "X-SOL", amount_y: amount, bins_below: 62, bins_above: 0 });
+    const label = `#${i} ${JSON.stringify([current, config.screening.degenLaneMode, amount, price])}`;
+    assert.equal(check.status, called ? "ok" : "refused", `${label} ${JSON.stringify([check, res])}`);
+    if (called) { assert.equal(check.amountSol, called.amount_y, label); seen.ok++; } else { assert.equal(check.reason, res.reason, label); seen.refused.add(res.reason.replace(/[\d.,]+/g, "#")); }
+  }
+  assert.ok(seen.ok > 60, `${seen.ok} passed`);
+  assert.ok(seen.refused.size >= 10, [...seen.refused].join("\n"));
+  Object.assign(config.screening, S);
+});
+
+test("slots, duplicates and the texts of the line", async () => {
+  current = row(); day = null;
+  const at = (over = {}) => previewDeploy({ pool_address: POOL, pool_name: "X-SOL", amountSol: 1, positions: [], balanceSol: 9, solPriceUsd: 100, ...over });
+  const full = Array.from({ length: 3 }, (_, i) => ({ position: `p${i}`, pool: `q${i}`, base_mint: `m${i}` }));
+  assert.match((await at({ positions: full })).reason, /^Max positions \(3\/3/);
+  assert.match((await at({ positions: [{ position: "p", pool: POOL, base_mint: "z" }] })).reason, /Already have an open position in pool/);
+  assert.match((await at({ positions: [{ position: "p", pool: "q", base_mint: MINT }] })).reason, /Already holding base token/);
+  const ok = await at({ positions: full.slice(0, 1) });
+  assert.equal(deployCheckLine(ok, ok.at + 12_400), "deploy_check (12 s old): OK | TVL $150,000 ≥ $100,000 | tx/min 10 ≥ 2 | free slots 2 | size ◎1");
+  current = row({ tvl: 21_300, active_tvl: 21_300 });
+  const degen = await at({ amountSol: 5 });
+  assert.equal(deployCheckLine(degen, degen.at), "deploy_check (0 s old): OK | TVL $21,300 ≥ $15,000 | tx/min 10 ≥ 2 | free slots 3 | size ◎4.26 (2 % of pool TVL)");
+  current = row({ swap_count: 79 });
+  const slow = await at();
+  assert.equal(deployCheckLine(slow, slow.at), "deploy_check (0 s old): WOULD BE REFUSED — Pool tx/min 1.32 is below minTxPerMin 2. (2 is the minimum over the 1h window; the configured 5 applies to 5m)");
+  current = row({ tvl: 14_708 });
+  assert.equal((await at()).reason, "Pool TVL $14,708 is below the $15,000 minimum of the degen lane, the lowest TVL a new deploy may have (the normal lane starts at minTvl $100,000).");
+});
+
+test("a failed read is 'not checked', never a refusal; the check itself costs one read and logs nothing", async () => {
+  fail = true;
+  const c = await previewDeploy({ pool_address: POOL, amountSol: 1 });
+  fail = false;
+  assert.equal(c.status, "unknown");
+  assert.match(deployCheckLine(c), /^deploy_check: not checked \(.*this says nothing about the pool\)$/);
+  assert.match(deployCheckLine(null), /not checked/);
+  current = row(); requests = 0;
+  const lines = [], orig = [console.log, console.error];
+  console.log = console.error = (...a) => lines.push(a.join(" "));
+  try { await previewDeploy({ pool_address: POOL, amountSol: 1, solPriceUsd: 100 }); } finally { [console.log, console.error] = orig; }
+  assert.equal(requests, 1); assert.deepEqual(lines, []);
+  assert.equal((await previewDeploy({ pool_address: POOL, amountSol: 1, positions: null })).status, "unknown", "never throws");
+});
+
+test("why a pool passed at 2.0 tx/min and was refused at 0.12: a Top-Performer row counts 24h of swaps", () => {
+  const raw = { ...row({ swap_count: 170 }), _isTopPerformer: true };
+  assert.equal(condensePool(raw).tx_per_min, 2.83, "what the row read as before: 24h swaps ÷ 60 minutes");
+  const fixed = condensePool({ ...raw, _windowTimeframe: "24h" });
+  assert.equal(fixed.tx_per_min, 0.12);
+  assert.equal(fixed.metrics_window, "24h");
+  assert.equal(condensePool(row()).metrics_window, "1h");
+});
+
+test("facts: the caller's value stays, then the shown candidate's, then the pool read's", () => {
+  assert.deepEqual(fillDeployFacts({ volatility: 9 }, { volatility: 2, bin_step: 100, organic_score: null }), { volatility: 9, bin_step: 100 });
+  assert.equal(factsOfCandidate(undefined), null);
+});
+
+test("deploys against 3ce3f40: the same arguments and refusals, with and without a model's copies", () => {
+  const BASE = "3ce3f40";
+  const git = (args) => execFileSync("git", ["-C", ROOT, ...args], { maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
+  const base = path.join(TMP, "base");
+  fs.mkdirSync(base);
+  execFileSync("tar", ["-x", "-C", base], { input: git(["archive", "--format=tar", BASE]) });
+  fs.symlinkSync(fs.realpathSync(path.join(ROOT, "node_modules")), path.join(base, "node_modules"));
+  const cases = Array.from({ length: 600 }, () => {
+    const tvl = pick([9_000, 14_000, 40_000, 100_000, 300_000, 900_000]);
+    const r = row({ tvl, active_tvl: tvl, volume: tvl, swap_count: pick([30, 600, 600]), fee_active_tvl_ratio: 0.4, volatility: pick([0.7, 2.123456, 4.9]), pool_price_change_pct: pick([-5, 3, 40]), dlmm_params: { bin_step: pick([80, 100, 125, 200]) } });
+    const c = condensePool(r);
+    return {
+      row: r, solPrice: pick([100, 1000]), facts: factsOfCandidate(c),
+      screening: { ...S, degenLaneMode: pick(["enforce", "off"]), scoutTierEnabled: rnd() < 0.2 },
+      args: { pool_address: POOL, pool_name: "X-SOL", amount_y: pick([0.4, 1, 5]), strategy: pick([undefined, "spot", "dynamic"]), bins_below: 60, bins_above: 0, ...(rnd() < 0.3 ? { conviction: "low" } : {}) },
+    };
+  });
+  const run = (root, viaModel, name) => {
+    const dir = fs.mkdtempSync(path.join(TMP, "data-")), inp = path.join(dir, "in.json"), out = path.join(dir, "out.json");
+    fs.writeFileSync(inp, JSON.stringify({ cases, viaModel }));
+    execFileSync(process.execPath, [path.join(ROOT, "test/deploy-facts-driver.js"), root, inp, out], { env: { ...process.env, MERIDIAN_DATA_DIR: dir }, stdio: ["ignore", "ignore", "pipe"] });
+    assert.ok(fs.existsSync(out), name);
+    return JSON.parse(fs.readFileSync(out, "utf8"));
+  };
+  const before = run(base, false, "base"), direct = run(ROOT, false, "direct"), model = run(ROOT, true, "model");
+  // Two refusals name the limit in force now; everything else is equal to the character.
+  const text = (o) => (o.reason ? { ...o, reason: o.reason.replace(/^Pool TVL \$([\d,]+) is below the \$15,000 minimum of the degen lane.*$/, (_, n) => `Pool TVL $${n.replace(/,/g, "")} is below configured minTvl $100000.`).replace(/ \(2 is the minimum over the 1h window.*$/, "") } : o);
+  assert.deepEqual(direct.map(text), before, "a caller that passes the figures itself");
+  assert.deepEqual(model.map(text), before, "a model that cannot pass them");
+  assert.ok(before.filter((o) => o.args).length > 60 && before.filter((o) => o.reason).length > 60);
+});

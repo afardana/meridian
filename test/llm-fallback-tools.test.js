@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { withoutChaseRule } from "./removed-chase-rule.js";
+import { withoutPromptText } from "./prompt-text.js";
 import { screeningOutcomeBookkeeping } from "../screening-poller.js";
 import * as CLI from "../llm-cli.js";
 
@@ -287,8 +287,7 @@ test("with Claude answering, everything equals the base commit: CLI input, tools
     manager: { cli: [tool("close_position", { position_address: "1" }), tool("close_position", { position_address: "2" }), tool("swap_token"), tool("swap_token"), respond("ok")], runs: [{ role: "MANAGER", goal: "close or HOLD", maxSteps: 8, maxOutputTokens: 2048, tools: gated }] },
     real_executor: { cli: [tool("get_pool_memory", { pool_address: "x" }), tool("swap_token", { input_mint: "m", output_mint: "SOL", amount: 1 }), respond("done")], runs: [{ ...SCREEN, role: "GENERAL" }] },
   };
-  // 2026-12-28: the "do not chase a pump" sentences left the screener's prompt (removed-chase-rule.js).
-  const norm = (o) => JSON.parse(withoutChaseRule(JSON.stringify({ ...o, walls: null }), { json: true }).replace(/prompt_chars=\d+/g, "prompt_chars=N")
+  const norm = (o) => JSON.parse(JSON.stringify({ ...withoutPromptText(o), walls: null })
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM")
     .replace(/(api|wall)_ms=\d+/g, "$1_ms=N").replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)"));
   for (const [name, sc] of Object.entries(scenarios)) {

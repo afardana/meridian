@@ -40,6 +40,11 @@ export function listSmartWallets() {
   return { total: wallets.length, wallets };
 }
 
+/** Wallets checkSmartWalletsOnPool can find in a pool; 0 = that signal has no data at all. */
+export function trackedLpWalletCount() {
+  return loadWallets().wallets.filter((w) => !w.type || w.type === "lp").length;
+}
+
 // Cache wallet positions for 5 minutes to avoid hammering RPC
 const _cache = new Map(); // address -> { positions, fetchedAt }
 const CACHE_TTL = 5 * 60 * 1000;

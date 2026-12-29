@@ -1,4 +1,5 @@
-import { deployBinsBelowLimit } from "../config.js";
+import { config, deployBinsBelowLimit } from "../config.js";
+import { NO_STORY } from "../token-story.js";
 
 export const tools = [
   // ═══════════════════════════════════════════
@@ -9,9 +10,9 @@ export const tools = [
     function: {
       name: "get_top_candidates",
       description: `Get the top pre-scored pool candidates for deployment review.
-All filtering, scoring, and rule-checking is done in code — no analysis needed.
-Returns the top N eligible pools ranked by score (fee/TVL, organic, stability, volume).
-Each pool includes a score (0-100) and has already passed hard disqualifiers, but this does not mean deployment is mandatory.
+Filtering and rule-checking are done in code. Returns the eligible pools, one per token (by default the token's pool with the highest base fee tier), ordered by fee rate per 24h; the order is not a quality score.
+Windowed figures (fee_active_tvl_ratio in percent, volume_window, price_change_pct) cover the window in metrics_window.
+Each pool has passed the hard disqualifiers, but this does not mean deployment is mandatory.
 A single returned candidate is the normal state: deploy it at full size on real conviction, with conviction="low" (minimum size) when it is safety-clean but you are less sure, and skip the cycle only on a safety flag or a hard skip rule.`,
       parameters: {
         type: "object",
@@ -84,7 +85,10 @@ Only call this if you need the current price to calculate a specific bin range (
     type: "function",
     function: {
       name: "deploy_position",
-      description: `Open a new DLMM liquidity position.
+      // Read per request: the limits are the live configuration's.
+      get description() {
+        const { minBinStep, maxBinStep } = config.screening;
+        return `Open a new DLMM liquidity position.
 
 PRIORITY ORDER for strategy and bins:
 1. User explicitly specifies → always follow exactly (user override is absolute)
@@ -92,7 +96,7 @@ PRIORITY ORDER for strategy and bins:
 
 HARD RULES:
 - The 'strategy' field: never pass 'curve' there (use the 'shape' field for curve — see below).
-- Bin Step: Only deploy in pools with bin_step between 80 and 125.
+- Bin Step: Only deploy in pools with bin_step between ${minBinStep} and ${maxBinStep}.
 - Range: Never deploy a tiny range. Total bins must be at least the configured minimum, with a hard floor of 35 bins.
 - For single-side SOL deploys (amount_y only, amount_x=0), do not request upside exposure:
   use bins_below only, keep bins_above=0, and the upper bin will be pinned to the current active bin.
@@ -101,14 +105,17 @@ Guidelines (only when user hasn't specified):
 - Strategy: omit the strategy field — the system will use the configured default from config.strategy.strategy
 - Bins: choose from configured minBinsBelow/maxBinsBelow by positive volatility. The hard lower floor is 35 bins.
 - Deposit: single-sided SOL only: set amount_y/amount_sol, keep amount_x=0.
+- The pool's own figures (token mint, bin step, volatility, fee/TVL, organic score) are read by the code: do not look for a field to pass them.
 
-WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`,
+A result with blocked=true is the executor's refusal: its reason names the limit, "next" what is left to do.
+WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`;
+      },
       parameters: {
         type: "object",
         properties: {
           pool_address: {
             type: "string",
-            description: "The DLMM pool address to LP in"
+            description: "The pool's address (base58, 32-44 characters), never its name. In a candidate block: the value after pool_address: on the POOL line."
           },
           amount_y: {
             type: "number",
@@ -154,14 +161,7 @@ WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`,
             description: "Optional human-friendly upside range in percent above the current active price. Do not use this for single-side SOL deploys."
           },
           pool_name: { type: "string", description: "Human-readable pool name for record-keeping" },
-          base_mint: { type: "string", description: "Base token mint address — used to prevent duplicate token exposure across pools" },
-          bin_step: { type: "number", description: "Pool bin step (from get_top_candidates)" },
-          base_fee: { type: "number", description: "Pool base fee percentage (from get_top_candidates)" },
-          volatility: { type: "number", description: "Pool volatility at deploy time, sourced from max(screening timeframe, 30m)" },
-          fee_tvl_ratio: { type: "number", description: "fee/TVL ratio at deploy time" },
-          organic_score: { type: "number", description: "Base token organic score at deploy time" },
-          initial_value_usd: { type: "number", description: "Estimated USD value being deployed" },
-          lazy: { type: "boolean", description: "Deploy position in Lazy LP mode (bypasses automated exits)." },
+          lazy: { type: "boolean", description: "Lazy LP mode: no automated exit applies to the position. Only when the user asks for it." },
           conviction: {
             type: "string",
             enum: ["full", "low"],
@@ -263,7 +263,7 @@ Returns positions grouped by pool, each with:
 - pool address and token pair
 - bin range (min/max bin IDs)
 - whether currently in range
-- unclaimed fees (in USD)
+- unclaimed fees, value and PnL: fields ending in _sol are SOL, _usd / _true_usd are US dollars
 - total deposited value vs current value
 - pnl_pct (on-chain derived PnL%) and pnl_pct_reported (Meteora indexer reported PnL%)
 - pnl_pct_diff: difference between derived and indexer reported PnL% (diff > 5% indicates valuation discrepancy/drift)
@@ -282,11 +282,13 @@ Use this at the start of every management cycle.`,
     type: "function",
     function: {
       name: "claim_fees",
-      description: `Claim accumulated swap fees from a specific position.
-Only call when unclaimed fees > $5 to justify transaction costs.
+      get description() {
+        return `Claim accumulated swap fees from a specific position.
+The bot claims by itself once unclaimed fees reach $${config.management.minClaimAmount}; below that a claim is not worth its cost unless the user asks.
 Returns the transaction hash and amounts claimed.
 
-WARNING: This executes a real on-chain transaction.`,
+WARNING: This executes a real on-chain transaction.`;
+      },
       parameters: {
         type: "object",
         properties: {
@@ -306,11 +308,11 @@ WARNING: This executes a real on-chain transaction.`,
       name: "close_position",
       description: `Remove all liquidity and close a position.
 This withdraws all tokens back to the wallet and closes the position account.
-Use when:
-- Position has been out of range for > 30 minutes
-- IL exceeds accumulated fees
-- Token shows danger signals (organic score drop, volume crash)
-- Rebalancing (close old + open new)
+The bot's rules already close on stop loss, trailing profit, time out of range and low yield, with the configured limits. Use this when:
+- the user asks for it, or a position's stored instruction is met
+- the token shows danger signals the rules do not cover (organic score drop, volume crash)
+Above its range a position is all SOL (sold out, no longer earning); below it holds the token.
+The base token is swapped back to SOL automatically (auto_swap_note in the result).
 
 WARNING: This executes a real on-chain transaction. Cannot be undone.`,
       parameters: {
@@ -504,7 +506,7 @@ Responds with what changed before restarting in 3 seconds.`,
     type: "function",
     function: {
       name: "get_recent_decisions",
-      description: `Get the recent structured decision log for deployments, closes, skips, and no-deploy outcomes.
+      description: `Get the recent structured decision log for deployments, closes, skips, and no-deploy outcomes. Repeated skips are one entry with a count.
 Use this when the user asks explanatory questions like:
 - why did you deploy that position?
 - why did you close that pool?
@@ -576,8 +578,7 @@ Use when the user says "add smart wallet", "track this wallet", "add to smart wa
     function: {
       name: "check_smart_wallets_on_pool",
       description: `Check if any tracked smart wallets have an active position in a given pool.
-Use this before deploying to gauge confidence — if smart wallets are in the pool it's a strong signal.
-If no smart wallets are present, rely on fundamentals (fees, volume, organic score) as usual.`,
+A tracked wallet in the pool is a strong signal. None present, or tracked_wallets = 0 (no wallet is tracked at all), says nothing about the pool: rely on fundamentals (fees, volume, organic score).`,
       parameters: {
         type: "object",
         properties: {
@@ -618,7 +619,7 @@ is_pool=true means it's a liquidity pool address, not a real holder — filter t
 
 Also returns global_fees_sol — total priority/jito tips paid by ALL traders on this token (NOT Meteora LP fees).
 This is a key signal: low global_fees_sol means transactions are bundled or the token is a scam.
-HARD GATE: if global_fees_sol < config.screening.minTokenFeesSol (default 30), do NOT deploy.
+HARD GATE: if global_fees_sol is under config.screening.minTokenFeesSol, do NOT deploy.
 
 NOTE: Requires mint address. If you only have a symbol/name, call get_token_info first to resolve the mint.`,
       parameters: {
@@ -638,6 +639,7 @@ NOTE: Requires mint address. If you only have a symbol/name, call get_token_info
       name: "get_token_narrative",
       description: `Get the narrative or story behind a token from Jupiter ChainInsight.
 Returns a plain-text description of what the token is about — its origin, theme, community, and activity.
+The service often has no story: narrative null / "${NO_STORY}" is missing data, not a bad sign.
 Use during token evaluation to understand if there is a real catalyst driving attention and volume.
 
 GOOD narrative signals (proceed with more confidence):
@@ -647,7 +649,6 @@ GOOD narrative signals (proceed with more confidence):
 - Named entities: real identifiable subjects (a specific animal, person, project, game, etc.)
 
 BAD narrative signals (caution or skip):
-- Empty or null — no story at all
 - Pure hype/financial language only: "next 100x", "to the moon", "fair launch gem" with no substance
 - Completely generic: "community-driven token", "meme coin" with zero specific context
 - Copy-paste of another token's narrative`,
@@ -1027,7 +1028,7 @@ Call list_lessons first to find the lesson ID.`,
       name: "get_performance_history",
       description: `Retrieve closed position records filtered by time window.
 Use when the user asks about recent performance, last 24h positions, how you've been doing, P&L history, etc.
-Returns individual closed positions with PnL, fees, strategy, hold time, and close reason.`,
+Returns individual closed positions with PnL (pnl_sol in SOL, pnl_usd_true in dollars, pnl_pct), fees, strategy, hold time, and close reason.`,
       parameters: {
         type: "object",
         properties: {
@@ -1051,7 +1052,7 @@ Returns individual closed positions with PnL, fees, strategy, hold time, and clo
     function: {
       name: "get_pool_memory",
       description: `Check your deploy history for a pool BEFORE deploying.
-Returns all past deploys, PnL, win rate, and any notes you've added.
+Returns the past closes, PnL, win rates in percent (with the number of closes), and any notes you've added.
 
 Call this tool before deploying to any pool — you may have been here before and it didn't work.
 Also useful during screening to skip pools with a bad track record.`,

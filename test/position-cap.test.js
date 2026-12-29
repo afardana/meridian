@@ -20,7 +20,7 @@ assert.equal(countPositionsTowardCap(null, { excludeHold: true }), 0);
 
 // The executor's deploy check and every index.js site use the shared count.
 const exec = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
-assert.match(exec, /countPositionsTowardCap\(positions\.positions/);
+assert.match(exec, /countPositionsTowardCap\(positions, /);
 assert.doesNotMatch(exec, /positions\.total_positions >= config\.risk\.maxPositions/);
 const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
 assert.doesNotMatch(idx, /total_positions \?\? 0\) >= config\.risk\.maxPositions/);
