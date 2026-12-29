@@ -91,6 +91,10 @@ test("screening: decline, refusal, dry run, no usable answer", () => {
   play(x, x.feed.screeningTrace({ passing, checks }), { content: DECLINE });
   let e = x.top();
   assert.deepEqual([e.action, e.pair, e.pool, e.reason, e.executed, e.conviction, e.model], ["declined", "BETA-SOL", POOL2, "Volume is fading.\nNothing else qualified.", null, null, "Gateway model"]);
+  for (const name of ["**BETA-SOL**", "beta — thin", "`BETA` (2 %)"]) {
+    play(x, x.feed.screeningTrace({ passing, checks }), { content: DECLINE.replace("BEST LOOKING CANDIDATE\nBETA", `**BEST LOOKING CANDIDATE**\n${name}`) });
+    assert.deepEqual([x.top().pair, x.top().pool], ["BETA-SOL", POOL2], name);
+  }
   play(x, x.feed.screeningTrace({ passing, checks }), { content: "NO DEPLOY: none of these is good." });
   assert.equal(x.top().reason, "NO DEPLOY: none of these is good."); assert.equal(x.top().pair, null);
   play(x, x.feed.screeningTrace({ passing, checks }), { content: DECLINE, tools: [["deploy_position", { pool_address: POOL, amount_y: 1 }, { blocked: true, reason: `Already have an open position in pool ${POOL}.` }]] });
@@ -103,8 +107,8 @@ test("screening: decline, refusal, dry run, no usable answer", () => {
   play(x, x.feed.screeningTrace({ passing, checks }), { content: "Max steps reached. Review logs for partial progress." });
   e = x.top();
   assert.deepEqual([e.action, e.decided_by, e.model, e.reason], ["no_answer", "rule", null, null]);
-  assert.equal(x.doc.entries.length, 5, "an outage is one entry");
-  assert.deepEqual(e.facts[0], { label: "Repeated", value: "3 times since 29 Dec 10:00 WIB" });
+  assert.equal(x.doc.entries.length, 8, "an outage is one entry");
+  assert.deepEqual(e.facts[0], { label: "Repeated", value: "3 times since 29 Dec 10:01 WIB" });
 });
 
 test("management: one entry per position asked, its own lines, the note never", () => {
@@ -143,6 +147,11 @@ test("chat: deploys and closes the model called, without the operator's words", 
   play(x, x.feed.chatTrace({ text }), { content: "no", tools: [["deploy_position", { pool_address: WALLET, amount_y: 1 }, { blocked: true, reason: `not a pool: ${WALLET}` }]] });
   assert.equal(x.top().action, "refused");
   assert.ok(!JSON.stringify(x.doc).includes(WALLET));
+  // a second close in one run is blocked: its own entry, unless that position was just closed
+  const n = x.doc.entries.length, blocked = { blocked: true, reason: "only one close per run: not attempted" };
+  play(x, x.feed.chatTrace({ text: "close both" }), { content: "One closed.", tools: [["close_position", { position_address: POS }, { success: true }], ["close_position", { position_address: POS2 }, blocked], ["close_position", { position_address: POS2 }, blocked], ["close_position", { position_address: POS }, blocked]] });
+  assert.equal(x.doc.entries.length, n + 2);
+  assert.deepEqual(x.doc.entries.slice(0, 2).map((e) => [e.position, e.executed]).sort(), [[POS, true], [POS2, false]].sort());
 });
 
 test("straddle: same entry from the decision to its outcome; not asked is no entry", () => {
@@ -199,6 +208,36 @@ test("nothing private reaches the document, whatever the texts hold", () => {
     assert.ok(!/bots?\b|bot_|41/i.test(all.replace(/"(?:id|at|updated_at|pool|position)":"[^"]*"/g, "")), "bot-holder share");
     assert.ok(x.doc.entries.some((e) => /TVL is fine/.test(e.reason)), "the rest of the line stays");
   } finally { Object.assign(config.llm, saved); }
+});
+
+test("a position-agent close counts as executed only when the position is closed", () => {
+  const x = rig();
+  const row = { position_address: POS, asked_at: "2026-12-29T02:00:00.000Z", outcome: "answered", action: "close", reason: "r", provider: "gateway", accepted: true, executed: true };
+  const got = (o) => { x.feed.noteAgent({ ...row, decision_id: `c${x.sets}`, ...o }); const e = x.doc.entries.find((v) => v.id === `c${x.sets - 1}`); return [e.executed, e.not_executed_why]; };
+  assert.deepEqual(got({ closed: true }), [true, null]);
+  assert.deepEqual(got({ closed: false }), [false, "the close did not complete"]);
+  assert.deepEqual(got({ closed: false, accepted: false, executed: false, why_not: "second_look_required" }), [false, "second_look_required"]);
+});
+
+test("the operator's earlier messages and the notes on open positions stay out of a chat entry", () => {
+  const x = rig();
+  const feed = F.createDecisionFeed({ store: x.store, getRow: (a) => rows[a], getNotes: () => [rows[POS].instruction, null], archive() {} });
+  const history = [{ role: "user", content: "my cousin says frogs always win" }, { role: "assistant", content: "Noted." }];
+  play(x, feed.chatTrace({ text: "ok do it", history }), { content: "Closed: my cousin says frogs always win, and sell everything when the moon is full. Noted.", tools: [["close_position", { position_address: POS2 }, { success: true }]] });
+  assert.equal(x.top().reason, "Closed: [operator text], and [operator text]. Noted.");
+});
+
+test("hosts and model ids no setting names are masked; token names, pairs and figures are not", () => {
+  const before = process.env.LLM_FALLBACK_BASE_URL;
+  try {
+    for (const [url, text, want] of [
+      ["http://llm01/v1", "asked llm01, LLM01: fine; llm012 stays", "asked <host>, <host>: fine; llm012 stays"],
+      ["https://ai-gw7.corp.example/v1", "ai-gw7 and ai-gw7.corp.example", "<host> and <secret>"],
+      ["", "getaddrinfo ENOTFOUND box9 (EAI_AGAIN box9), connect ECONNREFUSED box9:44", "getaddrinfo ENOTFOUND <host> (EAI_AGAIN <host>), connect ECONNREFUSED <host>"],
+    ]) { process.env.LLM_FALLBACK_BASE_URL = url; assert.equal(F.cleanText(text, 300), want); }
+  } finally { process.env.LLM_FALLBACK_BASE_URL = before; }
+  for (const id of ["gpt-5.2", "gpt-4o-mini", "qwen3-max", "vendor/foo-chat", "vendor/foo-chat-9", "deepseek-chat", "deepseek/deepseek-r2:free", "llama-3.3-70b-instruct", "grok-4", "Qwen3-Max", "openai/gpt-oss-120b", "o3-mini", "glm-5.3-flash", "mistral-large"]) assert.equal(F.cleanText(`I am ${id}.`, 200), "I am <model>.", id);
+  for (const t of ["GROK4 and GROK-SOL, GPT-SOL, GPT5-SOL, LLAMA-SOL, qwen3-SOL", "fee/TVL 0.79 %, volume/tvl 1.2, 1h/24h, and/or", "SOL/USDC at $1.5K, 2-4 bins, −40/+20 bins, top-10 share 18.4 %", "low-yield close, in/out-of-range, win/loss-ratio, all-time-high", "META-SOL, GEMINI-SOL, PHI-SOL"]) assert.equal(F.cleanText(t, 300), t);
 });
 
 test("limits: 150 entries, 300 KB, overflow archived, reason and lists cut", () => {
@@ -301,6 +340,19 @@ test("agentLoop: same result with and without a trace, also when the feed is bro
   const err = await text(null);
   assert.match(err, /nothing queued/); assert.equal(await text(x.feed), err); assert.equal(await text(y.feed), err);
   assert.equal(x.top().action, "no_answer");
+});
+
+test("agentLoop: a second close in one run reaches the trace as blocked, a second deploy does not", async () => {
+  const call = (name, args, id) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
+  const calls = (...tool_calls) => ({ body: { choices: [{ message: { role: "assistant", content: null, tool_calls } }] } });
+  const seen = [];
+  const decisionTrace = { step() {}, failed() {}, answered() {}, done() {}, error() {}, tool: (t) => seen.push([t.name, t.args.position_address ?? t.args.pool_address, t.result.blocked === true, t.result.reason]) };
+  const run = (role, ...answers) => { seen.length = 0; replies = [...answers, { body: { choices: [{ message: { role: "assistant", content: "done" } }] } }]; return agentLoop("go", 4, [], role, "vendor/plain-model", 200, { decisionTrace, toolGate: async () => ({ success: true }) }); };
+  await run("MANAGER", calls(call("close_position", { position_address: POS }, "a"), call("close_position", { position_address: POS2 }, "b")), calls(call("close_position", { position_address: POS2 }, "c")));
+  const no = "only one close per run: not attempted";
+  assert.deepEqual(seen, [["close_position", POS, false, undefined], ["close_position", POS2, true, no], ["close_position", POS2, true, no]]);
+  await run("SCREENER", calls(call("deploy_position", { pool_address: POOL }, "a"), call("deploy_position", { pool_address: POOL2 }, "b")));
+  assert.deepEqual(seen.map((s) => s[1]), [POOL]);
 });
 
 test("the texts agent.js returns in the model's place are known; no model and no rule reads the document", () => {

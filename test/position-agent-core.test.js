@@ -47,7 +47,7 @@ function harness(t, { cfg = {}, n = 1, ask = () => '{"action":"hold","reason":"q
       if (d.agent_seq !== p.seq) return { accepted: false, why: "agent_seq changed" };
       const first = h.first.get(d.position);
       if (d.action !== "close") { h.first.delete(d.position); return { accepted: true, effect: d.action }; }
-      if (first && d.decision_id !== first.id && d.asked_at >= first.answered && d.answered_at >= first.from && d.answered_at <= first.to) { h.first.delete(d.position); h.closed = d.position; h.positions.delete(d.position); return { accepted: true, executed: true }; }
+      if (first && d.decision_id !== first.id && d.asked_at >= first.answered && d.answered_at >= first.from && d.answered_at <= first.to) { h.first.delete(d.position); h.closed = d.position; h.positions.delete(d.position); return { accepted: true, executed: true, closed: h.completes !== false }; }
       const from = d.answered_at + 45_000, to = d.answered_at + 90_000;
       h.first.set(d.position, { id: d.decision_id, answered: d.answered_at, from, to });
       return { accepted: false, why: "second_look_required", retry: { not_before: from, not_after: to } };
@@ -180,6 +180,15 @@ test("movement counts from the last look, not from the last tick", async (t) => 
   assert.equal(h.asks.length, 3);
   assert.equal(movedSince({ pnl: 0, bin: 0, binStep: 20 }, { pnl_pct: 0, active_bin: 39 }, h.cfg), false); // 39 bins of step 20 = 7.8
   assert.equal(movedSince({ pnl: 0, bin: 0, binStep: 20 }, { pnl_pct: 0, active_bin: 40 }, h.cfg), true);
+});
+
+for (const completes of [true, false]) test(`the decision feed hears whether a close completed (${completes})`, async (t) => {
+  const heard = [];
+  const h = harness(t, { ask: () => CLOSE, deps: { onDecision: (r) => heard.push([r.action, r.executed, r.closed]) } });
+  h.completes = completes;
+  h.fire("giveback");
+  await h.advance(70_000, 1_000);
+  assert.deepEqual(heard, [["close", false, false], ["close", true, completes]]);
 });
 
 test("two looks: the second is separate, on a fresh reading, inside the runner's window, and only then the close runs", async (t) => {

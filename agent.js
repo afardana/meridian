@@ -944,6 +944,8 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           // cycle's deploy from the last one, and this refusal says nothing about that deploy.
           const sameAnswer = !firedBefore.has(functionName);
           log("agent", `Blocked duplicate ${functionName} call — already executed ${sameAnswer ? "by an earlier call in the same answer" : "this session"}`);
+          // A close the model decided and that never ran; a second deploy call is the same decision again.
+          if (functionName === "close_position") decisionTrace?.tool({ name: functionName, args: functionArgs, result: { blocked: true, reason: "only one close per run: not attempted" } });
           if (!sameAnswer) await onToolFinish?.({
             name: functionName,
             args: functionArgs,

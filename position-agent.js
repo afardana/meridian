@@ -391,7 +391,7 @@ export function createPositionAgent(deps = {}) {
     const id = `pa-${randomUUID()}`;
     const res = cfg.mode === "shadow" ? { accepted: false, why: "shadow" }
       : await ports.submit(toDecision({ id, position: s.addr, view: d.view, answer: d.answer, lane: d.lane, trigger: d.trigger, model: d.model, askedAt: d.askedAt, answeredAt: d.answeredAt, look: d.look }));
-    note(s, { ...d, id, accepted: res.accepted === true, executed: res.executed === true, clamped: res.clamped ?? d.answer.clamped, why: res.accepted ? null : res.why ?? "refused", outcome: "answered" });
+    note(s, { ...d, id, accepted: res.accepted === true, executed: res.executed === true, closed: res.closed === true, clamped: res.clamped ?? d.answer.clamped, why: res.accepted ? null : res.why ?? "refused", outcome: "answered" });
     return res;
   }
 
@@ -414,7 +414,7 @@ export function createPositionAgent(deps = {}) {
         context_hash: question?.hash ?? null, context_chars: question?.chars ?? null, context: d.cfg?.storeContext === true && question ? question.user : null,
       };
       store.insert(row);
-      try { deps.onDecision?.(row, view?.row?.instruction ?? null); } catch { /* record only (llm-decision-feed.js) */ }
+      try { deps.onDecision?.({ ...row, closed: d.closed === true }, view?.row?.instruction ?? null); } catch { /* record only (llm-decision-feed.js) */ }
       day.push({ at, lane: d.lane, ms: latency, outcome: d.outcome, action: answer?.action ?? null, accepted: d.accepted === true });
       day = day.filter((x) => at - x.at < DAY_MS).slice(-5_000);
       if (usable) s.recent = [...s.recent, { at, action: answer.action, family: d.family ?? null, reason: answer.reason, valid: true, executed: d.executed === true, refused_why: d.why ?? null, pnl_pct: reading.pnl_pct ?? null, model: d.model ?? null }].slice(-10);

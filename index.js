@@ -9168,7 +9168,7 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
     liveMessage = await createLiveMessage("🤖 Live Update", `Request: ${skimSafeLogText(text).slice(0, 240)}`, true);
     const { content } = await agentLoop(text, config.llm.maxSteps, sessionHistory, agentRole, agentModel, null, {
       interactive: true,
-      decisionTrace: decisionFeed.chatTrace({ text, role: agentRole }),
+      decisionTrace: decisionFeed.chatTrace({ text, role: agentRole, history: sessionHistory }),
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
         await liveMessage?.toolStart(name, { pair, poolName: input?.pool_name, covers: false });
@@ -9484,7 +9484,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
     // ── Free-form chat ───────────────────────
     await runBusy(async () => {
       log("user", input);
-      const { content } = await agentLoop(input, config.llm.maxSteps, sessionHistory, "GENERAL", config.llm.generalModel, null, { interactive: true, decisionTrace: decisionFeed.chatTrace({ text: input }) });
+      const { content } = await agentLoop(input, config.llm.maxSteps, sessionHistory, "GENERAL", config.llm.generalModel, null, { interactive: true, decisionTrace: decisionFeed.chatTrace({ text: input, history: sessionHistory }) });
       appendHistory(input, content);
       console.log(`\n${content}\n`);
     });

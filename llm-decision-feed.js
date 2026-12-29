@@ -18,7 +18,7 @@ import { config, FALLBACK_LLM_MODEL } from "./config.js";
 import { log } from "./logger.js";
 import { maskText, secretValues } from "./prompt-capture.js";
 import { dataPath } from "./repo-root.js";
-import { peekTrackedPosition } from "./state.js";
+import { getTrackedPositions, peekTrackedPosition } from "./state.js";
 import { isAddressShaped } from "./tool-args.js";
 import { fmtWib } from "./wib-time.js";
 
@@ -63,19 +63,43 @@ export function failureWhy({ why = "", ms = null, skipped = false } = {}) {
 const UNSAFE = /(?!\n)[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}]+/gu;
 const ADDRESS = /(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,}(?![1-9A-HJ-NP-Za-km-z])/g;
 const MODEL_ID = /\b(?:claude-cli\/[\w.-]+|(?:anthropic\/)?claude-(?:fable|opus|sonnet|haiku)[\w.-]*\d[\w.-]*|gateway\/[\w.-]+)/gi;
+// Model ids no setting names, by shape: a known family with a version or a variant, a known vendor's path, or any
+// path that ends like a model. A pair (…-SOL) and an all-capitals ticker without a separator (GROK4) stay.
+const VARIANT = "chat|instruct|mini|nano|flash|turbo|coder|reasoner|preview|vision|thinking|\\d+b|v\\d+(?:\\.\\d+)*";
+const FAMILY = "gpt|chatgpt|qwen|qwq|llama|codellama|gemini|gemma|mistral|mixtral|ministral|codestral|magistral|deepseek|glm|grok|phi|kimi|minimax|ernie|doubao|hermes|nemotron";
+const VENDOR = "openai|google|meta|meta-llama|mistralai|qwen|alibaba|deepseek|deepseek-ai|x-ai|xai|z-ai|zhipuai|moonshotai|nvidia|cohere|microsoft|amazon|minimax|nousresearch|openrouter|baidu|bytedance";
+const TAIL = "(?:[-_:.][a-z0-9]+)*";
+const FOREIGN_ID = new RegExp([
+  `(?<![\\w/.-])(?:${VENDOR})/[a-z][a-z0-9]*${TAIL}`,
+  `(?<![\\w/.-])[a-z][\\w-]*/[a-z][a-z0-9]*(?:[-_:.][a-z0-9]+)*?[-_:](?:${VARIANT})(?![a-z0-9])${TAIL}`,
+  `(?<![\\w/.-])(?:${FAMILY})(?:[-_]?v?\\d[a-z0-9]*|[-_](?:${VARIANT}|max|plus|pro|large|small|medium|latest))(?![a-z0-9])${TAIL}`,
+  `(?<![\\w/.-])o[1-9]-(?:mini|pro|preview)(?![a-z0-9])${TAIL}`,
+  `(?<![\\w/.-])[a-z][a-z0-9]*${TAIL}-instruct(?![a-z0-9])${TAIL}`,
+].join("|"), "gi");
+const maskForeignId = (m) => (/-(?:SOL|USDC|USDT)$/i.test(m) || (/^[A-Z0-9]+$/.test(m)) ? m : "<model>");
+const DNS_ERROR = /\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|ECONNRESET)([\s:]+)[^\s,;)\]"']+/g;
 const WORD = /[\p{L}\p{N}%]+(?:[.,']\p{N}+%?)*/gu;
 const OPERATOR = "[operator text]";
 /** Texts agent.js returns in the model's place. */
 const NOT_THE_MODEL = /^(?:No action this cycle — the model|Max steps reached\. Review logs|The model returned no final answer)/;
 
 let _names = null; // kept for one put(), so an entry reads the environment once
+/** The internal gateway's hostname, and its first label when that is no ordinary word (it has a digit or a hyphen). */
+function gatewayHosts(url = process.env.LLM_FALLBACK_BASE_URL) {
+  let host = "";
+  try { host = new URL(url).hostname; } catch { return []; }
+  const first = host.split(".")[0];
+  return [host, ...(first !== host && first.length >= 3 && /[a-z]/i.test(first) && /[\d-]/.test(first) ? [first] : [])].filter(Boolean);
+}
+const wholeWord = (v) => new RegExp(`(?<![\\w-])${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "gi");
+
 function privateNames() {
   if (_names?.found) return _names.found;
   const l = config.llm ?? {};
   const ids = [l.gatewayModel, l.claudeCliFallbackModel, FALLBACK_LLM_MODEL, l.screeningModel, l.managementModel, l.generalModel]
     .filter((s) => typeof s === "string" && s.length >= 4 && !/^(?:claude-cli|gateway)\b/i.test(s));
   const keys = [config.gmgn?.apiKey, config.hiveMind?.apiKey, config.api?.publicApiKey, config.jupiter?.apiKey].filter((s) => typeof s === "string" && s.length >= 6);
-  const found = { ids, secrets: [...keys, ...secretValues()] };
+  const found = { ids, hosts: gatewayHosts().map(wholeWord), secrets: [...keys, ...secretValues()] };
   if (_names) _names.found = found;
   return found;
 }
@@ -111,9 +135,11 @@ export function cleanText(value, max, { lines = false, own = [] } = {}) {
   if (typeof value !== "string" && typeof value !== "number") return null;
   let s = String(value).slice(0, max * 8 + 2000).replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, " ").replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/\t/g, " ").replace(UNSAFE, "");
   s = withoutOperatorText(s, own);
-  s = s.replace(MODEL_ID, "<model>");
-  const { ids, secrets } = privateNames();
-  s = maskText(s, secrets, ids).replace(ADDRESS, "<address>");
+  const { ids, secrets, hosts } = privateNames();
+  s = s.replace(MODEL_ID, "<model>").replace(DNS_ERROR, "$1$2<host>");
+  s = maskText(s, secrets, ids);
+  for (const re of hosts) s = s.replace(re, "<host>");
+  s = s.replace(FOREIGN_ID, maskForeignId).replace(ADDRESS, "<address>");
   // The bot-holder share: its clause goes, then the line if the mention only shows across clauses.
   s = s.split("\n").map((l) => (mentionsBotShare(l) ? l.split(/(?<=[.;|,])\s+/).filter((c) => !mentionsBotShare(c)).join(" ") : l)).filter((l) => !mentionsBotShare(l)).join("\n");
   s = s.replace(/\*\*|__|`+/g, "").replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n");
@@ -246,8 +272,8 @@ function mergeRepeat(entries, e) {
   return { ...e, id: last.id, facts: [{ label: REPEATED, value }, ...e.facts].slice(0, FEED_LIMITS.facts) };
 }
 
-/** deps: { store (get / set), archive(name, items, opts), now, warn, getRow(position) }. Every method returns at once and never throws. */
-export function createDecisionFeed({ store, archive = archiveHistory, now = Date.now, warn = (t) => log("llm_decisions", t), getRow = () => null }) {
+/** deps: { store (get / set), archive(name, items, opts), now, warn, getRow(position), getNotes() = the notes on open positions }. Every method returns at once and never throws. */
+export function createDecisionFeed({ store, archive = archiveHistory, now = Date.now, warn = (t) => log("llm_decisions", t), getRow = () => null, getNotes = () => [] }) {
   let lastWarn = -Infinity;
   const sizes = new WeakMap();
   const sizeOf = (e) => { let n = sizes.get(e); if (n == null) sizes.set(e, n = Buffer.byteLength(JSON.stringify(e)) + 1); return n; };
@@ -326,7 +352,7 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
   function screeningTrace({ passing = [], checks = new Map() } = {}) {
     return trace(({ content, failed, tools, by }) => {
       const call = tools.find((t) => t.name === "deploy_position");
-      const bare = (s) => String(s ?? "").trim().replace(/-SOL$/i, "").toLowerCase();
+      const bare = (s) => String(s ?? "").replace(/[*_`]/g, "").replace(/\s+[(—–:-].*$/, "").replace(/^[^\p{L}\p{N}]+/u, "").replace(/[\s.,:;]+$/, "").replace(/-SOL$/i, "").toLowerCase();
       let e, chosen = null;
       if (call) {
         e = deployEntry(call, content);
@@ -337,7 +363,7 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
       } else {
         e = { kind: "deploy", action: "declined", ...by, reason: reportReason(content) };
       }
-      const best = bare(/BEST LOOKING CANDIDATE\W*\n\s*([^\n]+)/i.exec(content ?? "")?.[1]);
+      const best = bare(/BEST LOOKING CANDIDATE[^\p{L}\p{N}]*([^\n]+)/iu.exec(content ?? "")?.[1]);
       const about = chosen ?? (passing.length === 1 ? passing[0] : e.action === "declined" ? passing.find((c) => best && bare(c.pool?.name) === best) : null);
       put([{
         ...e, ...(about && !chosen ? { pair: about.pool?.name, pool: about.pool?.pool } : {}), facts: candidateFacts(about),
@@ -377,12 +403,16 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
   }
 
   /** The operator's chat: an entry per deploy / close / claim / re-range the model called, or a screener's NO DEPLOY. */
-  function chatTrace({ text = "", role = "GENERAL" } = {}) {
+  function chatTrace({ text = "", role = "GENERAL", history = [] } = {}) {
+    // The model also sees the earlier messages and the notes on open positions.
+    const said = [text, ...history.filter((m) => m?.role === "user").map((m) => m.content)];
     return trace(({ content, tools, by }) => {
       const reason = ownWords(content);
-      const list = tools.map((t) => (t.name === "deploy_position" ? deployEntry(t, content) : positionCall(t, reason))).filter(Boolean);
+      const closed = new Set(tools.filter((t) => t.name === "close_position" && worked(t.result)).map((t) => t.args.position_address));
+      const again = (t) => t.name === "close_position" && t.result?.blocked && (closed.has(t.args.position_address) || !closed.add(t.args.position_address)); // the first blocked call counts
+      const list = tools.filter((t) => !again(t)).map((t) => (t.name === "deploy_position" ? deployEntry(t, content) : positionCall(t, reason))).filter(Boolean);
       if (!list.length && role === "SCREENER" && /^\W*NO DEPLOY\b/i.test(reason ?? "")) list.push({ kind: "deploy", action: "declined", ...by, reason: reportReason(content) });
-      if (list.length) put(list.map((e) => ({ ...e, facts: facts([["Asked by", "operator chat"]]) })), text);
+      if (list.length) put(list.map((e) => ({ ...e, facts: facts([["Asked by", "operator chat"]]) })), [...said, ...getNotes()]);
     });
   }
 
@@ -418,8 +448,8 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
       id: r.decision_id, at: r.asked_at, kind: "position_agent", action: answered ? r.action : "no_answer", decided_by: answered ? "model" : "rule",
       pair: r.pair, pool: r.pool_address, position: r.position_address, reason: answered ? r.reason : null, model, fallback_from: model && first !== model ? first : null,
       latency_s: num(r.latency_ms) == null ? null : r.latency_ms / 1000, size_sol: getRow(r.position_address)?.amount_sol, pnl_pct: r.pnl_pct_at_ask,
-      executed: !answered || !acts ? null : r.executed === true || (r.action === "defer" && r.accepted === true) ? true : r.accepted === true ? null : false,
-      not_executed_why: answered && !acts ? null : r.why_not,
+      executed: !answered || !acts ? null : r.action === "close" ? r.closed === true : r.executed === true || (r.action === "defer" && r.accepted === true) ? true : r.accepted === true ? null : false,
+      not_executed_why: answered && !acts ? null : r.why_not ?? (answered && r.action === "close" && r.closed !== true ? "the close did not complete" : null),
       facts: facts([
         ["Asked because", r.trigger_kind?.replace(/_/g, " ")], ["Rule", r.family?.replace(/_/g, " ")], ["Deferred", r.minutes == null ? null : `${r.minutes} min`], ["Loss limit", pct(r.floor_pnl_pct, 1)], ["Mode", r.mode === "shadow" ? "shadow (log only)" : null],
       ]),
@@ -460,4 +490,4 @@ export async function withFallbackLabels(ask) {
 }
 
 const _store = makeDocStore("llm-decisions", dataPath("llm-decisions.json"), emptyDoc);
-export const decisionFeed = createDecisionFeed({ store: _store, getRow: (a) => peekTrackedPosition(a) });
+export const decisionFeed = createDecisionFeed({ store: _store, getRow: (a) => peekTrackedPosition(a), getNotes: () => getTrackedPositions(true).map((r) => r.instruction) });
