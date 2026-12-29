@@ -64,7 +64,8 @@ export const __intercept = (p, exit, extra) => _straddleDecider.intercept(p, exi
 ${cfg.agent ? AGENT_HOOK : ""}`,
   [url("telegram.js")]: (s) => replaced(s, "export async function sendHTML(", "export async function sendHTML(...a) { globalThis.__out.push([\"html\", a[0]]); }\nasync function __sendHTML("),
   [url("tools/executor.js")]: (s) => replaced(s, "export async function executeTool(", "export async function executeTool(...a) { return globalThis.__tool(...a); }\nasync function __executeTool("),
-  [url("logger.js")]: (s) => replaced(s, "fs.appendFileSync(logFile, line + \"\\n\");", "").replace("console.error(line);", "globalThis.__out.push([\"log\", category, message]);"),
+  // Candle lines are left out: requests wait for their turn now (candle-gate.js, 2026-12-30), and there is no source here.
+  [url("logger.js")]: (s) => replaced(s, "fs.appendFileSync(logFile, line + \"\\n\");", "").replace("console.error(line);", "if (!category.startsWith(\"candle\")) globalThis.__out.push([\"log\", category, message]);"),
 };
 registerHooks({ load(u, c, next) { const r = next(u, c); const fn = edits[u]; return fn ? { ...r, source: fn(String(r.source)) } : r; } });
 

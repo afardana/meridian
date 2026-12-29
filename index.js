@@ -30,7 +30,8 @@ import { updateTvlRelativeShadow } from "./state.js";
 import { tvlFloorLiquidityConfig, ownAmountsFromRows, refRetakeKind, refIdentity, retakeTvlLiquidityRef, buildTvlLiquidityRef, evaluateTvlFloorLiquidity, tvlFloorLiquidityGate, liquidityWithdrawnText, combineTvlExitEvidence, liquidityHeldBackText, liquidityHeldBackAlertText, liquidityTriggerText, TVL_LIQUIDITY_REFS_PER_CYCLE } from "./tvl-floor-liquidity.js";
 import { noteTvlLiquidityRef, noteTvlLiquidityRefReplace, noteTvlFloorLiquidityReading, noteTvlFloorLiquidityHeldBack, noteTvlFloorLiquidityFired } from "./state.js";
 import { runGraceReleaseShadow } from "./grace-release-shadow.js";
-import { fetchPoolCandles } from "./tools/rebalance-trend.js";
+import { fetchPoolCandles, HARVEST_BARS, harvestCandles } from "./tools/rebalance-trend.js";
+import { fetchMeteoraCandles } from "./tools/meteora-candles.js";
 import { tickMarketPnlFields } from "./market-pnl.js";
 import { rangeWidthBins } from "./perf-record.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
@@ -46,7 +47,7 @@ import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetache
 import { noteDeployResearch, setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
 import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
 import { candleRefusals, createAgentCandles } from "./candle-cache.js";
-import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, harvestNear, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
+import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
 import { contextManifest } from "./env-snapshot.js";
 import { createDeployResearch, createResearchCandles, createResearchReads, researchForCycle } from "./deploy-research.js"; // llm.deployResearchMode
 import { deploySlippagePctFrom } from "./deploy-slippage.js";
@@ -117,7 +118,7 @@ import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
 import { atMost, boundedLive, createAlwaysOnPoller, createExitDispatcher, createExitRulesShadow, createExitWatch, exitRulesMode } from "./exit-watch.js"; // exitRulesAlwaysOn: the exit rules never pause
 import { CAPITAL, mintKey, walletOps } from "./wallet-ops.js";
-import { createStraddleDecider, straddleDecisionHtml, summarizeCandles } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
+import { createStraddleDecider, straddleDecisionHtml, harvestCandleParts } from "./straddle-decision.js"; // harvestStraddleDecisionMode (2026-12-27)
 import { parseShape } from "./bin-shape.js";
 import { createPollerPositionStep, createManagementExitStep } from "./position-step.js";
 // ── Position agent (plan 20, 2026-12-28) ──
@@ -686,7 +687,8 @@ const _straddleDecider = createStraddleDecider({
   running: () => _straddleDecisionRuntime != null,
   isDraining,
   getTracked: (addr) => peekTrackedPosition(addr),
-  ruleDecide: ({ p, tracked, log: to }) => decideHarvestStraddle({ p, tracked, cfg: config.management, log: to, recordGate: noteStraddleGate }),
+  ruleDecide: ({ p, tracked, log: to, candles = null }) => decideHarvestStraddle({ p, tracked, cfg: config.management, log: to, recordGate: noteStraddleGate, candles }),
+  harvestCandles: ({ p, timeoutMs }) => harvestCandles(p.pool, { timeoutMs, retry: true }),
   closing: (addr) => {
     if (isPositionCloseInFlight(addr)) return "a close of this position is already in flight";
     const retry = _closeRetryState.get(addr);
@@ -791,15 +793,13 @@ export function installPositionAgentCore(core) {
 }
 
 const candlesFor = (caller, extra) => (pool, o) => fetchPoolCandles(pool, { ...o, caller, ...extra });
-const agentCandles = createAgentCandles({ fetchCandles: candlesFor("position_agent") });
-// The candidate dossier's own list and share of the source; the harvest's trend gate comes first (candidate-dossier.js).
+// Harvests come first at the source (candle-gate.js); whoever only shows candles to a model falls back to Meteora's.
+const agentCandles = createAgentCandles({ fetchCandles: candlesFor("position_agent", { maxWaitMs: 1000 }), fallback: fetchMeteoraCandles });
 const dossierCandles = createDossierCandles({
-  fetchCandles: candlesFor("dossier", { shared: false }), agentSent: () => agentCandles.sentLastMinute() + researchCandles.sentLastMinute(), refused: () => candleRefusals.recent(),
-  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position), config.management.roundTripMinPnlPct)), // the newest reading there is
+  fetchCandles: candlesFor("dossier", { shared: false, maxWaitMs: 1000 }), fallback: fetchMeteoraCandles, refused: () => candleRefusals.recent(),
 });
 const researchCandles = createResearchCandles({
-  fetchCandles: candlesFor("research", { shared: false }), sentByOthers: () => agentCandles.sentLastMinute() + dossierCandles.sentLastMinute(), refused: () => candleRefusals.recent(),
-  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position), config.management.roundTripMinPnlPct)),
+  fetchCandles: candlesFor("research", { shared: false, maxWaitMs: 3000 }), fallback: fetchMeteoraCandles, refused: () => candleRefusals.recent(),
 });
 const _poolDecisions = createDecisionMemory();
 
@@ -985,17 +985,16 @@ async function handleAgentTextCommand(text, msg) {
   return true;
 }
 
-/** What the straddle question shows the model beside the row itself; every part is optional, ≤ 8 s in all. */
-async function gatherStraddleContext({ p, tracked, quote, proceeds }) {
+/** What the straddle question shows the model beside the row itself; every part is optional, ≤ 8 s each; `candles` (the harvest's one read) has its own limit. */
+async function gatherStraddleContext({ p, tracked, quote, proceeds, candles }) {
   const soft = (work) => {
     let timer;
     const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8_000); });
     return Promise.race([Promise.resolve().then(work).catch(() => null), late]).finally(() => clearTimeout(timer));
   };
   const cfg = config.management;
-  const candles = (timeframe, limit) => soft(async () => summarizeCandles(await candlesFor("straddle_question")(p.pool, { timeframe, limit })));
-  const [c5, c15, c1h, h1, h24, buy] = await Promise.all([
-    candles("5m", 12), candles("15m", 8), candles("1h", 24),
+  const [bars, h1, h24, buy] = await Promise.all([
+    Promise.resolve().then(() => candles?.()).then((list) => harvestCandleParts(list, HARVEST_BARS)).catch(() => ({})),
     soft(() => getPoolDetail({ pool_address: p.pool, timeframe: "1h" })),
     soft(() => getPoolDetail({ pool_address: p.pool, timeframe: "24h" })),
     // The purchase a half / half straddle would make; the chosen range is quoted again before anything is sent.
@@ -1011,7 +1010,7 @@ async function gatherStraddleContext({ p, tracked, quote, proceeds }) {
   ]);
   const row = h1 || h24 || {};
   return {
-    env: straddleNow(), c5, c15, c1h, quote: buy, history: getPoolDeploys(p.pool), grace_min: graceMinutesFor(tracked, cfg, "straddle"),
+    env: straddleNow(), ...bars, quote: buy, history: getPoolDeploys(p.pool), grace_min: graceMinutesFor(tracked, cfg, "straddle"),
     pool: {
       tvl: row.tvl, volume_1h: h1?.volume, fee_tvl_1h: h1?.fee_active_tvl_ratio, volume_24h: h24?.volume, fee_tvl_24h: h24?.fee_active_tvl_ratio,
       dynamic_fee_pct: row.dynamic_fee_pct, mcap: row.token_x?.market_cap, holders: row.base_token_holders,
@@ -4772,8 +4771,9 @@ async function buildExitAction(p, exit, extra = {}) {
     try { noteTrailStraddleShadowFire(p.position, p.pnl_pct, config.management); } catch (e) { log("cron_warn", `[TRAIL_STRADDLE_SHADOW] ${p.pair}: ${e.message}`); }
   }
   if (exit.action === "ROUND_TRIP_HARVEST") {
-    const sd = await decideHarvestStraddle({ p, tracked: getTrackedPosition(p.position), cfg: config.management, log, recordGate: noteStraddleGate });
-    _straddleDecider.shadow(p, exit, sd); // harvestStraddleDecisionMode=shadow: asked detached, log and record only
+    const candles = harvestCandles(p.pool);
+    const sd = await decideHarvestStraddle({ p, tracked: getTrackedPosition(p.position), cfg: config.management, log, recordGate: noteStraddleGate, candles });
+    _straddleDecider.shadow(p, exit, sd, candles); // harvestStraddleDecisionMode=shadow: asked detached, log and record only
     if (sd.enforce) {
       return { action: "STRADDLE", rule: exit.rule, family: exit.family, reason: exit.reason, straddle: sd.params, ...extra };
     }

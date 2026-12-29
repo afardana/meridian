@@ -15,6 +15,7 @@
  *
  * I/O is injected (index.js wires it). Nothing here throws into a caller.
  */
+import { barsFrom5m } from "./candle-cache.js";
 import { modeFor } from "./rule-mode.js";
 import { evaluateHarvestStraddle, evaluateTrendCeiling } from "./harvest-straddle.js";
 import { clampStraddleRange, straddleRangeLimits, STRADDLE_RANGE_HARD } from "./straddle-range.js";
@@ -73,6 +74,16 @@ export function summarizeCandles(candles) {
     last_volumes_usd: c.slice(-6).map((x) => num(x.volume, 0)),
   };
 }
+
+/** The question's three candle summaries from the harvest's one 5m list (the source leaves out bars without a trade). Pure. */
+export function harvestCandleParts(list, fullLength = Infinity) {
+  const c = Array.isArray(list) ? list : [];
+  const bars = (minutes, n) => summarizeCandles(barsFrom5m(c, minutes).slice(c.length >= fullLength ? 1 : 0).slice(-n)); // a cut list starts inside a bar
+  return { c5: summarizeCandles(c.slice(-12)), c15: bars(15, 8), c1h: bars(60, 24) };
+}
+
+/** What the harvest's candles may take of the question's time: over half of it, the model answers in seconds. */
+export const straddleCandleMs = (mgmt = {}) => Math.min(25_000, Math.max(6000, straddleDecisionTimeoutMs(mgmt) * 0.55));
 
 /** The compact context object sent to the model. `m` = what gathering found; every part may be missing. Pure. */
 export function buildStraddleContext({ p = {}, tracked = {}, cfg = {}, m = {}, now = Date.now() }) {
@@ -192,6 +203,7 @@ function within(promise, ms) {
  *   ruleDecide({p, tracked, log})   the trend rule's decision (decideHarvestStraddle), with
  *                               `trend_usable` (it had its candles) and `trend_net_pct`
  *   closing(addr)               why a close of this position is under way or backing off, or null
+ *   harvestCandles({p, timeoutMs})   () → this harvest's one 5m candle list, handed to ruleDecide and gather
  *   gather({p, tracked, quote}) context parts (see buildStraddleContext `m`), never rejects
  *   ask({system, user, timeoutMs}) → { text, model, fallback? }
  *   stateBlocker(addr, asked, row|null)  why the harvest no longer holds, or null
@@ -269,15 +281,16 @@ export function createStraddleDecider(deps) {
   };
 
   /** Ask the model. → { decision?, source, why?, model?, latency_ms, rule }. Never rejects. */
-  async function question({ p, tracked, mgmt, rule = null, quote = true }) {
+  async function question({ p, tracked, mgmt, rule = null, quote = true, candles = null }) {
     const t0 = now();
     const timeoutMs = straddleDecisionTimeoutMs(mgmt);
     const proceeds = proceedsOf(p, tracked);
     const out = { source: "invalid", rule, ruleLines: [], model: null };
     const work = (async () => {
+      const oneRead = candles ?? deps.harvestCandles?.({ p, timeoutMs: straddleCandleMs(mgmt) }) ?? null;
       const [r, parts] = await Promise.all([
-        rule ? rule : Promise.resolve().then(() => deps.ruleDecide({ p, tracked, log: (c, t) => out.ruleLines.push([c, t]) })).catch(() => null),
-        Promise.resolve().then(() => deps.gather({ p, tracked, quote, proceeds })).catch(() => ({})),
+        rule ? rule : Promise.resolve().then(() => deps.ruleDecide({ p, tracked, candles: oneRead, log: (c, t) => out.ruleLines.push([c, t]) })).catch(() => null),
+        Promise.resolve().then(() => deps.gather({ p, tracked, quote, proceeds, candles: oneRead })).catch(() => ({})),
       ]);
       out.rule = r;
       // Without its candles the rule cashes out (fail-closed) and the ceiling cannot be judged: the
@@ -450,8 +463,8 @@ export function createStraddleDecider(deps) {
       }
     },
 
-    /** Mode shadow: ask beside the rule's decision `rule` (already taken); logs and records only. */
-    shadow(p, exit, rule) {
+    /** Mode shadow: ask beside the rule's decision `rule` (already taken, on `candles`); logs and records only. */
+    shadow(p, exit, rule, candles = null) {
       try {
         const mgmt = deps.mgmt();
         if (exit?.action !== "ROUND_TRIP_HARVEST" || straddleDecisionMode(mgmt) !== "shadow") return false;
@@ -463,7 +476,7 @@ export function createStraddleDecider(deps) {
         const tracked = structuredClone(live);
         const at = isoOf(now());
         shadowPending.add(addr);
-        void question({ p: { ...p }, tracked, mgmt, rule, quote: !rule?.enforce }) // the straddle quotes for itself
+        void question({ p: { ...p }, tracked, mgmt, rule, candles, quote: !rule?.enforce }) // the straddle quotes for itself
           .then((q) => {
             const pair = plainText(p.pair, 40);
             const ruleText = rule?.enforce ? "straddle" : "cash out";

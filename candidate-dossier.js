@@ -7,7 +7,7 @@
  * I/O is injected (index.js wires it); nothing here throws into a caller.
  */
 import { errorKind, figure, pct, usdShort, ageText } from "./env-snapshot.js";
-import { createCandleCache } from "./candle-cache.js";
+import { barsFrom5m, createCandleCache } from "./candle-cache.js";
 import { FLOW_SNAPSHOT_MAX_AGE_MS, FLOW_SNAPSHOT_MAX_AHEAD_MS } from "./flow-guard.js";
 import { summarizeCandles } from "./straddle-decision.js";
 
@@ -17,9 +17,8 @@ export const DOSSIER_SETTLE_MS = 1500;
 const RETRY_MIN_LEFT_MS = 1000;
 const STALE_AFTER_MS = FLOW_SNAPSHOT_MAX_AGE_MS; // the flow guard's own limit; for candles too
 export const DAY_OF_5M = 288;
-/** The dossier's own requests a minute, and the total with the position agent's it must stay under. */
+/** The dossier's own requests a minute; candle-gate.js limits everybody together. */
 export const DOSSIER_CANDLES_PER_MIN = 4;
-export const CANDLES_PER_MIN_TOTAL = 6;
 /** At the same time to one host, so that a first refusal stops the rest. */
 export const PER_HOST = 2;
 
@@ -29,19 +28,6 @@ export const isRefusal = (e) => /\b(?:429|403)\b|rate.?limit|too many requests/i
 const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 
 // ── Candles ──────────────────────────────────────────────────────────────────
-/** Bars of `minutes` from 5m candles (oldest first), on the clock like the source's own. Pure. */
-export function barsFrom5m(candles, minutes) {
-  const out = [];
-  for (const c of candles) {
-    const start = Math.floor(c.timestamp / (minutes * 60)) * minutes * 60;
-    const last = out.at(-1);
-    if (last?.timestamp === start) {
-      last.high = Math.max(last.high, c.high); last.low = Math.min(last.low, c.low); last.close = c.close; last.volume += c.volume;
-    } else out.push({ timestamp: start, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume });
-  }
-  return out;
-}
-
 /**
  * One day of 5m candles as three summaries (the straddle question's summarizeCandles) and the 24h high. A bar without
  * trades does not exist at the source, so windows go by time, not by count. Pure; null when nothing is usable.
@@ -60,44 +46,27 @@ export function priceHistory(candles, at) {
   };
 }
 
-/** Bins under the top of the range that count as "near" for harvestNear. */
-export const HARVEST_NEAR_BINS = 5;
 /**
- * May this position be harvested soon? Then the trend gate will ask the same source and cash out when refused.
- * Above its range, or within a few bins of its top, and in profit near what a harvest needs (minPnl, less half a
- * point for fees still to come). A ladder the price never entered sits above its range at 0 % for hours and is
- * never harvested: it must not keep the prices from the model. Not on HOLD.
+ * The dossier's candles: one day of 5m candles a pool, in a list of its own, so nobody else is served from it. The
+ * request itself goes through candle-gate.js, which keeps room for the harvests; when the source cannot be asked or
+ * gives nothing, `fallback` (Meteora, 8 hours, SOL prices) answers.
  */
-export function harvestNear(p, tracked = null, minPnl = 1) {
-  if (tracked?.hold_mode === true || p?.hold_mode === true) return false;
-  const active = num(p?.active_bin), upper = num(p?.upper_bin), pnl = num(p?.pnl_pct);
-  if (active == null || upper == null) return true; // not known: the gate comes first
-  return active >= upper - HARVEST_NEAR_BINS && (pnl == null || pnl >= (num(minPnl) ?? 1) - 0.5);
-}
-
-/**
- * The dossier's candles: one day of 5m candles a pool, in a list of its own, so nobody else is served from it or loses a
- * request to it. Stays away when a harvest is near, when anybody was refused lately, and over its share.
- */
-export function createDossierCandles({ fetchCandles, agentSent = () => 0, refused = () => false, blocked = () => false, now = Date.now, cache = createCandleCache({ now }) }) {
+export function createDossierCandles({ fetchCandles, fallback = null, refused = () => false, now = Date.now, cache = createCandleCache({ now }) }) {
   let sent = [];
-  const read = async (pool) => {
+  return async (pool) => {
     let candles = cache.get(pool, "5m", DAY_OF_5M);
     if (!candles) {
-      if (blocked()) return { ok: false, why: "left to a harvest that is near" };
-      if (refused()) return { ok: false, why: "source refused a request lately" };
       sent = sent.filter((t) => now() - t < 60_000);
-      if (sent.length >= DOSSIER_CANDLES_PER_MIN || sent.length + agentSent() >= CANDLES_PER_MIN_TOTAL) return { ok: false, why: "request limit" };
-      sent.push(now());
-      candles = await fetchCandles(pool, { timeframe: "5m", limit: DAY_OF_5M });
+      const why = refused() ? "source refused a request lately" : sent.length >= DOSSIER_CANDLES_PER_MIN ? "request limit" : null;
+      if (!why) { sent.push(now()); candles = await fetchCandles(pool, { timeframe: "5m", limit: DAY_OF_5M }); }
+      if (!candles?.length && fallback) candles = await fallback(pool, { timeframe: "5m", limit: DAY_OF_5M });
+      if (!candles?.length) return { ok: false, why: why ?? "no usable candles" };
       cache.note(pool, "5m", DAY_OF_5M, candles);
     }
     const at = cache.at(pool, "5m") ?? now();
-    const data = candles?.length ? priceHistory(candles, at) : null;
-    return data ? { ok: true, data, at } : { ok: false, why: "no usable candles" };
+    const data = priceHistory(candles, at);
+    return data ? { ok: true, data: candles.source ? { ...data, source: candles.source } : data, at } : { ok: false, why: "no usable candles" };
   };
-  read.sentLastMinute = () => sent.filter((t) => now() - t < 60_000).length;
-  return read;
 }
 
 // ── The cycle's reads ────────────────────────────────────────────────────────
@@ -210,7 +179,7 @@ const moves = (s) => (s?.last_moves_pct?.length ? `, last ${s.last_moves_pct.len
 function pricesLine(r, now) {
   if (!r?.ok) return null;
   const h = r.data;
-  return `prices (USD, ${age(r.at, now)}): ${[
+  return `prices (${h.source === "meteora" ? "in SOL, Meteora" : "USD"}, ${age(r.at, now)}): ${[
     h.m5 ? `${bars("5m", h.m5)}${moves(h.m5)}` : "no trade in the last hour", bars("15m", h.m15), h.h1 ? `${bars("1h", h.h1)}${moves(h.h1)}` : null,
     `${pct(h.from_24h_high_pct)} from the ${h.hours < 23 ? `high of its ${figure(h.hours, 1)}h of candles` : "24h high"}`,
   ].filter(Boolean).join(" | ")}`;

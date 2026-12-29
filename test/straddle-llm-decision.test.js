@@ -308,12 +308,13 @@ test("the trend ceiling in enforce binds the model: not asked, the rule cashes o
 test("no usable candles for the rule → the model is not asked, the rule cashes out (llm and shadow); real candle fetch shapes", async () => {
   const { decideHarvestStraddle } = await import("../harvest-straddle.js");
   const { isRebalanceTrendIncreasing } = await import("../tools/rebalance-trend.js");
+  const { candleGate } = await import("../candle-gate.js");
   const realFetch = globalThis.fetch;
   const ohlcv = (n) => ({ ok: true, json: async () => ({ data: { attributes: { ohlcv_list: Array.from({ length: n }, (_, i) => [1000 - i, 1, 1.01, 0.99, 1.005, 10]) } } }) });
   const fetches = { empty: async () => ohlcv(0), short: async () => ohlcv(2), limited: async () => ({ ok: false, status: 429 }), failed: async () => { throw new Error("offline"); }, enough: async () => ohlcv(5) };
   try {
     for (const [name, f] of Object.entries(fetches)) {
-      globalThis.fetch = f;
+      globalThis.fetch = f; candleGate._reset();
       const asks = name === "enough" ? 1 : 0;
       const decide = (o, cfg) => decideHarvestStraddle({ p: row("A"), tracked: { amount_sol: 1 }, log: () => {}, ...o, cfg, fetchTrend: isRebalanceTrendIncreasing });
       const x = rig({ mgmt: { harvestStraddleTrendCeilingMode: "enforce" } });
@@ -322,6 +323,7 @@ test("no usable candles for the rule → the model is not asked, the rule cashes
       assert.equal(x.asks.length, asks, name); assert.equal(x.executed[0].action.action, asks ? "STRADDLE" : "CLOSE", name);
       if (!asks) { assert.equal(x.last().source, "no_candles"); assert.equal(x.last().rule_would, "cash_out"); assert.ok(x.logs.some((l) => /not asked — no usable candles for the trend rule; the trend rule decides/.test(l))); }
       const s = rig({ mgmt: { harvestStraddleDecisionMode: "shadow" } });
+      candleGate._reset();
       s.d.shadow(row("A"), HARVEST, await decide({}, s.mgmt)); await s.idle();
       assert.equal(s.asks.length, asks, `shadow ${name}`); if (!asks) assert.equal(s.last().source, "no_candles");
     }

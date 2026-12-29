@@ -114,7 +114,7 @@ export function buildStraddleGateRecord({ p, decision, trend, now = Date.now() }
  * ROUND_TRIP_HARVEST. Fetches the short trend (GeckoTerminal 5m candles) only when
  * the cheap checks pass. Never throws.
  */
-export async function decideHarvestStraddle({ p, tracked, cfg = {}, log = defaultLog, fetchTrend = null, recordGate = null }) {
+export async function decideHarvestStraddle({ p, tracked, cfg = {}, log = defaultLog, fetchTrend = null, recordGate = null, candles = null }) {
   const pair = p?.pair || tracked?.pool_name || p?.position;
   const mode = modeFor("harvestStraddleMode", cfg.harvestStraddleMode);
   if (mode === "off") return { mode, enforce: false, eligible: false, reason: "off" };
@@ -130,6 +130,7 @@ export async function decideHarvestStraddle({ p, tracked, cfg = {}, log = defaul
     trend = await fn(p.pool || tracked?.pool, {
       timeframe: cfg.harvestStraddleTrendTimeframe || "5m",
       candleCount: Number(cfg.harvestStraddleTrendCandles ?? 3),
+      ...(candles ? { candles } : {}), // this harvest's one read (rebalance-trend.js harvestCandles)
     });
   } catch (e) {
     trend = { confirmed: false, reason: `trend fetch failed: ${e.message}` };

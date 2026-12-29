@@ -8,7 +8,7 @@
  * checks the chosen pool again before the deploy call goes on to the executor, whose own checks stay the authority.
  * I/O is injected (index.js); nothing here throws into the loop.
  */
-import { CANDLES_PER_MIN_TOTAL, isRefusal } from "./candidate-dossier.js";
+import { isRefusal } from "./candidate-dossier.js";
 import { mentionsBotShare } from "./bot-share.js";
 import { createCandleCache } from "./candle-cache.js";
 import { deployCheckLine } from "./deploy-check.js";
@@ -34,27 +34,21 @@ const HOST = { get_price_history: "candles", get_token_holders: "jupiter", get_t
 const FRESH_MS = { "1m": 60_000, "5m": 150_000 };
 
 /**
- * Candles for research: a list and a share of the source of its own. The harvest's trend gate cashes out when the
- * source refuses it, so research gives way exactly as the candidate dossier does.
+ * Candles for research, in a list of its own. Requests go through candle-gate.js, which keeps room for the harvests;
+ * `fallback` (Meteora, SOL prices, no 1m bars) answers when the source cannot be asked, as in the candidate dossier.
  */
-export function createResearchCandles({ fetchCandles, sentByOthers = () => 0, refused = () => false, blocked = () => false, now = Date.now, cache = createCandleCache({ now }) }) {
-  let sent = [];
-  const recent = () => (sent = sent.filter((t) => now() - t < 60_000)).length;
-  const read = async (pool, timeframe) => {
+export function createResearchCandles({ fetchCandles, fallback = null, refused = () => false, now = Date.now, cache = createCandleCache({ now }) }) {
+  return async (pool, timeframe) => {
     const limit = PRICE_TIMEFRAMES[timeframe];
     let candles = now() - (cache.at(pool, timeframe) ?? -Infinity) < (FRESH_MS[timeframe] ?? Infinity) ? cache.get(pool, timeframe, limit) : null;
     if (!candles) {
-      if (blocked()) return no("left to a harvest that is near");
-      if (refused()) return no("the source refused a request lately", { refused: true });
-      if (recent() + sentByOthers() >= CANDLES_PER_MIN_TOTAL) return no("request limit of this minute");
-      sent.push(now());
-      candles = await fetchCandles(pool, { timeframe, limit });
+      if (!refused()) candles = await fetchCandles(pool, { timeframe, limit });
+      if (!candles?.length && fallback) candles = await fallback(pool, { timeframe, limit });
+      if (!candles?.length) return refused() ? no("the source refused a request lately", { refused: true }) : no("no usable candles");
       cache.note(pool, timeframe, limit, candles);
     }
-    return candles?.length ? { ok: true, candles, at: cache.at(pool, timeframe) ?? now() } : no("no usable candles", { refused: refused() });
+    return { ok: true, candles, at: cache.at(pool, timeframe) ?? now() };
   };
-  read.sentLastMinute = recent;
-  return read;
 }
 
 /**
@@ -75,7 +69,7 @@ export function createResearchReads({ candles, holders, poolsOfMint, poolRows, m
         bar: timeframe, bars: s.n, first_bar: `${ageText(now() - list[0].timestamp * 1000)} ago`, read: `${ageText(now() - r.at)} ago`,
         net_change_pct: s.net_pct, from_high_pct: s.from_high_pct, from_low_pct: s.from_low_pct, bars_up: s.green,
         last_12_bars_pct: list.slice(-12).map((c) => num((c.close / c.open - 1) * 100, 1)), volume_usd_older_half: volume(list.slice(0, half)), volume_usd_newer_half: volume(list.slice(half)),
-        note: "USD prices; a bar without a trade is missing",
+        note: `${r.candles.source === "meteora" ? "prices in SOL, at most 96 bars" : "USD prices"}; a bar without a trade is missing`,
       } };
     },
     async get_token_holders({ mint }) {

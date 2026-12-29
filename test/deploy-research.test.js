@@ -208,17 +208,15 @@ test("each read: units and windows, small, no holder share of bots, foreign text
   assert.deepEqual((await answer(e, C.RESEARCH_TOOL_NAMES.filter((n) => n !== "simulate_pool").map((n) => [n, { pool_address: A }]))).got.map((g) => (g.not_available ? "missing" : g.closes)), ["missing", "missing", "missing", "missing", 0, "missing"]);
 });
 
-test("research candles give way to the harvest and share the limit with the dossier and the position agent", async () => {
-  let blocked = false, refusedLately = false, others = 0, n = 0, clock = 1_000_000;
-  const read = D.createResearchCandles({ fetchCandles: async () => { n++; return [{ open: 1, close: 1 }]; }, sentByOthers: () => others, blocked: () => blocked, refused: () => refusedLately, now: () => clock });
-  blocked = true; assert.match((await read(A, "1h")).why, /harvest/); blocked = false;
-  refusedLately = true; assert.deepEqual([(await read(A, "1h")).refused, n], [true, 0]); refusedLately = false;
-  others = 4; assert.equal((await read(A, "1h")).ok, true); assert.equal((await read(A, "1h")).ok, true); assert.equal(n, 1, "from its own list");
-  assert.equal((await read(A, "1m")).ok, true); assert.match((await read(B, "1h")).why, /request limit/); assert.equal(read.sentLastMinute(), 2);
-  clock += 61_000; others = 0; assert.equal(read.sentLastMinute(), 0);
-  await read(A, "1m"); await read(A, "1h"); assert.equal(n, 3, "1m bars are old after a minute, 1h bars are not");
-  const dossier = createDossierCandles({ fetchCandles: async () => [], now: () => clock, agentSent: read.sentLastMinute });
-  await dossier("p"); assert.equal(dossier.sentLastMinute(), 1);
+test("research candles: a refusal keeps it away, its own list first, then the second source with its unit", async () => {
+  let refusedLately = false, n = 0, second = null, clock = 1_000_000;
+  const read = D.createResearchCandles({ fetchCandles: async () => { n++; return [{ open: 1, close: 1 }]; }, fallback: async () => second, refused: () => refusedLately, now: () => clock });
+  refusedLately = true; assert.deepEqual([(await read(A, "1h")).refused, n], [true, 0]);
+  second = Object.assign([{ timestamp: 900, open: 1, high: 2, low: 1, close: 2, volume: 5 }], { source: "meteora" });
+  const reads = D.createResearchReads({ candles: read, now: () => clock });
+  assert.match((await reads.get_price_history({ pool: B }, { timeframe: "1h" })).data.note, /^prices in SOL/); refusedLately = false; second = null; assert.equal(n, 0);
+  assert.equal((await read(A, "1h")).ok, true); assert.equal((await read(A, "1h")).ok, true); assert.equal(n, 1, "from its own list");
+  await read(A, "1m"); clock += 61_000; await read(A, "1m"); await read(A, "1h"); assert.equal(n, 3, "1m bars are old after a minute, 1h bars are not");
 });
 
 // ── The second look at the chosen pool ───────────────────────────────────────

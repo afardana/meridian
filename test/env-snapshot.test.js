@@ -14,7 +14,8 @@ const { config, reloadScreeningThresholds } = await import("../config.js");
 const S = await import("../env-snapshot.js");
 const R = await import("../env-readers.js");
 const C = await import("../candidate-dossier.js");
-const { candleCache, candleRefusals, createCandleCache, createAgentCandles, createRefusalLog } = await import("../candle-cache.js");
+const { candleGate, createCandleGate } = await import("../candle-gate.js");
+const { barsFrom5m, candleCache, candleRefusals, createCandleCache, createAgentCandles, createRefusalLog } = await import("../candle-cache.js");
 const { summarizeCandles, buildStraddleContext } = await import("../straddle-decision.js");
 const { buildSystemPrompt } = await import("../prompt.js");
 const { createPromptCapture } = await import("../prompt-capture.js");
@@ -223,7 +224,7 @@ test("price history: the straddle question's summary on bars built from one 5m l
   assert.equal(h.h1.n >= 24 && h.h1.n <= 25, true);
   const day = list.filter((c) => c.timestamp > sec - 86_400);
   assert.ok(Math.abs(h.from_24h_high_pct - (day.at(-1).close / Math.max(...day.map((c) => c.high)) - 1) * 100) < 1e-9);
-  const hours = C.barsFrom5m(day, 60);
+  const hours = barsFrom5m(day, 60);
   assert.ok(hours.every((b) => b.timestamp % 3600 === 0));
   assert.equal(hours.reduce((s, b) => s + b.volume, 0), day.reduce((s, c) => s + c.volume, 0));
   assert.equal(C.priceHistory([{ ...list[0], timestamp: sec - 90_000 }], NOW), null, "older than a day");
@@ -486,12 +487,12 @@ test("the dossier's candles change nothing for the other callers of the source",
   t.mock.method(Date, "now", () => clock);
   globalThis.fetch = async (url) => { requests.push(url); const limit = Number(/limit=(\d+)/.exec(url)[1]); return fail ? { ok: false, status: 429 } : { ok: true, json: async () => ({ data: { attributes: { ohlcv_list: Array.from({ length: limit }, (_, i) => [Math.floor(clock / 1000) - i * 300, 1, 2, 0.5, 1 + (clock % 97) / 100, 10]) } } }) }; };
   const world = async (withDossier) => {
-    clock = NOW; requests = []; fail = false; PG._resetPumpGateCache();
+    clock = NOW; candleGate._reset(); requests = []; fail = false; PG._resetPumpGateCache();
     const told = [], pool = withDossier ? "With" : "Without"; let seed = 5;
     const agent = createAgentCandles({ fetchCandles: (p, o) => T.fetchPoolCandles(p, { ...o, caller: "position_agent" }) });
-    const dossier = C.createDossierCandles({ fetchCandles: (p, o) => T.fetchPoolCandles(p, { ...o, caller: "dossier", shared: false }), agentSent: agent.sentLastMinute });
+    const dossier = C.createDossierCandles({ fetchCandles: (p, o) => T.fetchPoolCandles(p, { ...o, caller: "dossier", shared: false, gate: createCandleGate() }) }); // the shared limit: candle-gate.test.js
     for (let i = 0; i < 300; i++) {
-      seed = (seed * 48271) % 2147483647; clock += seed % 40_000;
+      seed = (seed * 48271) % 2147483647; clock += 10_000 + seed % 40_000; // the others stay inside their limit, no real waiting
       const p = `${pool}${seed % 3}`, kind = seed % 4;
       if (withDossier) { fail = seed % 11 === 0; await dossier(p); fail = false; } // its own refusals included
       if (kind === 0) told.push(await agent(p, { timeframe: "5m", limit: 12 }));
@@ -507,19 +508,17 @@ test("the dossier's candles change nothing for the other callers of the source",
   assert.equal(candleRefusals.recent(), true, "but are counted");
 });
 
-test("dossier candles stay away: a harvest near, a refusal of anybody within 10 minutes, its share; refusals are logged by caller", async (t) => {
-  let clock = NOW, n = 0, agent = 0, near = false; const now = () => clock, log = createRefusalLog({ now });
-  const read = C.createDossierCandles({ now, agentSent: () => agent, refused: () => log.recent(), blocked: () => near, fetchCandles: async () => { n++; return F.candles(); } });
+test("dossier candles: a refusal of anybody within a minute, its share, then the second source; refusals are logged by caller", async (t) => {
+  let clock = NOW, n = 0, second = null; const now = () => clock, log = createRefusalLog({ now });
+  const read = C.createDossierCandles({ now, refused: () => log.recent(), fallback: async () => second, fetchCandles: async () => { n++; return F.candles(); } });
   const first = await read("A"); assert.ok(first.ok); clock += 60_000; assert.equal((await read("A")).at, first.at, "kept, with its real age"); assert.equal(n, 1);
-  near = true; assert.equal((await read("B")).why, "left to a harvest that is near"); near = false;
-  assert.equal(log.note("trend_gate"), "trend_gate 1"); clock += 599_000; assert.equal((await read("B")).why, "source refused a request lately");
-  clock += 2000; assert.equal(log.note("dossier"), "trend_gate 1, dossier 1"); clock += 601_000;
+  assert.equal(log.note("trend_gate"), "trend_gate 1"); clock += 59_000; assert.equal((await read("B")).why, "source refused a request lately");
+  clock += 2000; assert.equal(log.note("dossier"), "trend_gate 1, dossier 1"); clock += 61_000;
   assert.deepEqual((await Promise.all(["B", "C", "D", "E", "G"].map(read))).map((r) => r.ok), [true, true, true, true, false]); clock += 61_000;
-  agent = 5; assert.ok((await read("H")).ok); assert.equal((await read("I")).why, "request limit"); agent = 0;
-  for (const [p, tracked, want] of [[{ active_bin: 9, upper_bin: 8 }, null, true], [{ active_bin: 9, upper_bin: 8 }, { hold_mode: true }, false], [{ active_bin: 5, upper_bin: 8, pnl_pct: 0.6 }, {}, true], [{ active_bin: 5, upper_bin: 8, pnl_pct: 0.4 }, {}, false], [{ active_bin: 30, upper_bin: 8, pnl_pct: 0.3 }, {}, false], [{ active_bin: 30, upper_bin: 8, pnl_pct: 1.2 }, {}, true], [{ active_bin: 8, upper_bin: 8, pnl_pct: 0 }, {}, false], [{ active_bin: 2, upper_bin: 8, pnl_pct: 3 }, {}, false], [{ active_bin: null, upper_bin: 8 }, {}, true]]) assert.equal(C.harvestNear(p, tracked), want, JSON.stringify(p));
+  log.note("x"); second = Object.assign(F.candles().slice(-90), { source: "meteora" });
+  const other = await read("H"); assert.equal(other.data.source, "meteora"); assert.equal((await read("H")).data.source, "meteora", "kept with its source"); assert.equal(n, 5);
   const src = fs.readFileSync(`${ROOT}index.js`, "utf8");
-  assert.match(src, /blocked: \(\) => \(peekPositionsResult\(\)\?\.positions/, "the newest reading at the moment of the fetch");
-  for (const c of ["position_agent", "dossier", "straddle_question", "grace_release"]) assert.ok(src.includes(`candlesFor("${c}"`), c);
+  for (const c of ["position_agent", "dossier", "research", "grace_release"]) assert.ok(src.includes(`candlesFor("${c}"`), c);
   const T = await import("../tools/rebalance-trend.js"), was = globalThis.fetch, lines = [], err = console.error;
   globalThis.fetch = async () => ({ ok: false, status: 429 }); console.error = (l) => lines.push(l);
   try { await T.isRebalanceTrendIncreasing("Z"); } finally { globalThis.fetch = was; console.error = err; }

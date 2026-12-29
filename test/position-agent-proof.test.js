@@ -211,6 +211,7 @@ test("candles: the agent reads what anybody fetched, asks at most six times a mi
   globalThis.fetch = async () => { calls++; return { ok: true, status: 200, json: async () => ({ data: { attributes: { ohlcv_list: [[2, 1, 1, 1, 2, 5], [1, 1, 1, 1, 1, 5]] } } }) }; };
   try {
     await trend.fetchPoolCandles("GatePool", { timeframe: "5m", limit: 2 });
+    (await import("../candle-gate.js")).candleGate._reset(); // no waiting for the queue's gap here
     await trend.fetchPoolCandles("GatePool", { timeframe: "5m", limit: 2 });
     assert.equal(calls, 2);
     assert.equal(candleCache.get("GatePool", "5m", 2).length, 2);
