@@ -795,11 +795,11 @@ const agentCandles = createAgentCandles({ fetchCandles: candlesFor("position_age
 // The candidate dossier's own list and share of the source; the harvest's trend gate comes first (candidate-dossier.js).
 const dossierCandles = createDossierCandles({
   fetchCandles: candlesFor("dossier", { shared: false }), agentSent: () => agentCandles.sentLastMinute() + researchCandles.sentLastMinute(), refused: () => candleRefusals.recent(),
-  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position))), // the newest reading there is
+  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position), config.management.roundTripMinPnlPct)), // the newest reading there is
 });
 const researchCandles = createResearchCandles({
   fetchCandles: candlesFor("research", { shared: false }), sentByOthers: () => agentCandles.sentLastMinute() + dossierCandles.sentLastMinute(), refused: () => candleRefusals.recent(),
-  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position))),
+  blocked: () => (peekPositionsResult()?.positions || []).some((p) => harvestNear(p, peekTrackedPosition(p.position), config.management.roundTripMinPnlPct)),
 });
 const _poolDecisions = createDecisionMemory();
 

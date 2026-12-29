@@ -64,13 +64,15 @@ export function priceHistory(candles, at) {
 export const HARVEST_NEAR_BINS = 5;
 /**
  * May this position be harvested soon? Then the trend gate will ask the same source and cash out when refused.
- * Above its range: yes. Within a few bins of the top: only in profit (a fresh ladder starts there). Not on HOLD.
+ * Above its range, or within a few bins of its top, and in profit near what a harvest needs (minPnl, less half a
+ * point for fees still to come). A ladder the price never entered sits above its range at 0 % for hours and is
+ * never harvested: it must not keep the prices from the model. Not on HOLD.
  */
-export function harvestNear(p, tracked = null) {
+export function harvestNear(p, tracked = null, minPnl = 1) {
   if (tracked?.hold_mode === true || p?.hold_mode === true) return false;
   const active = num(p?.active_bin), upper = num(p?.upper_bin), pnl = num(p?.pnl_pct);
   if (active == null || upper == null) return true; // not known: the gate comes first
-  return active > upper || (active >= upper - HARVEST_NEAR_BINS && (pnl == null || pnl > 0));
+  return active >= upper - HARVEST_NEAR_BINS && (pnl == null || pnl >= (num(minPnl) ?? 1) - 0.5);
 }
 
 /**
