@@ -24,7 +24,7 @@ import { positionAgentConfig } from "./position-agent-gate.js";
 import { countPositionsTowardCap, positionReadProblem } from "./position-cap.js";
 import { modeFor } from "./rule-mode.js";
 import {
-  adoptedProfitGraceRemainingMin, DEFAULT_YOUNG_STOP_MAX_AGE_HOURS, DEFAULT_YOUNG_STOP_PCT, getTrackedPositions, isStopPausedByGrace, peekTrackedPosition, profitGraceRemainingMin,
+  adoptedProfitGraceRemainingMin, DEFAULT_YOUNG_STOP_MAX_AGE_HOURS, DEFAULT_YOUNG_STOP_PCT, getTrackedPositions, isStopPausedByGrace, lowYieldAdoptGraceMinutes, lowYieldWaitsAfterAdoption, peekTrackedPosition, profitGraceRemainingMin,
   profitGraceStopLossMode, RANGE_HARVEST_PROFILE,
 } from "./state.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
@@ -46,7 +46,7 @@ const set = (v) => v != null && v !== "" && Number.isFinite(Number(v));
 const positive = (v) => set(v) && Number(v) > 0;
 /**
  * Every exit rule: is it in force (its own reader), and for which positions does it act. `acts(c)`, c = ruleContext():
- * { hold, handsOff, grace: null | "adoption" | "straddle", stopsPaused, lazy, harvestProfile, armed }. The conditions
+ * { hold, handsOff, grace: null | "adoption" | "straddle", stopsPaused, adopted, yieldWaits, lazy, harvestProfile, armed }. The conditions
  * are the evaluator's (state.js updatePnlAndCheckExits), the hold branch's and hold-override.js'; test/env-snapshot.test.js
  * drives the evaluator against them.
  */
@@ -73,8 +73,8 @@ export function exitRules(m = config.management) {
     rule("unfilled_above", positive(m.outOfRangeBinsToCloseUnfilled), "unfilled", `unfilled and > ${Number(m.outOfRangeBinsToCloseUnfilled)} bins above`, bins),
     rule("oor_below", positive(m.outOfRangeWaitMinutesBelow), "below-range close", `below range ${Number(m.outOfRangeWaitMinutesBelow)}m`, evaluated),
     rule("oor_above", positive(m.outOfRangeWaitMinutesAbove), "above-range close", `above range ${Number(m.outOfRangeWaitMinutesAbove)}m`, evaluated),
-    rule("low_yield", positive(m.minFeePerTvl24h), "low yield", `low yield < ${Number(m.minFeePerTvl24h)}%/24h`, evaluated),
-    rule("max_hold", mh.mode === "enforce", "max hold", `max hold ${mh.minutes}m`, profit),
+    rule("low_yield", positive(m.minFeePerTvl24h), `low yield (first ${lowYieldAdoptGraceMinutes(m)}m)`, `low yield < ${Number(m.minFeePerTvl24h)}%/24h`, (c) => evaluated(c) && !c.yieldWaits),
+    rule("max_hold", mh.mode === "enforce", "max hold", `max hold ${mh.minutes}m${mh.appliesToAdopted ? "" : " (bot positions)"}`, (c) => profit(c) && (!c.adopted || mh.appliesToAdopted)),
     rule("surge_decay", m.surgeDecayExitEnabled, "fee collapse", "fee collapse in profit", evaluated),
     rule("toxic_conversion", m.toxicConversionEnabled !== false, "toxic conversion", "toxic conversion", evaluated),
     rule("tvl_floor", tvl.mode === "enforce", "TVL exit", `TVL exit (pool < $${tvl.floorUsd}${tvlNeeds})`, (c) => !(c.hold && c.handsOff)),
@@ -90,7 +90,7 @@ export function ruleContext(row, m = config.management, now = Date.now()) {
   const adoption = adoptedProfitGraceRemainingMin(row, m) > 0, graceMin = profitGraceRemainingMin(row, m);
   return {
     hold: row?.hold_mode === true, handsOff: handsOffActive(row, now), grace: adoption ? "adoption" : graceMin > 0 ? "straddle" : null, graceMin, stopsPaused: isStopPausedByGrace(row, m),
-    lazy: !!row?.lazy, harvestProfile: row?.management_profile === RANGE_HARVEST_PROFILE, armed: !!row?.flow_guard?.armed_at && flowGuardMode(m) === "armed",
+    adopted: row?.adopted === true, yieldWaits: lowYieldWaitsAfterAdoption(row, m), lazy: !!row?.lazy, harvestProfile: row?.management_profile === RANGE_HARVEST_PROFILE, armed: !!row?.flow_guard?.armed_at && flowGuardMode(m) === "armed",
   };
 }
 /** Marks on a position's row: only what changes its rules. */
@@ -102,8 +102,8 @@ export function ruleTags(row, m = config.management, now = Date.now()) {
 
 /** The rules in force, sorted by where they act (env-snapshot.js rulesLine). `armed`: some open position has a flow guard. */
 export function exitRulesInForce(m = config.management, { armed = getTrackedPositions(true).some((r) => ruleContext(r, m).armed) } = {}) {
-  const plain = { hold: false, handsOff: false, grace: null, stopsPaused: false, lazy: false, harvestProfile: false, armed };
-  const straddle = { ...plain, grace: "straddle", stopsPaused: profitGraceStopLossMode(m) === "paused" }, adoption = { ...straddle, grace: "adoption" };
+  const plain = { hold: false, handsOff: false, grace: null, stopsPaused: false, adopted: false, yieldWaits: false, lazy: false, harvestProfile: false, armed };
+  const straddle = { ...plain, grace: "straddle", stopsPaused: profitGraceStopLossMode(m) === "paused" }, adoption = { ...straddle, grace: "adoption", adopted: true, yieldWaits: lowYieldAdoptGraceMinutes(m) > 0 };
   const hold = { ...plain, hold: true }, handsOff = { ...hold, handsOff: true };
   const rules = exitRules(m).filter((r) => r.on);
   const names = (test) => rules.filter(test).map((r) => r.name);

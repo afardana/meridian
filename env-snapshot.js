@@ -182,7 +182,7 @@ export function rulesLine(p) {
   const r = p.rules;
   return `exit rules run by code (others off): ${[
     listed(r.live),
-    r.graceWaits.length || r.graceOnly.length ? `waiting in a grace: ${listed(r.graceWaits)}${r.adoptionWaits.length ? `; after adoption also ${r.adoptionWaits.join(", ")}` : ""}${r.graceOnly.length ? `; acting instead: ${r.graceOnly.join(", ")}` : ""}` : null,
+    r.graceWaits.length || r.adoptionWaits.length || r.graceOnly.length ? `waiting in a grace: ${listed(r.graceWaits)}${r.adoptionWaits.length ? `; after adoption also ${r.adoptionWaits.join(", ")}` : ""}${r.graceOnly.length ? `; acting instead: ${r.graceOnly.join(", ")}` : ""}` : null,
     `on HOLD only: ${listed(r.onHold)}`, `hands-off: ${listed(r.handsOff)}`,
   ].filter(Boolean).join(" | ")}`;
 }

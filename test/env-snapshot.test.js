@@ -39,7 +39,7 @@ test("golden: the snapshot for every role, and its size", () => {
   const full = S.renderSnapshot(snap, "SCREENER"), manager = S.renderSnapshot(snap, "MANAGER");
   golden("env-SCREENER", full); golden("env-MANAGER", manager);
   assert.equal(S.renderSnapshot(snap, "GENERAL"), full);
-  assert.ok(tokens(full) <= 455, `${tokens(full)} tokens`);
+  assert.ok(tokens(full) <= 460, `${tokens(full)} tokens`);
   const many = Array.from({ length: 12 }, (_, i) => ({ position: `x${i}`, pair: `LONGNAME${i}-SOL`, pnl_pct: -12.34, active_bin: -80, lower_bin: -60, upper_bin: 9, minutes_out_of_range: 300, hold_mode: true, age_minutes: 5000 }));
   const crowded = S.renderSnapshot(S.buildEnvSnapshot(F.getters({ rows: many }), { now: NOW }));
   assert.match(crowded, /\| \+6 more$/m); assert.ok(tokens(crowded) <= 540, `${tokens(crowded)} tokens with a full book`);
@@ -417,7 +417,10 @@ test("trades: the age is Jupiter's snapshot, not our request; old, missing and f
 const State = await import("../state.js");
 test("a rule shown as acting on a position acts in the evaluator; one shown as waiting does not", async () => {
   await State.ensureStateInitialized();
-  const off = { trailingTakeProfit: false, stopLossPct: null, takeProfitPct: null, youngStopEnabled: false, firstEntryProbationMode: "off", graceBackstopStopMode: "off", roundTripHarvestEnabled: false, outOfRangeBinsToClose: null, outOfRangeBinsToCloseUnfilled: null, outOfRangeWaitMinutesBelow: null, outOfRangeWaitMinutesAbove: null, minFeePerTvl24h: null, maxHoldMode: "off", surgeDecayExitEnabled: false, toxicConversionEnabled: false, tvlFloorExitMode: "off", holdThinPoolLimitMode: "off", holdTakeProfitMode: "off", positionAgentMode: "off", twapGuardEnabled: false, adoptedProfitGraceMinutes: 60, adoptGraceMinutes: 0, harvestStraddleGraceMinutes: 60, lowYieldPersistMinutes: 0, lowYieldVerifyMinutes: 0, lowYieldClaimQuietMinutes: 0 };
+  const off = { trailingTakeProfit: false, stopLossPct: null, takeProfitPct: null, youngStopEnabled: false, firstEntryProbationMode: "off", graceBackstopStopMode: "off", roundTripHarvestEnabled: false, outOfRangeBinsToClose: null, outOfRangeBinsToCloseUnfilled: null, outOfRangeWaitMinutesBelow: null, outOfRangeWaitMinutesAbove: null, minFeePerTvl24h: null, maxHoldMode: "off", surgeDecayExitEnabled: false, toxicConversionEnabled: false, tvlFloorExitMode: "off", holdThinPoolLimitMode: "off", holdTakeProfitMode: "off", positionAgentMode: "off", twapGuardEnabled: false, degenLaneMode: "enforce", degenGraceMinutes: 5 };
+  // The shipped defaults for everything else, and a second set of settings.
+  const variants = { defaults: {}, other: { adoptedProfitGraceMinutes: 60, adoptGraceMinutes: 0, harvestStraddleGraceMinutes: 60, lowYieldPersistMinutes: 0, lowYieldVerifyMinutes: 0, lowYieldClaimQuietMinutes: 0, maxHoldAppliesToAdopted: true } };
+  assert.deepEqual([config.management.adoptGraceMinutes, config.management.maxHoldAppliesToAdopted, config.management.lowYieldPersistMinutes], [30, false, 10], "the defaults are the shipped ones");
   const min = (m) => new Date(Date.now() - m * 60_000).toISOString();
   const R0 = { pnl_pct: 0.5, active_bin: -500, lower_bin: -700, upper_bin: -400, in_range: true };
   const above = (n) => ({ active_bin: -400 + n, in_range: false, minutes_out_of_range: 99 }), below = { active_bin: -720, in_range: false };
@@ -428,27 +431,33 @@ test("a rule shown as acting on a position acts in the evaluator; one shown as w
     trailing_tp: [{ trailingTakeProfit: true, trailingTriggerPct: 2, trailingDropPct: 1 }, { pnl_pct: 3 }, { peak_pnl_pct: 6, trailing_active: true }], take_profit: [{ takeProfitPct: 45 }, { pnl_pct: 46 }],
     harvest: [{ roundTripHarvestEnabled: true }, { pnl_pct: 3, ...above(9) }, { pnl_tick_history: Array(20).fill(3) }], pumped_above: [{ outOfRangeBinsToClose: 50 }, above(51)], unfilled_above: [{ outOfRangeBinsToCloseUnfilled: 25 }, above(26)],
     oor_below: [{ outOfRangeWaitMinutesBelow: 60 }, below, { out_of_range_since: min(61) }], oor_above: [{ outOfRangeWaitMinutesAbove: 60 }, above(3), { out_of_range_since: min(99) }],
-    low_yield: [{ minFeePerTvl24h: 1 }, { fee_per_tvl_24h: 0.1, age_minutes: 300 }], max_hold: [{ maxHoldMode: "enforce", maxHoldMinutes: 240, maxHoldAppliesToAdopted: true }, {}, { deployed_at: min(300) }],
+    low_yield: [{ minFeePerTvl24h: 1 }, { fee_per_tvl_24h: 0.1, age_minutes: 300, fee_per_tvl_24h_fetched_at: Date.now(), fee_x_amount_raw: 0, fee_y_amount_raw: 0, total_value_sol: 1, token_x_decimals: 6, token_y_decimals: 9 },
+      { low_yield_streak: { since: min(12), last_at: min(1), readings: 5, min_value: 0.1, fetches: 3, first_fetch_at: Date.now() - 700_000, last_fetch_at: Date.now() - 60_000 }, own_fee_samples: [{ at: min(45), fx: 0, fy: 0 }, { at: min(6), fx: 0, fy: 0 }] }], max_hold: [{ maxHoldMode: "enforce", maxHoldMinutes: 240 }, {}, { deployed_at: min(300) }],
     surge_decay: [{ surgeDecayExitEnabled: true }, { dynamic_fee_pct: 1 }, { peak_dynamic_fee_pct: 10, deployed_at: min(30) }], toxic_conversion: [{ toxicConversionEnabled: true }, { liq_x_usd: 95, liq_y_usd: 5, fee_yield_pct: 0.1 }, { deployed_at: min(5), base_mint: "MX", initial_base_ratio_pct: 0 }],
   };
   const rows = {
-    plain: {}, adoption: { adopted: true, adopted_at: min(1) }, straddle: { profit_grace_until: min(-40) }, hold: { hold_mode: true }, handsOff: { hold_mode: true, hands_off_until: min(-60) }, lazy: { lazy: true }, harvestProfile: { management_profile: State.RANGE_HARVEST_PROFILE },
+    plain: {}, adoption: { adopted: true, adopted_at: min(1) }, adoption45: { adopted: true, adopted_at: min(45) }, adopted: { adopted: true, adopted_at: min(90) }, degen10: { adopted: true, adopted_at: min(10), tvl_lane: "degen" }, straddle: { profit_grace_until: min(-40) }, hold: { hold_mode: true }, handsOff: { hold_mode: true, hands_off_until: min(-60) }, lazy: { lazy: true }, harvestProfile: { management_profile: State.RANGE_HARVEST_PROFILE },
   };
   let n = 0, acted = 0;
-  for (const stops of ["paused", "active"]) for (const [key, [settings, reading, row = {}]] of Object.entries(drive)) for (const [kind, extra] of Object.entries(rows)) {
-    const m = { ...off, ...settings, profitGraceStopLossMode: stops }, id = `drv${n++}`;
+  for (const [variant, tuning] of Object.entries(variants)) for (const stops of ["paused", "active"]) for (const [key, [settings, reading, row = {}]] of Object.entries(drive)) for (const [kind, extra] of Object.entries(rows)) {
+    const m = { ...config.management, ...off, ...tuning, ...settings, profitGraceStopLossMode: stops }, id = `drv${n++}`;
     State.trackPosition({ position: id, pool: `pool${id}`, pool_name: "D-SOL", amount_sol: 1, strategy: "spot", bin_range: { min: -700, max: -400 }, active_bin_at_deploy: -500 });
     const pos = State.getTrackedPosition(id);
-    Object.assign(pos, { deployed_at: min(100), profit_grace_active: kind === "adoption" || kind === "straddle" }, row, extra);
+    Object.assign(pos, { deployed_at: min(100), profit_grace_active: ["adoption", "adoption45", "straddle"].includes(kind) }, row, extra);
     const rule = R.exitRules(m).find((r) => r.key === key);
     const ctx = R.ruleContext(pos, m), says = rule.on && rule.acts(ctx);
     let exit = null;
     for (let k = 0; k < 4 && !exit; k++) exit = State.updatePnlAndCheckExits(id, { pnl_basis: "sol", pnl_management_ready: true, bin_step: 100, fresh_snapshots: 9, token_x_mint: "MX", token_y_mint: config.tokens.SOL, ...R0, ...reading, effective_pnl_pct: reading.pnl_pct ?? R0.pnl_pct }, m);
-    assert.equal(!!exit, says, `${key} on ${kind}, stops ${stops}: shown as ${says ? "acting" : "waiting"}, evaluator says ${exit?.action ?? "nothing"} ${exit?.reason ?? ""}`);
+    assert.equal(!!exit, says, `${key} on ${kind}, stops ${stops}, ${variant}: shown as ${says ? "acting" : "waiting"}, evaluator says ${exit?.action ?? "nothing"} ${exit?.reason ?? ""}`);
     if (exit) acted++;
     pos.closed = true;
   }
-  assert.ok(acted > 80 && n - acted > 80, `${acted} of ${n}`);
+  assert.ok(acted > 200 && n - acted > 200, `${acted} of ${n}`);
+  const yields = { ...config.management, ...off, minFeePerTvl24h: 1, maxHoldMode: "enforce" };
+  assert.deepEqual(R.exitRulesInForce(yields, { armed: false }).adoptionWaits, ["low yield (first 30m)"]);
+  assert.match(S.rulesLine({ status: "ok", rules: R.exitRulesInForce(yields, { armed: false }) }), /low yield < 1%\/24h, max hold \d+m \(bot positions\).*after adoption also low yield \(first 30m\)/);
+  assert.deepEqual(R.exitRulesInForce({ ...yields, adoptGraceMinutes: 0, maxHoldAppliesToAdopted: true }, { armed: false }).adoptionWaits, []);
+  assert.doesNotMatch(R.exitRulesInForce({ ...yields, maxHoldAppliesToAdopted: true }).live.join(), /bot positions/);
   assert.deepEqual(R.exitRules(off).map((r) => r.key).filter((k) => !drive[k]), ["tvl_floor", "hold_limit", "hold_take_profit", "flow_guard", "position_agent"], "the rest is checked against the HOLD guards below");
 });
 

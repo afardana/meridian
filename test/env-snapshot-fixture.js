@@ -15,7 +15,7 @@ const closes = [
 ];
 const rules = {
   live: ["stop -22.5%", "young-token stop -10% (token < 12h at entry)", "trailing from +2% drop 1", "take-profit +45%", "harvest above range (model: re-centre or cash)", "> 50 bins above range", "unfilled and > 25 bins above", "below range 60m", "above range 720m", "low yield < 1%/24h", "TVL exit (pool < $5000 + PnL ≤ -20% or heavy selling + ≥ 50% of liquidity gone)", "position agent (closes or defers)"],
-  graceWaits: ["stop", "young-token stop", "trailing", "take-profit", "harvest"], adoptionWaits: ["far-above", "unfilled"], graceOnly: [],
+  graceWaits: ["stop", "young-token stop", "trailing", "take-profit", "harvest"], adoptionWaits: ["far-above", "unfilled", "low yield (first 30m)"], graceOnly: [],
   onHold: ["TVL exit", "take-profit +45% (not in a grace)", "position agent"], handsOff: [],
 };
 const services = [{ name: "LP study", state: "down", why: "chain scan: HTTP 500", at: ago(3) }, { name: "token stories", state: "none", why: "0 of the last 6 lookups", at: now - 9000 }, { name: "prices", state: "ok", at: now - 3000 }, { name: "RPC", state: "ok", why: "4 of 4 endpoints usable" }, { name: "model", state: "ok", at: ago(6) }];

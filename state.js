@@ -160,6 +160,13 @@ export function isProfitExitSuppressed(pos, action, mgmtConfig = {}) {
   const until = pos?.profit_grace_until ? new Date(pos.profit_grace_until).getTime() : 0;
   return Number.isFinite(until) && until > Date.now();
 }
+/** The low-yield exit's own wait after an adoption (adoptGraceMinutes), apart from the profit grace. */
+export const lowYieldAdoptGraceMinutes = (mgmtConfig = {}) => mgmtConfig.adoptGraceMinutes ?? 30;
+export function lowYieldWaitsAfterAdoption(pos, mgmtConfig = {}) {
+  const graceMin = lowYieldAdoptGraceMinutes(mgmtConfig);
+  return !!pos?.adopted && pos.adopted_at != null && graceMin > 0 && (Date.now() - new Date(pos.adopted_at).getTime()) < graceMin * 60_000;
+}
+
 export function profitGraceRemainingMin(pos, mgmtConfig = {}) {
   const adopted = adoptedProfitGraceRemainingMin(pos, mgmtConfig);
   const until = pos?.profit_grace_until ? new Date(pos.profit_grace_until).getTime() : 0;
@@ -6558,10 +6565,8 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // insta-closed CRED-SOL on cycle #1 (2026-07-18). Suppress the low-yield exit for
   // adoptGraceMinutes measured from `adopted_at` (real adoption time, not the
   // backdated deploy time) so it can accumulate live data first.
-  const graceMin = mgmtConfig.adoptGraceMinutes ?? 30;
-  const inAdoptGrace =
-    !!pos.adopted && pos.adopted_at != null && graceMin > 0 &&
-    (Date.now() - new Date(pos.adopted_at).getTime()) < graceMin * 60_000;
+  const graceMin = lowYieldAdoptGraceMinutes(mgmtConfig);
+  const inAdoptGrace = lowYieldWaitsAfterAdoption(pos, mgmtConfig);
 
   // Guard B (history floor): a fee/TVL of ~0 with too few of THIS position's own
   // snapshots is "missing data," not measured decay — never fire low-yield on it.
