@@ -363,7 +363,8 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
  * still leaves time for a fallback. A gateway/default role asks the gateway first (at most half of it),
  * then the CLI, then the last resort. An answer that is a tool call or has no text is unusable. Each
  * answered step writes one [LLM_USAGE] line with step=`label`.
- * → { text, model } ; throws when no provider gave a usable text in time.
+ * → { text, model } ; throws when no provider gave a usable text in time. `onFailed` hears of each provider
+ * that failed before another one was asked: { provider | model, why, ms, skipped }.
  */
 export async function singleCompletion(opts) {
   const { role = "MANAGER", system, user, label = "single", usageRole = role, maxTokens = 600 } = opts;
@@ -387,6 +388,7 @@ async function completeOnce({
   // after it, another reasoning effort, the name its [LLM_USAGE] lines carry (AGENT: also its own gateway breaker),
   // and a signal that stops it: no provider is asked after an abort.
   gatewayMs = null, gatewayOnly = false, effort = undefined, usageRole = role, signal = undefined,
+  onFailed = null, // record only; must not throw
 }) {
   let route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
   if (gatewayOnly && route.kind !== "gateway") throw new Error("the gateway model is not in use for this role");
@@ -436,6 +438,7 @@ async function completeOnce({
       recordLlmUsage({ role: usageRole, step: label, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars });
       try { return { text: textOf(gw.message), model: GATEWAY_ROLE_ID }; } catch (e) { why = e.message; }
     }
+    onFailed?.({ provider: "gateway", why: gw.ok ? why : gw.reason, ms: Date.now() - t0, skipped: gw.skipped });
     if (signal?.aborted) throw new Error("aborted");
     if (gatewayOnly) throw new Error(gw.reason === "too late" ? "timed out" : `gateway model failed ${why}`);
     if (!gw.skipped) log("agent", `[LLM_ROUTER] ${label}: gateway model failed ${why}; using ${route.claudeModel}`);
@@ -476,6 +479,7 @@ async function completeOnce({
     const fb = gwModel && fallbackGateway.available() ? gwName(gwModel) : publicModel(lastResort);
     log("agent", `[CLAUDE_CLI] ${label}: falling back to ${fb}: ${cliErr?.message || cliErr}`);
     if (!ownDeadline) recordClaudeFailure({ role, model: activeModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
+    onFailed?.({ model: activeModel, why: cliErr?.message, ms: Date.now() - t0 });
   }
   if (claudeText != null) return { text: claudeText, model: activeModel };
 
@@ -506,13 +510,26 @@ async function completeOnce({
  * @returns {string} - The agent's final text response
  */
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null, options = {}) {
+  // decisionTrace (llm-decision-feed.js): told what each step did; it records, returns nothing and never throws.
+  const trace = options.decisionTrace;
+  try {
+    const result = await runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, options);
+    trace?.done(result);
+    return result;
+  } catch (error) {
+    trace?.error();
+    throw error;
+  }
+}
+
+async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, options) {
   // toolGate(name, run): optional wrapper around each executeTool call (efficiency review Q1: the
   // screening cycle passes one only with screeningPollerMode=enforce, to run transaction tools in
   // its exclusive section). Absent → executeTool is called directly, exactly as before.
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
   // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js); false = none at all.
-  const { defaultRangeDeploys = false, candidateFacts = null, context = null } = options;
+  const { defaultRangeDeploys = false, candidateFacts = null, context = null, decisionTrace = null } = options;
   // The provider order: a gateway/default role starts on the gateway (llm-router.js); a claude-cli/ or
   // plain id behaves as it always has.
   const route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, agentType);
@@ -567,6 +584,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const limitReads = createLimiter(PRIMARY_MAX_PARALLEL_READS); // only used for the gateway's answers
   for (let step = 0; step < maxSteps; step++) {
     log("agent", `Step ${step + 1}/${maxSteps}`);
+    decisionTrace?.step();
+    let fromGateway = false; // the internal gateway answered this step, first or as a fallback
 
     try {
       const activeModel = resolvedModel;
@@ -600,11 +619,13 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             const gw = await askPrimaryGateway({ route, role: agentType, messages, tools: offeredTools, toolChoice, maxTokens: maxOutputTokens ?? config.llm.maxTokens });
             if (gw.ok) {
               response = { choices: [{ message: gw.message }] };
+              fromGateway = true;
               recordGatewayAnswer({ role: agentType });
               recordLlmUsage({ role: agentType, step, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
               break;
             }
             if (!gw.skipped) log("agent", `[LLM_ROUTER] gateway model failed ${failureLine(gw, t0)}; using ${route.claudeModel}`);
+            decisionTrace?.failed({ provider: "gateway", why: gw.reason, ms: Date.now() - t0, skipped: gw.skipped });
             usedModel = route.claudeModel;
             const t1 = Date.now();
             try {
@@ -616,6 +637,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
             } catch (cliErr) {
               log("agent", `[CLAUDE_CLI] falling back to ${FALLBACK_MODEL}: ${cliErr?.message || cliErr}`);
               recordStandbyFailure({ role: agentType, model: usedModel, error: cliErr, lastResortModel: FALLBACK_MODEL, cooldown: getClaudeCliCooldown() });
+              decisionTrace?.failed({ model: usedModel, why: cliErr?.message, ms: Date.now() - t1 });
               usedModel = FALLBACK_MODEL;
               lastResortBy = Date.now() + ROUTER_LAST_RESORT_TIMEOUT_MS;
               continue; // this step on the last resort
@@ -629,8 +651,8 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           // a gateway) the existing retry loop re-issues via the OpenAI client.
           // Dormant when no claude-cli/ model is configured.
           if (isClaudeCliModel(usedModel)) {
+            const t0 = Date.now();
             try {
-              const t0 = Date.now();
               const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter);
               response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel });
@@ -646,6 +668,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
               const fb = useGateway ? gwName(gwModel) : publicModel(lastResort);
               log("agent", `[CLAUDE_CLI] falling back to ${fb}: ${cliErr?.message || cliErr}`);
               recordClaudeFailure({ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
+              decisionTrace?.failed({ model: usedModel, why: cliErr?.message, ms: Date.now() - t0 });
               response = undefined;
               if (useGateway) {
                 const t0 = Date.now();
@@ -655,6 +678,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
                 });
                 if (gw.ok) {
                   usedModel = gwName(gwModel);
+                  fromGateway = true;
                   response = { choices: [{ message: gw.message }] };
                   recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: true });
                   recordLlmUsage({ role: agentType, step, provider: "fallback-primary", model: usedModel, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
@@ -766,6 +790,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         throw new Error(`API returned no choices: ${publicText(response.error?.message || JSON.stringify(response))}`);
       }
       const msg = response.choices[0].message;
+      decisionTrace?.answered({ provider: fromGateway ? "gateway" : null, model: usedModel });
       captureStep({
         step, model: publicModel(usedModel), messages, tools: offeredTools, answer: msg,
         params: { temperature: config.llm.temperature, max_tokens: maxOutputTokens ?? config.llm.maxTokens, tool_choice: toolChoice },
@@ -950,6 +975,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           ? executeTool(functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}), modelCall: { poolFacts: candidateFacts?.(functionArgs.pool_address) ?? null } })
           : executeTool(functionName, functionArgs));
         const result = typeof toolGate === "function" ? await toolGate(functionName, execute) : await execute();
+        if (TX_TOOLS.has(functionName)) decisionTrace?.tool({ name: functionName, args: functionArgs, result });
         await onToolFinish?.({
           name: functionName,
           args: functionArgs,

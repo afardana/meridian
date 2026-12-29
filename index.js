@@ -153,6 +153,7 @@ import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
 import { noteScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
+import { decisionFeed, withFallbackLabels } from "./llm-decision-feed.js"; // record only; registers its doc store
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
@@ -397,6 +398,7 @@ if (isMain) {
   // fast path skipped and re-asserts every state_meta key, whether or not anything saves.
   startStatePersistVerifier();
   await initAllDocStores();
+  decisionFeed.seed(getTrackedPositions(false), getAllPerformance());
   // pool-memory keeps a closed position's snapshots only until they are in history_archive
   // (efficiency review P1 step 2; inert unless poolMemoryArchiveClosedSnapshots is on). A
   // position the state does not know, or one closed less than 30 min ago (it may be a wrong
@@ -688,7 +690,7 @@ const _straddleDecider = createStraddleDecider({
   gather: (o) => gatherStraddleContext(o),
   // Gateway reasoning off for this question (2026-12-29 replay, scripts/harness): with it 23 of 45 answers
   // missed the time limit, some never finished; without it all 45 took under 1 s, with matching decisions.
-  ask: ({ system, user, timeoutMs }) => singleCompletion({ role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none", snapshot: quickContext()?.id }),
+  ask: ({ system, user, timeoutMs }) => withFallbackLabels((onFailed) => singleCompletion({ onFailed, role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none", snapshot: quickContext()?.id })),
   stateBlocker: (addr, asked, row) => straddleDecisionBlocker(addr, asked, row, config.management),
   processBlocker: (addr, opts) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
   runExclusive: (check, work) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
@@ -707,6 +709,7 @@ const _straddleDecider = createStraddleDecider({
   note: (addr, entry) => {
     noteStraddleDecision(addr, entry);
     if (peekTrackedPosition(addr)?.closed) amendStraddleDecision(addr, entry); // the record may be written already
+    decisionFeed.noteStraddle(addr, entry);
   },
   notify: (entry, row) => { sendHTML(straddleDecisionHtml(entry, tagPair(`<code>${escapeHTML(row.pair)}</code>`, ownerOf(row)), escapeHTML)).catch(() => {}); },
   log,
@@ -813,6 +816,7 @@ export function positionAgentCoreDeps() {
     tickPath: (position, { sinceMs } = {}) => getPositionTickPath(position, sinceMs ? { from: sinceMs } : {}).catch(() => []),
     candles: agentCandles,
     ask: (o) => agentCompletion(o),
+    onDecision: decisionFeed.noteAgent,
   };
 }
 
@@ -1267,6 +1271,7 @@ let _lastForceSyncAt = 0;
 // "prices", zero token lines) until the next management cycle.
 let _lastReportPositionSet = new Set();
 function publishReportTracked(args = {}) {
+  decisionFeed.touch(); // once per management cycle: the dashboard sees that the feed is alive
   args = args && typeof args === "object" ? args : {};
   try {
     // A call without a position list (the screening-cycle "skipped"/funnel callers)
@@ -2004,6 +2009,7 @@ RULES:
 
 After evaluating, write a brief one-line result per position.
     `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
+      decisionTrace: decisionFeed.managementTrace({ positions: llmPositions, actions: actionMap }),
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.position_address ? actionPositions.find(p => p.position === input.position_address)?.pair : null;
         await liveMessage?.toolStart(name, { pair, key: input?.position_address ? `${name}:${input.position_address}` : name, covers: false });
@@ -3068,6 +3074,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       hasDegen: passing.some((c) => c.pool?._degenLane),
     });
     const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+        decisionTrace: decisionFeed.screeningTrace({ passing, checks }),
         candidateFacts: (addr) => factsOfCandidate(passing.find((c) => c.pool?.pool === addr)?.pool),
         context: dossier ? context ?? false : null, // false: it could not be built, the loop goes without one
         defaultRangeDeploys: true, // the bins in the call are the formula's (runup-entry.js)
@@ -9161,6 +9168,7 @@ async function telegramHandler(msg, { drained = false, queuedAt = null } = {}) {
     liveMessage = await createLiveMessage("🤖 Live Update", `Request: ${skimSafeLogText(text).slice(0, 240)}`, true);
     const { content } = await agentLoop(text, config.llm.maxSteps, sessionHistory, agentRole, agentModel, null, {
       interactive: true,
+      decisionTrace: decisionFeed.chatTrace({ text, role: agentRole }),
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
         await liveMessage?.toolStart(name, { pair, poolName: input?.pool_name, covers: false });
@@ -9303,7 +9311,7 @@ Commands:
           `Deploy ${DEPLOY} SOL into pool ${pool.pool} (${pool.name}). Call get_active_bin first then deploy_position. Report result.`,
           config.llm.maxSteps,
           [],
-          "SCREENER", null, null, { defaultRangeDeploys: true }
+          "SCREENER", null, null, { defaultRangeDeploys: true, decisionTrace: decisionFeed.chatTrace({ role: "SCREENER" }) }
         );
         console.log(`\n${reply}\n`);
         launchCron();
@@ -9319,7 +9327,7 @@ Commands:
           `get_top_candidates, decide whether any candidate is worth deploying, and call deploy_position with ${DEPLOY} SOL when you have real conviction. A single returned candidate is the normal state — judge it on its own merits (narrative, degen/pool-metric conviction, or ACCELERATING flow with a clean safety profile); smart wallets are a boost, not a requirement. If the best candidate is safety-clean but you are less sure, deploy it with conviction="low" (the executor sets the minimum size) instead of skipping. Report NO DEPLOY only on a safety flag or a hard skip rule. Execute now, don't ask.`,
           config.llm.maxSteps,
           [],
-          "SCREENER", null, null, { defaultRangeDeploys: true }
+          "SCREENER", null, null, { defaultRangeDeploys: true, decisionTrace: decisionFeed.chatTrace({ role: "SCREENER" }) }
         );
         console.log(`\n${reply}\n`);
         launchCron();
@@ -9476,7 +9484,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
     // ── Free-form chat ───────────────────────
     await runBusy(async () => {
       log("user", input);
-      const { content } = await agentLoop(input, config.llm.maxSteps, sessionHistory, "GENERAL", config.llm.generalModel, null, { interactive: true });
+      const { content } = await agentLoop(input, config.llm.maxSteps, sessionHistory, "GENERAL", config.llm.generalModel, null, { interactive: true, decisionTrace: decisionFeed.chatTrace({ text: input }) });
       appendHistory(input, content);
       console.log(`\n${content}\n`);
     });

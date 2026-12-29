@@ -403,7 +403,7 @@ export function createPositionAgent(deps = {}) {
       const reading = view?.reading ?? {};
       const usable = d.outcome === "answered";
       const latency = d.askedAt != null && d.answeredAt != null ? d.answeredAt - d.askedAt : null;
-      store.insert({
+      const row = {
         decision_id: d.id ?? `pa-${randomUUID()}`, position_address: s.addr, pool_address: reading.pool ?? view?.row?.pool ?? null, pair: untrustedText(reading.pair ?? view?.row?.pool_name ?? s.pair, 40),
         mode: d.cfg?.mode ?? ports.config().mode, lane: d.lane, urgent: d.lane === "urgent", trigger_kind: d.kinds.join(","), episode: d.episode == null ? null : untrustedText(d.episode, 80), look: d.look ?? null,
         asked_at: new Date(at).toISOString(), answered_at: d.answeredAt == null ? null : new Date(d.answeredAt).toISOString(), latency_ms: latency,
@@ -412,7 +412,9 @@ export function createPositionAgent(deps = {}) {
         accepted: d.accepted === true, executed: d.executed === true, why_not: d.why == null ? null : untrustedText(d.why, 160),
         pnl_pct_at_ask: reading.pnl_pct ?? null, active_bin: reading.active_bin ?? null, agent_seq: view?.agent_seq ?? null,
         context_hash: question?.hash ?? null, context_chars: question?.chars ?? null, context: d.cfg?.storeContext === true && question ? question.user : null,
-      });
+      };
+      store.insert(row);
+      try { deps.onDecision?.(row, view?.row?.instruction ?? null); } catch { /* record only (llm-decision-feed.js) */ }
       day.push({ at, lane: d.lane, ms: latency, outcome: d.outcome, action: answer?.action ?? null, accepted: d.accepted === true });
       day = day.filter((x) => at - x.at < DAY_MS).slice(-5_000);
       if (usable) s.recent = [...s.recent, { at, action: answer.action, family: d.family ?? null, reason: answer.reason, valid: true, executed: d.executed === true, refused_why: d.why ?? null, pnl_pct: reading.pnl_pct ?? null, model: d.model ?? null }].slice(-10);

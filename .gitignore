@@ -29,6 +29,7 @@ pool-memory.json
 token-blacklist.json
 strategy-library.json
 decision-log.json
+llm-decisions.json
 hivemind-cache.json
 signal-weights.json
 .heartbeat

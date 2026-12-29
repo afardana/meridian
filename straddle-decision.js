@@ -193,7 +193,7 @@ function within(promise, ms) {
  *                               `trend_usable` (it had its candles) and `trend_net_pct`
  *   closing(addr)               why a close of this position is under way or backing off, or null
  *   gather({p, tracked, quote}) context parts (see buildStraddleContext `m`), never rejects
- *   ask({system, user, timeoutMs}) → { text, model }
+ *   ask({system, user, timeoutMs}) → { text, model, fallback? }
  *   stateBlocker(addr, asked, row|null)  why the harvest no longer holds, or null
  *   processBlocker(addr, {owned})        why nothing may run now, or null (retried)
  *   runExclusive(check, work)   → { ran, reason?, result? }
@@ -293,6 +293,7 @@ export function createStraddleDecider(deps) {
     try {
       const res = await within(work, timeoutMs);
       out.model = res?.model ?? null;
+      if (res?.fallback) out.fallback = res.fallback; // { from, why }: another provider was asked first
       const r = resolveStraddleAnswer(res?.text, { binStep: Number(p.bin_step ?? tracked?.bin_step), proceedsSol: proceeds, limits: straddleRangeLimits(mgmt) });
       if (r.ok) { out.decision = r.decision; out.source = "llm"; } else out.why = r.why;
     } catch (e) {
@@ -309,7 +310,7 @@ export function createStraddleDecider(deps) {
     at, mode, source: q.source, action: action.action, bins_below: action.bins_below ?? null, bins_above: action.bins_above ?? null,
     base_share: action.base_share ?? null, reason: action.reason ?? null, rule_would: q.rule ? (q.rule.enforce ? "straddle" : "cash_out") : null,
     model: q.model, latency_ms: q.latency_ms, pnl_pct_at_decision: num(p.pnl_pct), executed, not_executed_why: why,
-    ...(action.clamped ? { clamped: action.clamped } : {}), ...(q.why ? { why: q.why } : {}),
+    ...(action.clamped ? { clamped: action.clamped } : {}), ...(q.why ? { why: q.why } : {}), ...(q.fallback ? { fallback: q.fallback } : {}),
   });
 
   async function run(addr, p, exit, extra, tracked) {

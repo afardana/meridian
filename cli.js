@@ -186,6 +186,7 @@ const { values: flags } = parseArgs({
   await import("./lessons.js");
   await import("./pool-memory.js");
   await import("./decision-log.js");
+  await import("./llm-decision-feed.js");
   await import("./signal-weights.js");
   await import("./strategy-library.js");
   await import("./smart-wallets.js");
