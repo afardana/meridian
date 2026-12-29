@@ -25,6 +25,7 @@ export const CAPTURE_LIMITS = Object.freeze({
   queueLines: 200,
   queueChars: 20_000_000,
   dayBytes: 25_000_000,
+  totalBytes: 300_000_000,   // all files together: the oldest go first
   keepDays: 60,
 });
 const LOG_EVERY_MS = 10 * 60_000;
@@ -34,6 +35,8 @@ const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|MNEMONIC|PRIVATE|SEED|CREDENTIAL|AUTH
 const URL_NAME = /URL|HOST|ENDPOINT/i;
 const PATTERNS = [
   [/\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>\\)\]}]+/gi, "<url>"],
+  // key=value and "key": "value" (also escaped inside a JSON string), whatever the value looks like
+  [/(\b(?:[a-z_]{0,24}(?:api[-_]?key|private[-_]?key|access[-_]?token|auth[-_]?token|bot[-_]?token|secret|password|passphrase|mnemonic))\\*["']?\s*[:=]\s*\\*["']?)[^\s"'\\,;&}]{6,}/gi, "$1<secret>"],
   [/\bBearer\s+[\w.~+/=-]{8,}/gi, "Bearer <secret>"],
   [/\b(?:sk|pk|rk|mdk|ghp|gho|ghs|xox[abp]|sk-ant|sk-or)[-_][\w-]{12,}/g, "<secret>"],
   [/\b\d{8,12}:[\w-]{30,}\b/g, "<secret>"], // Telegram bot token
@@ -43,20 +46,37 @@ const PATTERNS = [
   [/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, "<ip>"],
 ];
 
+/** A URL's telling parts: host, its domain, credentials, long path segments and query values. */
+function urlParts(value) {
+  let u;
+  const plain = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+  try { u = new URL(value); } catch { return []; }
+  const labels = u.hostname.split(".");
+  return [
+    u.host, u.hostname, ...(labels.length > 2 && !/^[\d.]+$/.test(u.hostname) ? [labels.slice(-2).join(".")] : []),
+    plain(u.username), plain(u.password),
+    ...u.pathname.split("/").filter((s) => s.length >= 16), ...u.searchParams.values(),
+  ];
+}
+
 /** Literal values never to write: secrets of the environment, and the hosts of its URLs. */
 export function secretValues(env = process.env) {
   const out = new Set();
   for (const [name, value] of Object.entries(env)) {
     if (typeof value !== "string" || value.length < 8) continue;
     if (SECRET_NAME.test(name)) out.add(value);
-    if (URL_NAME.test(name)) try { const h = new URL(value).hostname; if (h.length >= 6) out.add(h); } catch { /* not a URL */ }
+    if (URL_NAME.test(name)) for (const part of urlParts(value)) if (part.length >= 6) out.add(part);
   }
   return [...out].sort((a, b) => b.length - a.length);
 }
 
+const literal = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function maskText(text, secrets = []) {
-  let s = String(text);
-  for (const v of secrets) if (s.includes(v)) s = s.split(v).join("<secret>");
+  // URLs first and whole: once a host inside one is replaced it no longer looks like a URL.
+  let s = String(text).replace(PATTERNS[0][0], PATTERNS[0][1]);
+  const low = s.toLowerCase();
+  const found = secrets.filter((v) => low.includes(v.toLowerCase()));
+  for (const v of found) s = s.replace(new RegExp(literal(v), "gi"), "<secret>");
   for (const [re, to] of PATTERNS) s = s.replace(re, to);
   return s;
 }
@@ -94,13 +114,18 @@ export function createPromptCapture({ enabled, privateNames = () => [], dir = da
 
   async function openDay(key) {
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
+    await io.chmod(dir, 0o700);
     const file = path.join(dir, `${key}.jsonl`);
-    const size = await io.stat(file).then((s) => s.size, () => 0);
-    day = { key, file, bytes: size, tools: new Set() };
+    const size = await io.stat(file).then(async (s) => { await io.chmod(file, 0o600); return s.size; }, () => 0);
+    // Room for a full day is kept free, so the folder never exceeds totalBytes.
     const oldest = new Date(now() - limits.keepDays * 86_400_000).toISOString().slice(0, 10);
-    for (const f of await io.readdir(dir)) {
-      if (/^\d{4}-\d\d-\d\d\.jsonl$/.test(f) && f.slice(0, 10) < oldest) await io.unlink(path.join(dir, f));
+    const old = (await io.readdir(dir)).filter((f) => /^\d{4}-\d\d-\d\d\.jsonl$/.test(f) && f !== `${key}.jsonl`).sort().reverse();
+    let total = Math.max(limits.dayBytes, size);
+    for (const f of old) {
+      total += (await io.stat(path.join(dir, f))).size;
+      if (f.slice(0, 10) < oldest || total > limits.totalBytes) await io.unlink(path.join(dir, f));
     }
+    day = { key, file, bytes: size, tools: new Set() };
   }
 
   async function append(record) {
@@ -120,7 +145,9 @@ export function createPromptCapture({ enabled, privateNames = () => [], dir = da
   async function write({ tools, ...record }) {
     const key = record.at.slice(0, 10);
     if (day?.key !== key) await openDay(key);
-    const secrets = [...privateNames().filter((s) => typeof s === "string" && s.length >= 4), ...secretValues(env)];
+    // A model id also without its provider prefix ("vendor/name" → "name").
+    const names = privateNames().filter((s) => typeof s === "string" && s.length >= 4);
+    const secrets = [...names, ...names.map((s) => s.split("/").at(-1)).filter((s) => s.length >= 4), ...secretValues(env)];
     if (tools?.length) {
       const text = JSON.stringify(tools);
       const hash = createHash("sha256").update(text).digest("hex").slice(0, 12);

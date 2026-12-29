@@ -62,7 +62,7 @@ import { factsOfCandidate } from "./deploy-facts.js";
 import { chatRole } from "./chat-routing.js";
 import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
-import { configKeySaves, executeTool, previewDeploy, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
+import { configKeySaves, executeTool, previewDeploys, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
 import { evaluateSkim as evaluateSkimRaw, executeSkim, verifySkimDestinationOnChain, getSkimDestination, getEnvSkimDestination, checkSkimAddressCandidate, applySkimDestinationChange, applySkimDestinationVerified, isSkimSendInProgress, currentSkimConfig, currentTestTransferSol, resolvePendingSkims, getSkims, skimJournalState, operatorResolveSkim, applySkimSetting, primaryBalanceSlot, operatorAdoptSkim, skimJournalReport, skimThresholdReportField } from "./tools/transfer.js";
 import { createSkimProposalStore, skimCommandRefusal, newOperatorWithdrawalSol, maskAddressesIn } from "./skim-policy.js";
 import { createSkimFlow, skimBusyReasons, createCoalescer, operatorSetSkim, skimCommandGate, skimGateKey, skimGateLogName, isSkimCommandText, skimCommandArgs, skimSafeLogText } from "./skim-flow.js";
@@ -3001,12 +3001,11 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
     screenPollPhase("llm"); // Q1 shadow bookkeeping
-    // The deploy check of each candidate, on a fresh pool read right before the question (one request each,
-    // in parallel). It marks a block; no candidate is dropped, and the check at the call decides.
-    const checks = new Map(await Promise.all(passing.map(async ({ pool }) => [pool.pool, await previewDeploy({
-      pool_address: pool.pool, pool_name: pool.name, amountSol: deployAmount,
-      positions: prePositions.positions, balanceSol: currentBalance.sol, solPriceUsd: currentBalance.sol_price,
-    })])));
+    // The deploy check of each candidate, on a fresh pool read right before the question: in parallel, 4 s
+    // for all of them. It marks a block; no candidate is dropped, and the check at the call decides.
+    const checks = await previewDeploys(passing.map((c) => c.pool), {
+      amountSol: deployAmount, positions: prePositions.positions, balanceSol: currentBalance.sol, solPriceUsd: currentBalance.sol_price,
+    });
     const evidence = cycleEvidence(passing, { lpStudies, trackedWallets: trackedLpWalletCount() });
     const goal = screeningGoal({
       strategyBlock,

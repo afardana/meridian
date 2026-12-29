@@ -102,7 +102,11 @@ function lastResortFor(cfgFb) {
 // Requests and answers of every role, for offline replay (prompt-capture.js): local files, masked.
 const promptCapture = createPromptCapture({
   enabled: () => config.llm.promptCaptureEnabled !== false,
-  privateNames: () => [config.llm.gatewayModel, config.llm.claudeCliFallbackModel].filter(isPrivateId),
+  // Never written: the gateway's real model id, and the keys that can live in config files.
+  privateNames: () => [
+    ...[config.llm.gatewayModel, config.llm.claudeCliFallbackModel].filter(isPrivateId),
+    config.gmgn?.apiKey, config.hiveMind?.apiKey, config.api?.publicApiKey, config.jupiter?.apiKey,
+  ],
 });
 let _noCacheRefused = false; // shared by both uses of the gateway below
 const gatewayNoCache = () => config.llm.gatewayNoCache !== false && !_noCacheRefused;
@@ -966,7 +970,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
           };
         }
 
-        const shown = toolResultForModel(functionName, result, { solMode: !!config.management.solMode });
+        const shown = toolResultForModel(functionName, result, { solMode: !!config.management.solMode, screeningWindow: config.screening.timeframe || "1h" });
         return {
           role: "tool",
           tool_call_id: toolCall.id,

@@ -395,7 +395,7 @@ test("B: the early check sits after the lone-candidate skip and before the activ
     "stageCandidateSignals({ pool, sw, n, ti }, lpStudies[pool.pool])",
     "const declinedLate = declinedSetDecision({",
     "verdictCacheDecision({",
-    "previewDeploy({",
+    "previewDeploys(",
     "await agentLoop(goal, ",
   ];
   for (let i = 1; i < order.length; i++) assert.ok(at(order[i - 1]) < at(order[i]), `${order[i - 1]} before ${order[i]}`);

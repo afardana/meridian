@@ -7,7 +7,7 @@ deploy_check = the executor's own deploy checks, run on a fresh read of the pool
 
 PRE-LOADED CANDIDATES (1 pools):
 POOL: 2027-SOL | pool_address: ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd
-  deploy_check: not checked (this says nothing about the pool)
+  deploy_check: not checked (no fresh reading)
   metrics: bin_step=100, fee_pct=2%, fee_tvl=0.2% per 1h, vol_1h=$84000, tvl=$21300, volatility_1h=2.4, mcap=$910000, organic=78, age=31h
   sim: rar=7.683 irf24h=0.99 il=-1.23% aprE=1726% (range -47.1%, ballpark) edge=3.84x (fees vs vol-premium)
   flow: live fee velocity 0.20%/hr vs 24h-avg 0.10%/hr → ACCELERATING (x2.0)

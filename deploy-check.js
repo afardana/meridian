@@ -8,9 +8,9 @@ const money = (n) => (n == null || !Number.isFinite(Number(n)) ? "?" : `$${Math.
 const fixed = (n, d) => (n == null || !Number.isFinite(Number(n)) ? "?" : String(Number(Number(n).toFixed(d))));
 
 export function deployCheckLine(check, now = Date.now()) {
-  if (!check) return "deploy_check: not checked (this says nothing about the pool)";
+  if (!check) return "deploy_check: not checked (no fresh reading)";
   const age = Math.max(0, Math.round((now - check.at) / 1000));
-  if (check.status === "unknown") return `deploy_check: not checked (${check.reason}; this says nothing about the pool)`;
+  if (check.status === "unknown") return `deploy_check: not checked (${check.reason})`;
   if (check.status === "refused") return `deploy_check (${age} s old): WOULD BE REFUSED — ${check.reason}`;
   const r = check.readings || {};
   return `deploy_check (${age} s old): OK | ${[

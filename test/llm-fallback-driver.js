@@ -103,6 +103,12 @@ dns.lookup = (host, opts, cb) => {
   return cb(null, "127.0.0.1", 4);
 };
 
+// sc.disk: the capture folder's disk is "full" (ENOSPC) or "stuck" (never answers). sc.capture: out.capture.
+if (sc.disk) {
+  const real = fs.promises.mkdir;
+  fs.promises.mkdir = (p, ...rest) => (!String(p).endsWith("prompt-capture") ? real(p, ...rest)
+    : sc.disk === "full" ? Promise.reject(Object.assign(new Error("no space left"), { code: "ENOSPC" })) : new Promise(() => {}));
+}
 const at = (f) => import(pathToFileURL(path.join(root, f)).href);
 const status = await at("llm-status.js");
 status.setLlmStatusNotifier((html) => { out.alerts.push(html); });
@@ -137,6 +143,12 @@ out.report = status.formatLlmStatusReport(roleModel ? (await at("config.js")).co
 if (sc.settings) {
   const { config } = await at("config.js");
   out.settings = [(await at("settings-menu.js")).renderSettingsMenu("llm"), (await at("settings-command.js")).buildSettingsDoc(config)];
+}
+if (sc.capture) {
+  const folder = path.join(process.env.MERIDIAN_DATA_DIR, "prompt-capture");
+  await new Promise((r) => realSetTimeout(r, 300));
+  const name = fs.existsSync(folder) ? fs.readdirSync(folder)[0] : null;
+  out.capture = name ? { name, text: fs.readFileSync(path.join(folder, name), "utf8"), mode: fs.statSync(path.join(folder, name)).mode & 0o777, dirMode: fs.statSync(folder).mode & 0o777 } : null;
 }
 await new Promise((r) => { process.stdout.write(JSON.stringify(out) + "\n", r); });
 // The prompt capture may still be writing into the data directory.

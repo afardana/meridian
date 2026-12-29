@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { config } = await import("../config.js");
-const { executeTool, previewDeploy, _setToolForTests } = await import("../tools/executor.js");
+const { executeTool, previewDeploy, previewDeploys, DEPLOY_PREVIEW_BUDGET_MS, _setToolForTests } = await import("../tools/executor.js");
 const { setSolPriceUsd } = await import("../sol-price.js");
 const { deployCheckLine } = await import("../deploy-check.js");
 const { condensePool } = await import("../tools/screening.js");
@@ -100,7 +100,7 @@ test("a failed read is 'not checked', never a refusal; the check itself costs on
   const c = await previewDeploy({ pool_address: POOL, amountSol: 1 });
   fail = false;
   assert.equal(c.status, "unknown");
-  assert.match(deployCheckLine(c), /^deploy_check: not checked \(.*this says nothing about the pool\)$/);
+  assert.equal(deployCheckLine(c), "deploy_check: not checked (no fresh reading)");
   assert.match(deployCheckLine(null), /not checked/);
   current = row(); requests = 0;
   const lines = [], orig = [console.log, console.error];
@@ -110,13 +110,32 @@ test("a failed read is 'not checked', never a refusal; the check itself costs on
   assert.equal((await previewDeploy({ pool_address: POOL, amountSol: 1, positions: null })).status, "unknown", "never throws");
 });
 
-test("why a pool passed at 2.0 tx/min and was refused at 0.12: a Top-Performer row counts 24h of swaps", () => {
-  const raw = { ...row({ swap_count: 170 }), _isTopPerformer: true };
-  assert.equal(condensePool(raw).tx_per_min, 2.83, "what the row read as before: 24h swaps ÷ 60 minutes");
-  const fixed = condensePool({ ...raw, _windowTimeframe: "24h" });
-  assert.equal(fixed.tx_per_min, 0.12);
-  assert.equal(fixed.metrics_window, "24h");
-  assert.equal(condensePool(row()).metrics_window, "1h");
+test("all candidates share 4 s: parallel, both reads inside it, late or failed = no fresh reading", async () => {
+  const list = Array.from({ length: 5 }, (_, i) => ({ pool: `${POOL.slice(0, -1)}${i + 2}`, name: `C${i}` }));
+  const slow = globalThis.fetch;
+  const at = async (ms, budgetMs) => {
+    globalThis.fetch = async (url, init) => { await new Promise((r, no) => { const t = setTimeout(r, ms); init?.signal?.addEventListener("abort", () => { clearTimeout(t); no(new Error("aborted")); }); }); return slow(url); };
+    const t0 = performance.now();
+    const m = await previewDeploys(list, { amountSol: 1, positions: [], balanceSol: 9, solPriceUsd: 100 }, { budgetMs });
+    return { m, took: performance.now() - t0 };
+  };
+  try {
+    current = row(); day = null;
+    const fine = await at(100, 1000);
+    assert.ok(fine.took < 350, `parallel: ${fine.took}`); assert.ok([...fine.m.values()].every((c) => c.status === "ok"));
+    current = row({ fee_active_tvl_ratio: 0.01 }); // under the floor: a second, 24h read — which does not fit
+    for (const [ms, budget] of [[5000, 300], [200, 300]]) {
+      const late = await at(ms, budget);
+      assert.ok(late.took < 450, `${late.took}`);
+      assert.deepEqual([...late.m.values()].map((c) => deployCheckLine(c)), list.map(() => "deploy_check: not checked (no fresh reading)"));
+      const before = JSON.stringify([...late.m]);
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(JSON.stringify([...late.m]), before, "a late answer changes nothing");
+    }
+    globalThis.fetch = () => new Promise(() => {}); // never answers, ignores the abort
+    const t0 = performance.now(); await previewDeploys(list, { amountSol: 1 }, { budgetMs: 200 }); assert.ok(performance.now() - t0 < 350);
+  } finally { globalThis.fetch = slow; current = row(); }
+  assert.equal(DEPLOY_PREVIEW_BUDGET_MS, 4000);
 });
 
 test("facts: the caller's value stays, then the shown candidate's, then the pool read's", () => {

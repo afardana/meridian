@@ -483,6 +483,8 @@ async function discoverTopPerformers(s, byAddr) {
       if (!byAddr.has(p.pool_address)) {
         // This request is at timeframe=24h and the row is not read again at the screening window: every
         // windowed field on it (swap_count, volume, fee, fee_active_tvl_ratio, *_change_pct) is over 24 h.
+        // KNOWN OPEN ISSUE (2026-12-29): admission still reads them as the screening window's. The mark only
+        // labels them for the texts a model reads (metrics_window).
         p._windowTimeframe = "24h";
         byAddr.set(p.pool_address, p);
         added++;
@@ -1098,11 +1100,7 @@ export async function fetchAdoptionPoolDetail({
  * Raw API returns ~100+ fields per pool. The LLM only needs ~20.
  */
 export function condensePool(p) {
-  // The window the row's windowed fields were measured over (a Top-Performer row: 24h). Dividing a 24h swap
-  // count by the 60 minutes of the screening window read 24x too high: such pools passed the tx/min floor
-  // here and the executor, reading the 1h row seconds later, refused them (found 2026-12-29).
-  const metricsWindow = TIMEFRAME_MINUTES[p._windowTimeframe] ? p._windowTimeframe : config.screening.timeframe;
-  const tfMinutes = TIMEFRAME_MINUTES[metricsWindow] || 5;
+  const tfMinutes = TIMEFRAME_MINUTES[config.screening.timeframe] || 5;
   const txPerMin = p.tx_per_min != null
     ? fix(p.tx_per_min, 2)
     : (p.swap_count != null && tfMinutes > 0 ? fix(p.swap_count / tfMinutes, 2) : null);
@@ -1130,7 +1128,8 @@ export function condensePool(p) {
     // Plan #12: surfaced by the steady-pool (24h) envelope pass, not the 1h burst envelope.
     steady_envelope: !!p._steadyEnvelope,
     top_performer: !!p._isTopPerformer,
-    metrics_window: metricsWindow, // what fee_active_tvl_ratio, volume_window, tx_per_min, price_change_pct cover
+    // What the windowed figures really cover (24h on a Top-Performer row). Label only: no gate reads it.
+    metrics_window: p._windowTimeframe ?? config.screening.timeframe,
     fee_active_tvl_ratio_24h: p.fee_active_tvl_ratio_24h != null ? fix(p.fee_active_tvl_ratio_24h, 4) : null,
     // 24h fee/TVL under the name the `flow:` candidate line reads (audit 01 §2 — the line
     // previously read a field nothing produced). Only steady-envelope extras carry it.

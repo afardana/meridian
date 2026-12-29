@@ -159,13 +159,16 @@ function poolDetailTxPerMin(pool, timeframe = config.screening.timeframe || "1h"
   return null;
 }
 
-async function fetchFreshPoolDetail(poolAddress, timeframe = config.screening.timeframe || "5m") {
+async function fetchFreshPoolDetail(poolAddress, timeframe = config.screening.timeframe || "5m", deadline = null) {
   const encodedTimeframe = encodeURIComponent(timeframe);
   const filter = encodeURIComponent(`pool_address=${poolAddress}`);
   const url = `${POOL_DISCOVERY_BASE}/pools?page_size=1&filter_by=${filter}&timeframe=${encodedTimeframe}`;
   // 5 s deadline (2026-12-01, efficiency review T1): also run by the straddle re-check inside the
   // management cycle; a timeout throws like any failed request (the deploy / straddle is refused).
-  const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Pool detail (deploy check)" });
+  // `deadline` (previewDeploys): what is left of the preview's own budget, when that is less.
+  const timeoutMs = deadline == null ? POOL_DETAIL_TIMEOUT_MS : Math.min(POOL_DETAIL_TIMEOUT_MS, deadline - Date.now());
+  if (timeoutMs <= 0) throw new Error("no time left");
+  const res = await fetchWithDeadline(url, {}, { timeoutMs, label: "Pool detail (deploy check)" });
   if (!res.ok) throw new Error(`Pool Discovery API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   return (data?.data || [])[0] ?? null;
@@ -339,11 +342,11 @@ function rememberPoolRefusal(args, { mint, feePct }, reason) {
  * the same reads and decisions, no log line, stopped before the captures; `unverified` marks a refusal that
  * only says a read failed.
  */
-async function validateDeployPoolThresholds(args, { preview = false } = {}) {
+async function validateDeployPoolThresholds(args, { preview = false, deadline = null } = {}) {
   const say = preview ? () => {} : log;
   let detail;
   try {
-    detail = await fetchFreshPoolDetail(args.pool_address);
+    detail = await fetchFreshPoolDetail(args.pool_address, undefined, deadline);
     if (!detail) throw new Error(`Pool ${args.pool_address} not found`);
   } catch (error) {
     return {
@@ -444,7 +447,7 @@ async function validateDeployPoolThresholds(args, { preview = false } = {}) {
     // rankSteadyMinFeeTvl24h instead. One extra read-only GET; any failure keeps the block.
     let dailyOk = false;
     try {
-      const d24 = await fetchFreshPoolDetail(args.pool_address, "24h");
+      const d24 = await fetchFreshPoolDetail(args.pool_address, "24h", deadline);
       const fee24 = poolDetailFeeActiveTvlRatio(d24);
       const floor24 = numberOrNull(config.screening?.rankSteadyMinFeeTvl24h) ?? numberOrNull(config.management?.minFeePerTvl24h) ?? 1.0;
       if (fee24 != null && fee24 >= floor24) {
@@ -452,6 +455,7 @@ async function validateDeployPoolThresholds(args, { preview = false } = {}) {
         say("executor", `fee floor satisfied on the 24h window for ${args.pool_name || args.pool_address.slice(0, 8)}: ${fee24.toFixed(2)}%/24h >= ${floor24}% (window reading ${feeActiveTvlRatio ?? "?"}% < ${minFeeActiveTvlRatio}%)`);
       }
     } catch (e) {
+      if (preview) return { pass: false, unverified: true, reason: `24h fee read failed: ${e.message}` };
       say("executor_warn", `24h fee check failed (keeping block): ${e.message}`);
     }
     if (!dailyOk) {
@@ -492,7 +496,7 @@ async function validateDeployPoolThresholds(args, { preview = false } = {}) {
   let volatilityDetail = detail;
   if ((config.screening.timeframe || "5m") !== volatilityTimeframe) {
     try {
-      volatilityDetail = await fetchFreshPoolDetail(args.pool_address, volatilityTimeframe);
+      volatilityDetail = await fetchFreshPoolDetail(args.pool_address, volatilityTimeframe, deadline);
     } catch (error) {
       return {
         pass: false,
@@ -2730,6 +2734,30 @@ function openRunupRefusal(poolAddress, baseMint) {
   return open ? { reason: `An earlier run-up entry in this token (${open.at}) is not settled yet: its position may exist. The bot settles it in the next management cycles (/runup shows it).` } : null;
 }
 
+const NO_FRESH_READING = "no fresh reading";
+/** All candidates' previews together: the PnL poller can be paused while screening runs. */
+export const DEPLOY_PREVIEW_BUDGET_MS = 4000;
+
+/**
+ * previewDeploy for every candidate, in parallel, inside one budget. → Map pool address → result; what is
+ * not known when the budget ends is "unknown", whatever arrives later. Never throws.
+ */
+export async function previewDeploys(pools, common, { budgetMs = DEPLOY_PREVIEW_BUDGET_MS } = {}) {
+  const deadline = Date.now() + budgetMs;
+  const out = new Map(pools.map((p) => [p.pool, { status: "unknown", reason: NO_FRESH_READING, at: Date.now() }]));
+  let open = true;
+  let timer;
+  const over = new Promise((resolve) => { timer = setTimeout(resolve, budgetMs); });
+  const all = Promise.all(pools.map(async (p) => {
+    const check = await previewDeploy({ ...common, pool_address: p.pool, pool_name: p.name, deadline });
+    if (open) out.set(p.pool, check);
+  }));
+  await Promise.race([all, over]);
+  open = false;
+  clearTimeout(timer);
+  return out;
+}
+
 /**
  * What the deploy check would say about this pool NOW, for the candidate block (deploy-check.js): one fresh
  * pool read (two when the window's fee is under its floor), then the decisions above in the check's own
@@ -2738,12 +2766,12 @@ function openRunupRefusal(poolAddress, baseMint) {
  *   positions / balanceSol / solPriceUsd: the caller's own recent reads (the check reads them again)
  * → { status: "ok" | "refused" | "unknown", reason?, at, readings?, free?, amountSol?, cap? }
  */
-export async function previewDeploy({ pool_address, pool_name = null, amountSol, positions = [], balanceSol = null, solPriceUsd = 0 }) {
+export async function previewDeploy({ pool_address, pool_name = null, amountSol, positions = [], balanceSol = null, solPriceUsd = 0, deadline = null }) {
   try {
-    const t = await validateDeployPoolThresholds({ pool_address, pool_name, existing_position: false }, { preview: true });
+    const t = await validateDeployPoolThresholds({ pool_address, pool_name, existing_position: false }, { preview: true, deadline });
     const at = Date.now();
     const refused = (reason) => ({ status: "refused", reason, at });
-    if (!t.pass) return t.unverified ? { status: "unknown", reason: t.reason, at } : refused(t.reason);
+    if (!t.pass) return t.unverified ? { status: "unknown", reason: NO_FRESH_READING, at } : refused(t.reason);
     const slots = deploySlotDecision(positions, pool_address);
     if (slots.reason) return refused(slots.reason);
     const dup = duplicateBaseTokenDecision({ positions, poolBaseMint: t.baseMint });

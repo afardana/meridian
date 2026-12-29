@@ -43,9 +43,33 @@ function performanceHistory(result) {
   };
 }
 
+/**
+ * Candidate rows whose figures cover another window than the screening one (metrics_window, 24h on a row
+ * from the Top Performers list): what the code derived by reading them as the screening window's is left out
+ * (tx/min, the per-day fee rate, scores and ranks), and the volatility gets its real window.
+ */
+function candidates(result, window) {
+  if (!window || !Array.isArray(result?.candidates)) return result;
+  const honest = (p) => {
+    if (!p?.metrics_window || p.metrics_window === window) return p;
+    const { tx_per_min: _t, _feeRate24hEq: _r, _intelScore: _i, _feeEfficiency: _e, ...rest } = p;
+    return { ...rest, volatility_timeframe: p.volatility_timeframe === window ? p.metrics_window : p.volatility_timeframe };
+  };
+  const mixed = result.candidates.some((p) => honest(p) !== p);
+  const rows = result.candidates.map(honest).map((p) => {
+    if (!mixed || !p) return p;
+    const { _feeEfficiency: _e, ...rest } = p; // a rank over different windows
+    return rest._poolChoice ? { ...rest, _poolChoice: { ...rest._poolChoice, others: rest._poolChoice.others?.map(({ degen_score: _d, ...o }) => o) } } : rest;
+  });
+  // The rejected pools' full rows (all_filtered) are for the funnel; a model gets names and reasons.
+  const { all_filtered: _all, filtered_examples: examples, ...rest } = result;
+  return { ...rest, candidates: rows, ...(examples ? { filtered_examples: examples.map(({ name, reason }) => ({ name, reason })) } : {}) };
+}
+
 /** What a model gets for a tool's result. Never throws. */
-export function toolResultForModel(tool, result, { solMode = false } = {}) {
+export function toolResultForModel(tool, result, { solMode = false, screeningWindow = null } = {}) {
   try {
+    if (tool === "get_top_candidates") return candidates(result, screeningWindow);
     if (tool === "get_performance_history") return performanceHistory(result);
     return SOL_TOOLS.has(tool) ? solNamed(result, solMode) : result;
   } catch { return result; }

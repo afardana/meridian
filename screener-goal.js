@@ -82,7 +82,8 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, lpStud
   const sim = formatPoolSimLine({ ...pool, volatility_timeframe: volWindow }, { deposit_usd: deployUsd, minBinsBelow: config.strategy.minBinsBelow, maxBinsBelow: config.strategy.maxBinsBelow });
   const momentum = formatOrganicMomentum(pool);
   let similar = null;
-  try { similar = formatSimilarDeploysLine(pool); } catch (e) { log("screening", `similar_past retrieval failed for ${pool.name}: ${e.message}`); }
+  // The records it compares with hold screening-window figures: a 24h row is matched without its own.
+  try { similar = formatSimilarDeploysLine(sameWindow ? pool : { ...pool, fee_active_tvl_ratio: null, volatility: null }); } catch (e) { log("screening", `similar_past retrieval failed for ${pool.name}: ${e.message}`); }
   const story = tokenStory(n);
   const day = pool.fee_active_tvl_ratio_24h;
   const lines = [

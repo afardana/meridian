@@ -37,7 +37,7 @@ test("a loop: each step carries only what is new, tools once, file 0600 in a 070
 test("masking: URLs, tokens, keys, IPs, the environment's secrets and hosts, private names; also in tool results", async () => {
   const key58 = "5".repeat(88), bytes = `[${Array(64).fill(17).join(", ")}]`;
   const env = { MY_API_KEY: "plainsecretvalue", RPC_URL: "https://rpc.internal.example/?k=1", SHORT_KEY: "abc", PATH: "/usr/local/bin" };
-  assert.deepEqual(secretValues(env), ["rpc.internal.example", "plainsecretvalue"]);
+  assert.deepEqual(secretValues(env), ["rpc.internal.example", "plainsecretvalue", "internal.example"]);
   const dirty = `see https://a.b/c?api-key=zzz and rpc.internal.example, plainsecretvalue, Bearer abcdefgh12345, sk-ant-abcdefghijklmnop, 123456789:${"A".repeat(35)}, ${key58}, ${bytes}, 10.1.2.3:80, real-model-id end`;
   const { dir, c } = make({ env, privateNames: () => ["real-model-id", null] });
   c.capture({ role: "GENERAL", model: "x", messages: [{ role: "tool", content: dirty }], answer: { content: dirty } });
@@ -47,6 +47,34 @@ test("masking: URLs, tokens, keys, IPs, the environment's secrets and hosts, pri
   assert.match(raw, /see <url> and <secret>/); assert.match(raw, / end"/);
   const plain = "pool ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd tvl=$21,300 bins [60, 69]";
   assert.equal(maskText(plain), plain, "addresses and figures stay");
+});
+
+test("the gateway's host, domain, port and model id, the RPC URL and every key, in any shape and letter case", async () => {
+  const env = {
+    LLM_FALLBACK_BASE_URL: "https://api.gw-corp.example:8443/openai/v1", LLM_FALLBACK_API_KEY: "gwk-Zz19", RPC_URL: "https://mainnet.rpc-prov.example/?api-key=1f2e3d4c-aaaa&rebate-address=Wal",
+    PNL_RPC_URL: "wss://user:pa55word@ws.rpc-prov.example/abcdefghijklmnopqrst", TELEGRAM_BOT_TOKEN: "tok-short", PGPASSWORD: "pg-pass-1", CLAUDE_CODE_OAUTH_TOKEN: "oat_abc.def-123",
+  };
+  const { dir, c } = make({ env, privateNames: () => ["gwvendor/Big-Model-9"] });
+  const bad = ["api.gw-corp.example", "API.GW-CORP.EXAMPLE:8443", "gw-corp.example", "gwk-Zz19", "https://api.gw-corp.example:8443/openai/v1/chat", "mainnet.rpc-prov.example/?api-key=1f2e3d4c-aaaa", "1f2e3d4c-aaaa", "pa55word", "abcdefghijklmnopqrst", "tok-short", "pg-pass-1", "oat_abc.def-123", "GWVENDOR/big-model-9", "big-model-9"];
+  const text = `${bad.join(" | ")} apiKey: "fresh-key-77" {"gmgnApiKey":"json-key-88"} password=hunter2222`;
+  c.capture({ role: "GENERAL", model: "gateway/default", messages: [{ role: "user", content: text }, { role: "assistant", content: null, tool_calls: [{ function: { name: "update_config", arguments: JSON.stringify({ changes: { gmgnApiKey: "json-key-99", note: text } }) } }] }], tools: [{ function: { name: "t", description: text } }], answer: { content: text, tool_calls: [{ function: { name: "t", arguments: text } }] } });
+  await c.idle();
+  assert.equal(c.stats.failed, 0);
+  const raw = fs.readFileSync(path.join(dir, "2026-12-29.jsonl"), "utf8").toLowerCase();
+  for (const s of [...bad, "fresh-key-77", "json-key-88", "json-key-99", "hunter2222", "8443"]) assert.ok(!raw.includes(s.toLowerCase()), s);
+  for (const l of raw.trim().split("\n")) JSON.parse(l);
+});
+
+test("bounded in total: the folder never exceeds totalBytes, the oldest files go; an old file's mode is corrected", async () => {
+  const { dir, c } = make({ limits: { ...CAPTURE_LIMITS, dayBytes: 1000, totalBytes: 3000 } });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+  for (const d of ["20", "21", "22", "27", "28"]) fs.writeFileSync(path.join(dir, `2026-12-${d}.jsonl`), "x".repeat(900));
+  fs.writeFileSync(path.join(dir, "2026-12-29.jsonl"), "", { mode: 0o644 });
+  for (let i = 0; i < 20; i++) c.capture({ messages: [{ content: "y".repeat(200) }], answer: null });
+  await c.idle();
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["2026-12-27.jsonl", "2026-12-28.jsonl", "2026-12-29.jsonl"]);
+  assert.ok(fs.readdirSync(dir).reduce((n, f) => n + fs.statSync(path.join(dir, f)).size, 0) <= 3000);
+  assert.deepEqual([fs.statSync(dir).mode & 0o777, fs.statSync(path.join(dir, "2026-12-29.jsonl")).mode & 0o777], [0o700, 0o600]);
 });
 
 test("off: nothing is written or created", async () => {
@@ -101,12 +129,28 @@ test("failure isolation: a dead or hanging disk, odd records and a throwing log 
   assert.equal(lines(odd.dir).at(-1).role, "after", "a bad record does not stop the next one");
 });
 
-test("the real loop records its steps and answers the same with the capture off or its folder unwritable", async () => {
+test("the real loop: a gateway run leaves a 0600 file in the data directory with neither its host, key nor model id; a full or stuck disk costs no time", async () => {
   const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const say = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
-  const drive = (config) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(WT, "test/llm-fallback-driver.js"), WT, JSON.stringify({ config, last: [say("NO DEPLOY: thin")], runs: [{ role: "SCREENER", goal: "deploy or report", model: "some/plain" }] })], { maxBuffer: 1 << 26 }, (e, so) => (e ? reject(e) : resolve(JSON.parse(so)))));
-  const [on, off] = await Promise.all([drive({}), drive({ promptCaptureEnabled: false })]);
-  assert.deepEqual(on.finals, off.finals); assert.equal(on.requests.length, off.requests.length);
+  const text = "NO DEPLOY: thin, says vendor/secret-model-x at api.gateway.example with gw-secret-key";
+  const drive = (config, extra = {}) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(WT, "test/llm-fallback-driver.js"), WT, JSON.stringify({
+    gateway: "on", config: { gatewayModel: "vendor/secret-model-x", ...config }, primary: [say(text)], last: [say("never")], capture: true, ...extra,
+    runs: [{ role: "SCREENER", goal: "deploy or report", model: "gateway/default" }, { role: "MANAGER", model: "gateway/default", single: { timeoutMs: 9000 } }],
+  })], { maxBuffer: 1 << 26 }, (e, so) => (e ? reject(e) : resolve(JSON.parse(so)))));
+  const on = await drive({});
+  assert.deepEqual([on.capture.name, on.capture.mode, on.capture.dirMode], [`${new Date().toISOString().slice(0, 10)}.jsonl`, 0o600, 0o700]);
+  const steps = on.capture.text.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.kind === "step");
+  assert.deepEqual(steps.map((s) => [s.role, s.model]), [["SCREENER", "gateway/default"], ["MANAGER", "gateway/default"]]);
+  assert.doesNotMatch(on.capture.text, /secret-model|gateway\.example|gw-secret-key|127\.0\.0\.1/i);
+  assert.match(on.capture.text, /NO DEPLOY: thin/);
+  for (const disk of ["full", "stuck"]) {
+    const o = await drive({}, { disk });
+    assert.deepEqual([o.results, o.finals], [on.results, on.finals], disk);
+    assert.ok(o.walls.every((w, i) => w < on.walls[i] + 1000), `${disk}: ${o.walls} against ${on.walls}`);
+    assert.equal(o.capture, null, disk);
+  }
+  const off = await drive({ promptCaptureEnabled: false });
+  assert.deepEqual([off.finals, off.capture], [on.finals, null]);
   const agent = fs.readFileSync(path.join(WT, "agent.js"), "utf8");
   assert.equal((agent.match(/captureStep\(\{/g) || []).length, 2);
   assert.match(fs.readFileSync(path.join(WT, ".gitignore"), "utf8"), /^prompt-capture\/$/m);
