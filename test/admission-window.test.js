@@ -1,5 +1,6 @@
-// The harness-facts change (2026-12-29) must not move admission: the whole candidate fetch against 3ce3f40
-// over random universes with Top-Performer rows (24h figures), young pools and pools in several feeds.
+// Top-Performer rows are read again at the screening timeframe (2026-12-29). The whole candidate fetch over random
+// universes (young pools, pools in several feeds) against 3ce3f40, the code before it: without the second reading
+// everything equals it; with it, everything equals that code fed a list that already carried the 1h figures.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -37,55 +38,129 @@ function universe() {
   });
   const some = (p) => pools.filter(() => rnd() < p).map((x) => x.pool_address);
   return {
-    pools, hour, envelope: some(0.4), steady: some(0.3), top: some(0.5),
+    pools, hour, missing: [], reread: "ok", envelope: some(0.4), steady: some(0.3), top: some(0.5),
     screening: { timeframe: pick(["1h", "1h", "1h", "5m"]), minTvl: 100_000, maxTvl: 800_000, minTxPerMin: pick([5, 5, 1]), minVolumeTvlRatio: 0.1, degenLaneMode: pick(["enforce", "enforce", "shadow", "off"]), degenMinTvlUsd: 15_000, scoutTierEnabled: rnd() < 0.2, rankAdmitCount: 5, rankSteadyEnvelopeEnabled: true, topPerformersEnabled: true, avoidPvpSymbols: false, pumpGateMode: "off", reentryGateMode: "off", postStopCooldownMode: "off", sameTokenPoolPreference: pick(["fee_pct", "fee_rate"]) },
   };
 }
 
-function run(root, universes) {
+function run(root, universes, mode = "") {
   const dir = fs.mkdtempSync(path.join(TMP, "d-")), inp = path.join(dir, "in.json"), out = path.join(dir, "out.json");
   fs.writeFileSync(inp, JSON.stringify({ now: NOW, universes }));
-  execFileSync(process.execPath, [path.join(ROOT, "test/admission-window-driver.js"), root, inp, out], { env: { ...process.env, MERIDIAN_DATA_DIR: dir }, stdio: ["ignore", "ignore", "pipe"] });
-  return JSON.parse(fs.readFileSync(out, "utf8"));
+  execFileSync(process.execPath, [path.join(ROOT, "test/admission-window-driver.js"), root, inp, out, mode], { env: { ...process.env, MERIDIAN_DATA_DIR: dir }, stdio: ["ignore", "ignore", "pipe"] });
+  const { rereads, ...rest } = JSON.parse(fs.readFileSync(out, "utf8"));
+  return { rest, rereads };
 }
+let _base = null;
+function base() {
+  if (_base) return _base;
+  _base = path.join(TMP, "base");
+  fs.mkdirSync(_base);
+  execFileSync("tar", ["-x", "-C", _base], { input: execFileSync("git", ["-C", ROOT, "archive", "--format=tar", BASE], { maxBuffer: 1 << 30 }) });
+  fs.symlinkSync(fs.realpathSync(path.join(ROOT, "node_modules")), path.join(_base, "node_modules"));
+  return _base;
+}
+const equal = (now, before) => { now.rest.out.forEach((o, i) => assert.deepEqual(o, before.rest.out[i], `universe ${i}`)); assert.deepEqual(now.rest, before.rest); };
+const only = (u, a) => u.top.slice(0, 10).includes(a) && !u.envelope.includes(a) && !u.steady.includes(a);
 
-test("admitted set, order, funnel, rejections, scores, intel, trigger and requests equal the base over 400 universes", () => {
-  const base = path.join(TMP, "base");
-  fs.mkdirSync(base);
-  execFileSync("tar", ["-x", "-C", base], { input: execFileSync("git", ["-C", ROOT, "archive", "--format=tar", BASE], { maxBuffer: 1 << 30 }) });
-  fs.symlinkSync(fs.realpathSync(path.join(ROOT, "node_modules")), path.join(base, "node_modules"));
-  const universes = Array.from({ length: 400 }, universe);
-  const before = run(base, universes), now = run(ROOT, universes);
-  now.out.forEach((o, i) => assert.deepEqual(o, before.out[i], `universe ${i}`));
-  assert.deepEqual(now, before);
-  // the sample holds what the comparison is about
-  const both = universes.reduce((n, u, i) => n + before.out[i].r.candidates.filter((c) => u.top.includes(c.pool) && u.envelope.includes(c.pool)).length, 0);
-  const topOnly = universes.flatMap((u, i) => before.out[i].r.candidates.filter((c) => u.top.includes(c.pool) && !u.envelope.includes(c.pool) && !u.steady.includes(c.pool)));
-  assert.ok(both > 50 && topOnly.length > 50 && topOnly.some((c) => c.token_age_hours <= 3), `${both} in both feeds, ${topOnly.length} only in Top Performers`);
-  assert.ok(before.out.some((o) => o.r.candidates.some((c) => c._intelScore)));
-  const fired = before.out.filter((o) => o.trigger).length, quiet = before.out.filter((o) => o.r.candidates.length && !o.trigger).length;
-  assert.ok(fired > 30 && quiet > 30, `${fired} universes trigger, ${quiet} with candidates do not`);
+test("without the second reading (error, timeout, HTTP error, no rows) everything equals the old code", () => {
+  const universes = Array.from({ length: 200 }, (_, i) => { const u = universe(); return { ...u, reread: ["throws", "http500", "ok"][i % 3], missing: i % 3 === 2 ? u.top : [] }; });
+  equal(run(ROOT, universes), run(base(), universes));
 });
 
-test("a pool in the envelope and the Top-Performer feed keeps the envelope's row; only the other kind is labelled 24h", async () => {
+test("with it, gates, order, scores and trigger are those of the 1h figures, also when a pool is missing from the answer", () => {
+  const universes = Array.from({ length: 400 }, (_, i) => { const u = universe(); return { ...u, missing: i % 4 === 0 ? u.top.filter(() => rnd() < 0.4) : [] }; });
+  const now = run(ROOT, universes), oracle = run(base(), universes, "oracle"), old = run(base(), universes);
+  equal(now, oracle);
+  // one request per fetch that has such rows, none otherwise, naming exactly those pools
+  const want = universes.map((u) => u.top.filter((a) => only(u, a))).filter((l) => l.length);
+  assert.equal(now.rereads.map((u) => /\[(.*)\]/.exec(u)[1].split(",").sort().join()).join("\n"), want.map((l) => [...l].sort().join()).join("\n"));
+  assert.ok(now.rereads.every((u) => /timeframe=(1h|5m)$/.test(u)));
+  // the sample moves, and only through those pools: no pool of another feed is judged differently on its own figures
+  const ids = (r) => r.rest.out.map((o) => o.r.candidates.map((c) => c.pool).join());
+  const moved = ids(now).filter((x, i) => x !== ids(old)[i]).length;
+  assert.ok(moved > 50, `${moved} universes admit another set or order`);
+  universes.forEach((u, i) => {
+    if (u.top.some((a) => only(u, a))) return;
+    assert.deepEqual(now.rest.out[i], old.rest.out[i]);
+  });
+});
+
+const row = (a, swaps, over = {}) => ({ pool_address: a, pool_type: "dlmm", name: a, swap_count: swaps, fee_active_tvl_ratio: swaps / 100, token_x: {}, token_y: {}, tvl: 1, volume: 1, ...over });
+async function broad({ list, reread, gate = null, timeframe = "1h", envelope = [] }) {
   Object.assign(process.env, { OPENAI_API_KEY: "x", PERSIST_BACKEND: "json", DRY_RUN: "true" });
   const { config } = await import("../config.js");
-  const { discoverPoolsBroad, condensePool } = await import("../tools/screening.js");
+  const scr = await import("../tools/screening.js");
+  Object.assign(config.screening, { timeframe, rankSteadyEnvelopeEnabled: false, topPerformersEnabled: true });
+  const calls = [], real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = decodeURIComponent(String(url));
+    if (u.includes("pool_address=[")) { calls.push(u); return reread(); }
+    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: /filter_by=pool_type=dlmm$/.test(u) ? list : envelope }) };
+  };
+  scr.setDiscoveryRateGate(gate);
+  try { const { pools } = await scr.discoverPoolsBroad(); return { by: Object.fromEntries(pools.map((p) => [p.pool, p])), calls, scr, config }; }
+  finally { globalThis.fetch = real; scr.setDiscoveryRateGate(null); }
+}
+const answer = (data, over = {}) => ({ ok: true, status: 200, headers: new Headers(), json: async () => ({ data }), ...over });
+
+test("a pool in both feeds keeps the envelope's row; the others are read again, and one left out is marked 24h", async () => {
   const { toolResultForModel } = await import("../model-view.js");
-  Object.assign(config.screening, { timeframe: "1h", rankSteadyEnvelopeEnabled: false, topPerformersEnabled: true });
-  const row = (a, swaps, over = {}) => ({ pool_address: a, pool_type: "dlmm", name: a, swap_count: swaps, fee_active_tvl_ratio: swaps / 100, token_x: {}, token_y: {}, tvl: 1, volume: 1, ...over });
-  const real = globalThis.fetch;
-  globalThis.fetch = async (url) => ({ ok: true, status: 200, headers: new Headers(), json: async () => ({ data: /filter_by=pool_type(?:=|%3D)dlmm$/.test(String(url)) ? [row("BOTH", 2400), row("TOP", 170)] : [row("BOTH", 130)] }) });
-  try {
-    const { pools } = await discoverPoolsBroad();
-    const by = Object.fromEntries(pools.map((p) => [p.pool, p]));
-    assert.deepEqual([by.BOTH.swap_count, by.BOTH.top_performer, by.BOTH.metrics_window], [130, true, "1h"]);
-    assert.deepEqual([by.TOP.swap_count, by.TOP.metrics_window, by.TOP.tx_per_min], [170, "24h", 2.83], "the open issue: 170 swaps of 24 h read as one hour's");
-    // the model's own candidate tool never shows the figure under the wrong window
-    const seen = toolResultForModel("get_top_candidates", { candidates: [by.BOTH, by.TOP], all_filtered: [by.TOP] }, { screeningWindow: "1h" });
-    assert.equal(seen.candidates[0].tx_per_min, 2.17);
-    assert.ok(!("tx_per_min" in seen.candidates[1]) && seen.candidates[1].metrics_window === "24h" && !("all_filtered" in seen));
-    assert.equal(by.TOP.tx_per_min, 2.83, "the code's own row is not touched");
-  } finally { globalThis.fetch = real; }
-  assert.equal(condensePool(row("X", 60)).metrics_window, "1h");
+  const { by, calls } = await broad({ list: [row("BOTH", 2400), row("TOP", 170), row("GONE", 900)], envelope: [row("BOTH", 130)], reread: () => answer([row("TOP", 12), row("OTHER", 5)]) });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /pool_address=\[TOP,GONE\]&timeframe=1h$/);
+  assert.deepEqual(Object.keys(by).sort(), ["BOTH", "GONE", "TOP"], "a row nobody asked for is not added");
+  assert.deepEqual([by.BOTH.swap_count, by.BOTH.top_performer, by.BOTH.metrics_window], [130, true, "1h"]);
+  assert.deepEqual([by.TOP.swap_count, by.TOP.tx_per_min, by.TOP.top_performer, by.TOP.metrics_window], [12, 0.2, true, "1h"]);
+  assert.deepEqual([by.GONE.swap_count, by.GONE.tx_per_min, by.GONE.metrics_window], [900, 15, "24h"]);
+  // a model never sees the marked figure under the wrong window
+  const seen = toolResultForModel("get_top_candidates", { candidates: [by.TOP, by.GONE], all_filtered: [by.TOP] }, { screeningWindow: "1h" });
+  assert.equal(seen.candidates[0].tx_per_min, 0.2);
+  assert.ok(!("tx_per_min" in seen.candidates[1]) && seen.candidates[1].metrics_window === "24h" && !("all_filtered" in seen));
+});
+
+test("the shared rate gate: paused → no request and the 24h rows; a 429 on the re-read pauses it", async () => {
+  const { createDiscoveryRateGate } = await import("../discovery-rate-gate.js");
+  const gate = createDiscoveryRateGate();
+  const limited = await broad({ list: [row("TOP", 170)], gate, reread: () => answer(null, { ok: false, status: 429, statusText: "Too Many Requests" }) });
+  assert.deepEqual([limited.calls.length, limited.by.TOP.metrics_window, limited.by.TOP.tx_per_min], [1, "24h", 2.83]);
+  assert.ok(gate.isPaused(Date.now()));
+  const paused = await broad({ list: [row("TOP", 170)], gate, reread: () => answer([row("TOP", 12)]) });
+  assert.deepEqual([paused.calls.length, paused.by.TOP.metrics_window], [0, "24h"]);
+});
+
+test("a stalled re-read ends at its deadline and keeps the 24h row", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const p = broad({ list: [row("TOP", 170)], reread: () => new Promise(() => {}) });
+  let out = null;
+  p.then((r) => { out = r; });
+  for (let i = 0; i < 400 && !out; i++) { await new Promise((r) => setImmediate(r)); if (i > 200) t.mock.timers.tick(100); }
+  assert.equal(out?.by.TOP.metrics_window, "24h");
+});
+
+test("no second request when nothing is new or the screening timeframe is 24h", async () => {
+  const same = await broad({ list: [row("BOTH", 2400)], envelope: [row("BOTH", 130)], reread: () => assert.fail("not asked") });
+  assert.equal(same.calls.length, 0);
+  const day = await broad({ list: [row("TOP", 1440)], timeframe: "24h", reread: () => assert.fail("not asked") });
+  assert.deepEqual([day.by.TOP.metrics_window, day.by.TOP.tx_per_min], ["24h", 1]);
+});
+
+test("a token younger than the window is measured over its own age, in admission, fee rate and degen score", async () => {
+  const aged = (min) => ({ token_x: { symbol: "Y", address: `M${min}`, created_at: Date.now() - min * 60_000, market_cap: 1e6 }, token_y: { address: SOL }, tvl: 200_000, active_tvl: 200_000, volume: 400_000, volume_active_tvl_ratio: 2, unique_lps: 10, positions_created: 10, base_token_holders: 900, dlmm_params: { bin_step: 100 } });
+  const { by, scr, config } = await broad({ list: [row("HALF", 90), row("OLD", 90), row("NEW", 90)], reread: () => answer([row("HALF", 90, aged(30)), row("OLD", 90, aged(125)), row("NEW", 90, aged(2))]) });
+  assert.deepEqual([by.HALF.tx_per_min, by.HALF.rate_minutes, by.HALF.swap_count], [3, 30, 90]);
+  assert.deepEqual([by.OLD.tx_per_min, "rate_minutes" in by.OLD], [1.5, false]);
+  assert.equal(by.NEW.rate_minutes, 5, "never under the API's shortest window");
+  assert.ok(scr.degenScore(by.HALF) > scr.degenScore(by.OLD));
+  const r = scr.admitByFeeRate([by.HALF, by.OLD], { screening: { ...config.screening, timeframe: "1h", minTxPerMin: 5, minVolumeTvlRatio: 0.05, minTvl: 100_000, maxTvl: 800_000, minBinStep: 80, maxBinStep: 125 }, limit: 5 });
+  assert.deepEqual(r.admitted.map((x) => x.address), ["HALF"]);
+  assert.ok(Math.abs(r.admitted[0].feeRate - 0.9 * 48) < 0.5);
+  assert.match(r.rejected[0].reason, /tx\/min 1\.50 < 2/);
+});
+
+test("rateMinutes: the window unless the token is younger; unknown or future creation times change nothing", async () => {
+  const { rateMinutes, condensePool } = await import("../tools/screening.js");
+  const at = (min) => NOW - min * 60_000;
+  assert.deepEqual([[60, at(61)], [60, at(60)], [60, at(20)], [60, at(0)], [60, null], [60, undefined], [60, NOW + 9e5], [60, "x"], [5, at(3)], [1440, at(120)]].map(([w, c]) => rateMinutes(w, c, NOW)), [60, 60, 20, 5, 60, 60, 60, 60, 5, 120]);
+  // a row kept on its 24h figures is divided as before
+  assert.equal(condensePool({ ...row("X", 60), _windowTimeframe: "24h", token_x: { created_at: Date.now() - 20 * 60_000 } }).tx_per_min, condensePool(row("X", 60)).tx_per_min);
 });

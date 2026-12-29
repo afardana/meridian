@@ -54,7 +54,7 @@ import { getSolBalance, getWalletBalances, getWalletAddress, getSwapQuote, burnA
 import { closeLimitOrder, inspectLimitOrder, httpStatusForCloseResult, parseCloseLimitOrderBody } from "./tools/limit-order-close.js";
 import { listOpenLimitOrders } from "./limit-orders.js";
 import { renderOrdersMenu, renderOrderCard, renderConfirmOrderCard, renderOrderCloseResult } from "./limit-order-menu.js";
-import { getTopCandidates, degenScore, quoteTokenRejectReason, effectiveAdmitLimit, recheckSharedCandidates } from "./tools/screening.js";
+import { getTopCandidates, degenScore, quoteTokenRejectReason, effectiveAdmitLimit, recheckSharedCandidates, setDiscoveryRateGate } from "./tools/screening.js";
 import { createCandidateShare } from "./candidate-share.js";
 import { readSlotState, opportunityPositionMaxAgeMs } from "./opportunity-poll.js";
 import { candidateBlocks, cycleEvidence, screeningGoal } from "./screener-goal.js"; // what the screener reads
@@ -233,8 +233,10 @@ let _freshLane = null;
 let _freshLaneTimer = null;
 let _freshLaneStore = null;
 // One rate gate for the background readers of the discovery API (the lane and the post-close
-// tracker): a 429 or a low x-ratelimit-remaining on either one's answer pauses both.
+// tracker): a 429 or a low x-ratelimit-remaining on either one's answer pauses both. Screening's re-read
+// of the Top-Performer rows respects and feeds it too.
 const _discoveryRateGate = createDiscoveryRateGate();
+setDiscoveryRateGate(_discoveryRateGate);
 function freshLane() {
   if (_freshLane) return _freshLane;
   _freshLane = createFreshLane({

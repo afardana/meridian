@@ -57,6 +57,24 @@ export const TIMEFRAME_MINUTES = {
 const DEGEN_REFERENCE_MINUTES = 30;
 const PVP_SHORTLIST_LIMIT = 2;
 
+// ── Minutes behind a windowed count ─────────────────────────────────────────
+/** Shortest divisor for a rate: the API's own shortest window. */
+const MIN_RATE_MINUTES = 5;
+/**
+ * The minutes a windowed count (swaps, fees, volume) really covers. A token younger than the window has
+ * only traded for its own life: 60 swaps of a 30-minute-old token in the 1h window are 2 a minute, not 1.
+ * So: the window, or the token's age when that is shorter (never under MIN_RATE_MINUTES; an unknown or
+ * future creation time → the window). For RATES only: a total over the window (volume/TVL) needs no divisor.
+ */
+export function rateMinutes(windowMinutes, tokenCreatedAt, now = Date.now()) {
+  const age = tokenCreatedAt == null ? NaN : (now - Number(tokenCreatedAt)) / 60_000;
+  return age >= 0 && age < windowMinutes ? Math.min(windowMinutes, Math.max(MIN_RATE_MINUTES, age)) : windowMinutes;
+}
+
+// The pause state shared by the readers of the pool-discovery API (discovery-rate-gate.js); set by index.js.
+let _rateGate = null;
+export function setDiscoveryRateGate(gate) { _rateGate = gate || null; }
+
 /**
  * Scales minTxPerMin according to the screening timeframe.
  * Bursts over 5m require higher velocity (e.g. 5.0 tx/min = 25 swaps),
@@ -456,12 +474,13 @@ async function discoverSteadyEnvelope(s, byAddr) {
   }
 }
 
+const TOP_PERFORMERS_TIMEFRAME = "24h";
 /**
  * Top Performers discovery: Ingest top DLMM pools directly from Meteora Top Performers tab.
  * Endpoint: category=top&timeframe=24h&filter_by=pool_type=dlmm
  */
 export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
-  const url = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=24h&filter_by=pool_type=dlmm`;
+  const url = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=pool_type=dlmm`;
   const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
   if (!res.ok) throw new Error(`Top performers API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
@@ -469,36 +488,68 @@ export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
   return rows.filter((p) => p?.pool_address && p.pool_type === "dlmm").slice(0, limit);
 }
 
+/**
+ * Several pools' rows at one timeframe, in ONE request bounded at POOL_DETAIL_TIMEOUT_MS. Not sent while
+ * the shared rate gate is paused; its answer (a 429 too) is noted there. Throws on any failure.
+ */
+export async function fetchPoolsAtTimeframe(addresses, timeframe) {
+  if (_rateGate?.isPaused(Date.now())) throw new Error("discovery API paused after a rate limit");
+  const url = `${POOL_DISCOVERY_BASE}/pools?page_size=${addresses.length}` +
+    `&filter_by=${encodeURIComponent(`pool_address=[${addresses.join(",")}]`)}` +
+    `&timeframe=${timeframe}`;
+  const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Top performers re-read" });
+  _rateGate?.note(res, Date.now());
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const rows = (await res.json())?.data;
+  const asked = new Set(addresses);
+  return (Array.isArray(rows) ? rows : []).filter((p) => asked.has(p?.pool_address));
+}
+
+/**
+ * Adds the Top-Performer pools no other feed returned. The list is asked for over 24 h, so those rows are
+ * read again at the screening timeframe: gates, ranking, degen score and the model then see one window.
+ * A pool without that second reading keeps its 24h row, marked `_windowTimeframe` (metrics_window), and is
+ * judged as before 2026-12-29 (its 24h figures against the screening window's limits).
+ */
 async function discoverTopPerformers(s, byAddr) {
   if (s.topPerformersEnabled === false) return { requests: 0, added: 0 };
   let requests = 0;
-  let added = 0;
+  const extra = [];
   try {
     const limit = Math.max(1, Number(s.topPerformersLimit ?? 10));
     const pools = await fetchMeteoraTopPerformers({ limit });
     requests++;
     for (const p of pools) {
-      if (!p?.pool_address) continue;
-      p._isTopPerformer = true;
-      if (!byAddr.has(p.pool_address)) {
-        // This request is at timeframe=24h and the row is not read again at the screening window: every
-        // windowed field on it (swap_count, volume, fee, fee_active_tvl_ratio, *_change_pct) is over 24 h.
-        // KNOWN OPEN ISSUE (2026-12-29): admission still reads them as the screening window's. The mark only
-        // labels them for the texts a model reads (metrics_window).
-        p._windowTimeframe = "24h";
-        byAddr.set(p.pool_address, p);
-        added++;
-      } else {
-        byAddr.get(p.pool_address)._isTopPerformer = true;
+      const known = byAddr.get(p.pool_address);
+      if (known) known._isTopPerformer = true;
+      else extra.push(p);
+    }
+    if (extra.length === 0) return { requests, added: 0 };
+
+    const reread = new Map();
+    let why = "not in the answer";
+    if (s.timeframe !== TOP_PERFORMERS_TIMEFRAME) {
+      try {
+        requests++;
+        for (const p of await fetchPoolsAtTimeframe(extra.map((p) => p.pool_address), s.timeframe)) reread.set(p.pool_address, p);
+      } catch (err) { why = err.message; }
+    }
+    const kept = [];
+    for (const listed of extra) {
+      const row = reread.get(listed.pool_address) ?? listed;
+      row._isTopPerformer = true;
+      if (row === listed && s.timeframe !== TOP_PERFORMERS_TIMEFRAME) {
+        row._windowTimeframe = TOP_PERFORMERS_TIMEFRAME;
+        kept.push(row.name || row.pool_address.slice(0, 8));
       }
+      byAddr.set(row.pool_address, row);
     }
-    if (added > 0) {
-      log("screening", `[TOP_PERFORMERS] Added ${added} top performer pool(s) from Meteora Top Performers tab`);
-    }
+    log("screening", `[TOP_PERFORMERS] Added ${extra.length} top performer pool(s) from Meteora Top Performers tab` +
+      (kept.length ? ` — ${kept.length} without a ${s.timeframe} reading, judged on 24h figures (${why}): ${kept.join(", ")}` : ""));
   } catch (err) {
     log("screening", `Top performers discovery failed (non-fatal): ${err.message}`);
   }
-  return { requests, added };
+  return { requests, added: extra.length };
 }
 
 /**
@@ -677,7 +728,8 @@ export async function recheckSharedCandidates(candidates, { occupancy = null } =
  * The volume/fee/LP inputs are measured over `config.screening.timeframe`, so they are
  * normalized to a fixed 30m reference window before scoring — the targets are expressed
  * in 30m terms and stay valid even if the timeframe changes (5m, 1h, 24h, …). Liquidity
- * is a level, not a rate, so it is not scaled.
+ * is a level, not a rate, so it is not scaled. A token younger than the timeframe is normalized over its
+ * own age (`rate_minutes`, see rateMinutes).
  */
 export function degenScore(pool, targets = {}) {
   const {
@@ -693,7 +745,7 @@ export function degenScore(pool, targets = {}) {
   const clamp01 = (x) => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0);
 
   // Normalize window-dependent inputs to the 30m reference (rate × scale).
-  const tfMinutes = TIMEFRAME_MINUTES[config.screening.timeframe] || DEGEN_REFERENCE_MINUTES;
+  const tfMinutes = pool.rate_minutes ?? (TIMEFRAME_MINUTES[config.screening.timeframe] || DEGEN_REFERENCE_MINUTES);
   const tfScale = DEGEN_REFERENCE_MINUTES / tfMinutes;
 
   const volRatio = Number(pool.volume_active_tvl_ratio);
@@ -1100,7 +1152,9 @@ export async function fetchAdoptionPoolDetail({
  * Raw API returns ~100+ fields per pool. The LLM only needs ~20.
  */
 export function condensePool(p) {
-  const tfMinutes = TIMEFRAME_MINUTES[config.screening.timeframe] || 5;
+  const windowMinutes = TIMEFRAME_MINUTES[config.screening.timeframe] || 5;
+  // A row kept on its 24h figures (no re-read) is divided as before.
+  const tfMinutes = p._windowTimeframe ? windowMinutes : rateMinutes(windowMinutes, p.token_x?.created_at);
   const txPerMin = p.tx_per_min != null
     ? fix(p.tx_per_min, 2)
     : (p.swap_count != null && tfMinutes > 0 ? fix(p.swap_count / tfMinutes, 2) : null);
@@ -1128,8 +1182,11 @@ export function condensePool(p) {
     // Plan #12: surfaced by the steady-pool (24h) envelope pass, not the 1h burst envelope.
     steady_envelope: !!p._steadyEnvelope,
     top_performer: !!p._isTopPerformer,
-    // What the windowed figures really cover (24h on a Top-Performer row). Label only: no gate reads it.
+    // What the windowed figures cover: 24h on a Top-Performer row that could not be read again at the
+    // screening timeframe. Label only: no gate reads it.
     metrics_window: p._windowTimeframe ?? config.screening.timeframe,
+    // Present only for a token younger than the window: the minutes its rates are measured over.
+    ...(tfMinutes < windowMinutes ? { rate_minutes: fix(tfMinutes, 1) } : {}),
     fee_active_tvl_ratio_24h: p.fee_active_tvl_ratio_24h != null ? fix(p.fee_active_tvl_ratio_24h, 4) : null,
     // 24h fee/TVL under the name the `flow:` candidate line reads (audit 01 §2 — the line
     // previously read a field nothing produced). Only steady-envelope extras carry it.
@@ -1329,11 +1386,11 @@ export function admitByFeeRate(pools, { screening: s, limit } = {}) {
     const velocityReject = () => {
       const volTvl = numeric(p.volume_tvl_ratio) ?? (tvl > 0 && p.volume_window != null ? numeric(p.volume_window) / tvl : null);
       if (minVolTvl > 0 && (volTvl == null || volTvl < minVolTvl)) return `volume/TVL ${volTvl != null ? volTvl.toFixed(4) : "unknown"} < ${minVolTvl}`;
-      const txPerMin = p.tx_per_min != null ? numeric(p.tx_per_min) : (numeric(p.swap_count) != null && tfMinutes > 0 ? numeric(p.swap_count) / tfMinutes : null);
+      const txPerMin = p.tx_per_min != null ? numeric(p.tx_per_min) : (numeric(p.swap_count) != null && tfMinutes > 0 ? numeric(p.swap_count) / (p.rate_minutes ?? tfMinutes) : null);
       if (effectiveMinTx > 0 && (txPerMin == null || txPerMin < effectiveMinTx)) return `tx/min ${txPerMin != null ? txPerMin.toFixed(2) : "unknown"} < ${effectiveMinTx}`;
       return null;
     };
-    const survivor = () => ({ pool: p, name, address: p.pool ?? p.pool_address ?? null, feeRate: feeRate24hEq(p, tfMinutes) ?? -Infinity, scout: false, tvl });
+    const survivor = () => ({ pool: p, name, address: p.pool ?? p.pool_address ?? null, feeRate: feeRate24hEq(p, p.rate_minutes ?? tfMinutes) ?? -Infinity, scout: false, tvl });
     let scout = false;
     let degen = false;
     if (Number.isFinite(minTvl) && minTvl > 0 && tvl > 0 && tvl < minTvl) {

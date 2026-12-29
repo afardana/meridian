@@ -1,5 +1,6 @@
 // Runs the real candidate fetch of the checkout in argv[2] over the universes in argv[3] (JSON) and writes to
-// argv[4] everything admission and the opportunity poll derive from them. No network.
+// argv[4] everything admission and the opportunity poll derive from them. No network. argv[5] = "oracle": the
+// Top-Performer list itself carries the screening window's figures (except for the pools in U.missing).
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,17 +12,27 @@ const root = path.resolve(process.argv[2]);
 const load = (f) => import(pathToFileURL(path.join(root, f)));
 const { now, universes } = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 Date.now = () => now;
+const oracle = process.argv[5] === "oracle";
 let U = null;
-const requests = [];
+const requests = [], rereads = [];
 globalThis.fetch = async (url) => {
   const u = decodeURIComponent(String(url));
   if (!u.includes("pool-discovery-api")) throw new Error("no network in tests");
+  const at1h = (a) => ({ ...U.pools.find((p) => p.pool_address === a), ...U.hour[a] });
+  const batch = /filter_by=pool_address=\[([^\]]*)\]/.exec(u)?.[1];
+  if (batch) {
+    rereads.push(u);
+    if (U.reread === "throws") throw new Error("connection reset");
+    const ok = U.reread !== "http500";
+    const data = batch.split(",").filter((a) => !U.missing.includes(a)).map(at1h);
+    return { ok, status: ok ? 200 : 500, statusText: "x", headers: new Headers(), json: async () => ({ data: structuredClone(data) }) };
+  }
   requests.push(u.replace(/created_at[<>]=\d+/g, "created_at"));
   const one = /filter_by=pool_address=(\w+)/.exec(u)?.[1];
   const hour = u.includes("timeframe=1h") || u.includes("timeframe=5m");
   let data;
   if (one) data = U.pools.filter((p) => p.pool_address === one).map((p) => ({ ...p, ...(hour ? U.hour[one] : {}) }));
-  else if (u.includes("filter_by=pool_type=dlmm")) data = U.top.map((a) => U.pools.find((p) => p.pool_address === a)); // Top Performers, 24h
+  else if (u.includes("filter_by=pool_type=dlmm")) data = U.top.map((a) => (oracle && !U.missing.includes(a) ? at1h(a) : U.pools.find((p) => p.pool_address === a))); // Top Performers, 24h
   else if (hour) data = U.envelope.map((a) => ({ ...U.pools.find((p) => p.pool_address === a), ...U.hour[a] }));
   else data = U.steady.map((a) => U.pools.find((p) => p.pool_address === a));
   return { ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => ({ data: structuredClone(data) }) };
@@ -42,5 +53,5 @@ for (U of universes) {
   out.push({ r, degen: r.candidates.map(degen), best: r.candidates.map(score), trigger, text: r.candidates.map((c) => same.tokenScoreText(c, degen)) });
 }
 const dropLabel = (k, v) => (k === "metrics_window" ? undefined : v);
-fs.writeFileSync(process.argv[4], JSON.stringify({ out, requests, funnel: logs.filter((l) => /funnel\[rank\]|DEGEN_LANE|TOP_PERFORMERS|SCOUT|POOL_FEE/.test(l)).map((l) => l.replace(/^\[[^\]]+\] /, "")) }, dropLabel));
+fs.writeFileSync(process.argv[4], JSON.stringify({ out, requests, rereads, funnel: logs.filter((l) => /funnel\[rank\]|DEGEN_LANE|SCOUT|POOL_FEE/.test(l)).map((l) => l.replace(/^\[[^\]]+\] /, "")) }, dropLabel));
 process.exit(0);

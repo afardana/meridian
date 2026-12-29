@@ -1,7 +1,7 @@
 import { writeUserConfigAtomic } from "../user-config-io.js"; // atomic user-config.json write (update_config)
 import { withActivity, isDraining } from "../tx-activity.js"; // in-flight count for /command/health + shutdown (D2)
 import { exitSwapEarlyEnabled, createEarlyExitSwap, unwrapSettled, processEarlySwapAfterFailedClose, swapSolReceivedRaw } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
-import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
+import { getPoolDetail, getTopCandidates, getTopPerformerHint, getMinTxPerMinForTimeframe, rateMinutes, RUG_FLOOR_TVL, quoteTokenRejectReason } from "./screening.js";
 import {
   getActiveBin,
   deployPosition,
@@ -152,7 +152,8 @@ function poolDetailTxPerMin(pool, timeframe = config.screening.timeframe || "1h"
   const direct = numberOrNull(pool?.tx_per_min);
   if (direct != null) return direct;
   const swapCount = numberOrNull(pool?.swap_count);
-  const tfMinutes = TIMEFRAME_MINUTES[timeframe] || 60;
+  // As at admission: a token younger than the window is measured over its own age.
+  const tfMinutes = rateMinutes(TIMEFRAME_MINUTES[timeframe] || 60, pool?.token_x?.created_at);
   if (swapCount != null && tfMinutes > 0) {
     return swapCount / tfMinutes;
   }

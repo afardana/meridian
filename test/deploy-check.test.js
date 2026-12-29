@@ -93,6 +93,10 @@ test("slots, duplicates and the texts of the line", async () => {
   current = row({ swap_count: 79 });
   const slow = await at();
   assert.equal(deployCheckLine(slow, slow.at), "deploy_check (0 s old): WOULD BE REFUSED — Pool tx/min 1.32 is below minTxPerMin 2. (2 is the minimum over the 1h window; the configured 5 applies to 5m)");
+  // the same 79 swaps of a token that is 30 minutes old: 2.63 a minute over its own life (rateMinutes)
+  current = row({ swap_count: 79 });
+  current.token_x = { ...current.token_x, created_at: Date.now() - 30 * 60_000 };
+  assert.equal((await at()).reason ?? null, null);
   current = row({ tvl: 14_708 });
   assert.equal((await at()).reason, "Pool TVL $14,708 is below the $15,000 minimum of the degen lane (the normal lane starts at minTvl $100,000).");
 });
