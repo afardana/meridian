@@ -1308,6 +1308,8 @@ export async function deployPosition({
   first_entry = null,
   first_entry_strict = null,
   organic_score_exact_75 = null,
+  // Top Performers lists that named the pool (executor-injected, top-lists.js); record only.
+  top_source = null,
   // Entry-range capture (executor-injected, pump-gate.js): position of the price in the pool's last ≤ 24 h.
   entry_pool_age_h = null,
   entry_runup_from_low_pct = null,
@@ -1677,6 +1679,7 @@ export async function deployPosition({
     first_entry,
     first_entry_strict,
     organic_score_exact_75,
+    top_source,
     entry_pool_age_h,
     entry_runup_from_low_pct,
     entry_off_high_pct,

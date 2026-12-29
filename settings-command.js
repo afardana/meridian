@@ -34,6 +34,7 @@ import { createHash } from "node:crypto";
 import { normalizeLlmModel } from "./config.js"; // (settings-menu.js already loads it)
 import { isGatewayRoleModel } from "./llm-router.js";
 import { SETTINGS_PAGES, settingHelp } from "./settings-help.js";
+import { topWindowsText } from "./top-lists.js";
 import { allMenuKeys, settingValue, storedSettingValue, parseMenuInput } from "./settings-menu.js";
 
 // Operator-only families. Deliberately narrow: `maxPositionsExcludeHold` (a Risk-page item that
@@ -73,6 +74,10 @@ function plainCheck(check) {
 /** A served value in the shape its help entry's kind allows, else undefined. */
 export function valueForKind(entry, v) {
   if (v === null || v === undefined) return null; // unset / "off": null reveals nothing
+  if (entry.list === true) { // a list setting: served as the menu's own "1h,2h,24h" form, or not at all
+    const text = topWindowsText(v);
+    return entry.choices.includes(text) ? text : undefined;
+  }
   const base = servableSettingValue(v);
   if (base === undefined) return undefined;
   if (entry.kind === "toggle") return typeof base === "boolean" ? base : undefined;

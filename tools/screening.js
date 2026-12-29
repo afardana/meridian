@@ -12,6 +12,7 @@ import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
 import { degenLaneConfig, tvlLaneOf } from "../tvl-lane.js";
 import { byFeeTier, deployRefusalOf, feeTierPct, noteEligiblePools, sameTokenPreference } from "../same-token-pool.js";
+import { mergeTopLists, noteTopSource, tokenAgeAllowed, topListUrl, topWindows } from "../top-lists.js";
 import { postStopVerdict } from "../post-stop-cooldown.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 
@@ -475,13 +476,13 @@ async function discoverSteadyEnvelope(s, byAddr) {
 }
 
 const TOP_PERFORMERS_TIMEFRAME = "24h";
+const TOP_PERFORMERS_URL = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=pool_type=dlmm`;
 /**
  * Top Performers discovery: Ingest top DLMM pools directly from Meteora Top Performers tab.
  * Endpoint: category=top&timeframe=24h&filter_by=pool_type=dlmm
  */
 export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
-  const url = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=pool_type=dlmm`;
-  const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
+  const res = await fetchWithDeadline(TOP_PERFORMERS_URL, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
   if (!res.ok) throw new Error(`Top performers API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   const rows = Array.isArray(data?.data) ? data.data : [];
@@ -505,47 +506,110 @@ export async function fetchPoolsAtTimeframe(addresses, timeframe) {
   return (Array.isArray(rows) ? rows : []).filter((p) => asked.has(p?.pool_address));
 }
 
+/** The limits the envelope is fetched with, as filter clauses for a 1h / 2h list; the fee and volume minimums are the lists' own. */
+function topListLimits(s, now) {
+  return [
+    "base_token_has_critical_warnings=false",
+    "quote_token_has_critical_warnings=false",
+    s.excludeHighSupplyConcentration ? "base_token_has_high_supply_concentration=false" : null,
+    "base_token_has_high_single_ownership=false",
+    `base_token_market_cap>=${RANK_ENVELOPE.minMcap}`,
+    `base_token_market_cap<=${RANK_ENVELOPE.maxMcap}`,
+    `base_token_holders>=${RANK_ENVELOPE.minHolders}`,
+    `tvl>=${RANK_ENVELOPE.minTvl}`,
+    `dlmm_bin_step>=${s.minBinStep}`,
+    `dlmm_bin_step<=${s.maxBinStep}`,
+    s.minTokenAgeHours != null ? `base_token_created_at<=${now - s.minTokenAgeHours * 3_600_000}` : null,
+    s.maxTokenAgeHours != null ? `base_token_created_at>=${now - s.maxTokenAgeHours * 3_600_000}` : null,
+  ].filter(Boolean);
+}
+
 /**
- * Adds the Top-Performer pools no other feed returned. The list is asked for over 24 h, so those rows are
- * read again at the screening timeframe: gates, ranking, degen score and the model then see one window.
- * A pool without that second reading keeps its 24h row, marked `_windowTimeframe` (metrics_window), and is
- * judged as before 2026-12-29 (its 24h figures against the screening window's limits).
+ * The lists of `windows`, all at once inside one POOL_DETAIL_TIMEOUT_MS, up to `limit` pools each. A list
+ * that fails is left out; none is asked for while the shared rate gate is paused.
+ * → { lists: [{ window, rows }], requests, failed: [text] }
+ */
+async function fetchTopLists(windows, limit, s) {
+  if (_rateGate?.isPaused(Date.now())) return { lists: [], requests: 0, failed: ["discovery API paused after a rate limit"] };
+  const now = Date.now();
+  const age = { minHours: s.minTokenAgeHours, maxHours: s.maxTokenAgeHours };
+  const read = async (window) => {
+    const own = window === TOP_PERFORMERS_TIMEFRAME;
+    const url = own ? TOP_PERFORMERS_URL : topListUrl(POOL_DISCOVERY_BASE, window, topListLimits(s, now));
+    const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Top performers" });
+    _rateGate?.note(res, Date.now());
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const data = (await res.json())?.data;
+    const rows = (Array.isArray(data) ? data : []).filter((p) => p?.pool_address && p.pool_type === "dlmm");
+    if (own) return rows.slice(0, limit); // as before: the first rows, whatever they are
+    return rows.filter((p) => quoteTokenRejectReason(p) == null && Number(p.tvl) >= RANK_ENVELOPE.minTvl && tokenAgeAllowed(p.token_x?.created_at, age, now)).slice(0, limit);
+  };
+  const done = await Promise.allSettled(windows.map(read));
+  const lists = [], failed = [];
+  done.forEach((r, i) => (r.status === "fulfilled" ? lists.push({ window: windows[i], rows: r.value }) : failed.push(`${windows[i]}: ${r.reason?.message || r.reason}`)));
+  return { lists, requests: windows.length, failed };
+}
+
+/**
+ * Adds the pools of the Top Performers lists (topPerformersWindows) that no other feed returned. A row not
+ * read over the screening window is read again at it, in one request: gates, ranking, degen score and the
+ * model then see one window. Without that second reading it keeps its own window's figures, marked
+ * `_windowTimeframe` (metrics_window), judged against the screening window's limits.
+ *
+ * A pool of the 24h list is a "top performer" as it always was (no token-age limit, no −20 % price-fall
+ * rule, 69-bin hint); the 1h and 2h lists give no such exemption. Which lists named a pool is recorded.
  */
 async function discoverTopPerformers(s, byAddr) {
-  if (s.topPerformersEnabled === false) return { requests: 0, added: 0 };
+  const windows = topWindows(s);
+  if (!windows.length) return { requests: 0, added: 0 };
+  const only24h = windows.length === 1 && windows[0] === TOP_PERFORMERS_TIMEFRAME; // exactly the behaviour before the other lists
   let requests = 0;
   const extra = [];
   try {
     const limit = Math.max(1, Number(s.topPerformersLimit ?? 10));
-    const pools = await fetchMeteoraTopPerformers({ limit });
-    requests++;
-    for (const p of pools) {
-      const known = byAddr.get(p.pool_address);
-      if (known) known._isTopPerformer = true;
-      else extra.push(p);
+    let lists, failed = [];
+    if (only24h) {
+      lists = [{ window: TOP_PERFORMERS_TIMEFRAME, rows: await fetchMeteoraTopPerformers({ limit }) }];
+      requests++;
+    } else {
+      const got = await fetchTopLists(windows, limit, s);
+      ({ lists, failed } = got);
+      requests += got.requests;
     }
+    for (const t of mergeTopLists(lists, s.timeframe)) {
+      const known = byAddr.get(t.pool_address);
+      if (known && t.from24h) known._isTopPerformer = true;
+      if (known && !only24h) known._topLists = t.lists;
+      if (!only24h) noteTopSource(t.pool_address, t.lists, !known && !t.from24h);
+      if (!known) extra.push(t);
+    }
+    if (failed.length) log("screening", `[TOP_PERFORMERS] list(s) not read (the others are used): ${failed.join("; ")}`);
     if (extra.length === 0) return { requests, added: 0 };
 
     const reread = new Map();
     let why = "not in the answer";
-    if (s.timeframe !== TOP_PERFORMERS_TIMEFRAME) {
+    const again = extra.filter((t) => t.window !== s.timeframe).map((t) => t.pool_address);
+    if (again.length) {
       try {
         requests++;
-        for (const p of await fetchPoolsAtTimeframe(extra.map((p) => p.pool_address), s.timeframe)) reread.set(p.pool_address, p);
+        for (const p of await fetchPoolsAtTimeframe(again, s.timeframe)) reread.set(p.pool_address, p);
       } catch (err) { why = err.message; }
     }
     const kept = [];
-    for (const listed of extra) {
-      const row = reread.get(listed.pool_address) ?? listed;
-      row._isTopPerformer = true;
-      if (row === listed && s.timeframe !== TOP_PERFORMERS_TIMEFRAME) {
-        row._windowTimeframe = TOP_PERFORMERS_TIMEFRAME;
-        kept.push(row.name || row.pool_address.slice(0, 8));
+    for (const t of extra) {
+      const row = reread.get(t.pool_address) ?? t.row;
+      if (t.from24h) row._isTopPerformer = true;
+      if (!only24h) row._topLists = t.lists;
+      if (row === t.row && t.window !== s.timeframe) {
+        row._windowTimeframe = t.window;
+        kept.push((row.name || row.pool_address.slice(0, 8)) + (only24h ? "" : ` (${t.window})`));
       }
       byAddr.set(row.pool_address, row);
     }
-    log("screening", `[TOP_PERFORMERS] Added ${extra.length} top performer pool(s) from Meteora Top Performers tab` +
-      (kept.length ? ` — ${kept.length} without a ${s.timeframe} reading, judged on 24h figures (${why}): ${kept.join(", ")}` : ""));
+    log("screening", (only24h
+      ? `[TOP_PERFORMERS] Added ${extra.length} top performer pool(s) from Meteora Top Performers tab`
+      : `[TOP_PERFORMERS] Added ${extra.length} pool(s) from the Top Performers lists (${windows.map((w) => `${w} ${extra.filter((t) => t.lists.includes(w)).length}`).join(", ")}; ${extra.filter((t) => !t.from24h).length} not on the 24h list)`) +
+      (kept.length ? ` — ${kept.length} without a ${s.timeframe} reading, judged on ${only24h ? "24h" : "their list's"} figures (${why}): ${kept.join(", ")}` : ""));
   } catch (err) {
     log("screening", `Top performers discovery failed (non-fatal): ${err.message}`);
   }
@@ -1182,8 +1246,10 @@ export function condensePool(p) {
     // Plan #12: surfaced by the steady-pool (24h) envelope pass, not the 1h burst envelope.
     steady_envelope: !!p._steadyEnvelope,
     top_performer: !!p._isTopPerformer,
-    // What the windowed figures cover: 24h on a Top-Performer row that could not be read again at the
-    // screening timeframe. Label only: no gate reads it.
+    // Top Performers lists that named the pool (absent on none, and while only the 24h list is read).
+    ...(p._topLists?.length ? { top_lists: [...p._topLists] } : {}),
+    // What the windowed figures cover: 24h (or 2h) on a Top-Performer row that could not be read again at
+    // the screening timeframe. Label only: no gate reads it.
     metrics_window: p._windowTimeframe ?? config.screening.timeframe,
     // Present only for a token younger than the window: the minutes its rates are measured over.
     ...(tfMinutes < windowMinutes ? { rate_minutes: fix(tfMinutes, 1) } : {}),

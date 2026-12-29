@@ -362,7 +362,7 @@ const WRITABLE = [
   "toxicConversionEnabled", "toxicConversionThresholdPct",
   "strategy", "minBinsBelow", "maxBinsBelow", "rebalanceMaxCount", "rebalanceBinsBelow", "rebalanceBinsAbove",
   "topPerformersEnabled", "topPerformersRequireTrend", "topPerformerTrendTimeframe", "topPerformersMinTvl",
-  "topPerformersLimit", "topPerformerTrendCandles", "minTxPerMin", "minVolumeTvlRatio", "blockPvpSymbols",
+  "topPerformersLimit", "topPerformersWindows", "topPerformerTrendCandles", "minTxPerMin", "minVolumeTvlRatio", "blockPvpSymbols",
   "degenLaneMode", "degenMinTvlUsd", "degenMaxPoolSharePct", "degenGraceMinutes", // 2026-12-27, operator: tunable from the menu
   "runupEntryMode", "runupEntryMinChangePct", "runupEntryBinsBelow", "runupEntryBinsAbove", "runupEntryMaxImpactPct", "runupEntryRangeMode", // 2026-12-28, operator: tunable from the menu
   "degenMaxBotHoldersPct", // 2026-12-28, operator: own bot-holder limit on the degen lane

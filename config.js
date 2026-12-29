@@ -18,6 +18,7 @@ import { tvlFloorDistressConfig, setTvlDistressWarn } from "./tvl-floor-distress
 import { tvlFloorLiquidityConfig, setTvlLiquidityWarn } from "./tvl-floor-liquidity.js";
 import { straddleDecisionMode } from "./straddle-decision.js";
 import { degenLaneConfig, readDegenBotHolders, setDegenLaneWarn, DEGEN_DEFAULT_MIN_TVL_USD, DEGEN_DEFAULT_GRACE_MIN } from "./tvl-lane.js";
+import { parseTopWindows } from "./top-lists.js";
 import { setRunupEntryWarn, runupEntryConfig, RUNUP_DEFAULTS } from "./runup-entry.js";
 import { log } from "./logger.js";
 import { postStopCooldownConfig, POST_STOP_COOLDOWN_MODES } from "./post-stop-cooldown.js";
@@ -183,7 +184,9 @@ export const config = {
     category:          u.category          ?? "trending",
     minTokenFeesSol:   u.minTokenFeesSol   ?? 30,  // global fees paid (priority+jito tips). below = bundled/scam
     topPerformersEnabled: u.topPerformersEnabled ?? true,
-    topPerformersLimit:   u.topPerformersLimit   ?? 10,
+    topPerformersLimit:   u.topPerformersLimit   ?? 10, // per list
+    // Which Top Performers lists are read (top-lists.js); [] = none, as topPerformersEnabled false.
+    topPerformersWindows: parseTopWindows(u.topPerformersWindows),
     topPerformersMinTvl:  u.topPerformersMinTvl  ?? 15_000,
     topPerformersRequireTrend: u.topPerformersRequireTrend ?? true,
     topPerformerTrendTimeframe: u.topPerformerTrendTimeframe ?? "5m",
@@ -1276,6 +1279,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (fresh.minIntelScore    != null) s.minIntelScore    = fresh.minIntelScore;
     if (fresh.topPerformersEnabled !== undefined) s.topPerformersEnabled = fresh.topPerformersEnabled;
     if (fresh.topPerformersLimit   != null) s.topPerformersLimit   = fresh.topPerformersLimit;
+    if (overrides == null || fresh.topPerformersWindows !== undefined) s.topPerformersWindows = parseTopWindows(fresh.topPerformersWindows);
     if (fresh.topPerformersMinTvl  != null) s.topPerformersMinTvl  = fresh.topPerformersMinTvl;
     if (fresh.topPerformersRequireTrend !== undefined) s.topPerformersRequireTrend = fresh.topPerformersRequireTrend;
     if (fresh.topPerformerTrendTimeframe != null) s.topPerformerTrendTimeframe = fresh.topPerformerTrendTimeframe;

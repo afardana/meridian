@@ -25,6 +25,7 @@ import { tvlFloorExitConfig } from "./tvl-floor-exit.js";
 import { tvlFloorDistressConfig } from "./tvl-floor-distress.js";
 import { tvlFloorLiquidityConfig } from "./tvl-floor-liquidity.js";
 import { runupEntryConfig } from "./runup-entry.js";
+import { topWindowsText } from "./top-lists.js";
 import { SETTINGS_HELP, SETTINGS_PAGES, settingHelp } from "./settings-help.js";
 
 export const MENU_OUTDATED = "Menu outdated — reopen /settings";
@@ -69,6 +70,7 @@ export function settingValue(key, cfg = config) {
     blockPvpSymbols: cfg.screening?.blockPvpSymbols,
     topPerformersEnabled: cfg.screening?.topPerformersEnabled,
     topPerformersLimit: cfg.screening?.topPerformersLimit,
+    topPerformersWindows: topWindowsText(cfg.screening?.topPerformersWindows),
     topPerformersMinTvl: cfg.screening?.topPerformersMinTvl,
     topPerformersRequireTrend: cfg.screening?.topPerformersRequireTrend,
     topPerformerTrendTimeframe: cfg.screening?.topPerformerTrendTimeframe,
@@ -251,6 +253,7 @@ function pageRows(page, cfg) {
       return [
         [toggleButton("topPerformersEnabled", cfg), toggleButton("topPerformersRequireTrend", cfg)],
         choiceRow("topPerformerTrendTimeframe", cfg),
+        choiceRow("topPerformersWindows", cfg),
         [inputButton("topPerformersMinTvl", cfg), inputButton("topPerformersLimit", cfg)],
         i("topPerformerTrendCandles"),
         [inputButton("minTxPerMin", cfg), inputButton("minVolumeTvlRatio", cfg)],

@@ -179,7 +179,7 @@ export const SETTINGS_HELP = Object.freeze({
   // ─── Screen ─────────────────────────────────────────────────────────────
   topPerformersEnabled: {
     label: "Top Performers", page: "screen", kind: "toggle",
-    help: "Adds up to Top limit pools from Meteora's Top Performers (24h) list to each screening's candidates. They pass the same safety gates as any pool, except the −20 % window-dump rule. One that is deployed without bins from the model gets 69 bins spot, overriding Min / Max bins and Strategy for that deploy.",
+    help: "Adds up to Top limit pools from each of Meteora's Top Performers lists chosen in Top lists to each screening's candidates. They pass the same safety gates as any pool; only a pool of the 24h list is exempt from the −20 % window-dump rule and the token age limits. A 24h-list pool that is deployed without bins from the model gets 69 bins spot, overriding Min / Max bins and Strategy for that deploy.",
     accepts: "tap to switch on / off",
   },
   topPerformersRequireTrend: {
@@ -198,10 +198,15 @@ export const SETTINGS_HELP = Object.freeze({
     help: "Inert: no code reads this key. Top Performers are held to the same TVL rules as every other pool (the $10,000 rug floor and minTvl).",
     accepts: "a $ amount, 0 or more (no effect)",
   },
+  topPerformersWindows: {
+    label: "Top lists", page: "screen", kind: "choice", choices: ["1h,2h,24h", "1h,2h", "24h"], button: "Top", list: true,
+    help: "Which of Meteora's Top Performers lists are read. The 1h and 2h lists show what earns fees right now; their pools must meet the token age limits and every other limit, so tokens younger than Min token age stay out. The 24h list was the only one before and has no token age limit. Each list is one more request per screening. Off: switch Top Performers off.",
+    accepts: "1h,2h,24h or 1h,2h or 24h",
+  },
   topPerformersLimit: {
     label: "Top limit", page: "screen", kind: "number", unit: "", digits: 0,
     check: { min: 1, max: 20, integer: true },
-    help: "How many pools from the Top Performers list are added per screening (one request returns at most 20). Ignored while Top Performers is off.",
+    help: "How many pools from each Top Performers list are added per screening (one request returns at most 20). Ignored while Top Performers is off.",
     accepts: "a whole number from 1 to 20",
   },
   topPerformerTrendCandles: {

@@ -44,7 +44,7 @@ const logs = [];
 console.log = console.error = (...a) => logs.push(a.join(" "));
 const out = [];
 for (U of universes) {
-  Object.assign(config.screening, U.screening);
+  Object.assign(config.screening, U.screening, { topPerformersWindows: ["24h"] }); // the 24h list alone; the others: test/top-lists.test.js
   const r = await scr.getTopCandidates({ limit: 10 });
   const degen = (p) => scr.degenScore(p, config.opportunity);
   const score = (c) => same.tokenBestScore(c, degen);

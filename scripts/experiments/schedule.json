@@ -188,6 +188,15 @@
       "on_met_kind": "operator_decision", "operator_question": null,
       "config_keys": ["runupEntryMode", "runupEntryMinChangePct", "runupEntryBinsBelow", "runupEntryBinsAbove", "runupEntryMaxImpactPct"]
     },
+    "top-lists": {
+      "by": "records", "recheck_days": 7,
+      "how": "grade.js on the daily export (report_top_lists). report_by = 21 days after the registration: move it to 21 days after the first recorded close",
+      "need": { "metric": "bot closes of entries only the 1h / 2h Top Performers lists supplied (top_lists_only)", "target": 20 },
+      "time_arm": null, "report_by": "2027-01-19",
+      "on_met": "report to the operator: keep the lists, or a proposal for topPerformersWindows [\"24h\"] (never automatic)",
+      "on_met_kind": "operator_decision", "operator_question": null,
+      "config_keys": ["topPerformersWindows", "topPerformersEnabled", "topPerformersLimit"]
+    },
     "position-agent": {
       "by": "records", "recheck_days": 7,
       "how": "node scripts/experiments/position-agent-table.js --input <export> --pg (or --journal agent-decisions.jsonl); pass rule and tripwires in docs/experiments/position-agent.md. report_by = 21 days after the registration: move it to 14 days after the first decision in mode on",

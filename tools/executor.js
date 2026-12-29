@@ -73,6 +73,7 @@ import { firstEntryProbationConfig, FIRST_ENTRY_PROBATION_MODES } from "../first
 import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, sameTokenPreference } from "../same-token-pool.js";
+import { topSourceOf, topWindowsInput } from "../top-lists.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupRangeNoteText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
@@ -561,6 +562,9 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
     post_stop_block_until: postStop ? postStop.blockUntil : null,
     post_stop_gate_would_skip: postStop ? postStop.wouldSkip : null,
   };
+  // Top Performers lists that named this pool lately (top-lists.js): record only.
+  const topSource = args?.existing_position === true ? null : topSourceOf(args.pool_address);
+  if (topSource) entryMarketData.top_source = topSource;
   // 24h pump gate capture (pump-gate.js): the 24h change at entry + the shadow verdict,
   // so the gate can be graded from perf records. Usually a cache hit from screening;
   // fail-open (null) and never blocks the deploy here.
@@ -1129,6 +1133,7 @@ const toolMap = {
       // Meteora Top Performers
       topPerformersEnabled: ["screening", "topPerformersEnabled"],
       topPerformersLimit: ["screening", "topPerformersLimit"],
+      topPerformersWindows: ["screening", "topPerformersWindows"],
       topPerformersMinTvl: ["screening", "topPerformersMinTvl"],
       topPerformersRequireTrend: ["screening", "topPerformersRequireTrend"],
       topPerformerTrendTimeframe: ["screening", "topPerformerTrendTimeframe"],
@@ -1339,6 +1344,10 @@ const toolMap = {
         const other = otherKey && (isValidRunupValue(otherKey, changes[otherKey]) ? changes[otherKey] : config.screening[otherKey]);
         if (!isValidRunupValue(match[0], val, { other })) { unknown.push(key); continue; }
         normalizedVal = val === null ? null : Number(val);
+      }
+      if (match[0] === "topPerformersWindows") {
+        normalizedVal = topWindowsInput(val); // a list or "1h,2h"; an unknown entry is refused
+        if (!normalizedVal) { unknown.push(key); continue; }
       }
       if (match[0] === "degenLaneMode" && !isValidDegenValue(match[0], val)) { unknown.push(key); continue; }
       if (match[0] === "degenMaxBotHoldersPct") {
@@ -2838,6 +2847,7 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       // The model's range for a run-up entry (runup_bins_*): read here, never an argument of the deploy itself.
       const askedRunup = { below: args.runup_bins_below, above: args.runup_bins_above };
       delete args.runup_bins_below; delete args.runup_bins_above;
+      delete args.top_source; // the executor's own (top-lists.js), never a caller's
       const botsRange = rangeIsBotsChoice(args, defaultRange, config.strategy.strategy);
       if (modelCall) fillDeployFacts(args, modelCall.poolFacts);
       // existing_position is set only by the rebalance check below — never taken from tool args.

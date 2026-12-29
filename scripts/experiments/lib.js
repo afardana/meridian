@@ -1441,7 +1441,33 @@ function reportRunupEntry(def, records, { now = Date.now() } = {}) {
   };
 }
 
+/**
+ * Entries that only the 1h / 2h Top Performers lists supplied (docs/experiments/top-lists.md). Entries that
+ * another feed had as well are context: the lists did not bring them. Report only.
+ */
+function reportTopLists(def, records, { now = Date.now() } = {}) {
+  const bot = records.filter((r) => !isRebalanceLeg(r) && recordOwner(r) === "bot" && Array.isArray(r.top_lists) && r.top_lists.length);
+  const mine = bot.filter((r) => r.top_lists_only === true);
+  const nets = mine.map((r) => netSol(r) ?? 0);
+  const net = nets.reduce((a, b) => a + b, 0);
+  const since = bot.length ? Math.min(...bot.map(tsOf)) : null;
+  const days = since == null ? null : (now - since) / DAY_MS;
+  const due = mine.length >= 20 || (days != null && days >= 21);
+  const checks = { net_positive: mine.length ? net > 0 : null, net_positive_without_best: mine.length ? net - Math.max(...nets) > 0 : null };
+  const others = bot.filter((r) => r.top_lists_only !== true);
+  return {
+    n: mine.length, days: days == null ? null : r4(days), net_sol: r6(net), net_sol_without_best: mine.length ? r6(net - Math.max(...nets)) : null,
+    disasters: mine.filter(isDisaster).length,
+    entries: mine.map((r) => ({ ...recordRef(r), lists: r.top_lists, net_sol: r6(netSol(r)), pnl_pct: num(r.pnl_pct), entry_tvl: num(r.entry_tvl) })),
+    also_in_other_feeds: { n: others.length, net_sol: r6(others.reduce((a, r) => a + (netSol(r) ?? 0), 0)) },
+    review_due: due, ...checks,
+    keep: due ? Object.values(checks).every((v) => v === true) : null,
+    note: "review at 20 closes of entries only the 1h / 2h lists supplied, or 21 days after the first recorded close; keep = both checks, otherwise a proposal for topPerformersWindows [\"24h\"] — the operator decides, never automatic",
+  };
+}
+
 const REPORTERS = {
+  report_top_lists: reportTopLists,
   report_position_agent: (def, records, { now }) => gradePositionAgent({ records, now }),
   report_runup_entry: reportRunupEntry,
   report_straddle_llm: reportStraddleLlm,

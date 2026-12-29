@@ -21,11 +21,11 @@ import { trackedLpWalletCount } from "./smart-wallets.js";
 // The degen-lane settings (tvl-lane.js) are mechanical: no model decision needs them, so they are
 // left out and the MANAGER / GENERAL prompts are unchanged by the lane (the SCREENER gets one
 // sentence and a candidate line, in enforce only). Same for the same-token pool preference and the
-// run-up entry (runup-entry.js).
+// run-up entry (runup-entry.js) and the Top Performers lists read (top-lists.js).
 function screeningForPrompt() {
   const {
     degenLaneMode, degenMinTvlUsd, degenMaxPoolSharePct, degenMaxBotHoldersPct, sameTokenPoolPreference,
-    runupEntryMode, runupEntryMinChangePct, runupEntryBinsBelow, runupEntryBinsAbove, runupEntryMaxImpactPct, runupEntryRangeMode, ...rest
+    runupEntryMode, runupEntryMinChangePct, runupEntryBinsBelow, runupEntryBinsAbove, runupEntryMaxImpactPct, runupEntryRangeMode, topPerformersWindows, ...rest
   } = config.screening; // eslint-disable-line no-unused-vars
   return rest;
 }

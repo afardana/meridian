@@ -41,6 +41,7 @@ import { exitFamilyFromReason } from "./exit-family.js";
 import { ownerTag } from "./owner-tag.js";
 import { straddleLeftoverRecordField } from "./straddle-flow.js";
 import { runupRecordFields } from "./runup-entry.js";
+import { topSourceFields } from "./top-lists.js";
 import { straddleDecisionRecordFields } from "./straddle-decision.js";
 import { config } from "./config.js";
 import { holdTakeProfitRecordField, holdTakeProfitConfig } from "./hold-take-profit.js";
@@ -277,6 +278,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     entry_mcap: tracked.entry_mcap ?? null,
     entry_tvl: tracked.entry_tvl ?? null,
     ...(tracked.tvl_lane ? { tvl_lane: tracked.tvl_lane } : {}), // "degen" | "normal" (tvl-lane.js); absent = never stamped
+    ...topSourceFields({ lists: tracked.top_lists, only: tracked.top_lists_only }), // Top Performers lists behind the entry; absent = none
     ...runupRecordFields(tracked), // entry_shape, runup_entry, runup_entry_shadow (runup-entry.js); absent on every other entry
     entry_volume: tracked.entry_volume ?? null,
     entry_holders: tracked.entry_holders ?? null,

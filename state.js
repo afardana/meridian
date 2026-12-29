@@ -35,6 +35,7 @@ import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guar
 import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
+import { topSourceFields } from "./top-lists.js";
 import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, laneOfRecord, noteAdoptionGraceEnded, tvlLaneOf } from "./tvl-lane.js";
 import { isManualOwner } from "./owner-tag.js";
 import { modeFor } from "./rule-mode.js";
@@ -1477,6 +1478,8 @@ function newTrackedRow({
   // Degen lane (tvl-lane.js): a rebalance child inherits its parent's frozen lane; every other
   // row is stamped from entry_tvl here, or later (stampTvlLane) when entry_tvl arrives.
   tvl_lane = null,
+  // Top Performers lists behind this entry (top-lists.js) → top_lists / top_lists_only; record only.
+  top_source = null,
   // Plan #15: Meteora lifetime deposits/withdrawals/fees of the account at
   // adoption time. Close paths subtract it so an adopted operator account's
   // recorded PnL covers the bot-managed span only (see applyAdoptionBasis).
@@ -1516,6 +1519,7 @@ function newTrackedRow({
     entry_mcap,
     entry_tvl,
     ...(tvlLane ? { tvl_lane: tvlLane } : {}),
+    ...(adopted ? {} : topSourceFields(top_source)),
     entry_volume,
     entry_holders,
     entry_price_change_pct: Number.isFinite(Number(entry_price_change_pct)) && entry_price_change_pct != null

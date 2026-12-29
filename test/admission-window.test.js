@@ -90,7 +90,7 @@ async function broad({ list, reread, gate = null, timeframe = "1h", envelope = [
   Object.assign(process.env, { OPENAI_API_KEY: "x", PERSIST_BACKEND: "json", DRY_RUN: "true" });
   const { config } = await import("../config.js");
   const scr = await import("../tools/screening.js");
-  Object.assign(config.screening, { timeframe, rankSteadyEnvelopeEnabled: false, topPerformersEnabled: true });
+  Object.assign(config.screening, { timeframe, rankSteadyEnvelopeEnabled: false, topPerformersEnabled: true, topPerformersWindows: ["24h"] });
   const calls = [], real = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const u = decodeURIComponent(String(url));

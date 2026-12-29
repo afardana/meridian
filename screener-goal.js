@@ -16,6 +16,7 @@ import { formatTopLperStyle } from "./lper-signal.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
 import { runupCandidateLine, runupEntryConfig, runupRangeFacts } from "./runup-entry.js";
+import { topListsLine } from "./top-lists.js";
 import { peekPoolEntry } from "./pump-gate.js";
 import { poolChoiceLine } from "./same-token-pool.js";
 import { NO_STORY, tokenStory } from "./token-story.js";
@@ -115,6 +116,7 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
     pool.steady_envelope
       ? `steady_envelope: surfaced by the 24h steady-payer pass, i.e. it did NOT clear the ${s.timeframe} burst floor — fee/TVL 24h ${day != null ? `${day.toFixed(2)}%` : "?"} (own hourly avg ${day != null ? `${(day / 24).toFixed(3)}%/hr` : "?"}) vs this ${window} window ${pool.fee_active_tvl_ratio != null ? `${Number(pool.fee_active_tvl_ratio).toFixed(3)}%` : "?"}.`
       : null,
+    topListsLine(pool.top_lists),
     pool.price_change_pct != null && Number.isFinite(Number(pool.price_change_pct))
       ? `pool_price_change: ${window} ${Number(pool.price_change_pct) >= 0 ? "+" : ""}${Number(pool.price_change_pct).toFixed(1)}% (Meteora pool price)`
       : null,

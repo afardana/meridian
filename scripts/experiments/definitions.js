@@ -432,6 +432,22 @@ export const EXPERIMENTS = Object.freeze([
     tagField: "runup_entry",
   },
   {
+    id: "top-lists",
+    title: "Entries only Meteora's 1h / 2h Top Performers lists supplied",
+    configKey: "topPerformersWindows",
+    codeDefault: null, // a list, not a mode
+    modeKind: "none",
+    grader: "report_top_lists",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's instruction, never the grader's decision
+    kind: "report",
+    shadowSince: "2026-12-29",
+    registeredAt: "2026-12-29",
+    ruleSource: "docs/experiments/top-lists.md, Review rule (2026-12-29)",
+    rule: "report at 20 bot closes of entries only the 1h / 2h lists supplied, or 21 days: keep needs Σ net > 0 and Σ net > 0 without the best one; otherwise a proposal to read the 24h list alone (operator decision, never automatic).",
+    tagField: "top_lists",
+  },
+  {
     id: "position-agent",
     title: "Position agent (defers rule closes, closes on its own)",
     configKey: "positionAgentMode",
