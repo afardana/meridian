@@ -69,5 +69,11 @@ change: no enforce path exists and none is built before their decision.
   +10 / +30 / +60 min is there to judge the single case.
 - Positions that never go near a stop carry no record; they add 0 to every sum.
 
+## Corrections
+- 2026-12-30, before any forward record was graded: "the PnL at which the live stop confirmed, when that closed the
+  position" is read from the LATEST confirmed episode of a record booked under a stop reason, not only from its
+  last episode. A confirmed stop whose close failed can leave a newer, unfinished breach behind it; that real stop
+  counted as a false alarm. The rule itself is unchanged.
+
 ## Grading log
 None yet.

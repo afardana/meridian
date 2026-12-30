@@ -1182,11 +1182,10 @@ function gradeTrailReread(def, records, { now }) {
 export const SNR_STOP_FAMILIES = Object.freeze(["stop_loss", "young_stop", "grace_backstop", "probation_stop"]);
 export const SNR_DEFAULT_HAIRCUT_PP = 0.3;
 
-/** The live confirmation that closed this position, or null. */
+/** The live confirmation that closed this position, or null: the latest one (a failed close can leave a newer breach behind it). */
 function snrLiveClose(r) {
   if (!SNR_STOP_FAMILIES.includes(exitFamilyOf(r))) return null;
-  const last = r.stop_confirm_shadow.recent?.at(-1);
-  return last?.live?.outcome === "confirmed" && num(last.live.pnl_pct) != null ? last.live : null;
+  return r.stop_confirm_shadow.recent?.findLast((ep) => ep?.live?.outcome === "confirmed" && num(ep.live.pnl_pct) != null)?.live ?? null;
 }
 /** Why a record cannot be graded, or null. */
 function snrUnusable(r) {

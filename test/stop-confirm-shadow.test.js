@@ -191,6 +191,17 @@ test("bounded to 6 episodes; an error or a corrupt stored value reaches nobody; 
   assert.equal("stop_confirm_shadow" in record(open(), "x", 1), false, "key absent when nothing was captured");
 });
 
+test("the memory is capped; positions still being read stay in it", () => {
+  C._resetStopConfirmMemory();
+  const read = (id, pnl, bin) => C.advanceStopConfirmShadow(rows[id] ??= {}, id, { source: "poller", ready: true, trusted: true, fresh: true, pnl, bin, binStep: 100, levels: { stop_loss: -22.5 }, confirmTicks: 2, capitalSol: 1, ...(pnl < -22.5 ? { exit: { family: "stop_loss" }, registration: { count: 1 } } : {}) }, {}, T0);
+  const rows = {};
+  read("live", -20, -520);
+  for (let i = 0; i < 2 * C.STOP_CONFIRM_MEM_MAX; i++) { read(`gone${i}`, -1, -500); if (i % 100 === 0) read("live", -20, -520); }
+  assert.equal(C._stopConfirmMemorySize(), C.STOP_CONFIRM_MEM_MAX);
+  read("live", -23, -524);
+  assert.deepEqual(rows.live.stop_confirm_shadow.open.above, { pnl_pct: -20, bin: -520 }, "its reference was not evicted");
+});
+
 test("saves only when an episode starts, ends or is complete", () => {
   const a = open();
   const seen = [];

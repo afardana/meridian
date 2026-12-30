@@ -43,6 +43,17 @@ test("Δ: against the live confirmation when it closed the position, else agains
   assert.equal(stats.false_alarms_b, 2);
 });
 
+test("a confirmed stop whose close failed and left a newer breach open is still a real stop", () => {
+  const r = stop();
+  r.stop_confirm_shadow.recent.push({ first: { at: r.recorded_at }, live: { outcome: "other", pnl_pct: null, why: "closed" } });
+  const { deltas, stats } = stopNextReadingChecks(stopNextReadingRows(DEF, [r]).rows, DEF);
+  assert.equal(stats.false_alarms_a, 0);
+  assert.equal(stats.live_stop_closes, 1);
+  assert.ok(Math.abs(deltas[0].a - 0.02) < 1e-9);
+  const other = stop({ exit_family: "manual" });
+  assert.equal(stopNextReadingChecks(stopNextReadingRows(DEF, [other]).rows, DEF).stats.live_stop_closes, 0, "booked under another reason");
+});
+
 test("false alarms, a tighter stop that does as well, too few cases, and what is left out", () => {
   const stops = (k, o) => Array.from({ length: k }, () => stop(o));
   const failed = (r) => r.checks.filter((c) => !c.pass).map((c) => c.name[0]).join("");

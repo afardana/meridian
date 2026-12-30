@@ -45,7 +45,16 @@ const secs = (from, to) => Math.max(0, Math.round((to - Date.parse(from)) / 1000
 const isStop = (family) => STOP_CONFIRM_FAMILIES.includes(family);
 
 // position → { above: { pnl_pct, bin } | null, b: { family, count }, hit: B's confirmation in this dip | null, youngSince }
+// Least recently read first; capped, because a close found only by discovery never clears its entry.
 const _mem = new Map();
+export const STOP_CONFIRM_MEM_MAX = 256;
+export const _stopConfirmMemorySize = () => _mem.size; // tests
+function remember(address, mem) {
+  _mem.delete(address);
+  _mem.set(address, mem);
+  if (_mem.size > STOP_CONFIRM_MEM_MAX) _mem.delete(_mem.keys().next().value);
+  return mem;
+}
 export function _resetStopConfirmMemory() { _mem.clear(); } // tests: a restart
 const newMem = () => ({ above: null, b: null, hit: null, youngSince: null });
 
@@ -130,9 +139,10 @@ export function advanceStopConfirmShadow(pos, address, o, mgmt = {}, nowMs = Dat
   let s = pos.stop_confirm_shadow ?? null;
   let mem = _mem.get(address);
   if (!mem) {
-    _mem.set(address, mem = newMem());
+    mem = newMem();
     if (s?.open) s.open.restarts = (s.open.restarts ?? 0) + 1;
   }
+  remember(address, mem);
   let changed = false, ended = null;
   const store = () => { if (!s) s = pos.stop_confirm_shadow = newStore(); s.base_fee_pct ??= o.baseFeePct ?? null; return s; };
   const end = (...a) => { ended = endEpisode(s, ...a); changed = true; };
@@ -141,7 +151,7 @@ export function advanceStopConfirmShadow(pos, address, o, mgmt = {}, nowMs = Dat
   if (o.capitalPending) {
     if (s?.open) end("other", nowMs, { why: "capital change" });
     stopFollowUps(s);
-    _mem.set(address, newMem());
+    remember(address, newMem());
     return result();
   }
   const usable = o.ready && o.trusted && o.pnl != null;
