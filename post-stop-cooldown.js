@@ -8,7 +8,7 @@
 // avoided −◎0.51; 7 of 24 at ≤ −10 %. 12 h also passes (17, −◎0.247); 48 h fails on one +66 %
 // outlier (CRAWL-SOL). Matching on the base mint instead of the pool adds only −◎0.023, so the
 // rule keys on the POOL ADDRESS. Before this the only post-loss cooldown was the hard-coded 6 h
-// when a pool's last 3 deploys average gas-negative (pool-memory.js).
+// when a pool's last 3 deploys average gas-negative (pool-memory.js; removed 2026-12-30).
 //
 // "Stop-class" = exit family stop_loss | rug | crash | probation_stop | young_stop (lessons.js
 // exitFamilyOf — the caller passes it in as `familyOf`, this module stays a leaf). "Bot close" =

@@ -187,7 +187,7 @@ probes at 30/60/180/720/1440 min (exit quality good/early/flat/delisted).
 - **Ledger truth** (`ledger-truth.js`, every 4 h): `book = ΔAUM − deposits + withdrawals`,
   `ledger = Σ pnl_sol_net`, `drift = book − ledger − Δunrealised`. History since it went live is in §8.
 - **Pool memory**: per-pool deploy outcomes, snapshots (48/position), cooldowns (OOR-below 12 h after
-  3 triggers, low-yield 4 h on the bare reason string, gas-negative extensions), clean-history
+  3 triggers, low-yield 4 h on the bare reason string, gas-negative extensions — removed 2026-12-30), clean-history
   exemption source, rejected-candidates ring for the replay harness.
 
 ---

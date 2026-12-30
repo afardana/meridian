@@ -189,7 +189,7 @@ test("--apply writes row, record and pool deploy, in time order, without side ef
   const pool = JSON.parse(fs.readFileSync(path.join(DATA, "pool-memory.json"), "utf8"))[ALPHA];
   assert.deepEqual(pool.deploys.map((d) => d.closed_at), ["2026-12-23T00:00:00.000Z", "2026-12-25T00:07:10.000Z", "2026-12-25T08:40:00.000Z"]);
   assert.equal(pool.last_deployed_at, "2026-12-25T08:40:00.000Z");
-  assert.equal(pool.cooldown_until, undefined); // a live close here would set the gas-negative cooldown
+  assert.equal(pool.cooldown_until, undefined); // a backfilled close sets none
 
   const lessons = JSON.parse(fs.readFileSync(path.join(DATA, "lessons.json"), "utf8"));
   assert.deepEqual(lessons.lessons, []);

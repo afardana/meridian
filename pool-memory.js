@@ -124,12 +124,23 @@ function isAdjustedWinRateExcludedReason(reason) {
     text.includes("oor");
 }
 
+// The 6 h cooldown after three closes with a negative average was removed on 2026-12-30 (operator).
+// One stored before that carries this reason: it is read as no cooldown, everywhere.
+const isRemovedCooldownReason = (reason) => String(reason ?? "").startsWith("gas-negative avg PnL");
+
+/** The pool's own cooldown: { until, reason }, both null when there is none. */
+function poolCooldownOf(entry) {
+  if (!entry?.cooldown_until || isRemovedCooldownReason(entry.cooldown_reason)) return { until: null, reason: null };
+  return { until: entry.cooldown_until, reason: entry.cooldown_reason || null };
+}
+
 // Never shortens an active cooldown (2026-11-27): when the existing cooldown_until is later
 // than the new one, both it and its reason are kept and the existing time is returned.
 function setPoolCooldown(entry, hours, reason) {
   const nowMs = Date.now();
   const newMs = nowMs + hours * 60 * 60 * 1000;
-  const existingMs = entry.cooldown_until ? new Date(entry.cooldown_until).getTime() : NaN;
+  const existing = poolCooldownOf(entry).until;
+  const existingMs = existing ? new Date(existing).getTime() : NaN;
   if (Number.isFinite(existingMs) && existingMs > newMs) {
     return entry.cooldown_until;
   }
@@ -284,17 +295,6 @@ export function recordPoolDeploy(poolAddress, deployData, { backfill = false } =
     log("pool-memory", `Cooldown set for ${entry.name} until ${poolCooldownUntil} (${reason})`);
     if (entry.base_mint && mintCooldownUntil) {
       log("pool-memory", `Base mint cooldown set for ${entry.base_mint.slice(0, 8)} until ${mintCooldownUntil} (${reason})`);
-    }
-  }
-
-  // Gas-adjusted PnL feedback — extend cooldown for gas-negative pools
-  const recentWithGas = entry.deploys.slice(-3).filter(d => d.gas_adjusted_pnl_sol != null);
-  if (recentWithGas.length >= 2) {
-    const avgGasAdjPnl = recentWithGas.reduce((s, d) => s + d.gas_adjusted_pnl_sol, 0) / recentWithGas.length;
-    if (avgGasAdjPnl < 0) {
-      const gasNegCooldownHours = 6;
-      const cooldownUntil = setPoolCooldown(entry, gasNegCooldownHours, `gas-negative avg PnL (${avgGasAdjPnl.toFixed(6)} SOL)`);
-      log("pool-memory", `Extended cooldown for ${entry.name} until ${cooldownUntil} — gas-adjusted PnL avg: ${avgGasAdjPnl.toFixed(6)} SOL`);
     }
   }
 
@@ -482,9 +482,8 @@ function scheduleClosedSnapshotArchive(poolAddress) {
 export function isPoolOnCooldown(poolAddress) {
   if (!poolAddress) return false;
   const db = load();
-  const entry = db[poolAddress];
-  if (!entry?.cooldown_until) return false;
-  return new Date(entry.cooldown_until) > new Date();
+  const { until } = poolCooldownOf(db[poolAddress]);
+  return !!until && new Date(until) > new Date();
 }
 
 export function isBaseMintOnCooldown(baseMint) {
@@ -578,8 +577,8 @@ export function getPoolMemory({ pool_address }) {
     adjusted_win_rate_sample_count: entry.adjusted_win_rate_sample_count ?? 0,
     last_deployed_at: entry.last_deployed_at,
     last_outcome: entry.last_outcome,
-    cooldown_until: entry.cooldown_until || null,
-    cooldown_reason: entry.cooldown_reason || null,
+    cooldown_until: poolCooldownOf(entry).until,
+    cooldown_reason: poolCooldownOf(entry).reason,
     base_mint_cooldown_until: entry.base_mint_cooldown_until || null,
     base_mint_cooldown_reason: entry.base_mint_cooldown_reason || null,
     notes: entry.notes,
@@ -798,8 +797,9 @@ export function recallForPool(poolAddress, now = Date.now()) {
     }
   }
 
-  if (entry.cooldown_until && new Date(entry.cooldown_until) > new Date()) {
-    lines.push(`POOL COOLDOWN: active until ${entry.cooldown_until}${entry.cooldown_reason ? ` (${entry.cooldown_reason})` : ""}`);
+  const cooldown = poolCooldownOf(entry);
+  if (cooldown.until && new Date(cooldown.until) > new Date()) {
+    lines.push(`POOL COOLDOWN: active until ${cooldown.until}${cooldown.reason ? ` (${cooldown.reason})` : ""}`);
   }
 
   if (entry.base_mint_cooldown_until && new Date(entry.base_mint_cooldown_until) > new Date()) {
@@ -887,13 +887,14 @@ export function getActiveCooldowns() {
   const seenMints = new Set();
   
   for (const [pool, entry] of Object.entries(db)) {
-    if (entry.cooldown_until && new Date(entry.cooldown_until) > now) {
+    const cooldown = poolCooldownOf(entry);
+    if (cooldown.until && new Date(cooldown.until) > now) {
       list.push({
         type: "pool",
         address: pool,
         name: entry.name || "Unknown Pool",
-        until: entry.cooldown_until,
-        reason: entry.cooldown_reason
+        until: cooldown.until,
+        reason: cooldown.reason
       });
     }
     if (entry.base_mint && entry.base_mint_cooldown_until && new Date(entry.base_mint_cooldown_until) > now) {
