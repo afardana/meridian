@@ -16,5 +16,4 @@ for (const solMode of [true, false]) for (const degen of ["off", "enforce"]) for
   for (const checks of [new Map(), new Map([["Pa", F.check]])]) out.push(G.screeningGoal({ strategyBlock: "S", positionsLine: "0/3", sol: 2, deployAmount: 1, evidence, hasDegen: degen === "enforce", blocks: G.candidateBlocks(passing, { evidence, checks, activeBins: [1, null], now: AT }) }));
 }
 out.push(SD.STRADDLE_SYSTEM_PROMPT, JSON.stringify(SD.buildStraddleContext({ p: { pair: "A-SOL", lower_bin: 1, upper_bin: 9, active_bin: 20 }, tracked: { amount_sol: 1 }, m: { proceeds_sol: 1 }, now: AT })));
-process.stdout.write(`@@${JSON.stringify(out)}@@`);
-process.exit(0);
+process.stdout.write(`@@${JSON.stringify(out)}@@`, () => process.exit(0)); // exit only once a piped write is out, or it is cut at 64 KB

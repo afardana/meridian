@@ -337,7 +337,14 @@ test("mode off: every prompt equals the base commit's, to the byte", (t) => {
   const run = (root) => execFileSync(process.execPath, [`${ROOT}test/env-snapshot-driver.js`, root], { cwd: root, encoding: "utf8", maxBuffer: 1e8, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, MERIDIAN_DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ctx-data-")) } }).split("@@")[1];
   const base = run(dir), here = run(ROOT);
   assert.ok(base.length > 60_000, `${base.length}`);
-  assert.equal(here, base);
+  const [a, b] = [JSON.parse(here), JSON.parse(base)]; // throws when the output was cut
+  // The last two are the harvest question: its prompt states the re-centre study since 2026-12-30 and its facts carry
+  // `past_recentres` (test/recentre-history.test.js); everything else stays as in the base commit.
+  assert.equal(a.length, b.length);
+  assert.deepEqual(a.slice(0, -2), b.slice(0, -2));
+  const { past_recentres, ...facts } = JSON.parse(a.at(-1));
+  assert.equal(past_recentres, null);
+  assert.deepEqual(facts, JSON.parse(b.at(-1)));
 });
 
 test("wiring: the reads start before the deploy checks and are collected after them; exits are not in this path", () => {

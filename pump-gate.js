@@ -80,6 +80,9 @@ export function evaluatePumpGate(change24hPct, cfg = {}) {
   };
 }
 
+/** A read without candles (refused, no place in the queue) is asked again after this long, not after CACHE_TTL_MS. */
+const NO_READING_TTL_MS = 60_000;
+
 /**
  * Cached 24h change for a pool (SOL-quoted hourly candles). Fail-open: any fetch
  * error → null. `fetchCandles` is injectable for tests.
@@ -97,12 +100,12 @@ async function loadPool(poolAddress, { fetchCandles = (pool, o) => fetchPoolCand
   const empty = { change: null, stats: entryRangeStatsFromCandles(null) };
   if (!poolAddress) return empty;
   const hit = _cache.get(poolAddress);
-  if (hit && now - hit.at < CACHE_TTL_MS) return hit;
-  let entry = { at: now, ...empty };
+  if (hit && now - hit.at < (hit.ttl ?? CACHE_TTL_MS)) return hit;
+  let entry = { at: now, ttl: NO_READING_TTL_MS, ...empty };
   try {
     const candles = await fetchCandles(poolAddress, { timeframe: "1h", limit: CANDLE_LIMIT, currency: "token" });
     const nowSec = Math.floor(now / 1000);
-    entry = { at: now, change: change24hFromCandles(candles, nowSec), stats: entryRangeStatsFromCandles(candles, nowSec) };
+    if (candles?.length) entry = { at: now, change: change24hFromCandles(candles, nowSec), stats: entryRangeStatsFromCandles(candles, nowSec) };
   } catch {
     // fail-open: no reading
   }
@@ -114,7 +117,7 @@ async function loadPool(poolAddress, { fetchCandles = (pool, o) => fetchPoolCand
 /** What an earlier read of this pool left in the cache ({ change, stats }), or null. No request. */
 export function peekPoolEntry(poolAddress, now = Date.now()) {
   const hit = _cache.get(poolAddress);
-  return hit && now - hit.at < CACHE_TTL_MS ? { change: hit.change, stats: hit.stats } : null;
+  return hit && now - hit.at < (hit.ttl ?? CACHE_TTL_MS) ? { change: hit.change, stats: hit.stats } : null;
 }
 
 export function _resetPumpGateCache() {

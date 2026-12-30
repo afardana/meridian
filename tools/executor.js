@@ -595,7 +595,8 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
   // 24h pump gate capture (pump-gate.js): the 24h change at entry + the shadow verdict,
   // so the gate can be graded from perf records. Usually a cache hit from screening;
   // fail-open (null) and never blocks the deploy here.
-  if (modeFor("pumpGateMode", config.screening.pumpGateMode) !== "off") {
+  // Not for a held position (straddle re-check): the capture is unused there and would wait for the candle queue.
+  if (args?.existing_position !== true && modeFor("pumpGateMode", config.screening.pumpGateMode) !== "off") {
     try {
       const { getPoolChange24h, evaluatePumpGate } = await import("../pump-gate.js");
       const v = evaluatePumpGate(await getPoolChange24h(args.pool_address), config.screening);
@@ -619,7 +620,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
   // Entry-range capture (pump-gate.js, 2026-10-02): where the price sits in the pool's last
   // ≤ 24 h — the only description available for pools too young for a 24h change. No rule
   // reads it; it exists so "fading young pool" can be graded on live closes.
-  try {
+  if (args?.existing_position !== true) try {
     const { getPoolEntryStats } = await import("../pump-gate.js");
     const st = await getPoolEntryStats(args.pool_address);
     entryMarketData.entry_pool_age_h = st.poolAgeHours;
