@@ -354,7 +354,9 @@ test("mode off equals the base commit: requests, tools, waits, results, logs and
   execFileSync("sh", ["-c", `git archive ${BASE} | tar -x -C "${dir}"`], { cwd: ROOT });
   fs.symlinkSync(fs.realpathSync(`${ROOT}node_modules`), `${dir}/node_modules`);
   const prompts = (root) => { const data = fs.mkdtempSync(path.join(os.tmpdir(), "research-data-")); tmp.push(data); return execFileSync(process.execPath, [`${ROOT}test/env-snapshot-driver.js`, root], { cwd: root, encoding: "utf8", maxBuffer: 1e8, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, MERIDIAN_DATA_DIR: data } }).split("@@")[1]; };
-  const want = prompts(dir); assert.ok(want.length > 60_000); assert.equal(prompts(ROOT), want);
+  const want = prompts(dir); assert.ok(want.length > 60_000);
+  // Without the last two: the harvest question's prompt and facts changed on purpose on 2026-12-30 (test/env-snapshot.test.js).
+  assert.deepEqual(JSON.parse(prompts(ROOT)).slice(0, -2), JSON.parse(want).slice(0, -2));
   const many = calls(...Array.from({ length: 5 }, (_, i) => call("get_pool_memory", { pool_address: `P${i}`, x: 1 }, `c${i}`)), call("get_price_history", { pool_address: A }, "no"));
   const plain = { ...RUN, tools: { deploy_position: { result: { success: true } } } };
   const norm = (o) => JSON.stringify({ ...o, walls: null }).replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "W").replace(/(wall_ms=)\d+/g, "$1N").replace(/after \d+\.\ds/g, "after Ns").replace(/127\.0\.0\.1:\d+|gateway\.example:\d+/g, "H").replace(/llmfb-[A-Za-z0-9]+/g, "D").replace(/\(\d+ms\)/g, "(N)");
