@@ -159,7 +159,7 @@ export function scenario(o = {}) {
 }
 
 export const detail = (s) => ({
-  pool_address: POOL, name: "X-SOL", pool_type: "dlmm", token_x: { symbol: "X", address: MINT, market_cap: 1e6 }, token_y: { symbol: "SOL", address: SOL },
+  pool_address: POOL, name: s.name === undefined ? "X-SOL" : s.name, pool_type: "dlmm", token_x: { symbol: "X", address: MINT, market_cap: 1e6 }, token_y: { symbol: "SOL", address: SOL },
   tvl: s.tvl, active_tvl: s.tvl, volume: s.tvl * 2, fee_active_tvl_ratio: 0.9, swap_count: 6000, base_token_holders: 1500, volatility: 2.1,
   dlmm_params: { bin_step: s.binStep }, pool_price_change_pct: s.change,
 });

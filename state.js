@@ -2591,6 +2591,7 @@ export function recordPositionValuationState(positionAddress, {
     pos.pool_name = pair_name;
     changed = true;
   }
+  if (backfillTrackedPoolName(pos, pair_name)) changed = true;
 
   if (pos.adopted === true) {
     const required = Math.max(1, Math.floor(Number(config.management?.postAdoptionValidTicks ?? 2)));
@@ -4052,6 +4053,18 @@ export function noteHoldTakeProfitMark(position_address, { streakPatch = {}, sum
   const summary = h.summary ? { ...h.summary, ...summaryPatch } : null;
   pos.hold_take_profit = { ...h, streak, summary, ...topPatch };
   save(state);
+  return true;
+}
+
+/**
+ * Fill a missing tracked pool name from a scan row's pair (write-once, 2026-12-30). A pair made of a
+ * mint prefix or "?" is no name yet: the next row is waited for. Returns true when it wrote. Pure on `pos`.
+ */
+export function backfillTrackedPoolName(pos, pair) {
+  if (!pos || pos.closed || String(pos.pool_name || "").trim()) return false;
+  const name = typeof pair === "string" ? pair.trim().replace(/\//g, "-") : "";
+  if (!name || /[?…]/.test(name) || name.toUpperCase() === "SOL-SOL") return false;
+  pos.pool_name = name;
   return true;
 }
 
@@ -6006,6 +6019,7 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   // reading guard, thin-limit crossing check, TVL-exit distress price leg, net-cost …) get it from
   // the first row that carries it.
   if (backfillTrackedBinStep(pos, positionData.bin_step)) changed = true;
+  if (backfillTrackedPoolName(pos, positionData.pair)) changed = true; // Meteora-fallback rows
   // ── External capital change (operator top-up / partial withdrawal) — evaluated FIRST ──
   // Order (2026-10-17): before the grace-end / hold-resume re-bases and the external-rebalance
   // peak reset, because all three re-base the peak to THIS tick's reading, and on the tick the

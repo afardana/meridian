@@ -27,5 +27,5 @@ export function factsOfPoolRow({ binStep, feeTvlRatio, organicScore }) {
 
 /** Facts of a candidate the model was shown. */
 export function factsOfCandidate(pool) {
-  return pool ? { bin_step: pool.bin_step ?? null, volatility: pool.volatility ?? null, fee_tvl_ratio: pool.fee_active_tvl_ratio ?? null, organic_score: pool.organic_score ?? null } : null;
+  return pool ? { pool_name: pool.name ?? null, bin_step: pool.bin_step ?? null, volatility: pool.volatility ?? null, fee_tvl_ratio: pool.fee_active_tvl_ratio ?? null, organic_score: pool.organic_score ?? null } : null;
 }

@@ -662,7 +662,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
   const poolFacts = factsOfPoolRow({ binStep: actualBinStep, feeTvlRatio: feeActiveTvlRatio, organicScore: numberOrNull(detail?.token_x?.organic_score) });
-  return { pass: true, entryMarketData, poolFacts, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
+  return { pass: true, poolName: detail?.name, entryMarketData, poolFacts, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
 /**
@@ -2937,6 +2937,19 @@ export async function previewDeploy({ pool_address, pool_name = null, amountSol,
 }
 
 /**
+ * A deploy's pool name: the fresh pool row's, else the candidate row the model was shown; the caller's
+ * (pool_name is optional) only when neither has one.
+ */
+function nameDeploy(args, rowName, shownName) {
+  const real = [rowName, shownName].find((n) => typeof n === "string" && n.trim())?.trim();
+  if (!real) return;
+  if (args.pool_name && args.pool_name !== real) {
+    log("executor_warn", `[POOL_NAME] ${String(args.pool_address).slice(0, 8)}: pool_name ${JSON.stringify(String(args.pool_name).slice(0, 40))} passed, the pool is ${real} — using the pool's`);
+  }
+  args.pool_name = real;
+}
+
+/**
  * Run safety checks before executing write operations.
  */
 async function runSafetyChecks(name, args, { operatorOverride = false, defaultRange = false, modelCall = null } = {}) {
@@ -2955,6 +2968,8 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         if (poolThresholds.poolRefusal) rememberPoolRefusal(args, poolThresholds.poolRefusal, poolThresholds.reason);
         return poolThresholds;
       }
+      // The pool's name is the code's to know (2026-12-30): every log, record and row below uses it.
+      nameDeploy(args, poolThresholds.poolName, modelCall?.poolFacts?.pool_name);
       if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
       // A model's call: the pool's figures are the code's to know, not the model's to copy (2026-12-29).
       if (modelCall) fillDeployFacts(args, poolThresholds.poolFacts); // no volatility: see factsOfPoolRow
