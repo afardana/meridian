@@ -1,5 +1,6 @@
 import { Connection } from "@solana/web3.js";
 import { log } from "../logger.js";
+import { startServiceRequest, failureOf } from "../service-latency.js";
 import { unsupportedTxVersion, rawRpcRequest } from "../tx-version.js";
 export { rawRpcRequest };
 
@@ -442,6 +443,14 @@ function wireResponseFailed(response) {
   return !!response?.error;
 }
 
+// JSON-RPC errors that answer the request rather than fail it: preflight failure, transaction version, minimum slot.
+const ANSWERED_RPC_ERRORS = new Set([-32002, -32015, -32016]);
+
+/** Clock of one HTTP request to a standard Helius endpoint, for the dashboard; does nothing for any other endpoint. */
+function heliusClock({ pool, url }) {
+  return startServiceRequest(pool === STANDARD_POOL && isHeliusRpcUrl(url) ? "helius" : null);
+}
+
 /**
  * Attach wire-level telemetry to a web3.js Connection instance.
  *
@@ -484,6 +493,7 @@ export function registerRpcConnection(connection, { pool = STANDARD_POOL, url = 
         inferRpcItemCount(method, params),
         { kind: TELEMETRY_WIRE, transport: TELEMETRY_HTTP },
       );
+      const served = heliusClock(metadata);
       let request;
       try {
         request = originalRpcRequest.call(this, method, params);
@@ -494,10 +504,14 @@ export function registerRpcConnection(connection, { pool = STANDARD_POOL, url = 
       return Promise.resolve(request).then(
         (response) => {
           finishRpcMetric(state, !wireResponseFailed(response));
+          // The pool stops waiting after CALL_TIMEOUT_MS; the request itself goes on.
+          served(wireResponseFailed(response) && !ANSWERED_RPC_ERRORS.has(response.error.code) ? "error" : "answer",
+            { limitMs: metadata.source === "rpc-pool" ? CALL_TIMEOUT_MS : Infinity });
           return response;
         },
         (error) => {
           finishRpcMetric(state, false);
+          served(failureOf(error));
           throw error;
         },
       );
@@ -515,6 +529,7 @@ export function registerRpcConnection(connection, { pool = STANDARD_POOL, url = 
         inferRpcItemCount(request?.methodName, request?.args),
         { kind: TELEMETRY_WIRE, transport: TELEMETRY_HTTP },
       ));
+      const served = heliusClock(metadata); // one request, whatever it holds
       let batch;
       try {
         batch = originalRpcBatchRequest.call(this, requests);
@@ -528,10 +543,12 @@ export function registerRpcConnection(connection, { pool = STANDARD_POOL, url = 
           states.forEach((state, index) => {
             finishRpcMetric(state, !!responses[index] && !wireResponseFailed(responses[index]));
           });
+          served(Array.isArray(response) ? "answer" : "error");
           return response;
         },
         (error) => {
           states.forEach((state) => finishRpcMetric(state, false));
+          served(failureOf(error));
           throw error;
         },
       );
@@ -1052,6 +1069,7 @@ export async function callRpcBatch(requests) {
     const start = Date.now();
     let wireStates = [];
     let wireMetricsFinished = false;
+    const served = heliusClock(node);
     try {
       const payload = requests.map((req, idx) => ({
         jsonrpc: "2.0",
@@ -1101,6 +1119,7 @@ export async function callRpcBatch(requests) {
         finishRpcMetric(state, !!sortedResponses[index] && !wireResponseFailed(sortedResponses[index]));
       });
       wireMetricsFinished = true;
+      served("answer");
       const results = sortedResponses.map((r) => {
         if (r.error) {
           const error = new Error(r.error.message || JSON.stringify(r.error));
@@ -1117,6 +1136,7 @@ export async function callRpcBatch(requests) {
       if (!wireMetricsFinished) {
         wireStates.forEach((state) => finishRpcMetric(state, false));
         wireMetricsFinished = true;
+        served(failureOf(err));
       }
       node.errorsCount++;
       node.totalErrors++;

@@ -30,10 +30,11 @@
  * by the call sites (never a URL); at most STATS_MAX_LABELS are kept, the rest count under
  * "other".
  *
- * Only project import: logger.js (itself fs / path / repo-root only).
+ * Only project imports: logger.js (itself fs / path / repo-root only) and the leaf service-latency.js.
  */
 
 import { log as defaultLog } from "./logger.js";
+import { serviceOfUrl, startServiceRequest } from "./service-latency.js";
 
 export const HTTP_DEADLINE_CODE = "HTTP_DEADLINE";
 
@@ -207,14 +208,17 @@ export async function fetchWithDeadline(url, init = {}, { timeoutMs, label = "HT
   const fetchPromise = Promise.resolve().then(() => doFetch(url, { ...(init || {}), signal: controller.signal }));
   fetchPromise.catch(() => {}); // a fetch abandoned at the deadline rejects later — never unhandled
   const startedAt = _now();
+  const served = startServiceRequest(serviceOfUrl(url)); // the dashboard's latency figures
   let res;
   try {
     res = await guard(fetchPromise, "answer", ms);
   } catch (e) {
     if (isHttpDeadlineError(e)) note(label, ms, "answer_timeout", _now() - startedAt);
     else note(label, ms, "error");
+    served(isHttpDeadlineError(e) ? "timeout" : callerSignal?.aborted ? null : "error");
     throw e;
   }
+  served(res?.status >= 400 ? "error" : "answer");
   note(label, ms, "answer", _now() - startedAt);
 
   // Bound the body readers by what is left of the deadline. Own properties on the instance:
@@ -232,7 +236,11 @@ export async function fetchWithDeadline(url, init = {}, { timeoutMs, label = "HT
             try { p = Promise.resolve(original.apply(res, args)); } catch (e) { return Promise.reject(e); }
             p.catch(() => {});
             const g = guard(p, "body", deadlineAt - Date.now());
-            g.catch((e) => { if (isHttpDeadlineError(e)) note(label, ms, "body_timeout", _now() - startedAt); });
+            g.catch((e) => {
+              if (!isHttpDeadlineError(e)) return;
+              note(label, ms, "body_timeout", _now() - startedAt);
+              served("timeout");
+            });
             return g;
           },
         });

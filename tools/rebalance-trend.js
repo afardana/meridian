@@ -1,4 +1,5 @@
 import { log } from "../logger.js";
+import { observeFetch } from "../service-latency.js"; // latency figures of the dashboard
 import { candleCache, candleRefusals } from "../candle-cache.js";
 import { candleGate } from "../candle-gate.js";
 
@@ -52,10 +53,10 @@ async function requestPoolCandles(poolAddress, { timeframe = "5m", limit = 10, c
         log(harvest ? "candle_warn" : "candle", `[CANDLE_GATE] no ${timeframe} request for ${caller}: ${turn.why}`);
         return [];
       }
-      res = await fetch(url, {
+      res = await observeFetch(url, fetch(url, {
         headers: { Accept: "application/json" },
         signal: AbortSignal.timeout(harvest ? Math.min(REQUEST_MS, Math.max(1, Math.ceil(left()))) : REQUEST_MS),
-      });
+      }));
       if (res.status !== 429 && res.status !== 403) break;
       const asked = retryAfterMs(res);
       gate.refused(asked);

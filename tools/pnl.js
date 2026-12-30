@@ -2,6 +2,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { unpackMint } from "@solana/spl-token";
 import { config, binsBelowCap } from "../config.js";
 import { log } from "../logger.js";
+import { observeFetch } from "../service-latency.js"; // latency figures of the dashboard
 import { guardClient } from "../ws-call-guard.js";
 import { holdThinLimitCardFields, avgCostBasisCardFields, youngTokenCardFields } from "../hold-thin-limit.js";
 import { handsOffCardFields } from "../hands-off.js";
@@ -342,7 +343,7 @@ async function requestJupiterPrices(list, timeoutMs) {
   const abortTimer = setTimeout(() => controller.abort(), PRICE_TIMEOUT_MAX_MS);
   if (typeof abortTimer?.unref === "function") abortTimer.unref();
   const request = (async () => {
-    const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" }, signal: controller.signal });
+    const res = await observeFetch(JUP_SEARCH, fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" }, signal: controller.signal }));
     if (!res.ok) throw new Error(`Jupiter ${res.status}`);
     const assets = await res.json();
     if (!Array.isArray(assets)) throw new Error("unexpected response shape");

@@ -8,6 +8,7 @@
  * s1h, … } or { ok:false, reason, at }. Never throws. Only the mint goes into the request.
  */
 import { readFlowAsset } from "../flow-guard.js";
+import { observeFetch } from "../service-latency.js"; // latency figures of the dashboard
 
 const DATAPI_BASE = "https://datapi.jup.ag/v1";
 export const FLOW_ASSET_CACHE_MS = 60_000;
@@ -33,9 +34,9 @@ export async function getTokenFlowAsset(mint, { fetchImpl = fetch, nowMs = Date.
   const p = (async () => {
     const startedMs = Date.now();
     try {
-      const res = await fetchImpl(`${DATAPI_BASE}/assets/search?query=${encodeURIComponent(mint)}`, {
+      const res = await observeFetch(DATAPI_BASE, fetchImpl(`${DATAPI_BASE}/assets/search?query=${encodeURIComponent(mint)}`, {
         signal: AbortSignal.timeout(timeoutMs),
-      });
+      }));
       if (!res || !res.ok) return { ok: false, reason: `Jupiter datapi HTTP ${res?.status ?? "?"}`, at: new Date(startedMs).toISOString(), mint };
       const data = await res.json();
       // The answer's own clock (HTTP Date header): snapshot staleness is measured against it.

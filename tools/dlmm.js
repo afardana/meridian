@@ -26,6 +26,7 @@ import { flowGuardMode } from "../flow-guard.js";
 import { createPositionReadCoordinator } from "../position-read-coordinator.js";
 import { positionCacheDecision } from "../position-cache-gate.js";
 import { log } from "../logger.js";
+import { observeFetch } from "../service-latency.js"; // latency figures of the dashboard
 import { guardClient } from "../ws-call-guard.js";
 import {
   trackPosition,
@@ -2578,7 +2579,7 @@ async function captureReconcileExitBaseline(position_address, poolAddress, { fet
   try {
     if (!poolAddress) return false;
     const url = `https://pool-discovery-api.datapi.meteora.ag/pools?page_size=1&filter_by=${encodeURIComponent(`pool_address=${poolAddress}`)}&timeframe=${encodeURIComponent(config.screening?.timeframe || "5m")}`;
-    const body = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const body = await observeFetch(url, fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) })).then((r) => (r.ok ? r.json() : null)).catch(() => null);
     const row = body?.data?.[0];
     const market = row && (!row.pool_address || row.pool_address === poolAddress) ? exitMarketFromPoolRow(row) : null;
     if (!market) {
@@ -3746,7 +3747,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       try {
         const closedUrl = `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl?user=${wallet.publicKey.toString()}&status=closed&pageSize=50&page=1`;
         for (let attempt = 0; attempt < maxClosedAttempts; attempt++) {
-          const res = await fetch(closedUrl, { signal: AbortSignal.timeout(2500) });
+          const res = await observeFetch(closedUrl, fetch(closedUrl, { signal: AbortSignal.timeout(2500) }));
           if (res.ok) {
             const data = await res.json();
             const posEntry = (data.positions || []).find(p => p.positionAddress === position_address);

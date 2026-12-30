@@ -3,6 +3,7 @@ import { makeDocStore } from "./db/doc-store.js";
 import { usePg, query } from "./db/pool.js";
 import { dataPath } from "./repo-root.js";
 import { log } from "./logger.js";
+import { serviceLatencyField } from "./service-latency.js";
 import { config } from "./config.js";
 import { getPerformanceSummary, getExitQualitySummary } from "./lessons.js";
 import { formatDeployTimingBriefing } from "./deploy-timing.js";
@@ -314,6 +315,8 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
       // Capital side of the skim decision (tools/transfer.js skimThresholdReportField) — the
       // dashboard's "Risk" figure IS the skim floor's capital; rendered, never re-derived.
       skim_threshold: reportSkimThreshold(skimThreshold),
+      // How fast Helius, Jupiter, Meteora, the model, the candle source and Telegram answered in the last hour.
+      service_latency: serviceLatencyField(),
     });
 
     // Announce the publish for the dashboard's pg LISTEN → SSE bridge. `_store.set`

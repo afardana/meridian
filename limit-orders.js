@@ -23,6 +23,7 @@
  * reconciliation can say "unavailable" instead of silently reporting drift.
  */
 import { log } from "./logger.js";
+import { observeFetch } from "./service-latency.js"; // latency figures of the dashboard
 
 const API = "https://dlmm.datapi.meteora.ag";
 const VALUE_TTL_MS = 60_000;
@@ -36,7 +37,7 @@ async function getJson(url, fetchImpl, timeoutMs = 8000) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(url, { headers: { Accept: "application/json" }, signal: ctl.signal });
+    const res = await observeFetch(url, fetchImpl(url, { headers: { Accept: "application/json" }, signal: ctl.signal }));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
     if (!body || !Array.isArray(body.data)) throw new Error("invalid response");

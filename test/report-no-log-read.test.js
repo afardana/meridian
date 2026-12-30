@@ -48,5 +48,8 @@ test("published document equals the pre-change one except crash_shadow_count_48h
   delete before.crash_fast_path_enabled;
   // 2026-12-02: the display-only market-price fields (market-pnl.js) were added to every row later.
   for (const row of after.positions) for (const k of MARKET_PNL_FIELDS) { assert.equal(row[k], null, k); delete row[k]; }
+  // 2026-12-30: how fast the outside services answer (test/service-latency.test.js).
+  assert.equal(after.service_latency.services.length, 6);
+  delete after.service_latency;
   assert.deepEqual(after, before);
 });

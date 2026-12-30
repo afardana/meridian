@@ -23,6 +23,7 @@ import { jsonForModel } from "./market-pnl.js";
 import { toolResultForModel } from "./model-view.js";
 import { createPromptCapture } from "./prompt-capture.js";
 import { createLlmTiming } from "./llm-timing.js";
+import { createLlmClock, failureOf } from "./service-latency.js";
 import {
   isClaudeCliModel,
   runClaudeCliDetailed,
@@ -383,7 +384,8 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
  */
 export async function singleCompletion(given) {
   const llmTiming = given.llmTiming ?? createLlmTiming();
-  const opts = { ...given, llmTiming };
+  const served = createLlmClock(); // the dashboard's latency figures; record only
+  const opts = { ...given, llmTiming, served };
   const { role = "MANAGER", system, user, label = "single", usageRole = role, maxTokens = 600 } = opts;
   const record = (answer, model) => promptCapture.capture({
     role: usageRole, label, model, ...(opts.snapshot ? { snapshot: opts.snapshot } : {}), params: { max_tokens: maxTokens, temperature: config.llm.temperature },
@@ -391,16 +393,22 @@ export async function singleCompletion(given) {
   });
   try {
     llmTiming.start();
+    served.start();
     const done = await completeOnce(opts);
     llmTiming.end();
+    served.stop("answer", answeredBy(done.model));
     record({ content: done.text }, done.model);
     return done;
   } catch (error) {
     llmTiming.end({ error: true });
+    served.stop(opts.signal?.aborted ? null : failureOf(error));
     record(null, null);
     throw error;
   }
 }
+
+/** Who answered, for the dashboard: the gateway under its role id, Claude, or the endpoint of the last resort. */
+const answeredBy = (model) => (model === GATEWAY_ROLE_ID ? "gateway" : isClaudeCliModel(model) ? "claude" : "last_resort");
 
 async function completeOnce({
   role = "MANAGER", model = null, system, user, label = "single", timeoutMs = 45_000, maxTokens = 600,
@@ -409,7 +417,7 @@ async function completeOnce({
   // and a signal that stops it: no provider is asked after an abort.
   gatewayMs = null, gatewayOnly = false, effort = undefined, usageRole = role, signal = undefined,
   onFailed = null, // record only; must not throw
-  llmTiming = null,
+  llmTiming = null, served = null,
 }) {
   let route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
   if (gatewayOnly && route.kind !== "gateway") throw new Error("the gateway model is not in use for this role");
@@ -514,6 +522,7 @@ async function completeOnce({
     ]).finally(() => clearTimeout(timer));
     if (gw.ok) {
       const text = textOf(gw.message);
+      if (served) served.provider = "gateway";
       recordProviderSuccess({ role, model: gwName(gwModel), viaFallback: true, took: llmTiming?.took() });
       recordLlmUsage({ role: usageRole, step: label, provider: "fallback-primary", model: gwName(gwModel), usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
       return { text, model: gwName(gwModel) };
@@ -535,14 +544,17 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
   const trace = options.decisionTrace;
   // llmTiming (llm-timing.js): the caller's timer for its message; every loop has its own.
   const llmTiming = options.llmTiming ?? createLlmTiming();
+  const served = createLlmClock(); // the dashboard's latency figures; record only
   try {
-    const result = await runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, { ...options, llmTiming });
+    const result = await runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, { ...options, llmTiming, served });
+    served.stop("timeout"); // still running: the loop ended because the time for an answer was over
     llmTiming.end({ usable: !result.noToolFallback });
     options.research?.finish(result.noToolFallback ? "no decision" : "no deploy call after it"); // nothing when a deploy call ended it
     trace?.done(result);
     return result;
   } catch (error) {
     llmTiming.end({ error: true });
+    served.stop(failureOf(error));
     options.research?.finish("the loop failed");
     trace?.error();
     throw error;
@@ -556,7 +568,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
   // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js); false = none at all.
-  const { defaultRangeDeploys = false, candidateFacts = null, context = null, decisionTrace = null, llmTiming } = options;
+  const { defaultRangeDeploys = false, candidateFacts = null, context = null, decisionTrace = null, llmTiming, served } = options;
   // research (deploy-research.js): the screening cycle's session for optional reads before the deploy decision.
   // Only a SCREENER loop that is no chat takes one; every other question runs as if none had been passed.
   const research = agentType === "SCREENER" && !interactive ? options.research ?? null : null;
@@ -669,6 +681,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
       }
       let lastResortBy = null; // gateway first: when the last resort's one attempt ends
       llmTiming.start(); // until this step's answer is in hand; keeps running over an error that is retried
+      served.start();
 
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -875,6 +888,8 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         msg.content = null;
         msg.tool_calls = undefined;
       }
+      // An empty or dropped answer is no usable one: the step is asked again.
+      served.stop(msg.content || msg.tool_calls?.length ? "answer" : "error", fromGateway ? "gateway" : answeredBy(usedModel));
       // Repair malformed tool call JSON before pushing to history —
       // the API rejects the next request if history contains invalid JSON args
       if (msg.tool_calls) {

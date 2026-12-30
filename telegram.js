@@ -6,6 +6,7 @@ import { dataPath } from "./repo-root.js";
 import { recordOutboundMessage, recordRollingMessageId } from "./telegram-marker.js";
 import { getSolPriceUsd } from "./sol-price.js";
 import { llmTookText } from "./llm-timing.js";
+import { startServiceRequest, failureOf } from "./service-latency.js";
 import { tuneTelegramNetwork, describeFetchError } from "./telegram-net.js";
 import {
   classifyBacklogUpdate, createBacklogTally, backlogSummaryText, backlogLogLine,
@@ -223,6 +224,8 @@ async function postTelegram(method, body, attempt = 0, options = {}) {
   const includeChatId = options.includeChatId !== false;
   if (!TOKEN) return null;
   if (includeChatId && !chatId) return null;
+  // Every attempt of a send or an edit is one request in the dashboard's latency figures; retries wait outside it.
+  const served = startServiceRequest(/^(send|edit)/.test(method) && method !== "sendChatAction" ? "telegram" : null);
   try {
     const payload = includeChatId ? { chat_id: chatId, ...body } : body;
     const res = await fetch(`${BASE}/${method}`, {
@@ -230,8 +233,10 @@ async function postTelegram(method, body, attempt = 0, options = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    served(res.ok ? "answer" : "error");
     if (!res.ok) {
       const err = await res.text();
+      if (err.includes("message is not modified")) served("answer"); // nothing to change is no failure
       
       // Handle 429 Rate Limits (except for sendChatAction)
       if (res.status === 429 && method !== "sendChatAction" && attempt < 3) {
@@ -278,6 +283,7 @@ async function postTelegram(method, body, attempt = 0, options = {}) {
     }
     return json;
   } catch (e) {
+    served(failureOf(e));
     // Network-level failure ("fetch failed", ECONNRESET, DNS blip) — transient far
     // more often than not; without a retry a one-off blip silently drops the message
     // (2026-08-21: the morning briefing send died on exactly this). sendChatAction

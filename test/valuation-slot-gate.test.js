@@ -473,7 +473,12 @@ test("the valuation read sends no minContextSlot and tools/rpc.js is the parent'
   if (!hasGit()) { t.skip("no git"); return; }
   const wt = fileURLToPath(new URL("..", import.meta.url));
   const parentRpc = gitAt(wt, ["show", `${PARENT_COMMIT}:tools/rpc.js`]).toString();
-  assert.equal(fs.readFileSync(new URL("../tools/rpc.js", import.meta.url), "utf8"), parentRpc, "tools/rpc.js unchanged");
+  // 2026-12-30: whole lines that only time requests for the dashboard (service-latency.js) were added.
+  const TIMING = /service-latency|ANSWERED_RPC_ERRORS = |^\/\/ JSON-RPC errors that answer|^\/\*\* Clock of one HTTP request|^\s*(const served = heliusClock\(|served\(|\{ limitMs: |\/\/ The pool stops waiting after CALL_TIMEOUT_MS)/;
+  const now = fs.readFileSync(new URL("../tools/rpc.js", import.meta.url), "utf8")
+    .replace(/\nfunction heliusClock\([\s\S]*?\n\}\n/, "\n").split("\n").filter((l) => !TIMING.test(l)).join("\n");
+  const squeeze = (s) => s.replace(/\n{2,}/g, "\n");
+  assert.equal(squeeze(now), squeeze(parentRpc), "tools/rpc.js unchanged");
 });
 
 test("readWalletMintBalance: an answer below the requested minContextSlot is 'behind'; -32016 too; at or above it is read", async () => {

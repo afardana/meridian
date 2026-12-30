@@ -212,7 +212,7 @@ test("source check: /execute is a plain fetch with no signal or deadline", async
   const fs = await import("node:fs");
   const src = fs.readFileSync(new URL("../tools/wallet.js", import.meta.url), "utf8");
   const exec = src.slice(src.indexOf("const execRes = await"), src.indexOf("if (!execRes.ok)"));
-  assert.match(exec, /await fetch\(`\$\{JUPITER_SWAP_V2_API\}\/execute`/);
+  assert.match(exec, /await observeFetch\(JUPITER_SWAP_V2_API, fetch\(`\$\{JUPITER_SWAP_V2_API\}\/execute`/);
   assert.ok(!/signal|Deadline|timeout/i.test(exec), exec);
   assert.equal((src.match(/fetchWithDeadline\([^)]*\/order|fetchWithDeadline\(orderUrl/g) || []).length, 2);
 });

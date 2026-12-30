@@ -28,6 +28,7 @@ import { unsupportedTxVersion, readHigherVersionTransaction, readAfterVersionRef
 import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest } from "./rpc.js";
 import { closedAccounts } from "../ata-close-ledger.js";
 import { fetchWithDeadline } from "../http-deadline.js";
+import { observeFetch } from "../service-latency.js"; // latency figures of the dashboard
 import { parsedTokenQuantity, sumTokenQuantities, rawToNumber, toRawBigInt, isScaledUiBalance } from "../token-amount.js"; // real quantity = raw ÷ 10^decimals (2026-12-21)
 
 let _connection = null;
@@ -863,14 +864,14 @@ async function swapTokenInner({
     // ─── Execute ───────────────────────────────────────────────
     // No deadline here, on purpose (see JUPITER_ORDER_TIMEOUT_MS above): the transaction is
     // signed, and a timeout cannot tell "not landed" from "landed but slow to answer".
-    const execRes = await fetch(`${JUPITER_SWAP_V2_API}/execute`, {
+    const execRes = await observeFetch(JUPITER_SWAP_V2_API, fetch(`${JUPITER_SWAP_V2_API}/execute`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...(jupiterApiKey ? { "x-api-key": jupiterApiKey } : {}),
       },
       body: JSON.stringify({ signedTransaction: signedTx, requestId }),
-    });
+    }));
     if (!execRes.ok) {
       throw new Error(`Swap V2 execute failed: ${execRes.status} ${await execRes.text()}`);
     }
