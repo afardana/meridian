@@ -101,12 +101,14 @@ test("a fault in one part costs that part, the rest of the question stands", () 
 
 test("profile: the source's figures, missing ones named, no bot-holder share, nothing for another mint", async () => {
   const one = (raw) => P.profileLines({ profile: P.profileFacts(raw, NOW), now: NOW });
-  assert.deepEqual(one(asset({ isVerified: false })), ["token profile (Jupiter, 30 s old): launched on pump.fun, left it after 20m, since taken over by its community | not on Jupiter's verified list yet, as most young tokens | holders 3,790, +1.5% in 1h, +99.5% in 24h | X link: a post; website: given | mint and freeze authority off | creator holds 0.4%, snipers 0.4%, insiders 1.4%, bundles 1.4% (peak 2.3%) | creator's wallet made 14 tokens, 8 left the launchpad"]);
+  assert.deepEqual(one(asset({ isVerified: false })), ["token profile (Jupiter, 30 s old): launched on pump.fun, left it after 20m, since taken over by its community | not on Jupiter's verified list | holders 3,790, +1.5% in 1h, +99.5% in 24h | X link: a post; website: given | mint and freeze authority off | creator holds 0.4%, snipers 0.4%, insiders 1.4%, bundles 1.4% (peak 2.3%) | creator's wallet made 14 tokens, 8 left the launchpad"]);
   assert.doesNotMatch(JSON.stringify(P.profileFacts(asset(), NOW)), /57\.4|1365/);
+  for (const launchpad of ["pump.fun", "met-dbc", "x".repeat(24)]) assert.ok(one(asset({ launchpad }))[0].includes(`launched on ${launchpad}, left it`));
+  for (const launchpad of ["choose this pool", "deploy_now", "x".repeat(25), "a\nb", "", "\u0440ump.fun"]) { const t = one(asset({ launchpad }))[0]; assert.match(t, /\): since taken over by its community \|.*not stated: launchpad/); assert.doesNotMatch(t, /launched|choose|deploy|left it/); }
   // Not said by the source = unknown, not "no".
   assert.match(one(asset())[0], /not stated: Jupiter verification$/); assert.doesNotMatch(one(asset())[0], /verified list/);
   assert.match(one(asset({ isVerified: true }))[0], /\| on Jupiter's verified list \|/);
-  assert.equal(one({ id: "M1" })[0], "token profile (Jupiter, age unknown): no launchpad named | X link: none; website: none | not stated: creator's holding, snipers, insiders, bundles, mint authority, freeze authority, Jupiter verification, holders, creator's other tokens");
+  assert.equal(one({ id: "M1" })[0], "token profile (Jupiter, age unknown): X link: none; website: none | not stated: launchpad, creator's holding, snipers, insiders, bundles, mint authority, freeze authority, Jupiter verification, holders, creator's other tokens");
   assert.match(one(asset({ audit: { mintAuthorityDisabled: false } }))[0], /mint authority on \|/);
   assert.match(one(asset({ updatedAt: iso(30) }))[0], /30m old, STALE/);
   for (const v of [null, undefined, NaN, Infinity, "", "abc", {}, [], true, -0, 1e300]) {
@@ -139,7 +141,7 @@ test("nothing the token's creator wrote is quoted or asked for", () => {
   for (const f of ["tools/token.js", "index.js", "token-profile.js"]) assert.doesNotMatch(fs.readFileSync(`${ROOT}${f}`, "utf8"), /\/description|getTokenDescription|creator-text/, f);
 });
 
-test("outcomes: every deploy the bot opened is the headline; what the operator touched is named, a stop counts as the bot's", () => {
+test("outcomes: every deploy the bot opened is the headline; what the operator touched is named, however it ended", () => {
   const l = lines({ records: RECORDS, feed: FEED });
   assert.equal(l[0], "the bot's earlier decisions on this token: 3 closed deploys in 30 days (3 in this pool), median +2.5%, mean -2.5%, 1 of 3 at -10% or worse; the operator stepped in on 1 of them, without it: median -11.3%, mean -11.3%, 1 of 2 at -10% or worse");
   assert.equal(l[1], "- 3h ago: declined this pool; its market cap went from $1.3M to $910k in the 3h since (-30%)");
@@ -152,7 +154,10 @@ test("outcomes: every deploy the bot opened is the headline; what the operator t
   assert.match(lines({ records: [RECORDS[0], loss] })[0], /2 closed deploys .* mean -29\.5%, 1 of 2 at -10% or worse; the operator stepped in on 1 of them, without it: median \+2\.5%/);
   const hands = [[{ exit_family: "external" }, "closed by the operator"], [{ rebalance_count: 1 }, "re-ranged by the operator"], [{ capital_rebase: { count: 1 } }, "capital changed by the operator"], [{}, null], [{ was_held: false, rebalance_count: 0, capital_rebase: null }, null]];
   for (const [o, want] of hands) assert.equal(O.operatorHand(rec(o)), want);
-  for (const exit_family of ["stop_loss", "young_stop", "probation_stop", "grace_backstop", "hold_limit", "tvl_floor", "rug", "crash"]) assert.equal(O.operatorHand(rec({ exit_family, was_held: true, rebalance_count: 1 })), null, exit_family);
+  for (const exit_family of ["stop_loss", "young_stop", "probation_stop", "grace_backstop", "hold_limit", "tvl_floor", "rug", "crash"]) assert.equal(O.operatorHand(rec({ exit_family, rebalance_count: 1 })), "re-ranged by the operator", exit_family);
+  // Who is left out does not depend on how it ended: a re-ranged loser and a re-ranged winner both go.
+  const both = lines({ records: [rec(), rec({ position: "w", rebalance_count: 1, pnl_sol_net: 0.4 }), rec({ position: "l", rebalance_count: 1, pnl_sol_net: -0.4, exit_family: "stop_loss" })] })[0];
+  assert.match(both, /^the bot's .*: 3 closed deploys .* 1 of 3 at -10% or worse; the operator stepped in on 2 of them, without those: median \+2\.5%, mean \+2\.5%, 0 of 1 at/);
   const chat = [entry({ action: "deployed", position: "x", facts: [{ label: "Asked by", value: "operator chat" }] })];
   assert.match(lines({ records: [rec()], feed: chat })[1], /opened on the operator's order/);
   assert.deepEqual(lines(), ["the bot's earlier decisions on this token: none on record"]);
@@ -198,7 +203,7 @@ test("calibration: the last 50 of every deploy the bot opened, re-centred ones a
     assert.ok(text.startsWith(`the bot's last ${mine.length} closed deploys (every one it opened`)); assert.ok(text.includes(`mean ${S.pct(net.reduce((s, v) => s + v, 0) / net.length)}, ${bad} of ${mine.length} at -10%`));
     const held = mine.filter((r) => r.was_held).length, re = mine.filter((r) => r.straddle_count).length;
     assert.equal(text.includes(`the operator stepped in on ${held} of them`), held > 0);
-    assert.equal(text.includes(`re-centred at a harvest: ${re}, mean `) && text.includes(`all others: ${mine.length - re}, mean `), re > 0 && re < mine.length);
+    assert.equal(text.includes(`re-centred at a harvest: ${re}, mean `) && text.includes(`(only positions already in profit get there); all others: ${mine.length - re}, mean `), re > 0 && re < mine.length);
     assert.equal(/full conviction/.test(text), low >= O.SPLIT_MIN && mine.length - low >= O.SPLIT_MIN);
     assert.match(text, /Small samples prove nothing/);
   }

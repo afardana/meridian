@@ -26,7 +26,7 @@ export function profileFacts(t, now = Date.now()) {
   const taken = time(t.updatedAt);
   return {
     mint: t.id, at: taken == null ? null : Math.min(taken, now),
-    verified: flag(t.isVerified), launchpad: typeof t.launchpad === "string" ? t.launchpad.slice(0, 40) : null, takeover: t.cto === true,
+    verified: flag(t.isVerified), launchpad: typeof t.launchpad === "string" && /^[A-Za-z0-9.-]{1,24}$/.test(t.launchpad) ? t.launchpad : null, takeover: t.cto === true,
     created_at: time(t.createdAt), graduated_at: time(t.graduatedAt),
     holders: num(t.holderCount), holders_1h: num(t.stats1h?.holderChange), holders_24h: num(t.stats24h?.holderChange),
     x: !x ? null : /\/status\//i.test(x) ? "a post" : /\/communities\//i.test(x) ? "a community" : handle ? "an account" : "another page",
@@ -45,8 +45,8 @@ const authority = (what, off) => (off == null ? null : `${what} authority ${off 
 function factsLine(p, now) {
   const missing = [];
   const need = (label, v) => { if (v == null) missing.push(label); return v != null; };
-  const born = p.launchpad ? `launched on ${p.launchpad.replace(/[^\w .-]/g, "")}` : "no launchpad named";
-  const left = p.created_at != null && p.graduated_at > p.created_at ? `, left it after ${ageText(p.graduated_at - p.created_at)}` : "";
+  const born = need("launchpad", p.launchpad) ? `launched on ${p.launchpad}` : null;
+  const left = born && p.created_at != null && p.graduated_at > p.created_at ? `, left it after ${ageText(p.graduated_at - p.created_at)}` : "";
   const change = [["1h", p.holders_1h], ["24h", p.holders_24h]].filter(([, v]) => v != null).map(([w, v]) => `${pct(v)} in ${w}`);
   const held = [need("creator's holding", p.creator_pct) ? `creator holds ${share(p.creator_pct)}` : null, need("snipers", p.snipers_pct) ? `snipers ${share(p.snipers_pct)}` : null,
     need("insiders", p.insiders_pct) ? `insiders ${share(p.insiders_pct)}` : null, need("bundles", p.bundles_pct) ? `bundles ${share(p.bundles_pct)}${p.bundles_peak_pct != null ? ` (peak ${share(p.bundles_peak_pct)})` : ""}` : null].filter(Boolean);
@@ -55,7 +55,7 @@ function factsLine(p, now) {
   if (p.freeze_off == null) missing.push("freeze authority");
   const age = p.at == null ? "age unknown" : `${ageText(now - p.at)} old${now - p.at > STALE_MS ? ", STALE" : ""}`;
   return `token profile (Jupiter, ${age}): ${[
-    `${born}${left}${p.takeover ? ", since taken over by its community" : ""}`, need("Jupiter verification", p.verified) ? (p.verified ? "on Jupiter's verified list" : "not on Jupiter's verified list yet, as most young tokens") : null,
+    [born && `${born}${left}`, p.takeover ? "since taken over by its community" : null].filter(Boolean).join(", ") || null, need("Jupiter verification", p.verified) ? (p.verified ? "on Jupiter's verified list" : "not on Jupiter's verified list") : null,
     need("holders", p.holders) ? `holders ${count(p.holders)}${change.length ? `, ${change.join(", ")}` : ""}` : null,
     `X link: ${p.x ?? "none"}${p.x && p.followers != null ? ` with ${count(p.followers)} followers (not shown to be the token's own)` : ""}; website: ${p.website ? "given" : "none"}`,
     rights.join(", ") || null, held.join(", ") || null,

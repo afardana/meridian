@@ -11,7 +11,6 @@
  */
 import { ageText, figure, pct, safeName, usdShort } from "./env-snapshot.js";
 import { exitFamilyOf } from "./exit-family.js";
-import { POST_STOP_FAMILIES } from "./post-stop-cooldown.js";
 import { modeFor } from "./rule-mode.js";
 
 export const decisionOutcomesMode = (raw) => modeFor("decisionOutcomesMode", raw);
@@ -23,13 +22,9 @@ const num = (v) => (v == null || v === "" || typeof v === "boolean" || !Number.i
 const list = (v) => (Array.isArray(v) ? v : []);
 const byChat = (e) => list(e?.facts).some((f) => f?.label === "Asked by" && f.value === "operator chat");
 
-/** Rules that end a losing position: the result is the decision's, whatever the operator did before. */
-const STOPS = new Set([...POST_STOP_FAMILIES, "hold_limit", "tvl_floor"]);
-
-/** What the operator did to a bot position, or null: then the result is not the bot's alone. */
+/** What the operator did to a bot position, or null: then the result is not the bot's alone. Never judged by how it ended. */
 export function operatorHand(r, asked = false) {
   if (asked) return "opened on the operator's order";
-  if (STOPS.has(exitFamilyOf(r))) return null;
   const by = ["manual", "external"].includes(exitFamilyOf(r)) ? "closed by the operator" : null;
   const also = r.was_held === true ? "put on HOLD by the operator" : num(r.rebalance_count) > 0 ? "re-ranged by the operator" : num(r.capital_rebase?.count) > 0 ? "capital changed by the operator" : null;
   return [also, by].filter(Boolean).join(", ") || null;
@@ -71,7 +66,7 @@ export function calibrationLine(rows) {
   if (!last.length) return `the bot's closed deploys, ${OWN_DAYS} days: none on record`;
   const re = last.filter((r) => r.recentred), rest = last.filter((r) => !r.recentred), low = last.filter((r) => r.low), full = last.filter((r) => !r.low);
   const parts = [
-    re.length && rest.length ? `re-centred at a harvest: ${short(re)}; all others: ${short(rest)}` : null,
+    re.length && rest.length ? `re-centred at a harvest: ${short(re)} (only positions already in profit get there); all others: ${short(rest)}` : null,
     low.length >= SPLIT_MIN && full.length >= SPLIT_MIN ? `full conviction: ${short(full)}; low: ${short(low)}` : null,
   ].filter(Boolean).map((p) => ` | ${p}`).join("");
   return `the bot's last ${last.length} closed deploys (every one it opened, all tokens; result after all costs in % of capital): ${stats(last)}${without(last)}${parts}. Small samples prove nothing: one result, or a handful on one token, does not tell how the next one ends.`;
