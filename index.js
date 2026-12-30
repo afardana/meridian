@@ -281,8 +281,8 @@ function noteFreshLaneOperatorAdoption(positionAddress, poolAddress, row) {
   }
 }
 import { checkSmartWalletsOnPool, trackedLpWalletCount } from "./smart-wallets.js";
-import { getTokenDescription, getTokenHolders, getTokenNarrative, getTokenInfo } from "./tools/token.js";
-import { createDescriptionReads, profilePart } from "./token-profile.js"; // llm.tokenProfileMode
+import { getTokenHolders, getTokenNarrative, getTokenInfo } from "./tools/token.js";
+import { profilePart } from "./token-profile.js"; // llm.tokenProfileMode
 import { outcomesPart } from "./decision-outcomes.js"; // llm.decisionOutcomesMode
 import { stageSignals } from "./signal-tracker.js";
 import { extractRugSignals, evaluateRugFilter, getRugFilterConfig, formatRugTrips, computeClusterRiskIndex, evaluateClusterRisk, formatClusterRisk } from "./rug-signals.js";
@@ -805,7 +805,6 @@ const researchCandles = createResearchCandles({
   fetchCandles: candlesFor("research", { shared: false, maxWaitMs: 3000 }), fallback: fetchMeteoraCandles, refused: () => candleRefusals.recent(),
 });
 const _poolDecisions = createDecisionMemory();
-const tokenDescriptions = createDescriptionReads({ fetchDescription: getTokenDescription, isRefusal });
 
 /** The cycle's session for optional reads before the deploy decision (deploy-research.js), or null: no research. */
 function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHostRefused, onKeptBack }) {
@@ -830,10 +829,9 @@ function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHo
 /** The candidates' extra facts, fetched beside the cycle's other reads; null with contextSnapshotMode off. */
 function startCandidateDossier(passing, { tokenHostRefused }) {
   if (currentContextMode() === "off") return null;
-  const description = config.llm.tokenProfileMode === "off" ? {} : { description: { host: "jupiter", optional: true, read: tokenDescriptions } }; // last, and not waited for
   return startDossier({
     passing, refused: tokenHostRefused ? ["jupiter"] : [],
-    reads: { prices: { host: "candles", read: (c) => dossierCandles(c.pool.pool) }, audit: { host: "jupiter", read: auditRead(getTokenInfo) }, trades: { host: "jupiter", read: flowRead(getTokenFlowAsset) }, ...description },
+    reads: { prices: { host: "candles", read: (c) => dossierCandles(c.pool.pool) }, audit: { host: "jupiter", read: auditRead(getTokenInfo) }, trades: { host: "jupiter", read: flowRead(getTokenFlowAsset) } },
   });
 }
 

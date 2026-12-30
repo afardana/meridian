@@ -2,7 +2,7 @@ import { config } from "../config.js";
 import { getGmgnTokenFees, hasGmgnApiKey } from "./gmgn.js";
 import { fetchWithDeadline } from "../http-deadline.js";
 import { noteStoryLookup, tokenStory } from "../token-story.js";
-import { DESCRIPTION_TIMEOUT_MS, profileFacts } from "../token-profile.js";
+import { profileFacts } from "../token-profile.js";
 
 const DATAPI_BASE = "https://datapi.jup.ag/v1";
 // 8 s per Jupiter token request (2026-12-01, efficiency review T1). These are screening and LLM
@@ -41,14 +41,6 @@ export async function getTokenNarrative({ mint }) {
     noteStoryLookup("error");
     throw e;
   }
-}
-
-/** What the token's creator wrote about it (untrusted text), or null when nothing is given. One short request; throws like the others. */
-export async function getTokenDescription(mint) {
-  const res = await fetchWithDeadline(`${DATAPI_BASE}/assets/${encodeURIComponent(mint)}/description`, {}, { timeoutMs: DESCRIPTION_TIMEOUT_MS, label: "Jupiter description" });
-  if (!res.ok) throw new Error(`Token description API error: ${res.status}`);
-  const text = (await res.json())?.description;
-  return typeof text === "string" ? text : null;
 }
 
 /**

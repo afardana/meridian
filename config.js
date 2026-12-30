@@ -1000,7 +1000,7 @@ export const config = {
     // (built and logged) | on (the models read them). Unknown = off. Operator only, no update_config key.
     contextSnapshotMode: contextMode(u.contextSnapshotMode),
     // Two parts of the screener's dossier, each off | shadow (built and logged) | on, shown only while
-    // contextSnapshotMode is on: the token's facts (token-profile.js) and how the model's own earlier decisions
+    // contextSnapshotMode is on: the token's facts (token-profile.js) and how the bot's own earlier decisions
     // ended (decision-outcomes.js). Unknown = off. Operator only, no update_config key.
     tokenProfileMode: modeFor("tokenProfileMode", u.tokenProfileMode),
     decisionOutcomesMode: modeFor("decisionOutcomesMode", u.decisionOutcomesMode),

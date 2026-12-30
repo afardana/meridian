@@ -270,7 +270,7 @@ Lines in order (null lines dropped):
 18. `active_bin: <binId>`
 19. `1h: price±P%, net_buyers=N` (from `ti.stats_1h`)
 20. `narrative_untrusted: <sanitized ≤500 chars> | none`
-    (2026-12-30: the story service answered only with a placeholder when checked on 2026-12-29 and 30. With `llm.tokenProfileMode=on` a `token profile` and a `creator_text_untrusted` line stand in, with `llm.decisionOutcomesMode=on` the outcomes of the model's own earlier decisions follow; `token-profile.js`, `decision-outcomes.js`, both default off.)
+    (2026-12-30: the story service answered only with a placeholder when checked on 2026-12-29 and 30. With `llm.tokenProfileMode=on` a `token profile` line stands in, with `llm.decisionOutcomesMode=on` the outcomes of the bot's own earlier decisions follow; `token-profile.js`, `decision-outcomes.js`, both default off.)
 21. `memory_untrusted: <recallForPool text, sanitized ≤500>`
 
 ### 8.8 Deploy-time signal snapshot (`stageSignals`, 2038-2105; gated `config.darwin.enabled` true)
