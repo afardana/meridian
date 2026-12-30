@@ -39,6 +39,7 @@ const KEYS = {
   graceEarlyReleaseMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   graceLockShadowMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   readingGuardMode:                [["off", "shadow"],                   "shadow",    "shadow",   false],
+  stopConfirmShadowMode:           [["off", "shadow"],                   "shadow",    "shadow",   false],
   holdLimitBounceMode:             [["off", "shadow"],                   "shadow",    "shadow",   false],
   trailRereadShadowMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   graceBackstopStopMode:           [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
@@ -112,6 +113,8 @@ const LEGACY = {
   graceLockShadowMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-25 (reading-guard-shadow.js): no earlier parse; the spec IS the definition
   readingGuardMode: (x) => (x === "off" ? "off" : "shadow"),
+  // added 2026-12-30 (stop-confirm-shadow.js): no earlier parse; the spec IS the definition
+  stopConfirmShadowMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-11-29 (hold-limit-bounce-shadow.js): no earlier parse; the spec IS the definition
   holdLimitBounceMode: (x) => (x === "off" ? "off" : "shadow"),
   // added 2026-12-01 (trail-reread-shadow.js): no earlier parse; the spec IS the definition

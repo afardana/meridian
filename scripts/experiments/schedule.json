@@ -39,6 +39,13 @@
       "on_met": "proposal to the operator (enforce built 2026-12-17, operator-only switch in user-config.json; never automatic); once enforced, the revert check on closes fired by the re-read; drop at 30 with Σ Δ ≤ 0; 2027-03-01 under 30 → closed insufficient",
       "on_met_kind": "proposal", "operator_question": null
     },
+    "stop-next-reading-confirm": {
+      "by": "grader", "recheck_days": 1,
+      "need": { "metric": "positions with a stop-class first breach in pools with a base fee >= 2 %", "target": 25 },
+      "time_arm": "2027-03-30", "report_by": "2027-02-28",
+      "on_met": "proposal to the operator (no enforce path exists; never automatic); drop at 25 when A does not gain or does not beat a stop 1.5 pp tighter; 2027-03-30 under 25 → closed insufficient",
+      "on_met_kind": "proposal", "operator_question": null
+    },
     "flow-guard": {
       "by": "grader", "recheck_days": 1,
       "need": { "metric": "shadow would-fires (default flow thresholds, non-armed positions)", "target": 15 },

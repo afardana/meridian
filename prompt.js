@@ -30,12 +30,13 @@ function screeningForPrompt() {
   } = config.screening; // eslint-disable-line no-unused-vars
   return rest;
 }
-// Likewise the settings of the harvest straddle decision: that question carries its own limits.
+// Likewise the settings of the harvest straddle decision (that question carries its own limits) and the
+// log-only stop capture (stop-confirm-shadow.js).
 function managementForPrompt() {
   const {
     degenLaneMode, degenGraceMinutes,
     harvestStraddleDecisionMode, harvestStraddleDecisionTimeoutSec, harvestStraddleLlmMinSideBins, harvestStraddleLlmMinBins, harvestStraddleLlmMaxBins,
-    ...rest
+    stopConfirmShadowMode, ...rest
   } = config.management; // eslint-disable-line no-unused-vars
   for (const k of AGENT_KEYS) delete rest[k]; // the position agent's bounds are the operator's
   return rest;

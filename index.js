@@ -132,7 +132,7 @@ import { updateAgentFields, ensureAgentSeq, endAllAgentWork, getAgentBook, saveA
 import { setPerformanceObserver } from "./lessons.js";
 import { createPositionAgent } from "./position-agent.js";
 import { gatewayAnswersFor } from "./agent.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, setCloseDroppedNotifier, dropRevokedCloseResume, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce, noteCloseResumeAttempt, noteCloseResumeFailed } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPositionHold, releasePositionProfitGrace, stampOpenTvlLanes, updatePnlAndCheckExits, confirmPeak, registerExitSignal, getBaselineState, saveBaselineState, initState, flushState, startStatePersistVerifier, stopStatePersistVerifier, peekTrackedPosition, persistWalletAddress, getScreeningStarvation, saveScreeningStarvation, evaluateCloseEfficiency, estimateBaseTokenFraction, recordCloseEffTracking, setAdoptionEnricher, setAvgCostBasisNotifier, setCloseDroppedNotifier, dropRevokedCloseResume, attachEntryMetrics, attachAssetProfile, markPositionClosedByReconciliation, syncConfiguredManagementProfiles, evaluateHoldGiveBack, noteHoldGiveBackAlert, noteHoldCapitalReading, noteHoldRangeReading, noteUnverifiedRangeReading, noteHoldPeakReading, noteHoldPathReading, evaluateHoldDownside, evaluateAdoptionPnlShadow, noteAdoptionPnlShadow, adoptionPnlShadowLine, noteHoldDownsideShadow, clearRecentActiveBins, finalizeExit, noteStraddleGate, noteStraddleDecision, straddleDecisionBlocker, noteTvlFloorReading, noteTvlFloorCrossCheck, noteTvlFloorDistressHeldBack, noteTvlFloorDistressFired, noteHoldThinLimitReading, noteHoldThinLimitMark, noteHoldTakeProfitReading, noteHoldTakeProfitMark, noteThinPoolAdoptWarned, attachBaseTokenCreatedAt, setHoldThinLimitExempt, setPositionHandsOff, noteGraceReleaseCheck, noteGraceReleaseShadow, recordNetCostTracking, getDeferredExitSwaps, noteGraceShadowReading, noteGraceLockShadowReading, noteTrailStraddleShadowFire, noteReadingGuardReading, noteReadingGuardClosed, noteStopConfirmReading, noteStopConfirmClosed, startHoldLimitBounceShadow, noteHoldLimitBounceReading, noteTrailRereadReading, noteTrailRereadResult, noteTrailRereadClosed, claimTrailRereadEnforce, noteTrailRereadEnforce, noteCloseResumeAttempt, noteCloseResumeFailed } from "./state.js";
 import { initAllDocStores, flushAllDocStores } from "./db/doc-store.js";
 import { recordTick, flushTicks, getPositionTickPath, setTickPollerCadenceMs } from "./db/tick-store.js";
 import { maxHoldConfig, maxHoldCfQueue, maxHoldCfTickWindow, computeMaxHoldCf, formatMaxHoldReport, MAX_HOLD_CF_VERSION } from "./max-hold.js";
@@ -155,6 +155,8 @@ import { isExitBaselinePending } from "./exit-baseline.js";
 import { observeHeldPosition } from "./hold-observer.js";
 import { readingGuardSnapshot } from "./reading-guard-shadow.js";
 import { runTrailReread, releaseTrailReread, trailRereadConfig } from "./trail-reread-shadow.js";
+import { rowMarketPct as stopConfirmMarket } from "./stop-confirm-shadow.js";
+import { poolBaseFeePct } from "./pool-base-fee.js";
 import { createTrailRereadEnforcer } from "./trail-reread-enforce.js"; // trailRereadShadowMode=enforce (2026-12-17)
 import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
@@ -655,6 +657,33 @@ function trailRereadAfter(p, { exit = null, registration = null, valuation = nul
 }
 
 /**
+ * Stop confirmed on the next reading, LOG ONLY (stop-confirm-shadow.js, 2026-12-30): sees every reading the
+ * trailing re-read capture sees, after the live path acted on it (afterLivePath below). Never throws.
+ */
+function stopConfirmAfter(p, { exit = null, registration = null, valuation = null, source, notReady = false }) {
+  try {
+    const pnl = p.effective_pnl_pct ?? p.pnl_pct; // the figure the stop loss reads
+    noteStopConfirmReading(p.position, p, {
+      source, ready: !notReady && p.pnl_management_ready !== false,
+      trusted: valuation?.suspect !== true && p.pnl_pct_suspicious !== true,
+      fresh: valuation?.fresh === true,
+      pnl: pnl == null || !Number.isFinite(Number(pnl)) ? null : Number(pnl),
+      bin: p.active_bin ?? null, binStep: p.bin_step ?? peekTrackedPosition(p.position)?.bin_step ?? null, market: stopConfirmMarket(p),
+      confirmTicks: Math.max(1, Number(config.pnl.confirmTicks ?? 2)), // the poller's own
+      exit: exit ? { family: exit.family ?? null, latched: exit.agent_latched === true } : null,
+      registration, baseFeePct: poolBaseFeePct(p.pool),
+    }, config.management);
+  } catch (e) {
+    log("cron_warn", `[STOP_CONFIRM_SHADOW] ${p.pair}: ${e.message}`);
+  }
+}
+/** The log-only captures that run once the live path has acted on a non-held reading. */
+function afterLivePath(p, o) {
+  trailRereadAfter(p, o);
+  stopConfirmAfter(p, o);
+}
+
+/**
  * Trailing re-read ENFORCE wiring (trail-reread-enforce.js, 2026-12-17). The process-flag side
  * (`_trailRereadRuntime`: the bounded-wait test, the process blockers and the exclusive runner
  * that takes the management flag + the poller tick flags) is registered by startCronJobs, whose
@@ -1107,6 +1136,7 @@ function clearPriceHistory(positionAddress) {
   _lastSmartMoneyExodusCheck.delete(positionAddress);
   if (peekTrackedPosition(positionAddress)?.closed) { _agentHooks.forget(positionAddress); _closeRunner.forget(positionAddress); }
   try { noteReadingGuardClosed(positionAddress); } catch { /* log only: an open reading-guard episode ends `closed` */ }
+  try { noteStopConfirmClosed(positionAddress); } catch { /* log only (stop-confirm-shadow.js) */ }
   try { noteTrailRereadClosed(positionAddress); } catch { /* log only: an open trailing re-read episode ends `superseded` (or `fired_by_reread`) */ }
   try { if (peekTrackedPosition(positionAddress)?.closed) _trailRereadEnforcer.forget(positionAddress); } catch { /* memory only */ }
 }
@@ -1235,7 +1265,7 @@ function releaseScreeningBusy() {
 
 // One position's share of a poller tick / of the management cycle's exit loop (position-step.js).
 const pollerPositionStep = createPollerPositionStep({
-  config, log, getTrackedPosition, notePollerActiveBin, observeHeldPosition, holdObserverDeps, registerExitSignal, trailRereadAfter,
+  config, log, getTrackedPosition, notePollerActiveBin, observeHeldPosition, holdObserverDeps, registerExitSignal, trailRereadAfter: afterLivePath,
   noteUnverifiedRangeReading, recordTick, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak, getPoolSnapshots,
   applyExitGates, updatePnlAndCheckExits, feedGraceShadow, buildExitAction, executeManagementActions, clearPriceHistory,
   _managementFlag, _straddleDecider, _screenPollShadow, _lastSmartMoneyExodusCheck, checkGmgnSmartExodus, sendHTML, tagPair, escapeHTML, ownerOf, fmtPct,
@@ -1243,7 +1273,7 @@ const pollerPositionStep = createPollerPositionStep({
 });
 const managementExitStep = createManagementExitStep({
   config, log, getTrackedPosition, checkTvlFloorExit, checkTvlRelativeShadow, checkFlowGuard, flowGuardDeps, observeHeldPosition, holdObserverDeps, takeCloseResume,
-  registerExitSignal, trailRereadAfter, noteUnverifiedRangeReading, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak,
+  registerExitSignal, trailRereadAfter: afterLivePath, noteUnverifiedRangeReading, assessValuation, readingGuardBefore, readingGuardAfter, confirmPeak,
   applyExitGates, updatePnlAndCheckExits, feedGraceShadow, runGraceReleaseShadow, fetchPoolCandles: candlesFor("grace_release"), noteGraceReleaseCheck, noteGraceReleaseShadow,
   _agentHooks,
 });

@@ -50,6 +50,7 @@ import {
   RPC_CONNECTION_OPTIONS,
 } from "./rpc.js";
 import { noteValuationRead, validSlot } from "../valuation-slot.js";
+import { notePoolBaseFee } from "../pool-base-fee.js";
 
 // ─── Public-infra PnL engine ───────────────────────────────────
 // Live position value (current liquidity + claimable fees) is read ON-CHAIN
@@ -1160,6 +1161,7 @@ async function readPositionMap(addresses, { requireOwner = null, requireOwnerFor
     const accountInfo = poolAndBinInfoByKey.get(poolKey.toBase58());
     if (accountInfo) lbPairByKey.set(poolKey.toBase58(), decodeAccount(program, "lbPair", accountInfo.data));
   }
+  for (const [key, lbPair] of lbPairByKey) notePoolBaseFee(key, lbPair); // memory only (pool-base-fee.js)
 
   // 3) Decode the bin arrays from the same account batch as the pools.
   const binArrayMap = new Map();

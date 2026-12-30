@@ -1171,6 +1171,109 @@ function gradeTrailReread(def, records, { now }) {
   };
 }
 
+// ── Stop confirmed on the next reading (one figure per position; registered 2026-12-30) ─────────
+//
+// docs/experiments/stop-next-reading-confirm.md. A record carries `stop_confirm_shadow` = what variant A
+// (next reading) and control B (level 1.5 pp tighter, live confirmation) would have done first (a_first,
+// b_first). Δ_X = (X's PnL − reference) / 100 × X's capital; 0 when X never confirmed. Reference: the PnL at
+// which the live stop confirmed when that closed the position, else the record's PnL + H (H = median gap from a
+// live confirmation to the booked PnL).
+
+export const SNR_STOP_FAMILIES = Object.freeze(["stop_loss", "young_stop", "grace_backstop", "probation_stop"]);
+export const SNR_DEFAULT_HAIRCUT_PP = 0.3;
+
+/** The live confirmation that closed this position, or null. */
+function snrLiveClose(r) {
+  if (!SNR_STOP_FAMILIES.includes(exitFamilyOf(r))) return null;
+  const last = r.stop_confirm_shadow.recent?.at(-1);
+  return last?.live?.outcome === "confirmed" && num(last.live.pnl_pct) != null ? last.live : null;
+}
+/** Why a record cannot be graded, or null. */
+function snrUnusable(r) {
+  const s = r.stop_confirm_shadow;
+  const first = Math.min(...[s.a_first?.at, s.b_first?.at, s.recent?.[0]?.first?.at].map((t) => Date.parse(t)).filter(Number.isFinite));
+  if (r.was_held === true) return "held by the operator";
+  if (Date.parse(r.capital_rebase?.last_at) >= first) return "capital changed after the first breach";
+  if (r.agent?.deferrals?.length) return "the position agent deferred a close";
+  if (num(r.pnl_pct) == null) return "no booked PnL";
+  return null;
+}
+
+export function stopNextReadingRows(def, records, since = -Infinity) {
+  const out = { rows: [], unusable: {}, low_fee: [], unknown_fee: 0 };
+  for (const r of records) {
+    const s = r?.stop_confirm_shadow;
+    if (!s || typeof s !== "object" || !inPopulation(def, r) || !(tsOf(r) >= since)) continue;
+    const why = snrUnusable(r);
+    if (why) { out.unusable[why] = (out.unusable[why] || 0) + 1; continue; }
+    const fee = num(s.base_fee_pct);
+    const row = { r, s, live: snrLiveClose(r), breached: s.episodes > 0 };
+    if (fee == null) out.unknown_fee++;
+    else (fee >= (def.minBaseFeePct ?? 2) ? out.rows : out.low_fee).push(row);
+  }
+  out.rows.sort((a, b) => tsOf(a.r) - tsOf(b.r));
+  return out;
+}
+
+/** The registered checks over the graded rows. */
+export function stopNextReadingChecks(rows, def = {}) {
+  const gaps = rows.filter((x) => x.live).map((x) => Number(x.live.pnl_pct) - Number(x.r.pnl_pct));
+  const H = gaps.length >= 5 ? Math.max(0, medianOf(gaps)) : SNR_DEFAULT_HAIRCUT_PP;
+  const delta = (x, v) => (v == null ? 0 : ((Number(v.pnl_pct) - (x.live ? Number(x.live.pnl_pct) : Number(x.r.pnl_pct) + H)) / 100) * (num(v.capital_sol) ?? num(x.r.amount_sol) ?? 0));
+  const d = rows.map((x) => { const a = delta(x, x.s.a_first), b = delta(x, x.s.b_first); return { x, a, b, ab: a - b }; });
+  const sum = (xs, f) => xs.reduce((t, e) => t + f(e), 0);
+  const without = (f) => { const top = d.reduce((m, e) => (m == null || f(e) > f(m) ? e : m), null); return sum(d.filter((e) => e !== top), f); };
+  const A = sum(d, (e) => e.a), B = sum(d, (e) => e.b);
+  const half = Math.ceil(d.length / 2);
+  const halves = [d.slice(0, half), d.slice(half)].map((h) => sum(h, (e) => e.a));
+  // False alarm of a variant: it would have closed a position that the live stop did not close.
+  const falseA = d.filter((e) => e.x.s.a_first && !e.x.live), trueA = d.filter((e) => e.x.s.a_first && e.x.live);
+  const cost = sum(falseA, (e) => e.a), gain = sum(trueA, (e) => e.a);
+  const n = d.length > 0;
+  return {
+    deltas: d,
+    stats: {
+      positions: rows.length, a_confirmed: falseA.length + trueA.length, b_confirmed: rows.filter((x) => x.s.b_first).length, live_stop_closes: gaps.length,
+      sum_a_sol: r6(A), sum_a_wo_largest_sol: r6(without((e) => e.a)), sum_b_sol: r6(B), halves_a_sol: halves.map(r6),
+      false_alarms_a: falseA.length, false_alarm_sol: r6(cost), true_closes_sol: r6(gain),
+      false_alarms_b: d.filter((e) => e.x.s.b_first && !e.x.live).length, haircut_pp: r4(H),
+    },
+    checks: [
+      { name: "1. Σ Δ_A > 0", value: r6(A), need: "> 0", pass: n && A > 0 },
+      { name: "2. Σ Δ_A > 0 without its largest position", value: r6(without((e) => e.a)), need: "> 0", pass: n && without((e) => e.a) > 0 },
+      { name: "3. Σ Δ_A > 0 in both time halves", value: halves.map(r6).join(" / "), need: "> 0", pass: d.length > 1 && halves.every((h) => h > 0) },
+      { name: "4. false alarms: cost ≤ half of the gain on real stops", value: `${r6(cost)} vs ${r6(gain)}`, need: `≥ ${r6(-0.5 * Math.max(0, gain))}`, pass: n && cost >= -0.5 * Math.max(0, gain) },
+      { name: "5. A beats B: Σ (Δ_A − Δ_B) > 0, also without its largest position", value: `${r6(A - B)} / ${r6(without((e) => e.ab))}`, need: "> 0", pass: n && A - B > 0 && without((e) => e.ab) > 0 },
+    ],
+  };
+}
+
+function gradeStopNextReading(def, records, { now }) {
+  const since = Date.parse(def.shadowSince);
+  const { rows, unusable, low_fee, unknown_fee } = stopNextReadingRows(def, records, since);
+  const breached = rows.filter((x) => x.breached);
+  const { deltas, stats, checks } = stopNextReadingChecks(rows, def);
+  const th = thresholdState(def, breached.length, now);
+  const days = Number.isFinite(since) ? (now - since) / DAY_MS : null;
+  const top = deltas.reduce((m, e) => (m == null || e.a > m.a ? e : m), null);
+  const rob = stopNextReadingChecks(rows.filter((x) => x !== top?.x), def).checks;
+  const ref = (e) => (e ? { ...recordRef(e.x.r), owner: ownerOf(e.x.r), a: e.x.s.a_first, b: e.x.s.b_first, live_pnl_pct: num(e.x.live?.pnl_pct), booked_pnl_pct: num(e.x.r.pnl_pct), net_sol: num(e.x.r.pnl_sol_net), delta_a_sol: r6(e.a), delta_b_sol: r6(e.b) } : null);
+  const outcomes = {};
+  for (const x of rows) for (const [k, v] of Object.entries(x.s.counts ?? {})) outcomes[k] = (outcomes[k] || 0) + v;
+  return {
+    sample: { ...sampleInfo(def, rows.map((x) => x.r), breached.map((x) => x.r), [], now) },
+    metrics: { positions: stats, episodes: outcomes, low_fee: stopNextReadingChecks(low_fee, def).stats, unknown_fee, unusable, cases: deltas.map(ref), ci90_sum_a_sol: bootstrapSumCI(deltas.map((e) => e.a)), decision_point: null },
+    checks,
+    robust: { removed: ref(top), removed_by: "largest Δ_A", checks: rob.map(({ name, value, pass }) => ({ name, value, pass })), all_pass: rob.every((c) => c.pass === true) },
+    threshold: th,
+    allPass: checks.every((c) => c.pass === true),
+    forceDrop: th.reached && (!checks[0].pass || !checks[4].pass),
+    forceInsufficient: !th.reached && days != null && days >= def.closeAfterDays
+      ? `closed insufficient: ${def.closeAfterDays} days since ${def.shadowSince} with ${breached.length}/${def.minTagged} positions`
+      : null,
+  };
+}
+
 // ── Report-only graders ──────────────────────────────────────────────────────────────────────
 
 function reportGraceShadow(def, records) {
@@ -1510,6 +1613,7 @@ const PROMOTABLE = {
   tvl_relative: gradeTvlRelative,
   flow_guard: gradeFlowGuard,
   trail_reread: gradeTrailReread,
+  stop_next_reading: gradeStopNextReading,
 };
 
 // ── Grade one / all ──────────────────────────────────────────────────────────────────────────
@@ -1728,6 +1832,7 @@ function keyNumbers(e) {
   if (e.id === "grace-profit-lock" && m.fires) return `Σ Δ ${fmtSol(m.fires.sum_delta_sol)}, ${m.fires.better}/${m.fires.worse}, costed ${fmtSol(m.fires.sum_costed_sol)}`;
   if (e.id === "flow-guard" && m.fires) return `${m.fires.n} would-fires, lower ${m.fires.closed_lower}/${m.fires.n}, Σ Δ ${fmtSol(m.fires.sum_delta_sol)}`;
   if (e.id === "reading-guard" && m.by_end) return `${m.episodes} ep / ${m.positions} pos, reverted+capital ${m.by_end.reverted + m.by_end.capital_rebase}, trusted w/ effect ${m.trusted_effect}`;
+  if (e.id === "stop-next-reading-confirm") return `A Σ ${fmtSol(m.positions.sum_a_sol)}, B Σ ${fmtSol(m.positions.sum_b_sol)}, false alarms ${m.positions.false_alarms_a}/${m.positions.a_confirmed}`;
   if (e.id === "trail-straddle-trigger") return `would_hold ${m.would_hold}, same ${m.same}, tail ${m.tail_risk_pp} pp`;
   if (e.id === "grace-shadow") return Object.entries(m.by_kind || {}).map(([k, v]) => `${k} ${v.with_fire}f Σ${v.sum_pnl_minus_fire_pp}pp`).join(", ");
   if (e.id === "grace-early-release") return `n ${m.n}, Σ final−release ${m.sum_final_minus_would_release_pp} pp`;

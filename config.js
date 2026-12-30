@@ -464,6 +464,9 @@ export const config = {
     // reading that moved > 5 pp beyond what the active-bin move explains is recorded as an
     // episode on the position (perf record); nothing is changed. off | shadow (no enforce).
     readingGuardMode: modeFor("readingGuardMode", u.readingGuardMode),
+    // Stop confirmed on the very next reading, LOG ONLY (stop-confirm-shadow.js, 2026-12-30): at a stop's
+    // first breach, what that and a 1.5 pp tighter stop would have done. off | shadow (no enforce).
+    stopConfirmShadowMode: modeFor("stopConfirmShadowMode", u.stopConfirmShadowMode),
     // Transaction-not-indexed guard (tx-unindexed.js, 2026-12-21): after a transaction on a
     // position that the bot did not send (Meteora-UI rebalance / top-up / withdrawal / claim) the
     // on-chain value moves at once and Meteora's deposit record minutes later. off | shadow
@@ -1386,6 +1389,7 @@ export function reloadScreeningThresholds(overrides = null) {
     if (Number(fresh.graceLockShadowArmPct) > 0) config.management.graceLockShadowArmPct = Number(fresh.graceLockShadowArmPct);
     if (Number(fresh.graceLockShadowDropPct) > 0) config.management.graceLockShadowDropPct = Number(fresh.graceLockShadowDropPct);
     if (["off", "shadow"].includes(fresh.readingGuardMode)) config.management.readingGuardMode = fresh.readingGuardMode;
+    if (["off", "shadow"].includes(fresh.stopConfirmShadowMode)) config.management.stopConfirmShadowMode = fresh.stopConfirmShadowMode;
     // Same parser as the startup load; a key removed from the file falls back to the default
     // (shadow). A partial override (update_config of another key) leaves it alone.
     if (overrides == null || fresh.txUnindexedGuardMode !== undefined) config.management.txUnindexedGuardMode = modeFor("txUnindexedGuardMode", fresh.txUnindexedGuardMode);

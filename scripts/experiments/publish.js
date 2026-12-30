@@ -256,6 +256,7 @@ const CHECK_UNITS = {
   trail_straddle: ["share", "pp"],
   grace_lock: ["sol", "sol", "text", "sol", "sol_pair", "sol"],
   reading_guard: ["share", "count", "count"],
+  stop_next_reading: ["sol", "sol", "text", "sol_pair", "text"],
 };
 const KIND = { grader: "shadow", records: "records", replay: "replay", report: "report" };
 const ON_MET_KINDS = ["auto_promote", "proposal", "operator_decision", "none"];
@@ -352,6 +353,11 @@ function keyMetrics(e, def = null) {
       add("Closed lower than at the would-fire", m.fires ? `${m.fires.closed_lower} / ${m.fires.n}` : null, "text");
       add("Σ Δ◎ (final − at the would-fire)", m.fires?.sum_delta_sol ?? null, "sol", { ci90: ci(m.ci90_sum_delta_sol) });
       add("Would-fires without figures", m.would_fires_without_figures ?? null, "count");
+      break;
+    case "stop-next-reading-confirm":
+      add("Next reading: Σ Δ◎", m.positions?.sum_a_sol ?? null, "sol", { ci90: ci(m.ci90_sum_a_sol) });
+      add("Control, stop 1.5 pp tighter: Σ Δ◎", m.positions?.sum_b_sol ?? null, "sol");
+      add("False alarms of the next reading", m.positions ? `${m.positions.false_alarms_a} / ${m.positions.a_confirmed}` : null, "text");
       break;
     case "reading-guard":
       add("Episodes", m.episodes ?? null, "count");

@@ -26,13 +26,13 @@ const node = (args, env) => new Promise((resolve, reject) => {
   c.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`driver exit ${code}: ${err}`))));
 });
 /** Runs `books` through `root` in segments (a new process each: a restart) → [{ out, records }, …]. */
-export async function runTree(root, books, { steps = 144, segments = 2, agent = null, userConfig = null } = {}) {
+export async function runTree(root, books, { steps = 144, segments = 2, agent = null, userConfig = null, management = {} } = {}) {
   const dir = tmp("psdrv-");
   if (userConfig) { fs.mkdirSync(path.join(dir, "data"), { recursive: true }); fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify(userConfig)); }
   const res = [];
   for (let i = 0; i < segments; i++) {
     const cfg = path.join(dir, `cfg${i}.json`), out = path.join(dir, `out${i}.json`);
-    fs.writeFileSync(cfg, JSON.stringify({ root, out, world: path.join(dir, "world.json"), books, from: Math.round((steps * i) / segments), to: Math.round((steps * (i + 1)) / segments), agent }));
+    fs.writeFileSync(cfg, JSON.stringify({ root, out, world: path.join(dir, "world.json"), books, from: Math.round((steps * i) / segments), to: Math.round((steps * (i + 1)) / segments), agent, management }));
     await node([DRIVER, cfg], { ...process.env, MERIDIAN_DATA_DIR: path.join(dir, "data"), NODE_TEST_CONTEXT: "" });
     res.push(JSON.parse(fs.readFileSync(out, "utf8")));
   }
@@ -42,7 +42,7 @@ export async function runTree(root, books, { steps = 144, segments = 2, agent = 
 export async function runCron(root, seed, userConfig, minutes = 20) {
   const dir = tmp("cron-");
   fs.mkdirSync(path.join(dir, "data"));
-  fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify({ pnlPollIntervalSec: 5, managementIntervalMin: 2, solMode: false, stopLossPct: -15, opportunityEnabled: false, dustSweepEnabled: false, ...userConfig }));
+  fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify({ pnlPollIntervalSec: 5, managementIntervalMin: 2, solMode: false, stopLossPct: -15, opportunityEnabled: false, dustSweepEnabled: false, stopConfirmShadowMode: "off", ...userConfig }));
   const out = path.join(dir, "out.json");
   fs.writeFileSync(path.join(dir, "cfg.json"), JSON.stringify({ root, out, seed, minutes }));
   await node([path.join(WT, "test/cron-jobs-driver.js"), path.join(dir, "cfg.json")], { ...process.env, MERIDIAN_DATA_DIR: path.join(dir, "data"), NODE_TEST_CONTEXT: "" });

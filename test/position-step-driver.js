@@ -8,7 +8,7 @@
 // log line, tool call, Telegram text, tracked row and perf record.
 //
 // usage: node test/position-step-driver.js <cfg.json>   (MERIDIAN_DATA_DIR = the segment's data dir)
-//   cfg = { root, out, world, books: [ids], from, to, agent: null | "off" | "shadow" }
+//   cfg = { root, out, world, books: [ids], from, to, agent: null | "off" | "shadow", management: overrides }
 // A second call with the same data dir and `from` = the first one's `to` is a restart.
 process.env.OPENAI_API_KEY = "mock-key";
 process.env.OPENROUTER_API_KEY = "mock-key";
@@ -86,8 +86,9 @@ Object.assign(config.management, {
   outOfRangeWaitMinutesBelow: 20, outOfRangeWaitMinutesAbove: 25, outOfRangeBinsToClose: 50, outOfRangeBinsToCloseUnfilled: 25,
   minFeePerTvl24h: 1, minAgeBeforeYieldCheck: 10, lowYieldPersistMinutes: 0, lowYieldClaimQuietMinutes: 0, lowYieldVerifyMinutes: 0, adoptGraceMinutes: 0,
   maxHoldMode: "enforce", maxHoldMinutes: 240, tvlFloorExitMode: "off", closeEffGateEnabled: false, adoptedProfitGraceMinutes: 20, harvestStraddleGraceMinutes: 15,
-  trailRereadShadowMode: "off", roundTripFrozenTicks: 4,
+  trailRereadShadowMode: "off", stopConfirmShadowMode: "off", roundTripFrozenTicks: 4,
 });
+Object.assign(config.management, cfg.management);
 config.screening.smartExodusAlertEnabled = false;
 if (cfg.agent) config.management.positionAgentMode = cfg.agent;
 

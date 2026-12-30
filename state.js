@@ -32,6 +32,7 @@ import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailSt
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
+import { advanceStopConfirmShadow, endStopConfirmShadow } from "./stop-confirm-shadow.js";
 import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
@@ -3250,6 +3251,46 @@ export function noteTrailRereadClosed(position_address, nowMs = Date.now()) {
   } catch { return null; /* log only */ }
 }
 
+/**
+ * Stop confirmed on the next reading, LOG ONLY (stop-confirm-shadow.js, 2026-12-30): one reading of a non-held
+ * position AFTER the live path acted on it. `obs` as advanceStopConfirmShadow's `o`, without what only this module
+ * knows: the live stop levels, the mispriced-tick test and a pending capital re-base. Writes `stop_confirm_shadow`
+ * only, saves only when an episode starts, ends or is complete; one log line per episode end. Never throws.
+ */
+export function noteStopConfirmReading(position_address, row, obs, mgmtConfig = config.management, nowMs = Date.now()) {
+  try {
+    const state = load();
+    const pos = posAt(state, position_address);
+    if (!pos || pos.closed || pos.hold_mode === true || pos.lazy) return null;
+    const r = advanceStopConfirmShadow(pos, position_address, {
+      ...obs,
+      trusted: obs.trusted && !readsWorthlessWithValue(pos, row),
+      levels: agentRuleView(pos, mgmtConfig, {}, nowMs).levels,
+      stopLossPct: mgmtConfig.stopLossPct == null ? null : Number(mgmtConfig.stopLossPct),
+      capitalSol: pos.amount_sol ?? null, capitalPending: !!pos.capital_rebase_pending,
+    }, mgmtConfig, nowMs);
+    if (r.changed) save(state);
+    if (r.line) log("stop_confirm_shadow", r.line);
+    return r;
+  } catch (e) {
+    log("state_warn", `[STOP_CONFIRM_SHADOW] ${position_address}: ${e.message}`);
+    return null;
+  }
+}
+
+/** The same capture, LOG ONLY: an episode still open when the position closed. */
+export function noteStopConfirmClosed(position_address, nowMs = Date.now()) {
+  try {
+    const state = load();
+    const pos = posAt(state, position_address);
+    if (!pos?.closed) return null; // the close may have failed: keep it
+    const r = endStopConfirmShadow(pos, position_address, "closed", nowMs);
+    if (r.changed) save(state);
+    if (r.line) log("stop_confirm_shadow", r.line);
+    return r;
+  } catch { return null; /* log only */ }
+}
+
 /** Reading guard, LOG ONLY: an episode still open when the position closed ends `closed`. */
 export function noteReadingGuardClosed(position_address, nowMs = Date.now()) {
   const state = load();
@@ -4425,6 +4466,10 @@ export function setPositionHold(position_address, enabled = true, reason = null)
     try {
       const rg = endReadingGuardShadow(pos, position_address, "hold");
       if (rg.line) log("reading_guard", rg.line);
+    } catch { /* log only */ }
+    try { // Stop confirmed on the next reading, LOG ONLY (stop-confirm-shadow.js)
+      const sc = endStopConfirmShadow(pos, position_address, "HOLD set");
+      if (sc.line) log("stop_confirm_shadow", sc.line);
     } catch { /* log only */ }
     // Trailing re-read, LOG ONLY (trail-reread-shadow.js): an open episode ends `superseded` (HOLD).
     try {

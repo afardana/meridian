@@ -430,7 +430,8 @@ describe("(a)(c) every existing row field and every request is the parent's", ()
 // get_my_positions executor path (test/valuation-slot-gate.test.js) and the audit summary.
 test("(b) only display code names the market fields", () => {
   const FIELD = /pnl_market|value_market_sol|market_price_sol|market_vs_pool|market_price_age|MarketPnl|marketPnl|marketPriceValuation|MARKET_PNL/;
-  const ALLOWED = new Set(["market-pnl.js", "tools/pnl.js", "index.js", "report.js", "config.js", "tools/executor.js", "agent.js", "prompt.js"]);
+  // stop-confirm-shadow.js records pnl_market_pct under its own name (dropped by jsonForModel); it compares it with nothing.
+  const ALLOWED = new Set(["stop-confirm-shadow.js", "market-pnl.js", "tools/pnl.js", "index.js", "report.js", "config.js", "tools/executor.js", "agent.js", "prompt.js"]);
   const root = fileURLToPath(new URL("..", import.meta.url));
   const files = [];
   const walk = (d) => {

@@ -66,6 +66,7 @@ export const EXTRACTORS = {
   "grace-profit-lock": (e) => num(e?.metrics?.fires?.n) ?? num(e?.sample?.n_tagged),
   "tvl-relative-exit": (e) => num(e?.metrics?.disagreements) ?? num(e?.sample?.n_tagged),
   "flow-guard": (e) => num(e?.metrics?.fires?.n) ?? num(e?.sample?.n_tagged),
+  "stop-next-reading-confirm": (e) => num(e?.sample?.n_tagged),
 };
 
 export function backstopCounts(records, asOfMs = Infinity) {
