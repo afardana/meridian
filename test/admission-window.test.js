@@ -47,7 +47,8 @@ function run(root, universes, mode = "") {
   const dir = fs.mkdtempSync(path.join(TMP, "d-")), inp = path.join(dir, "in.json"), out = path.join(dir, "out.json");
   fs.writeFileSync(inp, JSON.stringify({ now: NOW, universes }));
   execFileSync(process.execPath, [path.join(ROOT, "test/admission-window-driver.js"), root, inp, out, mode], { env: { ...process.env, MERIDIAN_DATA_DIR: dir }, stdio: ["ignore", "ignore", "pipe"] });
-  const { rereads, ...rest } = JSON.parse(fs.readFileSync(out, "utf8"));
+  // A pool under the hard TVL minimum is named so since 2026-12-30, no longer a "TVL drain"; every pool of these universes that drains is.
+  const { rereads, ...rest } = JSON.parse(fs.readFileSync(out, "utf8").replace(/TVL drain: -\d+% drop from peak|TVL \$\d+ below the 10000 rug floor/g, "TVL refused"));
   return { rest, rereads };
 }
 let _base = null;

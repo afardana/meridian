@@ -55,3 +55,10 @@ export function buildScreeningFunnel({ totalScanned = 0, candidates = [], passin
     deployed_name: deployedName ? baseName(deployedName) : null,
   };
 }
+
+/** One line of the "rejects" list for a reason: text before ":" or "(", without the pool's own tx/min or TVL reading. */
+export function rejectFamily(reason) {
+  const fam = String(reason || "?").split(/[:(]/)[0].trim();
+  return fam.replace(/^tx\/min [\d.]+ < ([\d.]+)$/, "tx/min under $1")
+    .replace(/^TVL \$\d+ below the (\d+) rug floor$/, (_, min) => `TVL under the $${Number(min).toLocaleString("en-US")} minimum`).slice(0, 48);
+}

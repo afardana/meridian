@@ -13,14 +13,14 @@ beforeEach(() => { sent.length = 0; S.resetLlmStatus(); });
 
 const OPUS = "claude-cli/claude-opus-5-5";
 const SONNET = "claude-cli/claude-sonnet-5-5";
-const FB = "google/gemini-3.7-flash";
+const FB = "google/gemini-helium";
 const LOGIN = "Failed to authenticate: OAuth session expired and could not be refreshed";
 
 test("model names read like the operator says them", () => {
   assert.equal(S.shortModelName(OPUS), "Claude Opus 5.5");
   assert.equal(S.shortModelName(SONNET), "Claude Sonnet 5.5");
   assert.equal(S.shortModelName("claude-cli/sonnet"), "Claude Sonnet");
-  assert.equal(S.shortModelName(FB), "gemini-3.7-flash");
+  assert.equal(S.shortModelName(FB), "gemini-helium");
 });
 
 test("before any call the line does not claim a success", () => {
@@ -44,7 +44,7 @@ test("a rejected login alerts once with the fix, cooldown rejects stay silent, r
   S.recordClaudeFailure({ role: "MANAGER", model: SONNET, error: new Error("Claude CLI unavailable (rate limit or login) — retry in ~14m. Falling back."), fallbackModel: FB, cooldown: { until, reason: "login" } });
   S.recordProviderSuccess({ role: "MANAGER", model: FB, viaFallback: true });
   assert.equal(sent.length, 1, "no alert per call during the outage");
-  assert.match(S.formatLlmStatusLine(), /fallback <code>gemini-3\.7-flash<\/code> — Claude login rejected · retry/);
+  assert.match(S.formatLlmStatusLine(), /fallback <code>gemini-helium<\/code> — Claude login rejected · retry/);
   S.recordClaudeSuccess({ role: "SCREENER", model: OPUS });
   assert.equal(sent.length, 2);
   assert.match(sent[1], /Claude back<\/b> — <code>Claude Opus 5\.5<\/code>/);
@@ -82,12 +82,12 @@ test("fallback failure is 'LLM down' once, and its recovery is reported", () => 
   S.recordProviderFailure({ role: "SCREENER", model: FB, error: new Error("402 Insufficient credits") });
   S.recordProviderFailure({ role: "MANAGER", model: FB, error: new Error("402 Insufficient credits") });
   assert.equal(sent.length, 2);
-  assert.match(sent[1], /LLM down<\/b> — SCREENER step failed on <code>gemini-3\.7-flash<\/code>/);
+  assert.match(sent[1], /LLM down<\/b> — SCREENER step failed on <code>gemini-helium<\/code>/);
   assert.match(sent[1], /mechanical exits/);
   assert.match(S.formatLlmStatusLine(), /LLM down<\/b> since/);
   S.recordProviderSuccess({ role: "SCREENER", model: FB, viaFallback: true });
   assert.equal(sent.length, 3);
-  assert.match(sent[2], /LLM answering again<\/b> via <code>gemini-3\.7-flash<\/code>\n• Still on the fallback/);
+  assert.match(sent[2], /LLM answering again<\/b> via <code>gemini-helium<\/code>\n• Still on the fallback/);
   assert.equal(S.getLlmStatus().state, "degraded");
 });
 

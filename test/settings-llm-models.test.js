@@ -152,7 +152,7 @@ test("tapping the current model writes nothing ('already')", async () => {
 });
 
 test("a stored id outside the three renders as custom (no ✓) and a tap replaces it", async () => {
-  for (const custom of ["claude-cli/sonnet", "google/gemini-3.7-flash", "glm-5.3-flash", "claude-cli/claude-haiku-4-5"]) {
+  for (const custom of ["claude-cli/sonnet", "google/gemini-helium", "glm-5.3-flash", "claude-cli/claude-haiku-4-5"]) {
     setModels(custom, SONNET, SONNET);
     const { text, keyboard } = menu.renderSettingsMenu("llm");
     assert.ok(text.includes(`Screening model: custom · <code>${custom}</code>`), text);
@@ -192,7 +192,7 @@ test("the label row is inert; an id that is not offered is refused without a wri
     "cfg:set:screeningModel:",
     "cfg:toggle:screeningModel",
     "cfg:input:screeningModel",
-    "cfg:set:claudeCliFallbackModel:google/gemini-3.7-flash", // out of scope: not a menu key
+    "cfg:set:claudeCliFallbackModel:google/gemini-helium", // out of scope: not a menu key
   ]) {
     await menu.handleSettingsCallback(cb(data), g.deps);
     assert.equal(g.calls.answers.at(-1), menu.MENU_OUTDATED, data);
@@ -237,7 +237,7 @@ test("old callbacks keep working next to the new page", async () => {
 
 // ── GET /command/settings ──────────────────────────────────────────────────────────────
 test("buildSettingsDoc: the three model items with labels and current values; custom ids served, key-shaped withheld", () => {
-  setModels(OPUS, "google/gemini-3.7-flash", "claude-cli/sonnet");
+  setModels(OPUS, "google/gemini-helium", "claude-cli/sonnet");
   const doc = SC.buildSettingsDoc(config);
   assert.equal(doc.pages.llm, "LLM models");
   const items = Object.fromEntries(doc.items.filter((i) => i.page === "llm").map((i) => [i.key, i]));
@@ -252,7 +252,7 @@ test("buildSettingsDoc: the three model items with labels and current values; cu
   }
   assert.equal(items.screeningModel.value, OPUS);
   assert.equal(items.screeningModel.stored, OPUS);
-  assert.equal(items.managementModel.value, "google/gemini-3.7-flash");
+  assert.equal(items.managementModel.value, "google/gemini-helium");
   assert.equal(items.generalModel.value, "claude-cli/sonnet");
   // Other choice items are unchanged: no labels, no custom values.
   const strategy = doc.items.find((i) => i.key === "strategy");

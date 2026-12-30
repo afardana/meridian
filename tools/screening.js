@@ -708,7 +708,8 @@ export function applyRankSafetyGates(pools, { occupiedPools, occupiedMints, filt
       recordTvlSnapshot(p.pool, tvl);
       const drain = checkTvlDrain(p.pool, tvl, config.screening.tvlDrainThresholdPct);
       if (drain.draining) {
-        pushFilteredReason(filteredOut, p, `TVL drain: ${drain.changePct.toFixed(0)}% drop from peak`);
+        // Under the hard TVL minimum (admitByFeeRate) a pool is refused either way: name that, not a "drain" of a few hundred dollars.
+        pushFilteredReason(filteredOut, p, tvl < RUG_FLOOR_TVL ? `TVL $${Math.round(tvl)} below the ${RUG_FLOOR_TVL} rug floor` : `TVL drain: ${drain.changePct.toFixed(0)}% drop from peak`);
         return false;
       }
     }

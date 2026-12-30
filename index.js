@@ -113,7 +113,7 @@ import {
 } from "./telegram-marker.js";
 import { generateBriefing, generateBriefingData, saveDailyBriefing, getDailyBriefing } from "./briefing.js";
 import { publishDashboardReport, pgNotify, setLastScreeningFunnel } from "./report.js";
-import { buildScreeningFunnel } from "./screening-funnel.js";
+import { buildScreeningFunnel, rejectFamily } from "./screening-funnel.js";
 import { flushHistoryArchive } from "./db/history-archive.js";
 import { decideHarvestStraddle, cashHarvestReason, straddleFailureNextStep } from "./harvest-straddle.js";
 import { atMost, boundedLive, createAlwaysOnPoller, createExitDispatcher, createExitRulesShadow, createExitWatch, exitRulesMode } from "./exit-watch.js"; // exitRulesAlwaysOn: the exit rules never pause
@@ -5967,7 +5967,7 @@ function buildFunnelReport(stageCounts, allFiltered = []) {
   // Compact reason breakdown from the accumulated pushFilteredReason list.
   const reasonCounts = {};
   for (const f of allFiltered) {
-    const fam = String(f.reason || "?").split(/[:(]/)[0].trim().slice(0, 48);
+    const fam = rejectFamily(f.reason);
     reasonCounts[fam] = (reasonCounts[fam] || 0) + 1;
   }
   const breakdown = Object.entries(reasonCounts)

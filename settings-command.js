@@ -90,7 +90,7 @@ export function valueForKind(entry, v) {
   return undefined; // an unknown kind serves nothing
 }
 
-// A model id in provider/model form ("claude-cli/claude-opus-5-5", "google/gemini-3.7-flash"):
+// A model id in provider/model form ("claude-cli/claude-opus-5-5", "google/gemini-helium"):
 // lower-case, one or two slashes, ≤ 80 chars. Only for choice items marked allowCustom (the LLM
 // page). A slashless string (e.g. a key-shaped value) is withheld.
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]*(\/[a-z0-9][a-z0-9._:-]*){1,2}$/;

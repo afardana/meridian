@@ -63,7 +63,7 @@ test("model names: one place, known labels only", () => {
   assert.equal(L("vendor/some-private-id", "gateway"), "Gateway model");
   assert.equal(L("claude-cli/claude-opus-5-6"), "Claude Opus"); assert.equal(L("claude-cli/sonnet"), "Claude Sonnet");
   assert.equal(L("claude-cli/claude-haiku-5-5"), "Claude Haiku"); assert.equal(L("anthropic/claude-fable-5.2"), "Claude Fable");
-  for (const id of ["custom-fallback", "last-resort", "google/gemini-3.7-flash", "vendor/x", "claude-cli/claude-next-9"]) assert.equal(L(id), "Fallback model", id);
+  for (const id of ["custom-fallback", "last-resort", "google/gemini-helium", "vendor/x", "claude-cli/claude-next-9"]) assert.equal(L(id), "Fallback model", id);
   assert.equal(L(null), null);
   assert.equal(F.failureWhy({ why: "timeout (45 s)", ms: 22_100 }), "too slow (22 s)");
   assert.equal(F.failureWhy({ why: "HTTP 500 from https://secret.host", ms: 3 }), "error 500");
@@ -189,7 +189,7 @@ test("nothing private reaches the document, whatever the texts hold", () => {
   try {
     const x = rig();
     const bad = [
-      "acme/secret-chat-9", "Secret Chat 9", "claude-cli/claude-opus-5-6", "claude-sonnet-5-6", "google/gemini-3.7-flash", "gateway/default", "https://inner.example.net/v1?k=1", "inner.example.net:8443", "10.1.2.3",
+      "acme/secret-chat-9", "Secret Chat 9", "claude-cli/claude-opus-5-6", "claude-sonnet-5-6", "google/gemini-helium", "gateway/default", "https://inner.example.net/v1?k=1", "inner.example.net:8443", "10.1.2.3",
       process.env.WALLET_PRIVATE_KEY, process.env.OPENROUTER_API_KEY, WALLET, "sk-abcdefghijklmnopqrstuv",
     ];
     const hostile = `<think>hidden plan</think>${bad.join(" | ")}\nBots 41%, TVL is fine. bot_holders_pct=41; good\u202e\u0000\u200b end\n45% of holders are bots`;

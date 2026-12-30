@@ -152,7 +152,7 @@ export function recordGatewayBack({ model, since, primary = false }) {
   }
 }
 
-/** "Claude ✗ → gw-general ✓ → gemini-3.7-flash": ✗ = not answering, ✓ = gave the last answer. */
+/** "Claude ✗ → gw-general ✓ → gemini-helium": ✗ = not answering, ✓ = gave the last answer. */
 function chainText(chain) {
   const last = _status.lastCall;
   const name = (model, down) => {
@@ -186,7 +186,7 @@ export function getLlmStatus() {
   return { ..._status, lastCall: _status.lastCall ? { ..._status.lastCall } : null };
 }
 
-/** "claude-cli/claude-opus-5-5" → "Claude Opus 5.5"; "google/gemini-3.7-flash" → "gemini-3.7-flash". */
+/** "claude-cli/claude-opus-5-5" → "Claude Opus 5.5"; "google/gemini-helium" → "gemini-helium". */
 export function shortModelName(model) {
   if (typeof model !== "string" || !model) return "?";
   if (model === GATEWAY_ROLE_ID) return GATEWAY_LABEL;
@@ -398,7 +398,7 @@ export function recordProviderFailure({ role, model, error }) {
   }
 }
 
-/** "Gateway model ✓ → Claude → gemini-3.7-flash" for a gateway/default role. */
+/** "Gateway model ✓ → Claude → gemini-helium" for a gateway/default role. */
 function routerChainText(src, claude = "Claude") {
   const via = _router.last?.via;
   const mark = (name, id, down) => `${escapeHTML(name)}${down ? " ✗" : via === id ? " ✓" : ""}`;

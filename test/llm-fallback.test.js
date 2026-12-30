@@ -17,7 +17,7 @@ const WT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DRIVER = path.join(WT, "test/llm-fallback-driver.js");
 const BASE_COMMIT = "1579b65";
 const GW = "gw-general";
-const LAST = "google/gemini-3.7-flash";
+const LAST = "google/gemini-helium";
 const tmpDirs = [];
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
@@ -59,7 +59,7 @@ test("chain order: Claude fails → the gateway answers; its answers and usage l
   assert.equal(o.requests[0].body.tool_choice, "auto");
   const usage = o.logs.filter((l) => l.includes("[LLM_USAGE]"));
   assert.match(usage[1], /role=SCREENER step=1 provider=fallback-primary model=gw-general input=100 cache_read=- cache_write=- output=7 /);
-  assert.match(o.statusLine, /Claude Opus 5\.5 ✓ → gw-general → gemini-3\.7-flash · last answer/);
+  assert.match(o.statusLine, /Claude Opus 5\.5 ✓ → gw-general → gemini-helium · last answer/);
   noLeak(o);
 });
 
@@ -76,7 +76,7 @@ test("every kind of gateway failure ends on the last resort with its own model",
     const o = await drive({ ...ON, primary: [answer], last: [say("from last")], runs: [{}] });
     assert.deepEqual(path_(o), [`primary:${GW}`, `last:${LAST}`], kind);
     assert.deepEqual(o.results, ["from last"], kind);
-    assert.ok(o.logs.some((l) => /\[LLM_USAGE\].*provider=fallback-last model=google\/gemini-3\.7-flash/.test(l)), kind);
+    assert.ok(o.logs.some((l) => /\[LLM_USAGE\].*provider=fallback-last model=google\/gemini-helium/.test(l)), kind);
     assert.ok(o.logs.some((l) => l.includes(`[LLM_FALLBACK] ${GW} failed after`)), kind);
     assert.deepEqual(o.alerts, [], `${kind}: one failure is no state change`);
     assert.doesNotMatch(all(o), /sk-abcd1234|0123456789abcdef0123/);
@@ -92,10 +92,10 @@ test("an unreachable gateway: last resort answers, two failures open the breaker
   assert.equal(o.logs.filter((l) => l.includes(`[LLM_FALLBACK] ${GW} failed after`)).length, FALLBACK_BREAKER_FAILURES);
   const gwAlerts = o.alerts.filter((a) => /gateway/i.test(a));
   assert.equal(gwAlerts.length, 1);
-  assert.match(gwAlerts[0], /^⚠️ <b>Fallback gateway unavailable<\/b> — using <code>gemini-3\.7-flash<\/code> · connection error \[ECONNREFUSED\] · skipped until <code>\d\d:\d\d WIB<\/code>$/);
-  assert.match(o.statusLine, /fallback Claude ✗ → <code>gw-general<\/code> ✗ → <code>gemini-3\.7-flash<\/code> ✓ — Claude CLI failing/);
+  assert.match(gwAlerts[0], /^⚠️ <b>Fallback gateway unavailable<\/b> — using <code>gemini-helium<\/code> · connection error \[ECONNREFUSED\] · skipped until <code>\d\d:\d\d WIB<\/code>$/);
+  assert.match(o.statusLine, /fallback Claude ✗ → <code>gw-general<\/code> ✗ → <code>gemini-helium<\/code> ✓ — Claude CLI failing/);
   assert.match(o.report, /Fallback gateway: <code>gw-general<\/code> — unavailable since .*ECONNREFUSED.*retried at/);
-  assert.match(o.report, /Last resort: <code>google\/gemini-3\.7-flash<\/code>/);
+  assert.match(o.report, /Last resort: <code>google\/gemini-helium<\/code>/);
   noLeak(o);
 });
 
@@ -122,7 +122,7 @@ test("a last-resort 502 body never switches to the gateway's model", async () =>
 test("a gateway model that is really the last-resort model (config default) is never sent to the gateway", async () => {
   const o = await drive({ gateway: "on", config: {}, primary: [say("wrong")], last: [say("last")], runs: [{}] });
   assert.deepEqual(path_(o), [`last:${LAST}`]);
-  assert.ok(o.logs.some((l) => /\[LLM_FALLBACK\] claudeCliFallbackModel is google\/gemini-3\.7-flash, not a model of the fallback gateway/.test(l)));
+  assert.ok(o.logs.some((l) => /\[LLM_FALLBACK\] claudeCliFallbackModel is google\/gemini-helium, not a model of the fallback gateway/.test(l)));
   assert.match(o.report, /Fallback gateway: not used/);
 });
 
@@ -130,7 +130,7 @@ test("Claude answering, and a role on a plain model id, never touch the gateway"
   const ok = await drive({ ...ON, cli: "ok", last: [say("x")], runs: [{}] });
   assert.deepEqual(ok.requests, []);
   assert.deepEqual(ok.results, ["from claude"]);
-  assert.match(ok.statusLine, /^🤖 Claude Opus 5\.5 ✓ → gw-general → gemini-3\.7-flash · last answer/);
+  assert.match(ok.statusLine, /^🤖 Claude Opus 5\.5 ✓ → gw-general → gemini-helium · last answer/);
   const plain = await drive({ ...ON, primary: [say("wrong")], last: [say("direct")], runs: [{ model: "some/plain-model" }] });
   assert.deepEqual(path_(plain), ["last:some/plain-model"]);
   assert.ok(plain.logs.some((l) => /provider=openai-compatible model=some\/plain-model/.test(l)));
@@ -165,7 +165,8 @@ test("without the env pair everything equals the base commit (except a refused f
   // Times, ages and the local ports differ between any two runs.
   const norm = (o) => JSON.parse(JSON.stringify({ ...withoutPromptText(o), walls: null, logs: withoutPromptText(o).logs.filter((l) => !l.includes("[LLM_FALLBACK] only one of")) })
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM")
-    .replace(/wall_ms=\d+/g, "wall_ms=N").replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)"));
+    .replace(/wall_ms=\d+/g, "wall_ms=N").replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)")
+    .replaceAll("gemini-3" + ".7-flash", "gemini-helium")); // the base commit's last resort, replaced on 2026-12-30
   for (const [name, sc] of Object.entries(scenarios)) {
     const [base, cur] = await Promise.all([drive(sc, dir), drive(sc)]);
     assert.deepEqual(norm(cur), norm(base), name);
@@ -401,12 +402,12 @@ test("surfaces: fallbackTimeoutMs is operator-only; the settings page prints the
   try {
     delete process.env.LLM_FALLBACK_BASE_URL; delete process.env.LLM_FALLBACK_API_KEY;
     config.llm.claudeCliFallbackModel = LAST;
-    assert.match(renderSettingsMenu("llm").text, /rate-limited: <code>google\/gemini-3\.7-flash<\/code> \(not changed here\)/);
+    assert.match(renderSettingsMenu("llm").text, /rate-limited: <code>google\/gemini-helium<\/code> \(not changed here\)/);
     process.env.LLM_FALLBACK_BASE_URL = "https://ai.internal.example/v1"; process.env.LLM_FALLBACK_API_KEY = "k";
-    assert.match(renderSettingsMenu("llm").text, /<code>google\/gemini-3\.7-flash<\/code> — the fallback gateway has no model/);
+    assert.match(renderSettingsMenu("llm").text, /<code>google\/gemini-helium<\/code> — the fallback gateway has no model/);
     config.llm.claudeCliFallbackModel = GW;
     const text = renderSettingsMenu("llm").text;
-    assert.match(text, /<code>gw-general<\/code>, then <code>google\/gemini-3\.7-flash<\/code> \(not changed here\)/);
+    assert.match(text, /<code>gw-general<\/code>, then <code>google\/gemini-helium<\/code> \(not changed here\)/);
     assert.doesNotMatch(text, /internal\.example/);
   } finally {
     config.llm.claudeCliFallbackModel = saved.model;

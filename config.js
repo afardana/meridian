@@ -59,7 +59,7 @@ const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
 export const DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1";
 export const DEFAULT_LLM_MODEL = "claude-cli/sonnet";
-export const FALLBACK_LLM_MODEL = "google/gemini-3.7-flash";
+export const FALLBACK_LLM_MODEL = "google/gemini-helium";
 // Retired provider model ids still found in old configs map to the default.
 const LEGACY_LLM_MODELS = new Set([
   "deepseek-v4-flash-vision-exp",

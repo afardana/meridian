@@ -444,14 +444,14 @@ test("LLM models: a change through HTTP, from one of the choices and from a cust
     assert.equal(config.llm.screeningModel, "claude-cli/claude-sonnet-5-6", "live");
     assert.equal(JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")).screeningModel, "claude-cli/claude-sonnet-5-6", "persisted");
     // A stored id outside the choices (OpenRouter, a legacy alias) can be replaced, never set.
-    config.llm.screeningModel = "google/gemini-3.7-flash";
-    fs.writeFileSync(USER_CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")), screeningModel: "google/gemini-3.7-flash" }, null, 2)); // and the file, as a real one would
-    const set = await post({ key: "screeningModel", value: "google/gemini-3.7-flash", expect: "google/gemini-3.7-flash", actor: "op" });
+    config.llm.screeningModel = "google/gemini-helium";
+    fs.writeFileSync(USER_CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(USER_CONFIG, "utf8")), screeningModel: "google/gemini-helium" }, null, 2)); // and the file, as a real one would
+    const set = await post({ key: "screeningModel", value: "google/gemini-helium", expect: "google/gemini-helium", actor: "op" });
     assert.equal(set.status, 400, "a custom id is not selectable");
-    const b = await post({ key: "screeningModel", value: "claude-cli/claude-haiku-5-5", expect: "google/gemini-3.7-flash", actor: "op" });
+    const b = await post({ key: "screeningModel", value: "claude-cli/claude-haiku-5-5", expect: "google/gemini-helium", actor: "op" });
     assert.equal(b.status, 200, b.text);
-    assert.equal(b.json.from, "google/gemini-3.7-flash");
-    const stale = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-6", expect: "google/gemini-3.7-flash", actor: "op" });
+    assert.equal(b.json.from, "google/gemini-helium");
+    const stale = await post({ key: "screeningModel", value: "claude-cli/claude-opus-5-6", expect: "google/gemini-helium", actor: "op" });
     assert.equal(stale.status, 409, "changed meanwhile");
     // A value GET withholds (no provider prefix) cannot be changed here, and is not echoed.
     config.llm.screeningModel = "sk-Looks-Like-A-Key";

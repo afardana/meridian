@@ -23,7 +23,7 @@ const BASE_COMMIT = "5ba4691"; // the commit before the router
 // The base's LLM layer on today's other files, so a later change of a prompt or a tool is not a difference.
 const LLM_LAYER = ["agent.js", "llm-cli.js", "llm-fallback.js", "llm-status.js"];
 const REAL = "example-model-sentinel-77";
-const LAST = "google/gemini-3.7-flash";
+const LAST = "google/gemini-helium";
 const OPUS = "claude-cli/claude-opus-5-6";
 const SONNET = "claude-cli/claude-sonnet-5-6";
 const GW = "gateway/default";
@@ -106,9 +106,9 @@ test("every role: the gateway answers first, with its own request shape; Claude 
     assert.deepEqual(providers(o), ["gateway-primary", "gateway-primary"]);
     assert.deepEqual(usageModels(o), [GW, GW]);
     assert.match(o.logs.find((l) => l.includes("[LLM_USAGE]")), /input=60 cache_read=40 .*output=7/);
-    assert.match(o.statusLine, /^🤖 Gateway model ✓ → Claude → gemini-3\.7-flash · last answer just now$/);
+    assert.match(o.statusLine, /^🤖 Gateway model ✓ → Claude → gemini-helium · last answer just now$/);
     assert.match(o.report, /LLM: gateway model answering/);
-    assert.match(o.report, /Screening: <code>Gateway model<\/code> → <code>Claude Opus 5\.6<\/code> → <code>gemini-3\.7-flash<\/code>/);
+    assert.match(o.report, /Screening: <code>Gateway model<\/code> → <code>Claude Opus 5\.6<\/code> → <code>gemini-helium<\/code>/);
     assert.deepEqual(o.alerts, []);
     noLeak(o);
   }
@@ -198,7 +198,7 @@ test("gateway and Claude down: the last resort answers; Claude is reported once 
   assert.equal(o.alerts.filter((a) => /Gateway model unavailable/.test(a)).length, 1);
   assert.equal(o.alerts.filter((a) => /Claude fallback unavailable<\/b> — 3 errors in a row/.test(a)).length, 1);
   assert.equal(o.alerts.length, 2);
-  assert.match(o.statusLine, /^🤖 ⚠️ Gateway model ✗ → Claude ✗ → gemini-3\.7-flash ✓ · retry/);
+  assert.match(o.statusLine, /^🤖 ⚠️ Gateway model ✗ → Claude ✗ → gemini-helium ✓ · retry/);
   assert.match(o.report, /on the last resort/);
   noLeak(o);
   const down = await drive({ ...ON, cli: "fail", primary: [err(500), say("gw")], last: [err(401)], runs: [m, m] });
@@ -544,7 +544,7 @@ test("one step has an end: Claude behind the gateway is cut off at 90 s, the las
   const m = { ...SCREEN, role: "MANAGER", goal: "judge" };
   const cut = await drive({ ...ON, cli: "hang", primary: [err(500)], timers: { 90000: 200 }, runs: [m] });
   assert.deepEqual(cut.results, ["from last"]);
-  assert.ok(cut.logs.some((l) => /falling back to google\/gemini-3\.7-flash: Claude CLI timed out after 90s/.test(l)));
+  assert.ok(cut.logs.some((l) => /falling back to google\/gemini-helium: Claude CLI timed out after 90s/.test(l)));
   const own = await drive({ ...ON, config: { ...ON.config, claudeCliTimeoutMs: 70000 }, cli: "hang", primary: [err(500)], timers: { 70000: 200 }, runs: [m] });
   assert.deepEqual(own.results, ["from last"], "never more than claudeCliTimeoutMs");
   const direct = await drive({ ...ON, config: { screeningModel: SONNET }, cli: "hang", gateway: "off", timers: { 240000: 200 }, runs: [{ ...m, model: SONNET }] });

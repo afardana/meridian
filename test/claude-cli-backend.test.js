@@ -50,7 +50,7 @@ test("a rejected login backs off instead of spawning on every step", async () =>
 test("defaults: Claude CLI primary, OpenRouter fallback, no Ollama", () => {
   assert.equal(DEFAULT_LLM_MODEL, "claude-cli/sonnet");
   assert.equal(DEFAULT_LLM_BASE_URL, "https://openrouter.ai/api/v1");
-  assert.equal(FALLBACK_LLM_MODEL, "google/gemini-3.7-flash");
+  assert.equal(FALLBACK_LLM_MODEL, "google/gemini-helium");
   assert.equal(normalizeLlmModel("glm-5.3-flash"), "claude-cli/sonnet", "retired Ollama id maps to the default");
   const agent = fs.readFileSync(new URL("../agent.js", import.meta.url), "utf8");
   assert.doesNotMatch(agent, /OLLAMA|ollama\.com|reasoning_effort/);
