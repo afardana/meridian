@@ -104,6 +104,7 @@ import {
   meteoraPool,
   solscanAcct,
   solscanTx,
+  withLlmTook,
 } from "./telegram.js";
 import {
   readLastOutboundId,
@@ -329,6 +330,7 @@ import { monitorEventLoopDelay } from "perf_hooks";
 import { startSocketMonitor, stopSocketMonitor, requestSocketSync, setPositionDiscoverySignalSink, notePollerActiveBin } from "./tools/socket-monitor.js";
 import { getPnlConnectionWithFailover, isPositionAccountLive, hasPendingPositionHints, readPositionValuationIsolated, peekDepositRecordForReread } from "./tools/pnl.js";
 import { formatLlmStatusLine, formatLlmStatusReport } from "./llm-status.js";
+import { createLlmTiming, llmTookText } from "./llm-timing.js"; // one timer per message
 
 import { REPO_ROOT, repoPath, dataPath } from "./repo-root.js";
 import { modeFor } from "./rule-mode.js";
@@ -729,7 +731,7 @@ const _straddleDecider = createStraddleDecider({
   gather: (o) => gatherStraddleContext(o),
   // Gateway reasoning off for this question (2026-12-29 replay, scripts/harness): with it 23 of 45 answers
   // missed the time limit, some never finished; without it all 45 took under 1 s, with matching decisions.
-  ask: ({ system, user, timeoutMs }) => withFallbackLabels((onFailed) => singleCompletion({ onFailed, role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none", snapshot: quickContext()?.id })),
+  ask: ({ system, user, timeoutMs }) => withTook((llmTiming) => withFallbackLabels((onFailed) => singleCompletion({ onFailed, llmTiming, role: "MANAGER", model: config.llm.managementModel, system, user, timeoutMs, label: "straddle_decision", effort: "none", snapshot: quickContext()?.id }))),
   stateBlocker: (addr, asked, row) => straddleDecisionBlocker(addr, asked, row, config.management),
   processBlocker: (addr, opts) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.processBlocker(addr, opts) : "the PnL poller is stopped"),
   runExclusive: (check, work) => (_straddleDecisionRuntime ? _straddleDecisionRuntime.runExclusive(check, work) : Promise.resolve({ ran: false, reason: "the PnL poller is stopped" })),
@@ -750,7 +752,7 @@ const _straddleDecider = createStraddleDecider({
     if (peekTrackedPosition(addr)?.closed) amendStraddleDecision(addr, entry); // the record may be written already
     decisionFeed.noteStraddle(addr, entry);
   },
-  notify: (entry, row) => { sendHTML(straddleDecisionHtml(entry, tagPair(`<code>${escapeHTML(row.pair)}</code>`, ownerOf(row)), escapeHTML)).catch(() => {}); },
+  notify: (entry, row, took) => { sendHTML(straddleDecisionHtml(entry, tagPair(`<code>${escapeHTML(row.pair)}</code>`, ownerOf(row)), escapeHTML, took)).catch(() => {}); },
   log,
 });
 export { _straddleDecider as _straddleDeciderForTest };
@@ -895,6 +897,17 @@ export function positionAgentCoreDeps() {
     ask: (o) => agentCompletion(o),
     onDecision: decisionFeed.noteAgent,
   };
+}
+
+/** The harvest question with what the model took, on an error too: `llm_took`, for its message. */
+async function withTook(ask) {
+  const llmTiming = createLlmTiming();
+  try {
+    return { ...await ask(llmTiming), llm_took: llmTiming.took() };
+  } catch (e) {
+    if (e && typeof e === "object") e.llm_took = llmTiming.took();
+    throw e;
+  }
 }
 
 const AGENT_ASK = Object.freeze({ gatewayMs: 14_000, marginMs: 300 });
@@ -1950,7 +1963,7 @@ function resumeHalfClosedBeside() {
 
 const CYCLE_ACTIONS_WAIT_MS = 45_000;
 const _judging = new Set(); // positions the management model is judging now
-let _lastJudgment = null;   // { at, text }: shown once in the next cycle's report
+let _lastJudgment = null;   // { at, text, took }: shown once in the next cycle's report
 /**
  * The actions of a management cycle with the always-on poller: each position on its own, beside the others and the
  * poller; the cycle waits at most 45 s for its report and never for the model. An exit already holds its position's
@@ -1978,15 +1991,16 @@ async function runCycleActionsBeside(actionPositions, actionMap, exitMap, { live
 function judgeBeside(positions, actionMap, cur) {
   for (const p of positions) _judging.add(p.position);
   let acted = false;
+  const llmTiming = createLlmTiming();
   executeManagementActions(positions, actionMap, {
-    cur, onStateChange: () => { acted = true; },
+    cur, llmTiming, onStateChange: () => { acted = true; },
     judgmentGate: createJudgmentGate(getTrackedPositions(true), peekTrackedPosition, (l) => log("cron", l)),
   })
     .then((text) => {
       if (!text) return;
       log("cron", `Management review: ${stripThink(text).slice(0, 500)}`);
-      if (acted && telegramEnabled()) sendHTML(`🔄 <b>Management review</b>\n\n${markdownToTelegramHTML(stripThink(text))}`).catch(() => {});
-      else _lastJudgment = { at: Date.now(), text: stripThink(text) };
+      if (acted && telegramEnabled()) sendHTML(withLlmTook(`🔄 <b>Management review</b>\n\n${markdownToTelegramHTML(stripThink(text))}`, llmTiming.took())).catch(() => {});
+      else _lastJudgment = { at: Date.now(), text: stripThink(text), took: llmTiming.took() };
     })
     .catch((e) => log("cron_error", `Management review failed: ${e.message}`))
     .finally(() => { for (const p of positions) _judging.delete(p.position); });
@@ -1994,7 +2008,8 @@ function judgeBeside(positions, actionMap, cur) {
 
 /** What tools/executor.js asks when a close's turn has come (exitRulesAlwaysOn = enforce only: a close may wait there). */
 function _closeContext(addr, act, cashNow = false) {
-  if (!walletOps.enforced()) return [];
+  const decided = act.llm_took ? { llmTook: act.llm_took } : {}; // a model decided this close: for its notice
+  if (!walletOps.enforced()) return act.llm_took ? [decided] : [];
   const resume = act.rule === "close_resume"; // part of the position is already sold: never given back, whatever family began it
   const soft = !cashNow && !resume && (agentFamilyClass(act.family) === "soft" || act.family === "harvest" || act.family === "agent");
   const seq = act.family === "agent" ? getTrackedPosition(addr)?.agent_seq : null;
@@ -2010,7 +2025,7 @@ function _closeContext(addr, act, cashNow = false) {
     if (!no) announceCloseResume(addr);
     return no;
   } : changed;
-  return [{ softExit: soft, ...(atTurn ? { atTurn } : {}) }];
+  return [{ softExit: soft, ...(atTurn ? { atTurn } : {}), ...decided }];
 }
 
 /**
@@ -2032,7 +2047,7 @@ export function createJudgmentGate(openRows, getRow, logLine = () => {}) {
   };
 }
 
-async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null, onAlreadyClosed = null, judgmentGate = null } = {}) {
+async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$", onStateChange = null, onStraddleResult = null, onAlreadyClosed = null, judgmentGate = null, llmTiming = createLlmTiming() } = {}) {
   const lines = [];
   // Fired as soon as this cycle does something that changes on-chain/position
   // state (close/flip/claim). The caller uses it to finalize the cycle with a
@@ -2096,7 +2111,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         ...(sp.binsBelow != null ? { straddle_bins_below: sp.binsBelow, straddle_bins_above: sp.binsAbove } : {}), // range chosen by the model
         lane: "straddle",
         reason: `harvest straddle: ${act.reason}`,
-      }).catch((e) => ({ error: e.message }));
+      }, ...(act.llm_took ? [{ llmTook: act.llm_took }] : [])).catch((e) => ({ error: e.message }));
       onStraddleResult?.(res); // straddle-decision.js: before a refused straddle is closed to cash below
       const ok = res?.success !== false && !res?.error && !res?.blocked;
       await liveMessage?.toolFinish("rebalance_position", res, ok, sctx);
@@ -2249,6 +2264,7 @@ RULES:
 After evaluating, write a brief one-line result per position.
     `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
       decisionTrace: decisionFeed.managementTrace({ positions: llmPositions, actions: actionMap }),
+      llmTiming,
       ...(judgmentGate ? { toolGate: judgmentGate } : {}),
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.position_address ? actionPositions.find(p => p.position === input.position_address)?.pair : null;
@@ -2707,11 +2723,12 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
           nextScreenText,
         })
       : `💼 <b>${cur}${displayValue}</b> · 💵 fees <b>${cur}${displayUnclaimed}</b> · ⏱️ next screen <code>${nextScreenText}</code>`;
+    const llmLine = formatLlmStatusLine({ roleModel: config.llm.managementModel });
     mgmtReport = header +
                  `\n\n` +
                  reportLines.join("\n\n") +
                  `\n\n<b>${positions.length} position${positions.length === 1 ? "" : "s"}</b> · ${actionSummary} · 🕐 updated <code>${updatedAt}</code>` +
-                 `\n${formatLlmStatusLine({ roleModel: config.llm.managementModel })}`;
+                 `\n${llmLine}`;
 
     // Publish the same data to the dashboard-report doc (single source of
     // truth for the web dashboard — it renders this instead of re-deriving).
@@ -2733,17 +2750,21 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
 
     if (actionPositions.length > 0) {
       await liveMessage?.note(`⚡ Executing ${actionPositions.length} management action(s)...`);
-      const execOpts = { liveMessage, cur, onStateChange: () => { stateChanged = true; } };
+      const llmTiming = createLlmTiming();
+      const execOpts = { llmTiming, liveMessage, cur, onStateChange: () => { stateChanged = true; } };
       const execReport = alwaysOn
         ? await runCycleActionsBeside(actionPositions, actionMap, exitMap, execOpts)
         : await executeManagementActions(actionPositions, actionMap, execOpts);
+      // The cycle asked the model itself: its line says what that took.
+      const took = llmTiming.took();
+      if (took) mgmtReport = mgmtReport.replace(llmLine, () => formatLlmStatusLine({ roleModel: config.llm.managementModel, took }));
       if (execReport) mgmtReport += `\n\n${markdownToTelegramHTML(execReport)}`;
     } else {
       log("cron", "Management: all positions STAY — skipping");
       await liveMessage?.note(`All ${positions.length} position(s) within parameters · No actions needed.`);
     }
 
-    if (_lastJudgment) { mgmtReport += `\n\n🧠 <i>Last review (${fmtWib(_lastJudgment.at, "time")}):</i>\n${markdownToTelegramHTML(_lastJudgment.text)}`; _lastJudgment = null; }
+    if (_lastJudgment) { mgmtReport += `\n\n🧠 <i>Last review (${[fmtWib(_lastJudgment.at, "time"), llmTookText(_lastJudgment.took)].filter(Boolean).join(" · ")}):</i>\n${markdownToTelegramHTML(_lastJudgment.text)}`; _lastJudgment = null; }
 
     // Clean up price history for positions that were closed (with the always-on poller: when their close ends)
     const closedActions = [...actionMap.entries()].filter(([, a]) => a.action === "CLOSE");
@@ -2899,6 +2920,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
   // reports, silent or not.
   let deployedThisCycle = false;
   let deployedPoolName = null;
+  let llmTiming = null; // what this cycle waited for the model (llm-timing.js); null: it asked none
   try {
     [prePositions, preBalance] = await Promise.all([getMyPositions({ force: true }), getWalletBalances()]);
 
@@ -3336,7 +3358,9 @@ export async function runScreeningCycle({ silent = false } = {}) {
       blocks: candidateBlocks(told?.passing ?? passing, { deployUsd, deploySol: deployAmount, lpStudies, evidence, checks, activeBins, extras: told?.extras }),
       hasDegen: passing.some((c) => c.pool?._degenLane),
     });
+    llmTiming = createLlmTiming();
     const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+        llmTiming,
         decisionTrace: decisionFeed.screeningTrace({ passing, checks, research: () => research?.record() ?? null }),
         research, // null: no research this cycle (deploy-research.js)
         candidateFacts: (addr) => factsOfCandidate(passing.find((c) => c.pool?.pool === addr)?.pool),
@@ -3397,7 +3421,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     } else {
       screenReport = funnelAppend ? `${content}\n\n─────────────\n${funnelAppend}` : content;
       // Display only: remember the model's answer so later "skipped" reports can show it.
-      noteScreenVerdict({ at: Date.now(), text: content, deployed: deployedThisCycle, candidates: passing });
+      noteScreenVerdict({ at: Date.now(), text: content, deployed: deployedThisCycle, candidates: passing, took: llmTiming.took() });
     }
     if (gateRefusal?.reason && outcome.decision) Object.assign(outcome.decision, { summary: "Deploy kept back by the system", reason: gateRefusal.reason });
     if (outcome.decision) {
@@ -3461,7 +3485,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         // management bubble's 🕐 stamp, WIB).
         const updatedAt = fmtWib(Date.now(), "time_s");
         const htmlReport = `${markdownToTelegramHTML(stripThink(screenReport))}\n\n🕐 updated <code>${updatedAt}</code>` +
-          `\n${formatLlmStatusLine({ roleModel: config.llm.screeningModel })}`;
+          `\n${formatLlmStatusLine({ roleModel: config.llm.screeningModel, took: llmTiming?.took() ?? null })}`;
         if (liveMessage) {
           await liveMessage.finalize(htmlReport)
             .catch((e) => log("telegram_error", `Screening cycle finalize failed: ${e.message}`));
@@ -9515,12 +9539,14 @@ async function telegramHandler(msg, { drained = false, queuedAt = null, onTurn =
   let liveMessage = null;
   try {
     onTurn?.();
+    const llmTiming = createLlmTiming();
     log("telegram", `Incoming: ${skimSafeLogText(text)}`);
     const agentRole = chatRole(text); // a deploy request → SCREENER; a question about one → GENERAL
     const agentModel = agentRole === "SCREENER" ? config.llm.screeningModel : config.llm.generalModel;
     liveMessage = await createLiveMessage("🤖 Live Update", `Request: ${skimSafeLogText(text).slice(0, 240)}`, true);
     const { content } = await agentLoop(text, config.llm.maxSteps, sessionHistory, agentRole, agentModel, null, {
       interactive: true,
+      llmTiming,
       decisionTrace: decisionFeed.chatTrace({ text, role: agentRole, history: sessionHistory }),
       onToolStart: async ({ name, args: input }) => {
         const pair = input?.pair || (input?.position_address ? `pos ${input.position_address.slice(0, 8)}...` : null);
@@ -9532,8 +9558,9 @@ async function telegramHandler(msg, { drained = false, queuedAt = null, onTurn =
       },
     });
     appendHistory(text, content);
-    if (liveMessage) await liveMessage.finalize(stripThink(content));
-    else await sendMessage(stripThink(content));
+    const answer = withLlmTook(stripThink(content), llmTiming.took());
+    if (liveMessage) await liveMessage.finalize(answer);
+    else await sendMessage(answer);
   } catch (e) {
     if (liveMessage) await liveMessage.fail(e.message).catch(() => {});
     else await sendMessage(`Error: ${e.message}`).catch(() => {});

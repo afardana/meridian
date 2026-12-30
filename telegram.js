@@ -5,6 +5,7 @@ import { log } from "./logger.js";
 import { dataPath } from "./repo-root.js";
 import { recordOutboundMessage, recordRollingMessageId } from "./telegram-marker.js";
 import { getSolPriceUsd } from "./sol-price.js";
+import { llmTookText } from "./llm-timing.js";
 import { tuneTelegramNetwork, describeFetchError } from "./telegram-net.js";
 import {
   classifyBacklogUpdate, createBacklogTally, backlogSummaryText, backlogLogLine,
@@ -746,6 +747,19 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
 }
 
 
+/**
+ * A reply with the line "🤖 answered in 2.4 s" under it; unchanged when no model was asked. A text that would push the
+ * line past Telegram's limit is cut for it, tags closed.
+ */
+export function withLlmTook(text, took) {
+  const line = llmTookText(took);
+  if (!line) return text;
+  const suffix = `\n\n🤖 ${line}`;
+  const room = TELEGRAM_TEXT_LIMIT - suffix.length - 60; // 60: the bubble's title
+  const html = sanitizeTelegramHTML(text);
+  return `${html.length <= room ? text : truncateTelegramHTML(html, room)}${suffix}`;
+}
+
 // ─── Long polling ────────────────────────────────────────────────
 /** The message object a button press is handled as: the chat it was pressed in, who pressed it. */
 export function buildCallbackMessage(callback) {
@@ -881,7 +895,7 @@ export function stopPolling() {
  * crowd momentum — the "why we entered" snapshot for later reconciliation
  * against the close + exit-review messages).
  */
-export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceRange, rangeCoverage, binStep, baseFee, lazy, strategy, binCount, entryMcap, feeTvl24h, volatility, momentum, entryShape = null, owner = { adopted: false } }) {
+export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceRange, rangeCoverage, binStep, baseFee, lazy, strategy, binCount, entryMcap, feeTvl24h, volatility, momentum, entryShape = null, llmTook = null, owner = { adopted: false } }) {
   if (isCoveredByLiveMessage("deploy_position", pair, position, pool)) return;
   const solPrice = getSolPriceUsd();
   const entryPriceStr = solPrice > 0 ? ` · SOL @ $${solPrice.toFixed(2)}` : "";
@@ -910,6 +924,7 @@ export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceR
     (rangeBits ? `• <b>Range:</b> <code>${rangeBits}</code>\n` : "") +
     (entryShape ? `• <b>Entry:</b> ${escapeHTML(entryShape)}\n` : "") +
     (poolBits ? `• <b>Pool:</b> <code>${poolBits}</code>\n` : "") +
+    (llmTookText(llmTook) ? `• 🤖 ${llmTookText(llmTook)}\n` : "") +
     (links ? `🔗 ${links}` : (position ? `Position: <code>${position.slice(0, 8)}...</code>` : ""))
   );
 }
@@ -923,7 +938,7 @@ export async function notifyDeploy({ pair, amountSol, position, tx, pool, priceR
  * drives the emoji so a break-even fee-death shows ⚪, not green.
  * "Received" = deployed + pnl (Meteora's closed pnl already includes fees).
  */
-export async function notifyClose({ pair, pnlUsd, pnlSol, pnlPct, deployedUsd, deployedSol, feesUsd, feesSol, holdTime, strategy, reason, pool, tx, outcome, gasSol, peakPnlPct, position = null, owner = null }) {
+export async function notifyClose({ pair, pnlUsd, pnlSol, pnlPct, deployedUsd, deployedSol, feesUsd, feesSol, holdTime, strategy, reason, pool, tx, outcome, gasSol, peakPnlPct, position = null, llmTook = null, owner = null }) {
   if (isCoveredByLiveMessage("close_position", pair, position)) return;
   const pctSign = (pnlPct ?? 0) >= 0 ? "+" : "";
   const outcomeEmoji = outcome === "success" ? "🟢"
@@ -946,6 +961,7 @@ export async function notifyClose({ pair, pnlUsd, pnlSol, pnlPct, deployedUsd, d
     `${outcomeEmoji} <b>${fmtSignedSolUsd(pnlSol ?? 0, pnlUsd)}</b> (${pctSign}${(pnlPct ?? 0).toFixed(2)}%) · ⏱️ ${fmtDuration(holdTime)}${peakStr}\n` +
     `• ◎${(deployedSol ?? 0).toFixed(4)} → ◎${receivedSol.toFixed(4)} · fees ${fmtSolUsd(feesSol ?? 0, feesUsd)}\n` +
     `• <i>${escapeHTML(reason || "agent decision")}</i>` +
+    (llmTookText(llmTook) ? `\n• 🤖 ${llmTookText(llmTook)}` : "") +
     (links ? `\n🔗 ${links}` : "")
   );
 }
@@ -956,7 +972,7 @@ export async function notifyClose({ pair, pnlUsd, pnlSol, pnlPct, deployedUsd, d
  * pre-swap market quote when the caller has it (auto-swap after close does).
  * `slippageUsd` >= 0 is a cost (worse than market).
  */
-export async function notifySwap({ inputSymbol, outputSymbol, amountIn, amountOut, tx, valueSol, valueUsd, slippageUsd, slippagePct, owner = null }) {
+export async function notifySwap({ inputSymbol, outputSymbol, amountIn, amountOut, tx, valueSol, valueUsd, slippageUsd, slippagePct, llmTook = null, owner = null }) {
   if (isSwapCoveredByLiveMessage(inputSymbol)) return;
   const value = valueSol != null || valueUsd != null ? ` · ${fmtSolUsd(valueSol ?? 0, valueUsd)}` : "";
   const slip = slippageUsd != null
@@ -966,6 +982,7 @@ export async function notifySwap({ inputSymbol, outputSymbol, amountIn, amountOu
     `🔄 <b>Swapped</b> ${tagPair(`<code>${escapeHTML(inputSymbol)} → ${escapeHTML(outputSymbol)}</code>`, owner)}\n` +
     `• ${fmtTokenAmount(amountIn)} ${escapeHTML(inputSymbol)} → ${fmtTokenAmount(amountOut)} ${escapeHTML(outputSymbol)}${value}` +
     slip +
+    (llmTookText(llmTook) ? `\n• 🤖 ${llmTookText(llmTook)}` : "") +
     (tx ? `\n🔗 <a href="${solscanTx(tx)}">tx</a>` : "")
   );
 }
@@ -992,6 +1009,7 @@ export function formatRebalanceMessage({
   gasSol,
   reason,
   txs,
+  llmTook = null, // the wait for the model that decided it (llm-timing.js), on every notice above too
   owner = null,
 }) {
   const oldShort = oldPosition ? `<code>${oldPosition.slice(0, 8)}...</code>` : null;
@@ -1052,6 +1070,7 @@ export function formatRebalanceMessage({
     redeployedLine,
     feeLine,
     reason ? `Reason: ${escapeHTML(reason)}` : null,
+    llmTookText(llmTook) ? `🤖 ${llmTookText(llmTook)}` : null,
     links ? `🔗 ${links}` : null,
   ].filter(Boolean);
 

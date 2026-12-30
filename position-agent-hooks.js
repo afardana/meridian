@@ -279,7 +279,8 @@ export function createAgentHooks(deps) {
         if (!g.granted) { log("position_agent", `[AGENT_DEFER] ${p.pair}: ${familyLabel(exit.family)} not deferred — ${g.why}`); return "act"; }
         memOf(p.position).deferral = g.deferral;
         deps.watchDeferral?.(p.position);
-        deps.onDeferral({ type: "granted", p, deferral: g.deferral, clamped: g.clamped });
+        const { waited } = memOf(p.position);
+        deps.onDeferral({ type: "granted", p, deferral: g.deferral, clamped: g.clamped, ...(waited?.id === g.deferral.decision_id ? { took: { ms: waited.ms, calls: 1 } } : {}) });
         return "wait";
       }
       if (!window || held) return "act";
@@ -359,6 +360,8 @@ export function createAgentHooks(deps) {
     /** The agent looked at the position: movement counts from here. */
     looked(addr) { const m = mem.get(addr); if (m?.last) m.ref = { pnl: m.last.pnl_pct, bin: m.last.active_bin }; },
     /** The runner granted a deferral between two readings. */
+    /** What the model took for an answer that is stored until the rule confirms: for the message only, lost on a restart. */
+    noteWait(addr, id, ms) { memOf(addr).waited = { id: String(id), ms }; },
     noteDeferral(addr, deferral) { memOf(addr).deferral = deferral; },
     forget: (addr) => { mem.delete(addr); proof.forget(addr); },
   };

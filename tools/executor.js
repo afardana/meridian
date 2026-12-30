@@ -2282,8 +2282,9 @@ async function executeWalletTool(tool, mint, work, args, opts) {
 }
 
 // Call context, never arguments. defaultRange: the caller left a deploy's range to the bot. modelCall
-// ({ poolFacts }): the call came from a model, whose schema has no pool figures (agent.js).
-async function executeToolInner(name, args = {}, { operatorOverride = false, defaultRange = false, modelCall = null } = {}) {
+// ({ poolFacts }): the call came from a model, whose schema has no pool figures (agent.js). llmTook: what the bot
+// waited for the model that decided the call (llm-timing.js), for the notice only.
+async function executeToolInner(name, args = {}, { operatorOverride = false, defaultRange = false, modelCall = null, llmTook = null } = {}) {
   const startTime = Date.now();
 
   // Strip model artifacts like "<|channel|>commentary" appended to tool names
@@ -2411,7 +2412,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
         const symFor = (mint) => (mint === SOL_MINT || mint === "SOL")
           ? "SOL"
           : (getCachedSymbol(mint) || mint?.slice(0, 8) || "?");
-        notifySwap({ inputSymbol: symFor(args.input_mint), outputSymbol: symFor(args.output_mint), amountIn: result.amount_in, amountOut: result.amount_out, tx: result.tx })
+        notifySwap({ inputSymbol: symFor(args.input_mint), outputSymbol: symFor(args.output_mint), amountIn: result.amount_in, amountOut: result.amount_out, tx: result.tx, llmTook })
           .catch((e) => log("telegram_error", `notifySwap failed: ${e.message}`));
       } else if (name === "deploy_position") {
         // Enrich with the entry snapshot trackPosition just recorded (mcap,
@@ -2433,6 +2434,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
             ? result.runup_entry.bins_below + result.runup_entry.bins_above + 1
             : (Number(args.bins_below) || 0) + (Number(args.bins_above) || 0) + 1 || null,
           entryShape: runupEntryText(result.runup_entry),
+          llmTook,
           entryMcap: trackedNew?.entry_mcap ?? null,
           feeTvl24h: trackedNew?.fee_tvl_ratio ?? null,
           volatility: trackedNew?.volatility ?? null,
@@ -2475,6 +2477,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
           outcome: closeOutcome,
           gasSol: result.total_gas_sol ?? result.gas_cost_sol ?? null,
           peakPnlPct: result.peak_pnl_pct ?? null,
+          llmTook,
         }).catch((e) => log("telegram_error", `notifyClose failed: ${e.message}`));
         // Note low-yield closes in pool memory so screener avoids redeploying. With an early-swap
         // handle a non-string reason cannot throw here before the swap's outcome is taken (S4).
@@ -2631,6 +2634,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
           gasSol: result.gas_cost_sol,
           reason: result.reason || args.reason,
           txs: result.txs,
+          llmTook,
           owner: getTrackedPosition(result.old_position) || getTrackedPosition(result.position) || null,
         }).catch((e) => log("telegram_error", `notifyRebalance failed: ${e.message}`));
       }

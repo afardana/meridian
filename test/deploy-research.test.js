@@ -538,7 +538,7 @@ for (const BASE of BASES) test(`mode off equals ${BASE}: requests, tools, waits,
   }
   const many = calls(...Array.from({ length: 5 }, (_, i) => call("get_pool_memory", { pool_address: `P${i}`, x: 1 }, `c${i}`)), call("get_price_history", { pool_address: A }, "no"));
   const plain = { ...RUN, tools: { deploy_position: { result: { success: true } } } };
-  const norm = (o) => JSON.stringify({ ...o, walls: null }).replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "W").replace(/(wall_ms=)\d+/g, "$1N").replace(/after \d+\.\ds/g, "after Ns").replace(/127\.0\.0\.1:\d+|gateway\.example:\d+/g, "H").replace(/llmfb-[A-Za-z0-9]+/g, "D").replace(/\(\d+ms\)/g, "(N)");
+  const norm = (o) => JSON.stringify({ ...o, walls: null }).replaceAll("gemini-3" + ".7-flash", "gemini-helium").replace(/last answer just now \([^)]*\)/g, "last answer just now").replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "W").replace(/(wall_ms=)\d+/g, "$1N").replace(/after \d+\.\ds/g, "after Ns").replace(/127\.0\.0\.1:\d+|gateway\.example:\d+/g, "H").replace(/llmfb-[A-Za-z0-9]+/g, "D").replace(/\(\d+ms\)/g, "(N)");
   const hang = { hang: true }, early = { timers: { 45000: 300, 90000: 300, 60000: 300 } };
   for (const [name, sc] of Object.entries({
     // Every provider hangs in the first question: it keeps the providers' own limits, and they count as outages.

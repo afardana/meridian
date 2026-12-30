@@ -2,6 +2,7 @@
 // (declined-set fingerprint / verdict cache) does not erase what the model decided and why.
 // Display only: nothing here feeds a screening decision. Leaf module.
 import { fmtWib } from "./wib-time.js";
+import { llmTookText } from "./llm-timing.js";
 
 export const VERDICT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const REASON_MAX_CHARS = 280;
@@ -37,12 +38,12 @@ function pairNames(candidates) {
   return names;
 }
 
-/** Remember the model's answer. Call only on the path where the model actually answered. */
-export function noteScreenVerdict({ at, text, deployed = false, candidates = [] } = {}) {
+/** Remember the model's answer and what it took (llm-timing.js). Call only on the path where the model actually answered. */
+export function noteScreenVerdict({ at, text, deployed = false, candidates = [], took = null } = {}) {
   try {
     const reason = extractVerdictReason(text);
     if (!reason || !Number.isFinite(at)) return false;
-    _last = { at, reason, deployed: !!deployed, names: pairNames(candidates) };
+    _last = { at, reason, deployed: !!deployed, names: pairNames(candidates), took };
     return true;
   } catch {
     return false;
@@ -66,8 +67,9 @@ export function skipReportWithVerdict({ base, now = Date.now(), cooldownMinLeft 
     if (!(ageMs >= 0) || ageMs > maxAgeMs) return out;
     const ageMin = Math.round(ageMs / 60000);
     const names = v.names.length ? `${v.names.join(", ")}: ` : "";
+    const took = llmTookText(v.took);
     const label = v.deployed ? "DEPLOYED — " : "";
-    return `${out}\n\nLast model verdict · ${fmtWib(v.at, "time")} (${ageMin}m ago) · ${names}${label}${v.reason}`;
+    return `${out}\n\nLast model verdict · ${fmtWib(v.at, "time")} (${ageMin}m ago${took ? `, ${took}` : ""}) · ${names}${label}${v.reason}`;
   } catch {
     return out;
   }

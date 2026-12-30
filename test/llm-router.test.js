@@ -106,7 +106,7 @@ test("every role: the gateway answers first, with its own request shape; Claude 
     assert.deepEqual(providers(o), ["gateway-primary", "gateway-primary"]);
     assert.deepEqual(usageModels(o), [GW, GW]);
     assert.match(o.logs.find((l) => l.includes("[LLM_USAGE]")), /input=60 cache_read=40 .*output=7/);
-    assert.match(o.statusLine, /^🤖 Gateway model ✓ → Claude → gemini-helium · last answer just now$/);
+    assert.match(o.statusLine, /^🤖 Gateway model ✓ → Claude → gemini-helium · last answer just now \((under 0\.1|0\.\d) s, 2 calls\)$/);
     assert.match(o.report, /LLM: gateway model answering/);
     assert.match(o.report, /Screening: <code>Gateway model<\/code> → <code>Claude Opus 5\.6<\/code> → <code>gemini-helium<\/code>/);
     assert.deepEqual(o.alerts, []);
@@ -653,6 +653,7 @@ test("claude-cli/ and plain roles equal the base commit: requests, waits, result
     single_gateway: { ...fb, primary: [say("x"), err(500)], runs: [{ role: "MANAGER", model: SONNET, single: { timeoutMs: 9000 } }, { role: "MANAGER", model: SONNET, single: { timeoutMs: 9000 } }] },
   };
   const norm = (o) => JSON.parse(JSON.stringify({ ...withoutPromptText(o), walls: null })
+    .replace(/last answer just now \([^)]*\)/g, "last answer just now") // what it took: shown since 2026-12-30
     .replace(/,"get_performance_history"(?=\])/g, "") // offered with a "why did you" question since 2026-12-29
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM").replace(/(wall_ms=)\d+/g, "$1N").replace(/after \d+\.\ds/g, "after Ns")
     .replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)").replace(/gateway\.example:\d+/g, "GW"));

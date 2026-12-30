@@ -75,7 +75,7 @@ test("json: append-only file; /why gets the last answers of that position, newes
   for (let i = 0; i < 6; i++) s.insert(row(i, i === 5 ? { outcome: "unusable" } : i === 0 ? { position_address: "Pos2" } : {}));
   fs.appendFileSync(file, '{"decision_id":"torn');
   assert.deepEqual((await s.recent("Pos1", 2)).map((r) => r.reason), ["r4", "r3"]);
-  assert.deepEqual((await s.recent("Pos2"))[0], { at: row(0).asked_at, action: "hold", family: null, reason: "r0", valid: true, executed: false, refused_why: null, pnl_shown_pct: 1.5, model: "gateway/default" });
+  assert.deepEqual((await s.recent("Pos2"))[0], { at: row(0).asked_at, action: "hold", family: null, reason: "r0", valid: true, executed: false, refused_why: null, pnl_shown_pct: 1.5, model: "gateway/default", latency_ms: row(0).latency_ms });
   assert.equal((await s.since(row(3).asked_at)).length, 3);
   for (const bad of [null, {}, { decision_id: "x" }, 5]) s.insert(bad);
   assert.equal((await s.since("0")).length, 6);

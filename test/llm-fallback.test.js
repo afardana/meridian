@@ -165,6 +165,7 @@ test("without the env pair everything equals the base commit (except a refused f
   // Times, ages and the local ports differ between any two runs.
   const norm = (o) => JSON.parse(JSON.stringify({ ...withoutPromptText(o), walls: null, logs: withoutPromptText(o).logs.filter((l) => !l.includes("[LLM_FALLBACK] only one of")) })
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM")
+    .replace(/last answer just now \([^)]*\)/g, "last answer just now") // what it took: shown since 2026-12-30
     .replace(/wall_ms=\d+/g, "wall_ms=N").replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)")
     .replaceAll("gemini-3" + ".7-flash", "gemini-helium")); // the base commit's last resort, replaced on 2026-12-30
   for (const [name, sc] of Object.entries(scenarios)) {

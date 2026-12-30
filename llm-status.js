@@ -25,6 +25,7 @@
 import { log } from "./logger.js";
 import { sendHTML, escapeHTML } from "./telegram.js";
 import { fmtWib } from "./wib-time.js";
+import { llmTookShort, llmTookText } from "./llm-timing.js";
 import { GATEWAY_LABEL, GATEWAY_ROLE_ID, isGatewayRoleModel, ROUTER_ROLES } from "./llm-router.js";
 
 const CLI_PREFIX = "claude-cli/";
@@ -42,7 +43,7 @@ const _status = {
   fallbackModel: null,
   cliErrorStreak: 0,
   fallbackCalls: 0,    // answered by the fallback since leaving "ok"
-  lastCall: null,      // { at, role, model, via: "claude" | "fallback" | "direct" }
+  lastCall: null,      // { at, role, model, via: "claude" | "fallback" | "direct", took (llm-timing.js) }
   lastDownAlertAt: 0,
   lastDownDetail: null,
   cliReason: null,     // the degraded reason to return to when "down" clears via the fallback
@@ -256,16 +257,16 @@ function classifyCliError(message, cooldown) {
   return "error";
 }
 
-function countRouted(via) {
+function countRouted(via, took = null) {
   _router[via] += 1;
-  _router.last = { at: Date.now(), via };
+  _router.last = { at: Date.now(), via, took };
 }
 
 /** The gateway answered as the first provider of a gateway/default role. */
-export function recordGatewayAnswer({ role }) {
+export function recordGatewayAnswer({ role, took = null }) {
   try {
-    countRouted("gateway");
-    _status.lastCall = { at: Date.now(), role, model: GATEWAY_ROLE_ID, via: "gateway" };
+    countRouted("gateway", took);
+    _status.lastCall = { at: Date.now(), role, model: GATEWAY_ROLE_ID, via: "gateway", took };
     if (_status.state !== "down") return;
     setState("ok", { reason: null, detail: null, retryAt: null });
     log("llm_status", "[LLM_STATUS] LLM answering again via the gateway model");
@@ -308,16 +309,16 @@ export function recordStandbyFailure({ role, model, error, lastResortModel, cool
 }
 
 /** A claude-cli/ model answered; `router`: as the fallback of a gateway/default role. */
-export function recordClaudeSuccess({ role, model, router = false }) {
+export function recordClaudeSuccess({ role, model, router = false, took = null }) {
   try {
-    if (router) countRouted("claude");
+    if (router) countRouted("claude", took);
     const standbyBack = _standby.broken && _standby.alertedAt != null && _status.state === "ok";
     Object.assign(_standby, freshStandby());
     if (standbyBack) send(`✅ <b>Claude fallback back</b> — <code>${escapeHTML(shortModelName(model))}</code> answering again`);
     const wasState = _status.state;
     const since = _status.since;
     const fallbackCalls = _status.fallbackCalls;
-    _status.lastCall = { at: Date.now(), role, model, via: "claude" };
+    _status.lastCall = { at: Date.now(), role, model, via: "claude", took };
     _status.cliErrorStreak = 0;
     if (wasState !== "ok") {
       setState("ok", { reason: null, detail: null, retryAt: null, fallbackCalls: 0 });
@@ -359,10 +360,10 @@ export function recordClaudeFailure({ role, model, error, fallbackModel, cooldow
 }
 
 /** A non-CLI model answered: the fallback (after a CLI failure) or a role configured without claude-cli/. */
-export function recordProviderSuccess({ role, model, viaFallback = false, router = false }) {
+export function recordProviderSuccess({ role, model, viaFallback = false, router = false, took = null }) {
   try {
-    if (router) countRouted("lastResort");
-    _status.lastCall = { at: Date.now(), role, model, via: viaFallback ? "fallback" : "direct" };
+    if (router) countRouted("lastResort", took);
+    _status.lastCall = { at: Date.now(), role, model, via: viaFallback ? "fallback" : "direct", took };
     if (viaFallback) _status.fallbackCalls += 1;
     if (_status.state === "down") {
       const next = viaFallback && !router ? "degraded" : "ok";
@@ -423,20 +424,30 @@ export function llmServiceState(roleModel = null) {
   return s.lastCall ? { state: "ok", at: s.lastCall.at } : { state: "unknown", why: "not asked since the start" };
 }
 
-/** One line for the rolling management/screening messages. */
-export function formatLlmStatusLine({ roleModel = null } = {}) {
+/**
+ * One line for the rolling management/screening messages. `took` (llm-timing.js): this message's own wait for the
+ * model; null when it asked none, then the last answer is shown with the time that one took.
+ */
+export function formatLlmStatusLine({ roleModel = null, took = null } = {}) {
   const s = _status;
-  const last = s.lastCall ? ` · last answer ${ago(s.lastCall.at)}` : "";
+  const own = llmTookText(took);
+  const answer = (call) => {
+    if (own) return ` · ${own}`;
+    if (!call) return "";
+    const d = llmTookShort(call.took);
+    return ` · last answer ${ago(call.at)}${d ? ` (${d})` : ""}`;
+  };
+  const last = answer(s.lastCall);
   if (s.state === "down") {
-    return `🤖 <b>LLM down</b> since <code>${hhmm(s.since)}</code> — <code>${escapeHTML(trim(s.detail, 80))}</code>`;
+    return `🤖 <b>LLM down</b> since <code>${hhmm(s.since)}</code> — <code>${escapeHTML(trim(s.detail, 80))}</code>${own ? ` · ${own}` : ""}`;
   }
   if (isGatewayRoleModel(roleModel)) {
     const src = routerState();
-    if (!src || src.problem) return `${formatLlmStatusLine({ roleModel: src?.claude?.SCREENER })} · ⚠️ gateway model not configured`;
+    if (!src || src.problem) return `${formatLlmStatusLine({ roleModel: src?.claude?.SCREENER, took })} · ⚠️ gateway model not configured`;
     const r = _router.last;
-    if (!r) return `🤖 ${routerChainText(src)} · no LLM call since restart`;
+    if (!r) return `🤖 ${routerChainText(src)}${own ? ` · ${own}` : " · no LLM call since restart"}`;
     const retry = src.open && src.retryAt > Date.now() ? ` · retry <code>${hhmm(src.retryAt)}</code>` : "";
-    return `🤖 ${r.via === "gateway" && !src.open ? "" : "⚠️ "}${routerChainText(src)}${retry} · last answer ${ago(r.at)}`;
+    return `🤖 ${r.via === "gateway" && !src.open ? "" : "⚠️ "}${routerChainText(src)}${retry}${answer(r)}`;
   }
   if (s.state === "degraded") {
     const why = s.reason === "login" ? "Claude login rejected"
@@ -447,7 +458,7 @@ export function formatLlmStatusLine({ roleModel = null } = {}) {
     if (chain) return `🤖 ⚠️ fallback ${chainText(chain)} — ${why}${retry}${last}`;
     return `🤖 ⚠️ fallback <code>${escapeHTML(shortModelName(s.fallbackModel))}</code> — ${why}${retry}${last}`;
   }
-  if (!s.lastCall) return `🤖 ${escapeHTML(shortModelName(roleModel))} · no LLM call since restart`;
+  if (!s.lastCall) return `🤖 ${escapeHTML(shortModelName(roleModel))}${last || " · no LLM call since restart"}`;
   const model = s.lastCall.via === "claude" ? s.lastCall.model : roleModel;
   const chain = String(model ?? "").startsWith(CLI_PREFIX) ? fallbackChain() : null;
   const standby = chain

@@ -288,6 +288,8 @@ test("with Claude answering, everything equals the base commit: CLI input, tools
     real_executor: { cli: [tool("get_pool_memory", { pool_address: "x" }), tool("swap_token", { input_mint: "m", output_mint: "SOL", amount: 1 }), respond("done")], runs: [{ ...SCREEN, role: "GENERAL" }] },
   };
   const norm = (o) => JSON.parse(JSON.stringify({ ...withoutPromptText(o), walls: null })
+    .replaceAll("gemini-3" + ".7-flash", "gemini-helium") // the base commit's last resort, replaced on 2026-12-30
+    .replace(/last answer just now \([^)]*\)/g, "last answer just now") // what it took: shown since 2026-12-30
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "HH:MM")
     .replace(/(api|wall)_ms=\d+/g, "$1_ms=N").replace(/127\.0\.0\.1:\d+/g, "LOCAL").replace(/llmfb-[A-Za-z0-9]+/g, "DIR").replace(/\(\d+ms\)/g, "(Nms)"));
   for (const [name, sc] of Object.entries(scenarios)) {

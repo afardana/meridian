@@ -101,12 +101,12 @@ test("/llm report lists the role models and the last answer", () => {
 
 test("wiring: agent loop records every outcome; bubbles and /llm render the status", () => {
   const agent = fs.readFileSync(new URL("../agent.js", import.meta.url), "utf8");
-  assert.match(agent, /recordClaudeSuccess\(\{ role: agentType, model: usedModel \}\)/);
+  assert.match(agent, /recordClaudeSuccess\(\{ role: agentType, model: usedModel, took: llmTiming\.took\(\) \}\)/);
   assert.match(agent, /recordClaudeFailure\(\{ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown\(\) \}\)/);
-  assert.match(agent, /recordProviderSuccess\(\{ role: agentType, model: publicModel\(usedModel\), viaFallback: usedModel !== activeModel, router: viaRouter \}\)/);
+  assert.match(agent, /recordProviderSuccess\(\{ role: agentType, model: publicModel\(usedModel\), viaFallback: usedModel !== activeModel, router: viaRouter, took: llmTiming\.took\(\) \}\)/);
   assert.match(agent, /recordProviderFailure\(\{ role: agentType, model: publicModel\(usedModel\), error \}\);\n\s+throw error;/);
   const idx = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
   assert.match(idx, /formatLlmStatusLine\(\{ roleModel: config\.llm\.managementModel \}\)/);
-  assert.match(idx, /formatLlmStatusLine\(\{ roleModel: config\.llm\.screeningModel \}\)/);
+  assert.match(idx, /formatLlmStatusLine\(\{ roleModel: config\.llm\.screeningModel, took: llmTiming\?\.took\(\) \?\? null \}\)/);
   assert.match(idx, /if \(text === "\/llm"\)/);
 });

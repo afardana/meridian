@@ -419,7 +419,7 @@ test("why rows come from the journal, else from memory", async (t) => {
   const h = harness(t);
   h.fire("adopted"); await h.advance(4_000);
   const [r] = await h.agent.recentDecisions("Position1", 3);
-  assert.deepEqual(r, { at: h.asks[0].at, action: "hold", family: null, reason: "quiet", valid: true, executed: false, refused_why: null, pnl_shown_pct: 1, model: "gateway/default" });
+  assert.deepEqual(r, { at: h.asks[0].at, action: "hold", family: null, reason: "quiet", valid: true, executed: false, refused_why: null, pnl_shown_pct: 1, model: "gateway/default", latency_ms: 0 });
   assert.deepEqual(await h.agent.recentDecisions("unknown"), []);
 });
 

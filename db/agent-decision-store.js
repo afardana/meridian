@@ -37,7 +37,7 @@ const bounded = (p, ms) => {
 /** Journal row → the /why shape of the contract (§9). */
 export const toWhyRow = (r) => ({
   at: r.asked_at instanceof Date ? r.asked_at.toISOString() : r.asked_at, action: r.action ?? null, family: r.family ?? null, reason: r.reason ?? null,
-  valid: r.outcome === "answered", executed: r.executed === true, refused_why: r.why_not ?? null, pnl_shown_pct: r.pnl_pct_at_ask ?? null, model: r.model ?? null,
+  valid: r.outcome === "answered", executed: r.executed === true, refused_why: r.why_not ?? null, pnl_shown_pct: r.pnl_pct_at_ask ?? null, model: r.model ?? null, latency_ms: r.latency_ms ?? null,
 });
 
 export function createAgentDecisionStore({ backend = usePg() ? "pg" : "json", query: rawQuery = pgQuery, file = null, log = () => {}, now = Date.now, maxPending = MAX_PENDING, writeTimeoutMs = WRITE_TIMEOUT_MS } = {}) {
@@ -110,7 +110,7 @@ export function createAgentDecisionStore({ backend = usePg() ? "pg" : "json", qu
       const limit = Math.min(50, Math.max(1, Math.floor(Number(n)) || 3));
       if (backend !== "pg") return fileRows().filter((r) => r.position_address === position && r.outcome === "answered").slice(0, limit).map(toWhyRow);
       try {
-        const r = await query("SELECT asked_at, action, family, reason, outcome, executed, why_not, pnl_pct_at_ask, model FROM agent_decisions WHERE position_address = $1 AND outcome = 'answered' ORDER BY asked_at DESC LIMIT $2", [position, limit], READ_TIMEOUT_MS);
+        const r = await query("SELECT asked_at, action, family, reason, outcome, executed, why_not, pnl_pct_at_ask, model, latency_ms FROM agent_decisions WHERE position_address = $1 AND outcome = 'answered' ORDER BY asked_at DESC LIMIT $2", [position, limit], READ_TIMEOUT_MS);
         return (r?.rows ?? []).map(toWhyRow);
       } catch (e) { warn("read", e); return null; }
     },

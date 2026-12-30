@@ -17,6 +17,7 @@
  */
 import { barsFrom5m } from "./candle-cache.js";
 import { modeFor } from "./rule-mode.js";
+import { llmTookShort, llmTookText } from "./llm-timing.js";
 import { evaluateHarvestStraddle, evaluateTrendCeiling } from "./harvest-straddle.js";
 import { clampStraddleRange, straddleRangeLimits, STRADDLE_RANGE_HARD } from "./straddle-range.js";
 
@@ -204,9 +205,10 @@ export function straddleDecisionReportField(tracked) {
 
 const actionText = (e) => (e.action === "straddle" ? (e.bins_below != null ? `re-centre −${e.bins_below}/+${e.bins_above} bins` : "re-centre over its own width") : "cash out");
 
-/** Telegram line; `pairHtml` is ready HTML, everything model-written goes through `esc`. */
-export function straddleDecisionHtml(e, pairHtml, esc) {
-  const by = e.source === "llm" ? `model: ${esc(e.reason || "no reason given")}` : NOT_ASKED.has(e.source) ? `trend rule — model not asked: ${esc(e.why || e.source)}` : `trend rule — no usable model answer: ${esc(e.why || e.source)}`;
+/** Telegram line; `pairHtml` is ready HTML, everything model-written goes through `esc`. `took`: the wait for the model (llm-timing.js). */
+export function straddleDecisionHtml(e, pairHtml, esc, took = null) {
+  const own = NOT_ASKED.has(e.source) ? "" : llmTookText(took);
+  const by = e.source === "llm" ? `model${own ? `, ${own}` : ""}: ${esc(e.reason || "no reason given")}` : NOT_ASKED.has(e.source) ? `trend rule — model not asked: ${esc(e.why || e.source)}` : `trend rule — no usable model answer: ${esc(e.why || e.source)}${own ? `, after ${llmTookShort(took)}` : ""}`;
   return `🧭 Straddle decision — ${pairHtml}: ${actionText(e)} (${by})`;
 }
 
@@ -231,13 +233,13 @@ function within(promise, ms) {
  *   closing(addr)               why a close of this position is under way or backing off, or null
  *   harvestCandles({p, timeoutMs})   () → this harvest's one 5m candle list, handed to ruleDecide and gather
  *   gather({p, tracked, quote}) context parts (see buildStraddleContext `m`), never rejects
- *   ask({system, user, timeoutMs}) → { text, model, fallback? }
+ *   ask({system, user, timeoutMs}) → { text, model, fallback?, llm_took? } ; an error may carry llm_took too
  *   stateBlocker(addr, asked, row|null)  why the harvest no longer holds, or null
  *   processBlocker(addr, {owned})        why nothing may run now, or null (retried)
  *   runExclusive(check, work)   → { ran, reason?, result? }
  *   readRow(addr)               a fresh scan row or null
  *   execute(row, action, {onStraddleResult})  runs the management action, → report text
- *   isClosed(addr), note(addr, entry), notify(entry, row)
+ *   isClosed(addr), note(addr, entry), notify(entry, row, took)
  */
 export function createStraddleDecider(deps) {
   const { log = () => {}, now = Date.now, sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }), execWaitMs = STRADDLE_EXEC_WAIT_MS, execStepMs = STRADDLE_EXEC_STEP_MS } = deps;
@@ -270,7 +272,7 @@ export function createStraddleDecider(deps) {
 
   const askedOf = (p, tracked) => ({ lower: Number(p.lower_bin), upper: Number(p.upper_bin), pnl: Number(p.pnl_pct), amountSol: Number(tracked?.amount_sol) });
   const closeAction = (exit, extra) => ({ action: "CLOSE", rule: exit.rule, family: exit.family, reason: exit.reason, urgent: exit.urgent === true, oor_direction: exit.oor_direction ?? null, hold_override: null, ...extra });
-  const announce = (entry, row) => { try { deps.notify(entry, row); } catch { /* message only */ } };
+  const announce = (entry, row, took) => { try { deps.notify(entry, row, took ?? null); } catch { /* message only */ } };
 
   /**
    * The cash-out already decided for the harvest `p` shows, or null. Same harvest = same range and
@@ -332,6 +334,7 @@ export function createStraddleDecider(deps) {
     try {
       const res = await within(work, timeoutMs);
       out.model = res?.model ?? null;
+      out.took = res?.llm_took ?? null; // for the message only, not part of the entry
       if (res?.fallback) out.fallback = res.fallback; // { from, why }: another provider was asked first
       const r = resolveStraddleAnswer(res?.text, { binStep: Number(p.bin_step ?? tracked?.bin_step), proceedsSol: proceeds, limits: straddleRangeLimits(mgmt) });
       if (r.ok) { out.decision = r.decision; out.source = "llm"; } else out.why = r.why;
@@ -340,6 +343,7 @@ export function createStraddleDecider(deps) {
       // unusable; not asked: `no_candles`, `ceiling` (the enforced trend ceiling forbids the straddle).
       out.source = e?.notAsked ?? (e?.late ? "timeout" : "rule");
       out.why = plainText(e?.message || e, 160);
+      out.took = e?.llm_took ?? null;
     }
     out.latency_ms = now() - t0;
     return out;
@@ -370,7 +374,9 @@ export function createStraddleDecider(deps) {
     let entry = entryOf({ at, mode: "llm", p, q, action });
     // A cash-out stays decided until the position is closed: a failed or postponed close is retried by
     // the call sites (intercept hands them the CLOSE), never asked or decided the other way again.
-    if (!straddle) cash.set(addr, { asked: askedOn, seen: now(), entry, announced: false });
+    // What the model took goes to the notice, and to the one of the close or re-centre it decided.
+    const decided = q.source === "llm" && q.took ? { llm_took: q.took } : {};
+    if (!straddle) cash.set(addr, { asked: askedOn, seen: now(), entry, announced: false, took: q.took, decided });
     const drop = (why, { ended = true } = {}) => { if (ended) cash.delete(addr); entry = { ...entry, executed: false, not_executed_why: plainText(why, 200) }; note(addr, entry); line(`${pair}: ${actionText(entry)} not executed — ${why}; the normal rules continue`); };
 
     // Wait for a free moment (poller tick, management cycle, …), bounded; the harvest must hold all the way.
@@ -399,12 +405,12 @@ export function createStraddleDecider(deps) {
         || (straddle && !eligible(row, deps.getTracked(addr), deps.mgmt()).ok ? "no longer eligible for a straddle" : null);
       if (why) return drop(why);
       const spec = straddle
-        ? { action: "STRADDLE", rule: exit.rule, family: exit.family, reason: exit.reason, straddle: q.source === "llm" ? { ...eligible(row, deps.getTracked(addr), deps.mgmt()).pre.params, shape: "spot", ratio: action.base_share, binsBelow: action.bins_below, binsAbove: action.bins_above } : q.rule.params, ...extra }
-        : closeAction(exit, extra);
+        ? { action: "STRADDLE", rule: exit.rule, family: exit.family, reason: exit.reason, straddle: q.source === "llm" ? { ...eligible(row, deps.getTracked(addr), deps.mgmt()).pre.params, shape: "spot", ratio: action.base_share, binsBelow: action.bins_below, binsAbove: action.bins_above } : q.rule.params, ...extra, ...decided }
+        : closeAction(exit, { ...extra, ...decided });
       entry = { ...entry, executed: true, not_executed_why: null };
       note(addr, entry); // before the action: a close builds its perf record from this row
       line(`${pair}: ${actionText(entry)} — ${entry.source === "llm" ? `model (${entry.model}, ${(entry.latency_ms / 1000).toFixed(1)} s): ${entry.reason || "no reason given"}` : `trend rule (${entry.source})`}${entry.base_share != null ? `; ${Math.round(entry.base_share * 100)}% of the SOL to base` : ""}${entry.clamped ? `; ${entry.clamped}` : ""} (rule would ${entry.rule_would === "straddle" ? "straddle" : "cash out"}, harvestStraddleDecisionMode=llm)`);
-      announce(entry, row);
+      announce(entry, row, q.took);
       if (cash.has(addr)) cash.get(addr).announced = true;
       let already = false; // another close was first
       let refused = false; // the straddle was refused or stopped and the same action goes on to close
@@ -450,13 +456,13 @@ export function createStraddleDecider(deps) {
         const tracked = deps.getTracked(addr);
         const kept = switchedOff() ? null : keptCashOut(p, tracked, mgmt);
         if (kept) {
-          if (!kept.announced) { kept.announced = true; announce(kept.entry, p); }
+          if (!kept.announced) { kept.announced = true; announce(kept.entry, p, kept.took); }
           const mark = (executed, why) => { if (kept.entry) { kept.entry = { ...kept.entry, executed, not_executed_why: why }; note(addr, kept.entry); } };
           // The close builds its perf record from the row, so `executed` is set right before it is sent
           // and taken back when the position is still open afterwards. A close that is not even tried
           // (backoff, HOLD) changes nothing.
           return {
-            ...closeAction(exit, extra),
+            ...closeAction(exit, { ...extra, ...kept.decided }),
             on_close: {
               before: () => mark(true, null),
               after: (error, res) => {

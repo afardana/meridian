@@ -22,6 +22,7 @@ import { loopContext } from "./env-readers.js"; // the situation every role read
 import { jsonForModel } from "./market-pnl.js";
 import { toolResultForModel } from "./model-view.js";
 import { createPromptCapture } from "./prompt-capture.js";
+import { createLlmTiming } from "./llm-timing.js";
 import {
   isClaudeCliModel,
   runClaudeCliDetailed,
@@ -377,19 +378,25 @@ export const cutOffByOwnBudget = (error, leftMs) => leftMs <= 250 && (error inst
  * then the CLI, then the last resort. An answer that is a tool call or has no text is unusable. Each
  * answered step writes one [LLM_USAGE] line with step=`label`.
  * → { text, model } ; throws when no provider gave a usable text in time. `onFailed` hears of each provider
- * that failed before another one was asked: { provider | model, why, ms, skipped }.
+ * that failed before another one was asked: { provider | model, why, ms, skipped }. `llmTiming` (llm-timing.js):
+ * the caller's timer for its message.
  */
-export async function singleCompletion(opts) {
+export async function singleCompletion(given) {
+  const llmTiming = given.llmTiming ?? createLlmTiming();
+  const opts = { ...given, llmTiming };
   const { role = "MANAGER", system, user, label = "single", usageRole = role, maxTokens = 600 } = opts;
   const record = (answer, model) => promptCapture.capture({
     role: usageRole, label, model, ...(opts.snapshot ? { snapshot: opts.snapshot } : {}), params: { max_tokens: maxTokens, temperature: config.llm.temperature },
     messages: [{ role: "system", content: system }, { role: "user", content: user }], answer,
   });
   try {
+    llmTiming.start();
     const done = await completeOnce(opts);
+    llmTiming.end();
     record({ content: done.text }, done.model);
     return done;
   } catch (error) {
+    llmTiming.end({ error: true });
     record(null, null);
     throw error;
   }
@@ -402,6 +409,7 @@ async function completeOnce({
   // and a signal that stops it: no provider is asked after an abort.
   gatewayMs = null, gatewayOnly = false, effort = undefined, usageRole = role, signal = undefined,
   onFailed = null, // record only; must not throw
+  llmTiming = null,
 }) {
   let route = routeFor(normalizeLlmModel(model) || DEFAULT_MODEL, role);
   if (gatewayOnly && route.kind !== "gateway") throw new Error("the gateway model is not in use for this role");
@@ -434,7 +442,7 @@ async function completeOnce({
       throw error;
     }
     const text = textOf(response?.choices?.[0]?.message);
-    recordProviderSuccess({ role, model: publicModel(usedModel), viaFallback, router: viaRouter });
+    recordProviderSuccess({ role, model: publicModel(usedModel), viaFallback, router: viaRouter, took: llmTiming?.took() });
     recordLlmUsage({ role: usageRole, step: label, provider, model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars });
     return { text, model: publicModel(usedModel) };
   };
@@ -447,7 +455,7 @@ async function completeOnce({
     const gw = await Promise.race([askPrimaryGateway({ route, role, messages, maxTokens, signal, ...(usageRole === "AGENT" ? { gateway: agentGateway } : {}) }), late]).finally(() => clearTimeout(timer));
     let why = gw.ok ? null : failureLine(gw, t0);
     if (gw.ok) {
-      recordGatewayAnswer({ role });
+      recordGatewayAnswer({ role, took: llmTiming?.took() });
       recordLlmUsage({ role: usageRole, step: label, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars });
       try { return { text: textOf(gw.message), model: GATEWAY_ROLE_ID }; } catch (e) { why = e.message; }
     }
@@ -460,7 +468,7 @@ async function completeOnce({
     try {
       const { text, usage } = await runClaudeCliDetailed(route.claudeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
       if (!text) throw new Error("Empty response from Claude CLI");
-      recordClaudeSuccess({ role, model: route.claudeModel, router: true });
+      recordClaudeSuccess({ role, model: route.claudeModel, router: true, took: llmTiming?.took() });
       recordLlmUsage({ role: usageRole, step: label, provider: "claude-fallback", model: route.claudeModel, usage, wallMs: Date.now() - t1, promptChars });
       return { text, model: route.claudeModel };
     } catch (cliErr) {
@@ -483,7 +491,7 @@ async function completeOnce({
   try {
     const { text, usage } = await runClaudeCliDetailed(activeModel, user, { systemPrompt: system, effort: CLAUDE_EFFORT_BY_ROLE[role] || "medium", timeoutMs: cliMs });
     if (!text) throw new Error("Empty response from Claude CLI");
-    recordClaudeSuccess({ role, model: activeModel });
+    recordClaudeSuccess({ role, model: activeModel, took: llmTiming?.took() });
     recordLlmUsage({ role: usageRole, step: label, provider: "claude-cli", model: activeModel, usage, wallMs: Date.now() - t0, promptChars });
     claudeText = text;
   } catch (cliErr) {
@@ -506,7 +514,7 @@ async function completeOnce({
     ]).finally(() => clearTimeout(timer));
     if (gw.ok) {
       const text = textOf(gw.message);
-      recordProviderSuccess({ role, model: gwName(gwModel), viaFallback: true });
+      recordProviderSuccess({ role, model: gwName(gwModel), viaFallback: true, took: llmTiming?.took() });
       recordLlmUsage({ role: usageRole, step: label, provider: "fallback-primary", model: gwName(gwModel), usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t1, promptChars });
       return { text, model: gwName(gwModel) };
     }
@@ -525,12 +533,16 @@ async function completeOnce({
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null, options = {}) {
   // decisionTrace (llm-decision-feed.js): told what each step did; it records, returns nothing and never throws.
   const trace = options.decisionTrace;
+  // llmTiming (llm-timing.js): the caller's timer for its message; every loop has its own.
+  const llmTiming = options.llmTiming ?? createLlmTiming();
   try {
-    const result = await runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, options);
+    const result = await runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, maxOutputTokens, { ...options, llmTiming });
+    llmTiming.end({ usable: !result.noToolFallback });
     options.research?.finish(result.noToolFallback ? "no decision" : "no deploy call after it"); // nothing when a deploy call ended it
     trace?.done(result);
     return result;
   } catch (error) {
+    llmTiming.end({ error: true });
     options.research?.finish("the loop failed");
     trace?.error();
     throw error;
@@ -544,7 +556,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
   const { interactive = false, onToolStart = null, onToolFinish = null, toolGate = null } = options;
   // candidateFacts(pool_address): the shown candidate's figures for a deploy's record, or null.
   // context: the caller put its own environment snapshot into the goal (the screening cycle; env-readers.js); false = none at all.
-  const { defaultRangeDeploys = false, candidateFacts = null, context = null, decisionTrace = null } = options;
+  const { defaultRangeDeploys = false, candidateFacts = null, context = null, decisionTrace = null, llmTiming } = options;
   // research (deploy-research.js): the screening cycle's session for optional reads before the deploy decision.
   // Only a SCREENER loop that is no chat takes one; every other question runs as if none had been passed.
   const research = agentType === "SCREENER" && !interactive ? options.research ?? null : null;
@@ -656,6 +668,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         toolChoice = "auto";
       }
       let lastResortBy = null; // gateway first: when the last resort's one attempt ends
+      llmTiming.start(); // until this step's answer is in hand; keeps running over an error that is retried
 
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -670,7 +683,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
             if (gw.ok) {
               response = { choices: [{ message: gw.message }] };
               fromGateway = true;
-              recordGatewayAnswer({ role: agentType });
+              recordGatewayAnswer({ role: agentType, took: llmTiming.took() });
               recordLlmUsage({ role: agentType, step, provider: "gateway-primary", model: GATEWAY_ROLE_ID, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
               break;
             }
@@ -681,7 +694,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
             try {
               const cli = await askClaude(usedModel, claudeFallbackTimeoutMs());
               response = { choices: [{ message: cli.message }] };
-              recordClaudeSuccess({ role: agentType, model: usedModel, router: true });
+              recordClaudeSuccess({ role: agentType, model: usedModel, router: true, took: llmTiming.took() });
               recordLlmUsage({ role: agentType, step, provider: "claude-fallback", model: usedModel, usage: cli.usage, wallMs: Date.now() - t1, promptChars: () => cli.promptChars });
               break;
             } catch (cliErr) {
@@ -705,7 +718,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
             try {
               const cli = await askClaude(usedModel, config.llm?.claudeCliTimeoutMs ?? 240000);
               response = { choices: [{ message: cli.message }] };
-              recordClaudeSuccess({ role: agentType, model: usedModel });
+              recordClaudeSuccess({ role: agentType, model: usedModel, took: llmTiming.took() });
               recordLlmUsage({ role: agentType, step, provider: "claude-cli", model: usedModel, usage: cli.usage, wallMs: Date.now() - t0, promptChars: () => cli.promptChars });
             } catch (cliErr) {
               // The fallback MUST be a non-CLI model, else we'd loop the CLI path
@@ -730,7 +743,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
                   usedModel = gwName(gwModel);
                   fromGateway = true;
                   response = { choices: [{ message: gw.message }] };
-                  recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: true });
+                  recordProviderSuccess({ role: agentType, model: usedModel, viaFallback: true, took: llmTiming.took() });
                   recordLlmUsage({ role: agentType, step, provider: "fallback-primary", model: usedModel, usage: () => normalizeOpenAiUsage(gw.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
                   break;
                 }
@@ -753,7 +766,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           response = by == null ? await client.chat.completions.create(reqParams)
             : await withinDeadline(by - Date.now(), ROUTER_LAST_RESORT_TIMEOUT_MS, (signal) => client.chat.completions.create(reqParams, { signal, maxRetries: 0 }));
           if (response?.choices?.length) {
-            recordProviderSuccess({ role: agentType, model: publicModel(usedModel), viaFallback: usedModel !== activeModel, router: viaRouter });
+            recordProviderSuccess({ role: agentType, model: publicModel(usedModel), viaFallback: usedModel !== activeModel, router: viaRouter, took: llmTiming.took() });
             recordLlmUsage({ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel ? "fallback-last" : "openai-compatible", model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
           }
           }
@@ -846,6 +859,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         log("error", `Bad API response: ${publicText(JSON.stringify(response)).slice(0, 200)}`);
         throw new Error(`API returned no choices: ${publicText(response.error?.message || JSON.stringify(response))}`);
       }
+      llmTiming.stop();
       const msg = response.choices[0].message;
       decisionTrace?.answered({ provider: fromGateway ? "gateway" : null, model: usedModel });
       captureStep({
@@ -1054,10 +1068,11 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         // the call are the formula's and the executor may open its own shape (runup-entry.js).
         // modelCall: the pool's figures are not in the tool's schema; the executor fills them, first from the
         // candidate row this loop's goal showed (deploy-facts.js).
+        // llmTook: what the bot waited for the model up to this call, for the notice of what the tool did.
         // atTurn: the toolGate's last question before the tool really runs (wallet-ops.js); nothing else gets through.
         const execute = ({ atTurn } = {}) => (functionName === "deploy_position"
-          ? executeTool(functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}), modelCall: { poolFacts: candidateFacts?.(functionArgs.pool_address) ?? null }, atTurn })
-          : executeTool(functionName, functionArgs, { atTurn }));
+          ? executeTool(functionName, functionArgs, { ...(defaultRangeDeploys ? { defaultRange: true } : {}), modelCall: { poolFacts: candidateFacts?.(functionArgs.pool_address) ?? null }, atTurn, llmTook: llmTiming.took() })
+          : executeTool(functionName, functionArgs, { atTurn, llmTook: llmTiming.took() }));
         const result = typeof toolGate === "function" ? await toolGate(functionName, execute, functionArgs) : await execute();
         if (TX_TOOLS.has(functionName)) decisionTrace?.tool({ name: functionName, args: functionArgs, result });
         if (functionName === "deploy_position" && result?.position) research?.deployed(result.position);

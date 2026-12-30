@@ -283,6 +283,9 @@ export function createCloseRunner(deps) {
   }
 
   // ── Decisions ─────────────────────────────────────────────────────────────
+  /** How long the model took for this answer, for the messages. */
+  const waited = (d) => msOf(d.answered_at) - msOf(d.asked_at);
+
   function shapeProblem(d) {
     if (!d || typeof d !== "object") return "no decision";
     if (typeof d.position !== "string" || !d.position) return "no position";
@@ -318,11 +321,12 @@ export function createCloseRunner(deps) {
     const res = recordDecision(row, d, reading, cfg(), now(), hooks.context(d.position, row));
     if (res.patch) deps.updateFields(d.position, () => res.patch);
     if (res.accepted) noteDecision(d, d.action);
+    if (res.effect === "stored") hooks.noteWait?.(d.position, d.decision_id, waited(d));
     if (res.effect === "deferred") {
       disarm(d.position);
       hooks.noteDeferral(d.position, res.deferral);
       watchDeferral(d.position);
-      event({ type: "granted", p: { position: d.position, pair: pairOf(d.position) }, deferral: res.deferral, clamped: res.clamped });
+      event({ type: "granted", p: { position: d.position, pair: pairOf(d.position) }, deferral: res.deferral, clamped: res.clamped, took: { ms: waited(d), calls: 1 } });
       return { accepted: true, executed: true, clamped: res.clamped ?? null };
     }
     if (res.effect === "act") {
@@ -373,7 +377,7 @@ export function createCloseRunner(deps) {
     const proven = hooks.proof(addr);
     if (!proven.ok) { looks.delete(addr); return no(`the reading is not proven (${proven.why})`); }
     const limit = closesLeft(t);
-    if (limit) { event({ type: "limit", p: { position: addr, pair: pairOf(addr) }, why: limit }); return no(limit); }
+    if (limit) { event({ type: "limit", p: { position: addr, pair: pairOf(addr) }, why: limit, took: { ms: waited(d), calls: 1 } }); return no(limit); }
 
     // Two looks: the first "close" only opens the time for an independent second one.
     const first = looks.get(addr);
@@ -382,7 +386,7 @@ export function createCloseRunner(deps) {
     if (!second) {
       if (first && first.seq === d.agent_seq && since < AGENT_RUNNER.lookMinMs) return no("second look too early", { retry: { not_before: first.answered + AGENT_RUNNER.lookMinMs, not_after: first.answered + AGENT_RUNNER.lookMaxMs } });
       const answered = msOf(d.answered_at);
-      looks.set(addr, { id: d.decision_id, answered, seq: d.agent_seq });
+      looks.set(addr, { id: d.decision_id, answered, ms: waited(d), seq: d.agent_seq });
       return no("second_look_required", { retry: { not_before: answered + AGENT_RUNNER.lookMinMs, not_after: answered + AGENT_RUNNER.lookMaxMs } });
     }
     looks.delete(addr);
@@ -408,8 +412,9 @@ export function createCloseRunner(deps) {
         const { plain } = proof;
         const exit = deps.finalizeExit({ action: "AGENT_CLOSE", rule: "agent", confirm_ticks: 1, reason: `Position agent: closed at ${plain >= 0 ? "+" : ""}${plain.toFixed(2)}%` });
         line(`${p.pair}: closing at ${pnl.toFixed(2)}% on two agreeing looks — ${clip(d.reason, AGENT_REASON_MAX)} (positionAgentMode=on)`);
-        event({ type: "close", p, held: deps.getRow(addr).hold_mode === true, reason: clip(d.reason, AGENT_REASON_MAX) });
-        return runClose(p, exit, d.decision_id, {});
+        const took = { ms: first.ms + waited(d), calls: 2 }; // both looks decided it
+        event({ type: "close", p, held: deps.getRow(addr).hold_mode === true, reason: clip(d.reason, AGENT_REASON_MAX), took });
+        return runClose(p, exit, d.decision_id, { llm_took: took });
       }, d.lane === "urgent" ? AGENT_RUNNER.waitUrgentMs : AGENT_RUNNER.waitMs);
       if (!res.ran || refused) return no(refused || res.reason);
       return { accepted: true, executed: true, closed: res.result?.closed === true, ...(res.result?.why ? { not_done_why: clip(res.result.why, 160) } : {}) };

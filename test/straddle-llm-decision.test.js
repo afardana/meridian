@@ -569,7 +569,7 @@ test("mode llm end to end (index.js wiring, real state, real in-place straddle, 
     assert.equal(s.taken, true);
     assert.deepEqual([s.calls.length, s.calls[0][0], s.calls[0][1].straddle_bins_below, s.calls[0][1].straddle_bins_above], [1, "rebalance_position", 40, 20]);
     assert.deepEqual([s.tracked.bin_range.min, s.tracked.bin_range.max, s.tracked.straddle_count], [-460, -400, 1]);
-    assert.ok(s.html.some((t) => /^🧭 Straddle decision — .*SIM-SOL.*: re-centre −40\/\+20 bins \(model: volume holds\)$/.test(t)), s.html.join("|"));
+    assert.ok(s.html.some((t) => /^🧭 Straddle decision — .*SIM-SOL.*: re-centre −40\/\+20 bins \(model, answered in \d+\.\d s: volume holds\)$/.test(t)), s.html.join("|"));
     assert.equal(s.tracked.straddle_decision[0].executed, true);
   }
   assert.deepEqual([up, down].map((s) => s.tracked.straddle_decision[0].rule_would), ["straddle", "cash_out"]);

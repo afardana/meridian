@@ -417,13 +417,13 @@ export function createPositionAgent(deps = {}) {
       try { deps.onDecision?.({ ...row, closed: d.closed === true }, view?.row?.instruction ?? null); } catch { /* record only (llm-decision-feed.js) */ }
       day.push({ at, lane: d.lane, ms: latency, outcome: d.outcome, action: answer?.action ?? null, accepted: d.accepted === true });
       day = day.filter((x) => at - x.at < DAY_MS).slice(-5_000);
-      if (usable) s.recent = [...s.recent, { at, action: answer.action, family: d.family ?? null, reason: answer.reason, valid: true, executed: d.executed === true, refused_why: d.why ?? null, pnl_pct: reading.pnl_pct ?? null, model: d.model ?? null }].slice(-10);
+      if (usable) s.recent = [...s.recent, { at, action: answer.action, family: d.family ?? null, reason: answer.reason, valid: true, executed: d.executed === true, refused_why: d.why ?? null, pnl_pct: reading.pnl_pct ?? null, model: d.model ?? null, latency_ms: latency }].slice(-10);
       const secs = latency == null ? "" : ` in ${(latency / 1000).toFixed(1)} s`;
       ports.log(`[AGENT] ${nameOf(s, view)}: ${d.lane} look (${d.kinds.join(", ")}${d.family ? ` ${d.family}` : ""}) ${usable ? `→ ${answer.action}${answer.action === "defer" ? ` ${answer.minutes} min, floor ${answer.floor_pnl_pct}%` : ""}${secs}: ${answer.reason}${d.why ? ` [${untrustedText(d.why, 120)}]` : ""}` : `${d.outcome}${secs}: ${untrustedText(d.why, 120)}`} (positionAgentMode=${d.cfg?.mode ?? ports.config().mode})`);
     } catch (e) { ports.log(`[AGENT] journal: ${untrustedText(e?.message, 120)}`); }
   }
 
-  const whyRow = (r) => ({ at: r.at, action: r.action, family: r.family ?? null, reason: r.reason, valid: r.valid, executed: r.executed, refused_why: r.refused_why ?? null, pnl_shown_pct: r.pnl_pct, model: r.model });
+  const whyRow = (r) => ({ at: r.at, action: r.action, family: r.family ?? null, reason: r.reason, valid: r.valid, executed: r.executed, refused_why: r.refused_why ?? null, pnl_shown_pct: r.pnl_pct, model: r.model, latency_ms: r.latency_ms ?? null });
 
   function dailySummary() {
     const t = now();

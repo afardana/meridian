@@ -32,7 +32,9 @@ export const __state = () => ({ management: _managementBusy, chat: busy, alwaysO
 const _pnlPollBusy_ = () => _alwaysOn?.reading() ?? null;
 export { handleTelegramMessage as __message, stopCronJobs as __stop, screeningToolGate as __gate, skimInFlightReasons as __skim, _judging as __judging, _closeContext as __context, recordBalanceHistory as __sample, _closeRunner as __runner };
 `,
-  [url("telegram.js")]: (s) => swap(s, "export async function sendHTML(", "export async function sendHTML(...a) { globalThis.__h.html.push(a[0]); }\nasync function __sendHTML("),
+  [url("telegram.js")]: (s) => swap(s, "export async function sendHTML(", "export async function sendHTML(...a) { globalThis.__h.html.push(a[0]); }\nasync function __sendHTML(")
+    .replace("export async function sendMessage(", () => "export async function sendMessage(...a) { globalThis.__h.html.push(a[0]); }\nasync function __sendMessage(")
+    .replace("export function isEnabled() {", () => "export function isEnabled() { return true; }\nfunction __isEnabled() {"),
   [url("agent.js")]: (s) => swap(s, "export async function agentLoop(", "export async function agentLoop(...a) { return globalThis.__h.loop(...a); }\nasync function __agentLoop("),
   [url("tools/executor.js")]: (s) => swap(s, "async function executeToolInner(", "async function executeToolInner(...a) { return globalThis.__h.inner(...a); }\nasync function __executeToolInner("),
   [url("tools/wallet.js")]: (s) => swap(s, "export async function getWalletBalances(", "export async function getWalletBalances() { await new Promise((r) => setTimeout(r, 50)); return { error: 'offline', sol: 0, tokens: [] }; }\nasync function __getWalletBalances("),
@@ -178,6 +180,48 @@ test("the management model answers late: its close runs on the position it was a
   answer();
   await until(() => !I.__judging.size, 2000, "answer");
   S.setPositionInstruction(D, null);
+});
+
+test("what the model took is on the message it was asked for, not on another one's", async () => {
+  const S_ = await import(url("llm-status.js"));
+  const wait = (ms) => async (...a) => { const t = a.at(-1).llmTiming; t.start(); await sleep(ms); t.stop(); return t; };
+  const { executeTool } = await import(url("tools/executor.js"));
+  const inner = h.inner, seen = [];
+  h.inner = async (tool, a, o) => { seen.push([tool, o?.llmTook ?? null]); return inner(tool, a, o); };
+  let acts = false;
+  h.loop = async (goal, ...a) => {
+    if (!/MANAGEMENT JUDGMENT/.test(goal)) { await wait(150)(...a); return { content: "hello" }; }
+    const t = await wait(700)(...a);
+    if (acts) await a.at(-1).toolGate("claim_fees", (more) => executeTool("claim_fees", { position_address: D }, { ...more, llmTook: t.took() }), { position_address: D });
+    if (acts) await a.at(-1).onToolFinish({ name: "claim_fees", args: { position_address: D }, result: { success: true }, success: true });
+    return { content: "T3-SOL: judged" };
+  };
+  const review = async () => {
+    S.setPositionInstruction(D, "close at 50%");
+    const n = h.html.length;
+    await I.runManagementCycle({ silent: true });
+    await until(() => I.__judging.has(D), 2000, "question");
+    await I.__message({ text: "how are my positions doing today", chat: { id: 1, type: "private" }, from: { id: 1 } });
+    await until(() => !I.__judging.size && !I.__state().chat, 5000, "answers");
+    S.setPositionInstruction(D, null);
+    return h.html.slice(n);
+  };
+  const chatLine = (list) => list.find((x) => /^hello/.test(x));
+  assert.match(chatLine(await review()), /^hello\n\n🤖 answered in 0\.[1-4] s$/);
+  // Nothing was done: the review is shown in the next cycle's report, with its own time.
+  S_.recordGatewayAnswer({ role: "GENERAL", took: { ms: 2_400, calls: 1, failed: false } });
+  const report = await I.runManagementCycle({ silent: true });
+  assert.match(report, /Last review \(\d\d:\d\d WIB · answered in (0\.[7-9]|1\.\d) s\):/);
+  assert.match(report, /last answer just now \(2\.4 s\)/, "this cycle asked nothing: the last answer with its own time");
+  acts = true;
+  const sent = await review();
+  assert.match(sent.find((x) => /Management review/.test(x)), /T3-SOL: judged[\s\S]*\n\n🤖 answered in (0\.[7-9]|1\.\d) s$/);
+  assert.match(chatLine(sent), /answered in 0\.[1-4] s$/);
+  assert.equal(seen.find(([t]) => t === "claim_fees")[1].calls, 1);
+  // An action a model decided carries the time to the tool; a rule's close carries none.
+  const took = { ms: 900, calls: 2 };
+  assert.deepEqual([I.__context(D, { family: "agent", llm_took: took })[0].llmTook, "llmTook" in I.__context(D, { family: "stop_loss" })[0]], [took, false]);
+  h.inner = inner;
 });
 
 test("no balance sample while a wallet operation runs, nor one it ran in, nor on positions read before it", async () => {
