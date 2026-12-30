@@ -219,3 +219,10 @@ test("the report carries it; no model text is built from the report or from thes
   assert.deepEqual(using(/makeDocStore\("dashboard-report"/), ["report.js"]);
   assert.deepEqual(using(/from "(\.\.?\/)+report\.js"|import\("(\.\.?\/)+report\.js"\)/), ["index.js"]);
 });
+
+test("a fault while a request is booked never reaches the request", () => {
+  const end = L.startServiceRequest("helius"), now = Date.now;
+  Date.now = () => { throw new Error("broken clock"); };
+  try { assert.doesNotThrow(() => end("answer")); } finally { Date.now = now; }
+  assert.doesNotThrow(() => L.startServiceRequest("helius")("answer", null));
+});

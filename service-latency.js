@@ -48,13 +48,16 @@ export function startServiceRequest(id) {
   if (!ring) return () => {};
   const t0 = performance.now();
   let entry = null;
-  return (outcome, { provider = null, limitMs = Infinity } = {}) => {
-    if (!OUTCOMES.includes(outcome)) return;
-    if (entry) { entry.outcome = outcome; return; }
-    const ms = Math.max(0, Math.round(performance.now() - t0));
-    entry = { at: Date.now(), ms, outcome: outcome === "answer" && ms > limitMs ? "timeout" : outcome, provider };
-    ring.list[ring.next] = entry;
-    ring.next = (ring.next + 1) % RING_MAX;
+  return (outcome, opts) => {
+    try { // the callers are the requests of the exit path: whatever goes wrong here stays here
+      const { provider = null, limitMs = Infinity } = opts ?? {};
+      if (!OUTCOMES.includes(outcome)) return;
+      if (entry) { entry.outcome = outcome; return; }
+      const ms = Math.max(0, Math.round(performance.now() - t0));
+      entry = { at: Date.now(), ms, outcome: outcome === "answer" && ms > limitMs ? "timeout" : outcome, provider };
+      ring.list[ring.next] = entry;
+      ring.next = (ring.next + 1) % RING_MAX;
+    } catch { /* one figure less */ }
   };
 }
 
