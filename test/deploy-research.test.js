@@ -23,7 +23,7 @@ const { createDossierCandles } = await import("../candidate-dossier.js");
 const { jsonForModel } = await import("../market-pnl.js");
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const BASES = ["63c5bb4", "03dd909"]; // before the feature; before the review fixes
+const BASES = ["63c5bb4", "d355f86"]; // before the feature; before the review fixes
 const A = "ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd", B = "3Ey68w4bi12Ko3Aq71TE4B6GuxLmeTjwgUCQrcXCGaeh", SIB = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", OTHER = "7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5", MINT = "8LfGm2V7n27JRxdNuJsWoWJxHCwtDGZUxU3SU1wpump";
 const tmp = []; after(() => { for (const d of tmp) fs.rmSync(d, { recursive: true, force: true }); });
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
@@ -435,6 +435,27 @@ test("after research a price that cannot be compared is not deployed into: defer
   const free = session({ freshCheck: async () => ({ bin: null }) }); assert.equal(await free.beforeDeploy(A, 0), null, "without research nothing is read again");
   const o = await drive({ ...GW, primary: [READ, calls(deploy()), say("NO DEPLOY: the system kept it back.")], runs: [{ ...RUN, research: { ...RESEARCH, fresh: [{ bin: null }] } }] });
   assert.deepEqual([o.tools, o.results[0]], [[], "NO DEPLOY: the system kept it back."]); assert.match(o.research[0].kept, /^after research how far its price moved/);
+});
+
+test("an active bin missing when the pool was shown is read once when research starts, bounded, and is the reference for the price move", async () => {
+  const asked = [], bin = (n) => async (p) => { asked.push(p); return { ok: true, active_bin: n }; };
+  const run = async (readBin, fresh, o = {}) => { const s = session({ bins: [null, 200], readBin, freshCheck: async () => ({ bin: fresh }), ...o }); assert.deepEqual(asked.splice(0), []); await answer(s, [["get_pool_memory", { pool_address: A }]]); await answer(s, [["get_pool_memory", { pool_address: B }]]); return [await s.beforeDeploy(A, 1), s]; };
+  assert.equal((await run(bin(100), 101))[0], null); assert.deepEqual(asked.splice(0), [A], "once, and only the missing one");
+  const [moved] = await run(bin(100), 110); asked.splice(0); assert.equal(moved.final, false); assert.match(moved.result.reason, /active bin 100 to 110/);
+  for (const bad of [async () => ({ ok: false }), async () => { throw new Error("x"); }, async () => ({ ok: true, active_bin: null }), () => new Promise(() => {})]) {
+    const t0 = Date.now(), [held, s] = await run(bad, 100, { limits: { checkMs: 40 } });
+    assert.equal(held.final, true); assert.equal(s.kept.length, 1); assert.ok(Date.now() - t0 < 500);
+  }
+  const none = session({ bins: [null, 200], readBin: bin(1) }); assert.equal(await none.beforeDeploy(A, 0), null); assert.deepEqual(asked, [], "no research, no read");
+  assert.match(fs.readFileSync(`${ROOT}index.js`, "utf8"), /\n {6}readBin: getPoolActiveBinFresh,\n/);
+});
+
+test("ended_by is refused whenever the system refused the deploy, also after the rounds were used up; the model's own decision stays the model's", async () => {
+  for (const fresh of [{ bin: 100, blocked: "blacklisted token" }, { bin: null }]) for (const rounds of [1, 2]) {
+    const s = session({ freshCheck: async () => fresh }); for (let i = 0; i < rounds; i++) await answer(s, [["get_pool_memory", { pool_address: A }]]);
+    assert.equal((await s.beforeDeploy(A, 3)).final, true); assert.equal(s.record().ended_by, "refused", JSON.stringify([fresh, rounds]));
+  }
+  const ok1 = session(); await answer(ok1, [["get_pool_memory", { pool_address: A }]]); await ok1.beforeDeploy(A, 1); assert.equal(ok1.record().ended_by, "model");
 });
 
 test("a token, developer or pool that a gate excludes meanwhile is not deployed into, by the shared recheck, without a request", async () => {

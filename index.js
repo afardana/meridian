@@ -819,6 +819,7 @@ function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHo
         candles: researchCandles, holders: (mint) => getTokenHolders({ mint, limit: 100 }), poolsOfMint: listPoolsOfMint, poolRows: fetchPoolsAtTimeframe, memory: (pool) => getPoolMemory({ pool_address: pool }),
         lpStudy: (pool, budgetMs) => getCachedLpStudy(pool, { budgetMs }), depositUsd: () => depositUsd, screeningWindow: config.screening.timeframe || "1h",
       }),
+      readBin: getPoolActiveBinFresh,
       freshCheck: createFreshCheck({
         preview: async (pool) => (_discoveryRateGate.isPaused(Date.now()) ? null : (await previewDeploys([pool], { ...facts, positions: openNow() })).get(pool.pool)),
         readBin: getPoolActiveBinFresh, recheck: (pools) => recheckSharedCandidates(pools, { occupancy: occupancyOf(openNow()) }),

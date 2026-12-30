@@ -205,7 +205,8 @@ const oneOf = (list, v) => (list.includes(v) ? v : null);
 const address = (v) => (isAddressShaped(v) ? v : null);
 const newId = () => `d_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
 
-/** What ended the research: the model's own decision (or failure), its time, its rounds / reads, or a refusal by the system. */
+/** What ended the research: the model's own decision (or failure), its time, its rounds / reads; `refused` whenever the
+ * system refused the deploy after it (a gate, a price not readable or run off, no candidate named), or only refused calls were made. */
 const RESEARCH_ENDS = ["model", "time", "rounds", "refused"];
 /** What the screener read before it decided (deploy-research.js), or null. `found`: null for a read that failed. */
 function researchOf(r, line) {

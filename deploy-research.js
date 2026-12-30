@@ -200,9 +200,10 @@ export const createFreshCheck = ({ preview, readBin, recheck }) => async (pool) 
  * passing: the cycle's candidates; checks: Map pool → previewDeploy result and bins: active bins in their order, both as
  * shown to the model. reads: createResearchReads(). allowed(): null, or why research may not start (asked at the first
  * read: a setting can have changed meanwhile). onKeptBack(why, pool): the model wanted a pool and the system did not deploy it.
- * onDeployed(position, stamp): a researched deploy landed. freshCheck(row): createFreshCheck(). tolerancePct: the deploy's price tolerance.
+ * onDeployed(position, stamp): a researched deploy landed. freshCheck(row): createFreshCheck(). readBin(pool): { ok, active_bin }, for a
+ * candidate that was shown without its active bin. tolerancePct: the deploy's price tolerance.
  */
-export function createDeployResearch({ passing, checks = new Map(), bins = [], reads, refusedHosts = [], budgetMs, allowed = () => null, freshCheck, tolerancePct = 5, limits = RESEARCH_LIMITS, onKeptBack = () => {}, onDeployed = () => {}, now = Date.now, log = () => {} }) {
+export function createDeployResearch({ passing, checks = new Map(), bins = [], reads, refusedHosts = [], budgetMs, allowed = () => null, freshCheck, readBin = async () => null, tolerancePct = 5, limits = RESEARCH_LIMITS, onKeptBack = () => {}, onDeployed = () => {}, now = Date.now, log = () => {} }) {
   const L = { ...RESEARCH_LIMITS, ...limits };
   const pools = new Map(); // address → { pool, name, mint, row, window, candidate }
   const shown = new Map(); // address → { refused, bin }: what the model last saw
@@ -215,12 +216,12 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
 
   const refused = new Set(refusedHosts), running = new Map(), answers = new Map(), list = [];
   let rounds = 0, startedAt = null, endedAt = null, over = false, overWhy = null, overBy = null, told = false, late = 0, wrong = 0;
-  let changed = false, confirming = null, heldStep = null, ended = false, acted = false, reportBy = null;
+  let changed = false, confirming = null, heldStep = null, ended = false, acted = false, reportBy = null, missingBins = null;
   const left = () => (startedAt == null ? budgetMs : startedAt + budgetMs - now());
   const readTime = () => left() - L.decideMs;
   const say = (text) => { try { log(`[RESEARCH] ${text}`); } catch { /* log only */ } };
   const nameOf = (address) => safeName(pools.get(address)?.name);
-  /** by: what ended it, for the record: model (its decision, or its failure) | time | rounds (rounds or reads) | refused. The first one stands. */
+  /** by: what ended it, for the record: model (its decision, or its failure) | time | rounds (rounds or reads) | refused. The first one stands, unless the system then refuses the deploy. */
   const close = (why, by) => { if (!over) { over = true; overWhy = why; overBy = by; } };
   const seconds = (ms) => Math.max(0, Math.round(ms / 1000));
 
@@ -259,6 +260,11 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     try { blocked = allowed(); } catch { blocked = "the open positions are not known"; }
     if (blocked) { close(`it may not start: ${blocked}`, "refused"); say(`not started: ${blocked}`); return blocked; }
     startedAt = now();
+    // The price-move question before the deploy needs a bin from before the reads; one that was not read by then is read now, once.
+    missingBins = Promise.all([...shown].filter(([, was]) => was.bin == null).map(async ([address, was]) => {
+      const r = await bounded(L.checkMs, () => readBin(address));
+      if (r?.ok === true && Number.isFinite(r.active_bin)) was.bin = r.active_bin;
+    }));
     return null;
   }
 
@@ -352,6 +358,7 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
         onKeptBack("the model named no candidate pool in its deploy calls", address);
         close("no deploy is possible any more", "refused"); // nothing left to research for
         told = acted = true;
+        overBy = "refused";
       }
       return { final, result: { blocked: true, attempt_used: final, reason: "This pool is not one of the candidates above. Nothing was executed.", next: final ? "Report NO DEPLOY." : "Call deploy_position with the pool_address of a candidate block, or answer NO DEPLOY." } };
     }
@@ -360,7 +367,7 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     close("a pool is chosen", "model");
     told = true;
     if (confirming && confirming !== address) return stop(target, `only ${nameOf(confirming)} could still be confirmed`);
-    const got = await bounded(L.checkMs, () => freshCheck(target.row));
+    const [got] = await Promise.all([bounded(L.checkMs, () => freshCheck(target.row)), missingBins]);
     if (got?.blocked) return stop(target, `a safety gate now excludes it (${safeWhy(got.blocked)})`);
     const check = got?.check ?? null, bin = Number.isFinite(got?.bin) ? got.bin : null, was = shown.get(address);
     const step1 = 1 + Number(target.row?.bin_step) / 1e4;
@@ -389,6 +396,7 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     onKeptBack(`after research ${why}`, target.pool);
     finish(`${nameOf(target.pool)} not deployed: ${why}`);
     acted = true;
+    overBy = "refused";
     return { final: true, result: { blocked: true, attempt_used: true, reason: `Not deployed by the system: ${why}. This is no judgment on the pool; the next cycle looks at it again.`, next: "Report NO DEPLOY and give this reason." } };
   }
 
