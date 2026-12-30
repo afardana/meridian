@@ -134,7 +134,8 @@ export function servicesNow({ now = Date.now(), role = "GENERAL" } = {}) {
   return [
     read("LP study", () => (config.screening.lpStudyEnabled ? lpStudyState() : { state: "off" })), read("token stories", storyServiceState),
     read("prices", () => priceState(now)), read("RPC", rpcState), read("model", () => llmServiceState(model)),
-  ];
+    // The token profile stands in for the stories: a service that never has one is not reported every time.
+  ].filter((s) => !(s.name === "token stories" && s.state === "none" && currentContextMode() === "on" && config.llm.tokenProfileMode === "on"));
 }
 
 const isLeg = (r) => r.rebalance_leg === true || exitFamilyOf(r) === "rebalance_leg";

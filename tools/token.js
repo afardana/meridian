@@ -2,6 +2,7 @@ import { config } from "../config.js";
 import { getGmgnTokenFees, hasGmgnApiKey } from "./gmgn.js";
 import { fetchWithDeadline } from "../http-deadline.js";
 import { noteStoryLookup, tokenStory } from "../token-story.js";
+import { DESCRIPTION_TIMEOUT_MS, profileFacts } from "../token-profile.js";
 
 const DATAPI_BASE = "https://datapi.jup.ag/v1";
 // 8 s per Jupiter token request (2026-12-01, efficiency review T1). These are screening and LLM
@@ -40,6 +41,14 @@ export async function getTokenNarrative({ mint }) {
     noteStoryLookup("error");
     throw e;
   }
+}
+
+/** What the token's creator wrote about it (untrusted text), or null when nothing is given. One short request; throws like the others. */
+export async function getTokenDescription(mint) {
+  const res = await fetchWithDeadline(`${DATAPI_BASE}/assets/${encodeURIComponent(mint)}/description`, {}, { timeoutMs: DESCRIPTION_TIMEOUT_MS, label: "Jupiter description" });
+  if (!res.ok) throw new Error(`Token description API error: ${res.status}`);
+  const text = (await res.json())?.description;
+  return typeof text === "string" ? text : null;
 }
 
 /**
@@ -100,6 +109,9 @@ export async function getTokenInfo({ query }) {
     // stats_24h omitted — misleading for short-timeframe LP (reflects full pump history)
     stats_24h_net_buyers: t.stats24h ? t.stats24h.numNetBuyers : null, // keep only net buyer direction
   }));
+
+  // Beside the result, not in it: a tool answer, a record or a log line of this object stays as it was.
+  for (const [i, r] of results.entries()) Object.defineProperty(r, "profile", { value: profileFacts(tokens[i]), enumerable: false });
 
   // Refine the primary match's fee figure from GMGN (the gate value consumers read).
   if (results[0]?.mint) {

@@ -75,7 +75,7 @@ test("no rule module reads the perf record's capital_rebase / owner", () => {
   for (const f of files) {
     if (f === "perf-record.js") continue;
     const src = fs.readFileSync(path.join(root, f), "utf8");
-    assert.ok(!/\bcapital_rebase\b(?!_)/.test(src.replace(/["'`]capital_rebase["'`]/g, "")) || f === "reading-guard-shadow.js" || f === "capital-rebase.js", `${f} must not read capital_rebase`);
+    assert.ok(!/\bcapital_rebase\b(?!_)/.test(src.replace(/["'`]capital_rebase["'`]/g, "")) || f === "reading-guard-shadow.js" || f === "capital-rebase.js" || f === "decision-outcomes.js" /* a prompt text, no rule */, `${f} must not read capital_rebase`);
     assert.ok(!/\b(rec|record|perf|r)\.owner\b/.test(src), `${f} must not read record.owner`);
   }
 });

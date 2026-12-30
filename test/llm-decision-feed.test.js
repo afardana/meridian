@@ -408,13 +408,14 @@ test("a close that was handed back, refused or came too late ends as not execute
   assert.deepEqual([x.top().executed, x.top().not_executed_why], [false, "a close is running"]);
 });
 
-test("the texts agent.js returns in the model's place are known; no model and no rule reads the document", () => {
+test("the texts agent.js returns in the model's place are known; no rule reads the document, and one prompt part does", () => {
   const root = path.resolve(import.meta.dirname, "..");
   const agent = fs.readFileSync(path.join(root, "agent.js"), "utf8");
   for (const [, t] of agent.matchAll(/content: "([^"]{20,})"/g)) assert.equal(F.reportReason(t), null, t);
   const users = ["", "tools", "db"].flatMap((d) => fs.readdirSync(path.join(root, d)).filter((f) => f.endsWith(".js")).map((f) => path.join(d, f)))
     .filter((f) => f !== "llm-decision-feed.js" && /llm-decisions|from "[^"]*llm-decision-feed|import\("[^"]*llm-decision-feed/.test(fs.readFileSync(path.join(root, f), "utf8")));
-  assert.deepEqual(users.sort(), ["cli.js", "index.js"]);
+  assert.deepEqual(users.sort(), ["cli.js", "decision-outcomes.js", "index.js"]); // the last but one: only through index.js, for the deploy question
+  assert.doesNotMatch(fs.readFileSync(path.join(root, "decision-outcomes.js"), "utf8"), /import .*llm-decision-feed/);
   const index = fs.readFileSync(path.join(root, "index.js"), "utf8");
   assert.doesNotMatch(index, /decisionFeed\.(?!seed|touch|noteStraddle|noteAgent|screeningTrace|managementTrace|chatTrace)/);
 });

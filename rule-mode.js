@@ -173,6 +173,11 @@ export const RULE_MODE_SPECS = Object.freeze({
   // exit-watch.js exitRulesMode() + config.js load (2026-12-29; no earlier parse). The exit rules run at all
   // times: absent and any unknown value → off (a typo never lets operations run side by side).
   exitRulesAlwaysOn: spec({ allowed: OSE, fallback: "off", unknown: "off", normalize: "strict" }),
+  // token-profile.js / decision-outcomes.js + config.js load (2026-12-30; no earlier parse). What the screener's
+  // question says about the token and about its own earlier decisions: absent and any unknown value → off (the
+  // prompt stays as it is). Shown only with contextSnapshotMode on. Operator only.
+  tokenProfileMode: spec({ allowed: Object.freeze(["off", "shadow", "on"]), fallback: "off", unknown: "off", normalize: "strict" }),
+  decisionOutcomesMode: spec({ allowed: Object.freeze(["off", "shadow", "on"]), fallback: "off", unknown: "off", normalize: "strict" }),
   // instance-lock.js instanceLockMode() (2026-12-21; no earlier parse). One daemon per data
   // directory: absent and any unknown value → warn (log + Telegram, start anyway — a typo never
   // refuses a start). Operator only; read at startup.

@@ -1,8 +1,8 @@
 /**
  * llm-decision-feed.js — every decision a model made about money, for the dashboard (2026-12-29).
  *
- * One kv document, "llm-decisions" (contract: feedProblems below, schema_version 1). RECORD ONLY: no rule and
- * no prompt reads it, and nothing here can delay, change or fail a decision: each entry point is synchronous,
+ * One kv document, "llm-decisions" (contract: feedProblems below, schema_version 1). RECORD ONLY: no rule reads
+ * it, one prompt part does (decision-outcomes.js, llm.decisionOutcomesMode), and nothing here can delay, change or fail a decision: each entry point is synchronous,
  * bounded and catches everything. A cycle in which no model was asked is not an entry.
  *
  * Sources: the loops of agent.js report to a `decisionTrace` option (screening, management, chat); the harvest
@@ -503,4 +503,6 @@ export async function withFallbackLabels(ask) {
 }
 
 const _store = makeDocStore("llm-decisions", dataPath("llm-decisions.json"), emptyDoc);
+/** The kept entries, newest first, read only. */
+export const recentLlmDecisions = () => _store.get()?.entries ?? [];
 export const decisionFeed = createDecisionFeed({ store: _store, getRow: (a) => peekTrackedPosition(a), getNotes: () => getTrackedPositions(true).map((r) => r.instruction) });

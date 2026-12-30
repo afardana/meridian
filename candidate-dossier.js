@@ -72,7 +72,7 @@ export function createDossierCandles({ fetchCandles, fallback = null, refused = 
 // ── The cycle's reads ────────────────────────────────────────────────────────
 /**
  * Starts at once. reads: { [part]: { read: (candidate) => { ok, data, at } | { ok: false, why, retry?, refused? }, host? } }, in
- * order of importance. A failed read that says `retry` gets one more try while enough of the budget is left; a refusal
+ * order of importance; one with `optional` is never waited for. A failed read that says `retry` gets one more try while enough of the budget is left; a refusal
  * never does. Reads with a `host` go out PER_HOST at a time, and after a refusal no more start to that host;
  * `refused` names the hosts that refused the cycle before.
  */
@@ -96,10 +96,12 @@ export function startDossier({ passing, reads, refused = [], budgetMs = DOSSIER_
   const drain = async (queue) => { while (queue.length && open) await queue.shift()(); };
   const work = [];
   for (const [name, spec] of Object.entries(reads)) for (const c of passing) {
-    if (!spec.host) work.push(one(c, name, spec));
-    else queues.set(spec.host, [...(queues.get(spec.host) ?? []), () => one(c, name, spec)]);
+    if (!spec.host) { const w = one(c, name, spec); if (!spec.optional) work.push(w); continue; }
+    let finished;
+    if (!spec.optional) work.push(new Promise((r) => { finished = r; }));
+    queues.set(spec.host, [...(queues.get(spec.host) ?? []), () => one(c, name, spec).finally(() => finished?.())]);
   }
-  for (const queue of queues.values()) for (let i = 0; i < PER_HOST; i++) work.push(drain(queue));
+  for (const queue of queues.values()) for (let i = 0; i < PER_HOST; i++) drain(queue);
   const all = Promise.all(work);
   return {
     left,
@@ -245,8 +247,10 @@ export async function retryMissing({ passing, checks, bins, rerunChecks, readBin
  * The cycle's context, put together. `context` = roleContext("SCREENER") (env-readers.js), `manifest` =
  * contextManifest. → { passing, extras, env, line }: what the goal gets (nothing new while the context is not
  * shown), and the log line. The hidden text of a shadow context gains the candidate lines for the capture.
+ * `extraParts`: token-profile.js / decision-outcomes.js, each { name, mode, note, lines(c, reads), status(c), replaces? }
+ * with a mode of its own; shown only when the context is, else logged. One that fails is one missing part.
  */
-export function assembleContext({ context, manifest, passing, parts, checks, bins = [], lpStudies = {}, lpAsked = new Set(), hasStory, memory, decisions = [], now = Date.now() }) {
+export function assembleContext({ context, manifest, passing, parts, checks, bins = [], lpStudies = {}, lpAsked = new Set(), hasStory, memory, decisions = [], extraParts = [], now = Date.now() }) {
   const lines = new Map(), entries = [...context.entries];
   const filled = passing.map((c) => { const again = parts.get(c.pool.pool)?.audit; return !c.ti && again?.ok ? { ...c, ti: again.data } : c; });
   filled.forEach((c, i) => {
@@ -254,9 +258,36 @@ export function assembleContext({ context, manifest, passing, parts, checks, bin
     lines.set(c.pool.pool, dossierLines({ parts: p, last: memory.last(c.pool.pool, decisions), pool: c.pool, now }));
     entries.push(...candidateEntries({ pool: c.pool, parts: p, check: checks.get(c.pool.pool), ti: c.ti, story: hasStory(c), lpStudy: lpAsked.has(c.pool.pool) ? lpStudies[c.pool.pool] ?? null : undefined, activeBin: bins[i], now }));
   });
+  const extra = addExtraParts({ context, extraParts, filled, parts, lines, entries });
   const m = manifest("SCREENER", entries);
   const line = `${m.log} (snapshot ${context.id}${context.shown ? "" : ", shadow"})`;
-  if (context.shown) return { passing: filled, extras: lines, env: `${context.text}\n${m.line}`, line };
-  context.hidden = [context.hidden, m.line, ...filled.map((c) => [`${c.pool.pool}:`, ...lines.get(c.pool.pool)].join("\n  "))].join("\n");
-  return { passing, extras: new Map(), env: null, line: `${line}\n${context.hidden}` };
+  if (context.shown) {
+    if (extra.hidden) context.hidden = extra.hidden; // for the capture; the model does not get it
+    return { passing: filled, extras: lines, env: [context.text, m.line, ...extra.notes].join("\n"), line: [line, ...extra.log, extra.hidden].filter(Boolean).join("\n") };
+  }
+  context.hidden = [context.hidden, m.line, ...filled.map((c) => [`${c.pool.pool}:`, ...lines.get(c.pool.pool)].join("\n  ")), extra.hidden].filter((x) => x != null).join("\n");
+  return { passing, extras: new Map(), env: null, line: [line, ...extra.log, context.hidden].join("\n") };
+}
+
+/** Builds the parts with a mode of their own: shown ones go into `lines` and `entries`, the others into `hidden`. */
+function addExtraParts({ context, extraParts, filled, parts, lines, entries }) {
+  const notes = [], logged = [], hidden = [];
+  for (const p of extraParts) {
+    if (!p) continue;
+    const shown = context.shown && p.mode === "on";
+    let built = null;
+    try { built = filled.map((c) => ({ c, lines: p.lines(c, parts.get(c.pool.pool) || {}), status: p.status(c) })); } catch (e) {
+      logged.push(`[CONTEXT] ${p.name}: not built (${e?.name || "error"})`);
+      if (shown) entries.push({ part: p.name, status: "missing", why: "not built" });
+      continue;
+    }
+    const chars = built.reduce((s, b) => s + b.lines.join("\n").length, 0) + (p.note?.length ?? 0);
+    logged.push(`[CONTEXT] ${p.name} ${shown ? "shown" : "shadow"}: ${built.length} candidate(s), ${chars} characters`);
+    if (!shown) { hidden.push(p.note, ...built.map((b) => [`${b.c.pool.pool}:`, ...b.lines].join("\n  "))); continue; }
+    if (p.note) notes.push(p.note);
+    for (const b of built) { lines.get(b.c.pool.pool).push(...b.lines); entries.push({ part: p.name, of: b.c.pool.name, ...b.status }); }
+    // The part it stands in for is not reported as missing any more.
+    if (p.replaces) for (let i = entries.length - 1; i >= 0; i--) if (entries[i].part === p.replaces && entries[i].status !== "ok") entries.splice(i, 1);
+  }
+  return { notes, log: logged, hidden: hidden.filter(Boolean).join("\n") || null };
 }

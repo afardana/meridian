@@ -999,6 +999,11 @@ export const config = {
     // The environment snapshot and the candidate dossier (env-snapshot.js, candidate-dossier.js): off | shadow
     // (built and logged) | on (the models read them). Unknown = off. Operator only, no update_config key.
     contextSnapshotMode: contextMode(u.contextSnapshotMode),
+    // Two parts of the screener's dossier, each off | shadow (built and logged) | on, shown only while
+    // contextSnapshotMode is on: the token's facts (token-profile.js) and how the model's own earlier decisions
+    // ended (decision-outcomes.js). Unknown = off. Operator only, no update_config key.
+    tokenProfileMode: modeFor("tokenProfileMode", u.tokenProfileMode),
+    decisionOutcomesMode: modeFor("decisionOutcomesMode", u.decisionOutcomesMode),
     // Optional read-only research of the SCREENER before a deploy decision (deploy-research.js): off | shadow (logs what
     // it would have allowed) | on. Unknown = off. Its time in seconds, 20 … 90. Operator only, no update_config key.
     deployResearchMode: researchMode(u.deployResearchMode),
@@ -1251,6 +1256,7 @@ export function reloadScreeningThresholds(overrides = null) {
     const s = config.screening;
     if (fresh.promptCaptureEnabled !== undefined) config.llm.promptCaptureEnabled = fresh.promptCaptureEnabled !== false && fresh.promptCaptureEnabled !== "false";
     if (!overrides || fresh.contextSnapshotMode !== undefined) config.llm.contextSnapshotMode = contextMode(fresh.contextSnapshotMode);
+    for (const k of ["tokenProfileMode", "decisionOutcomesMode"]) if (!overrides || fresh[k] !== undefined) config.llm[k] = modeFor(k, fresh[k]);
     if (!overrides || fresh.deployResearchMode !== undefined) config.llm.deployResearchMode = researchMode(fresh.deployResearchMode);
     if (!overrides || fresh.deployResearchBudgetSec !== undefined) config.llm.deployResearchBudgetSec = researchBudgetSec(fresh.deployResearchBudgetSec);
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = Number(fresh.minFeeActiveTvlRatio);

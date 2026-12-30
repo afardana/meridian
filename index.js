@@ -33,7 +33,7 @@ import { runGraceReleaseShadow } from "./grace-release-shadow.js";
 import { fetchPoolCandles, HARVEST_BARS, harvestCandles } from "./tools/rebalance-trend.js";
 import { fetchMeteoraCandles } from "./tools/meteora-candles.js";
 import { tickMarketPnlFields } from "./market-pnl.js";
-import { rangeWidthBins } from "./perf-record.js";
+import { isOperatorRecord, rangeWidthBins } from "./perf-record.js";
 import { fetchEntryCostTxs, findZapPurchases, measureEntryCost, mergeEntryCost, straddleTimes, entryCostWork, exitQuoteQueue, hasRecentDeferredExitSwap, exitImpactFromQuote, halfRoundTripCostPct, exitEstimateStale, MIN_EXIT_BASE_SOL, baseSideOf, tickNetCostFields, tickPnlReadinessFields, netPnlSuffix } from "./net-cost.js";
 import { holdThinLimitConfig, holdThinLimitReading, buildHoldThinLimitExit, thinPoolEntry, thinPoolAdoptionWarning, parseThinLimitExemptBody, thinLimitExemptRefusal, youngTokenStatus, youngTokenLabel } from "./hold-thin-limit.js";
 import { holdOverrideActive } from "./hold-override.js";
@@ -145,7 +145,7 @@ import { resolveBinStep } from "./bin-step-scale.js";
 import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
-import { ownerTag, tagPair } from "./owner-tag.js";
+import { isManualOwner, ownerTag, tagPair } from "./owner-tag.js";
 import { tokenBestScore, tokenScoreText } from "./same-token-pool.js";
 import { isMintClosing } from "./mint-reservation.js";
 import { runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
@@ -160,7 +160,7 @@ import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
 import { noteScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
-import { decisionFeed, withFallbackLabels } from "./llm-decision-feed.js"; // record only; registers its doc store
+import { decisionFeed, recentLlmDecisions, withFallbackLabels } from "./llm-decision-feed.js"; // record only; registers its doc store
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
 import { getSolPriceUsd } from "./sol-price.js";
@@ -169,7 +169,7 @@ import { formatDeployTimingAdvisory, formatDeployTimingReport, getDeployTimingGa
 import { minDeployAmountSol, timingSizeDownAmount } from "./deploy-sizing.js";
 import { getCachedLpStudy, getLpStudiesForCycle, peekCachedLpStudy, lperConsensusStyle } from "./lper-signal.js";
 import { screeningSkipDecision, declinedSetDecision, verdictCacheDecision, pruneVerdictCache, previewSkipDecision, rememberRefusals } from "./screening-skip.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolMemory, getPoolSnapshots, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getPoolMemory, getPoolSnapshots, getRejectedCandidates, getPoolDeploys, withPoolMemoryBatch, setOpenPositionResolver, archiveClosedPositionSnapshots, openStateForArchive } from "./pool-memory.js";
 import { analyzePositionHealth, getPoolHealthConfig, formatHealthAlertLines } from "./position-alerts.js";
 import { checkPositionsPvp, formatPvpAlert, listPoolsOfMint } from "./pvp.js";
 import { getPoolDetail, fetchAdoptionPoolDetail, fetchPoolsAtTimeframe, isPoolNotFoundError, TIMEFRAME_MINUTES } from "./tools/screening.js";
@@ -281,7 +281,9 @@ function noteFreshLaneOperatorAdoption(positionAddress, poolAddress, row) {
   }
 }
 import { checkSmartWalletsOnPool, trackedLpWalletCount } from "./smart-wallets.js";
-import { getTokenHolders, getTokenNarrative, getTokenInfo } from "./tools/token.js";
+import { getTokenDescription, getTokenHolders, getTokenNarrative, getTokenInfo } from "./tools/token.js";
+import { createDescriptionReads, profilePart } from "./token-profile.js"; // llm.tokenProfileMode
+import { outcomesPart } from "./decision-outcomes.js"; // llm.decisionOutcomesMode
 import { stageSignals } from "./signal-tracker.js";
 import { extractRugSignals, evaluateRugFilter, getRugFilterConfig, formatRugTrips, computeClusterRiskIndex, evaluateClusterRisk, formatClusterRisk } from "./rug-signals.js";
 import { checkGmgnSmartExodus } from "./tools/gmgn.js";
@@ -803,6 +805,7 @@ const researchCandles = createResearchCandles({
   fetchCandles: candlesFor("research", { shared: false, maxWaitMs: 3000 }), fallback: fetchMeteoraCandles, refused: () => candleRefusals.recent(),
 });
 const _poolDecisions = createDecisionMemory();
+const tokenDescriptions = createDescriptionReads({ fetchDescription: getTokenDescription, isRefusal });
 
 /** The cycle's session for optional reads before the deploy decision (deploy-research.js), or null: no research. */
 function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHostRefused, onKeptBack }) {
@@ -827,10 +830,23 @@ function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHo
 /** The candidates' extra facts, fetched beside the cycle's other reads; null with contextSnapshotMode off. */
 function startCandidateDossier(passing, { tokenHostRefused }) {
   if (currentContextMode() === "off") return null;
+  const description = config.llm.tokenProfileMode === "off" ? {} : { description: { host: "jupiter", optional: true, read: tokenDescriptions } }; // last, and not waited for
   return startDossier({
     passing, refused: tokenHostRefused ? ["jupiter"] : [],
-    reads: { prices: { host: "candles", read: (c) => dossierCandles(c.pool.pool) }, audit: { host: "jupiter", read: auditRead(getTokenInfo) }, trades: { host: "jupiter", read: flowRead(getTokenFlowAsset) } },
+    reads: { prices: { host: "candles", read: (c) => dossierCandles(c.pool.pool) }, audit: { host: "jupiter", read: auditRead(getTokenInfo) }, trades: { host: "jupiter", read: flowRead(getTokenFlowAsset) }, ...description },
   });
+}
+
+/** The dossier's parts with a switch of their own (llm.tokenProfileMode, llm.decisionOutcomesMode); a fault costs that part only. */
+function dossierExtraParts() {
+  const build = (name, fn) => { try { return fn(); } catch (e) { log("context_warn", `[CONTEXT] ${name}: not built (${e?.name || "error"})`); return null; } };
+  return [
+    build("token profile", () => profilePart(config.llm.tokenProfileMode)),
+    build("own decisions", () => outcomesPart(config.llm.decisionOutcomesMode, {
+      isOperator: isOperatorRecord, lastOf: (pool) => _poolDecisions.last(pool),
+      read: () => ({ records: getAllPerformance(), feed: recentLlmDecisions(), open: getTrackedPositions(true).filter((r) => !isManualOwner(r)), rejected: getRejectedCandidates() }),
+    })),
+  ];
 }
 
 /** Everything the agent core may read and call (position-agent-contract.md §8). */
@@ -3275,7 +3291,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     let told = null;
     if (context) try {
       told = assembleContext({
-        context, manifest: contextManifest, passing, checks, lpStudies, bins: activeBins, memory: _poolDecisions, decisions: getRecentDecisions(100),
+        context, manifest: contextManifest, passing, checks, lpStudies, bins: activeBins, memory: _poolDecisions, decisions: getRecentDecisions(100), extraParts: dossierExtraParts(),
         parts: await dossier.collect(context.shown ? Math.min(DOSSIER_SETTLE_MS, previewUntil - Date.now()) : 0), hasStory: (c) => tokenStory(c.n) != null,
         lpAsked: new Set(config.screening.lpStudyEnabled ? passing.slice(0, config.screening.lpStudyMaxPools ?? 4).map((c) => c.pool.pool) : []),
       });
