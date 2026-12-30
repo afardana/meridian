@@ -585,7 +585,7 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
     messageId: reuseMessageId ?? null,
     flushTimer: null,
     flushPromise: null,
-    flushRequested: false,
+    ending: false, // finalize()/fail() has started: it writes the last edit itself
   };
 
   function render() {
@@ -616,14 +616,14 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
   }
 
   let lastEditTime = 0;
-  async function flushNow() {
+  // `final` skips the throttle: finalize()/fail() have already waited it out, and their timer may fire 1 ms
+  // early by Date.now(), which would put the report on a later timer and return without it.
+  async function flushNow({ final = false } = {}) {
     const elapsed = Date.now() - lastEditTime;
-    if (state.messageId && elapsed < 3000) {
+    if (!final && state.messageId && elapsed < 3000) {
       scheduleFlush(3000 - elapsed);
       return;
     }
-    state.flushTimer = null;
-    state.flushRequested = false;
     lastEditTime = Date.now();
     const htmlText = render();
     if (!state.messageId) {
@@ -643,12 +643,12 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
   }
 
   function scheduleFlush(delay = 1500) {
-    if (state.flushTimer) {
-      state.flushRequested = true;
-      return;
-    }
+    if (state.flushTimer || state.ending) return;
     state.flushTimer = setTimeout(() => {
-      state.flushPromise = flushNow().catch(() => null);
+      // Cleared first, so a flush that is still throttled can arm the next timer.
+      state.flushTimer = null;
+      // One flush at a time, so finalize() waits for every edit that is under way.
+      state.flushPromise = Promise.resolve(state.flushPromise).then(() => flushNow()).catch(() => null);
     }, delay);
   }
 
@@ -696,6 +696,7 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
      * the chat, any existing bubble is cleaned up before posting fresh.
      */
     async finalize(finalText, { asNewMessage = false } = {}) {
+      state.ending = true;
       if (state.flushTimer) {
         clearTimeout(state.flushTimer);
         state.flushTimer = null;
@@ -721,11 +722,12 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
           await new Promise((resolve) => setTimeout(resolve, 3000 - elapsed));
         }
       }
-      await flushNow();
+      await flushNow({ final: true });
       _liveMessageDepth = Math.max(0, _liveMessageDepth - 1);
       typing.stop();
     },
     async fail(errorText) {
+      state.ending = true;
       if (state.flushTimer) {
         clearTimeout(state.flushTimer);
         state.flushTimer = null;
@@ -736,7 +738,7 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
       if (state.messageId && elapsed < 3000) {
         await new Promise((resolve) => setTimeout(resolve, 3000 - elapsed));
       }
-      await flushNow();
+      await flushNow({ final: true });
       _liveMessageDepth = Math.max(0, _liveMessageDepth - 1);
       typing.stop();
     },

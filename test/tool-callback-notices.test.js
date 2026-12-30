@@ -31,7 +31,16 @@ const SITES = {
   "a deploy asked for in the chat": { marker: "const agentRole = chatRole(text);", tool: "deploy_position", args: { pool_address: POOL, pool_name: "HEDWIG-SOL", amount_y: 0.4 }, notify: () => T.notifyDeploy({ pair: "HEDWIG-SOL", amountSol: 0.4, position: POS, pool: POOL, tx: "tx" }), want: /^🚀/ },
 };
 
-async function run(site, named) {
+/** Runs `promise` to its end on the controlled clock: the bubble's 3 s edit throttle passes at once. */
+async function settle(t, promise) {
+  let done = false;
+  const tracked = promise.finally(() => { done = true; });
+  for (let i = 0; !done && i < 100; i++) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(100); }
+  assert.ok(done, "did not settle within 10 s of clock time");
+  return tracked;
+}
+
+async function run(t, site, named) {
   calls = [];
   const [start, finish] = callbacks(site.marker);
   const liveMessage = await T.createLiveMessage("🔍 Cycle", "Evaluating", false);
@@ -41,16 +50,18 @@ async function run(site, named) {
   await make(start)({ name: site.tool, args, step: 0 });
   await site.notify(); // inside executeTool
   await make(finish)({ name: site.tool, args, result: { success: true }, success: true });
-  await liveMessage.finalize("report");
-  return calls;
+  await settle(t, liveMessage.finalize("report"));
+  return [...calls];
 }
 
 for (const [name, site] of Object.entries(SITES)) {
-  test(`${name}: the same messages are sent as without a name`, async () => {
-    const before = await run(site, false);
-    const after = await run(site, true);
+  test(`${name}: the same messages are sent as without a name`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const before = await run(t, site, false);
+    const after = await run(t, site, true);
     const sent = (list) => list.filter(([m]) => m === "sendMessage");
-    assert.ok(sent(before).some(([, t]) => site.want.test(t)), JSON.stringify(before));
+    assert.ok(sent(before).some(([, x]) => site.want.test(x)), JSON.stringify(before));
+    for (const list of [before, after]) assert.match(list.at(-1).join(" "), /^editMessageText [\s\S]*report$/, JSON.stringify(list));
     assert.deepEqual(sent(after), sent(before));
     assert.deepEqual(after.map(([m]) => m), before.map(([m]) => m));
   });
@@ -63,11 +74,12 @@ test("the line itself names the pool or position, and the model's words are not 
   assert.equal((src.match(/covers: false/g) || []).length, 6);
 });
 
-test("a close the bot itself shows in the bubble is still not announced twice", async () => {
+test("a close the bot itself shows in the bubble is still not announced twice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   calls = [];
   const live = await T.createLiveMessage("🔄 Management", "x", false);
   await live.toolStart("close_position", { pair: "HEDWIG-SOL", key: `close:${POS}` });
   await T.notifyClose({ pair: "HEDWIG-SOL", pnlSol: 0, pnlPct: 0, position: POS });
   assert.equal(calls.filter(([, t]) => /^🏁/.test(t)).length, 0);
-  await live.finalize("done");
+  await settle(t, live.finalize("done"));
 });
