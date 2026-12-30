@@ -82,3 +82,19 @@ test("a slow progress edit: the report is not sent ahead of it, and nothing foll
   assert.match(edits().at(-1), /report$/);
   assert.equal(edits().filter((x) => /report$/.test(x)).length, 1);
 });
+
+test("progress edits still queued when the report comes are left out: it waits only for the one in flight", async (t) => {
+  const live = await open(t);
+  let release;
+  await advance(t, 3000);
+  hold = new Promise((r) => { release = r; });
+  for (const n of ["one", "two", "three", "four"]) { await live.note(n); await advance(t, 3200); } // the first is unanswered, the others queue
+  assert.equal(edits().length, 1);
+  const done = live.finalize("report");
+  hold = null;
+  release();
+  await advance(t, 6000);
+  await done;
+  assert.equal(edits().length, 2, JSON.stringify(edits()));
+  assert.match(edits()[1], /report$/);
+});

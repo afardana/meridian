@@ -620,6 +620,7 @@ export async function createLiveMessage(title, intro = "Starting...", opts = {})
   // `final` skips the throttle: finalize()/fail() have already waited it out, and their timer may fire 1 ms
   // early by Date.now(), which would put the report on a later timer and return without it.
   async function flushNow({ final = false } = {}) {
+    if (state.ending && !final) return; // queued behind a slow edit: the report replaces it anyway
     const elapsed = Date.now() - lastEditTime;
     if (!final && state.messageId && elapsed < 3000) {
       scheduleFlush(3000 - elapsed);
