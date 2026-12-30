@@ -149,7 +149,7 @@ export function createResearchReads({ candles, holders, poolsOfMint, poolRows, m
       const e = sim.estimates;
       return { ok: true, data: {
         downside_pct: down, bins_below: binStep > 0 ? Math.round(-Math.log(1 - down / 100) / Math.log(1 + binStep / 1e4)) : null, based_on: `the pool's figures per ${window}`,
-        in_range_share_24h: e.in_range_factor, fee_apr_after_out_of_range_pct: e.apr_effective_pct, loss_at_adverse_move_pct: e.il_pct == null ? null : Math.max(0, -e.il_pct), // il_pct is negative for a loss fees_vs_expected_loss: e.fee_edge_ratio,
+        in_range_share_24h: e.in_range_factor, fee_apr_after_out_of_range_pct: e.apr_effective_pct, loss_at_adverse_move_pct: e.il_pct == null ? null : Math.max(0, -e.il_pct), /* il_pct is negative for a loss */ fees_vs_expected_loss: e.fee_edge_ratio,
         note: "rough estimate (one window repeated, even liquidity); bins_below of a deploy has its own limits",
       } };
     },
