@@ -343,7 +343,7 @@ const claudeFallbackTimeoutMs = () => Math.min(config.llm.gatewayClaudeFallbackT
 
 /** run(signal), body included, or a timeout error after `ms`. */
 async function withinDeadline(ms, label, run) {
-  const late = () => new Error(`timeout (${label / 1000} s)`);
+  const late = () => Object.assign(new Error(`timeout (${label / 1000} s)`), { ownDeadline: true });
   if (ms <= 0) throw late();
   const ac = new AbortController();
   let timer;
@@ -351,6 +351,18 @@ async function withinDeadline(ms, label, run) {
   const work = run(ac.signal);
   work.catch(() => {}); // it may still reject after the deadline won
   try { return await Promise.race([work, deadline]); } finally { clearTimeout(timer); }
+}
+
+/**
+ * One gateway attempt, given up after `ms` (null: only its own limits). Cut off here it is cancelled, which its breaker
+ * does not count: a short budget of ours says nothing about the gateway.
+ */
+async function gatewayWithin(ms, attempt) {
+  if (ms == null) return attempt();
+  const ac = new AbortController();
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(() => { resolve({ ok: false, reason: "too late", detail: "", outage: false }); ac.abort(); }, ms); });
+  try { return await Promise.race([attempt(ac.signal), late]); } finally { clearTimeout(timer); }
 }
 
 /** Whether a request failed only because the caller's budget ran out: a timeout, with nothing left. Any other error counts. */
@@ -587,11 +599,41 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
     });
   }
 
+  // After research has started every answer has an end (research.answerBy); before it, and without it, null.
+  const RESEARCH_MIN_MS = 1000;
+  const tellResearchOver = () => {
+    const note = research?.afterRound();
+    if (note) messages.push(providerMode === "system" ? { role: "system", content: note } : { role: "user", content: `[SYSTEM REMINDER]\n${note}` });
+  };
+  const researchOutOfTime = () => {
+    log("agent", "Giving up: no answer in the time that research leaves");
+    return sawTxCall
+      ? { content: "The model returned no final answer after its tool calls. Review logs for what was done.", userMessage: goal }
+      : { content: "No action this cycle — the model gave no answer in the time that research leaves. Will retry on the next cycle.", userMessage: goal, noToolFallback: true };
+  };
+
   let emptyStreak = 0;
   const limitReads = createLimiter(PRIMARY_MAX_PARALLEL_READS); // only used for the gateway's answers
   for (let step = 0; step < maxSteps; step++) {
     log("agent", `Step ${step + 1}/${maxSteps}`);
     decisionTrace?.step();
+    if (research?.answerBy() != null) tellResearchOver(); // its time can end in an answer that has to be asked for again
+    const answerBy = research?.answerBy() ?? null;
+    const timeLeft = () => (answerBy == null ? Infinity : answerBy - Date.now());
+    if (timeLeft() < RESEARCH_MIN_MS) return researchOutOfTime();
+    /** A provider's part of the time left, so that a hanging one leaves some for the next; null: no such limit. */
+    const partOfTime = (part) => (answerBy == null ? null : Math.max(0, Math.round(timeLeft() * part)));
+    /** One Claude answer within its own limit or its part. A cut by the part is marked: it is no failure of Claude's. */
+    const askClaude = async (cliModel, limitMs) => {
+      const part = partOfTime(2 / 3);
+      const ask = (ms) => createClaudeCliMessage(messages, cliModel, agentType, offeredTools, ++cliCallCounter, ms);
+      if (part == null || part >= limitMs) return ask(limitMs);
+      const until = Date.now() + part;
+      try { return await withinDeadline(part, part, () => ask(part)); } catch (e) {
+        if (e && Date.now() >= until - 50) e.cutByResearch = true;
+        throw e;
+      }
+    };
     if (research) offeredTools = getToolsForRole(agentType, goal, { research: research.open() ? "open" : "over" });
     let fromGateway = false; // the internal gateway answered this step, first or as a fallback
 
@@ -624,7 +666,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           // provider-neutral (gatewayMessages / buildTranscript / plain OpenAI fields).
           if (viaRouter && usedModel === activeModel) {
             const t0 = Date.now();
-            const gw = await askPrimaryGateway({ route, role: agentType, messages, tools: offeredTools, toolChoice, maxTokens: maxOutputTokens ?? config.llm.maxTokens, parallelReads: research?.open() === true });
+            const gw = await gatewayWithin(partOfTime(1 / 2), (signal) => askPrimaryGateway({ route, role: agentType, messages, tools: offeredTools, toolChoice, maxTokens: maxOutputTokens ?? config.llm.maxTokens, parallelReads: research?.open() === true, signal }));
             if (gw.ok) {
               response = { choices: [{ message: gw.message }] };
               fromGateway = true;
@@ -637,17 +679,17 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
             usedModel = route.claudeModel;
             const t1 = Date.now();
             try {
-              const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter, claudeFallbackTimeoutMs());
+              const cli = await askClaude(usedModel, claudeFallbackTimeoutMs());
               response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel, router: true });
               recordLlmUsage({ role: agentType, step, provider: "claude-fallback", model: usedModel, usage: cli.usage, wallMs: Date.now() - t1, promptChars: () => cli.promptChars });
               break;
             } catch (cliErr) {
               log("agent", `[CLAUDE_CLI] falling back to ${FALLBACK_MODEL}: ${cliErr?.message || cliErr}`);
-              recordStandbyFailure({ role: agentType, model: usedModel, error: cliErr, lastResortModel: FALLBACK_MODEL, cooldown: getClaudeCliCooldown() });
+              if (!cliErr?.cutByResearch) recordStandbyFailure({ role: agentType, model: usedModel, error: cliErr, lastResortModel: FALLBACK_MODEL, cooldown: getClaudeCliCooldown() });
               decisionTrace?.failed({ model: usedModel, why: cliErr?.message, ms: Date.now() - t1 });
               usedModel = FALLBACK_MODEL;
-              lastResortBy = Date.now() + ROUTER_LAST_RESORT_TIMEOUT_MS;
+              lastResortBy = Math.min(Date.now() + ROUTER_LAST_RESORT_TIMEOUT_MS, answerBy ?? Infinity);
               continue; // this step on the last resort
             }
           }
@@ -661,7 +703,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           if (isClaudeCliModel(usedModel)) {
             const t0 = Date.now();
             try {
-              const cli = await createClaudeCliMessage(messages, usedModel, agentType, offeredTools, ++cliCallCounter);
+              const cli = await askClaude(usedModel, config.llm?.claudeCliTimeoutMs ?? 240000);
               response = { choices: [{ message: cli.message }] };
               recordClaudeSuccess({ role: agentType, model: usedModel });
               recordLlmUsage({ role: agentType, step, provider: "claude-cli", model: usedModel, usage: cli.usage, wallMs: Date.now() - t0, promptChars: () => cli.promptChars });
@@ -675,15 +717,15 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
               const lastResort = lastResortFor(cfgFb);
               const fb = useGateway ? gwName(gwModel) : publicModel(lastResort);
               log("agent", `[CLAUDE_CLI] falling back to ${fb}: ${cliErr?.message || cliErr}`);
-              recordClaudeFailure({ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
+              if (!cliErr?.cutByResearch) recordClaudeFailure({ role: agentType, model: usedModel, error: cliErr, fallbackModel: fb, cooldown: getClaudeCliCooldown() });
               decisionTrace?.failed({ model: usedModel, why: cliErr?.message, ms: Date.now() - t0 });
               response = undefined;
               if (useGateway) {
                 const t0 = Date.now();
-                const gw = await fallbackGateway.attempt({
+                const gw = await gatewayWithin(partOfTime(1 / 2), (signal) => fallbackGateway.attempt({
                   model: gwModel, messages, tools: offeredTools, toolChoice,
-                  temperature: config.llm.temperature, maxTokens: fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens),
-                });
+                  temperature: config.llm.temperature, maxTokens: fallbackOutputTokens(maxOutputTokens ?? config.llm.maxTokens), signal,
+                }));
                 if (gw.ok) {
                   usedModel = gwName(gwModel);
                   fromGateway = true;
@@ -707,8 +749,9 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           };
           if (!omitToolChoice) reqParams.tool_choice = toolChoice;
           const t0 = Date.now();
-          response = lastResortBy == null ? await client.chat.completions.create(reqParams)
-            : await withinDeadline(lastResortBy - Date.now(), ROUTER_LAST_RESORT_TIMEOUT_MS, (signal) => client.chat.completions.create(reqParams, { signal, maxRetries: 0 }));
+          const by = lastResortBy ?? answerBy;
+          response = by == null ? await client.chat.completions.create(reqParams)
+            : await withinDeadline(by - Date.now(), ROUTER_LAST_RESORT_TIMEOUT_MS, (signal) => client.chat.completions.create(reqParams, { signal, maxRetries: 0 }));
           if (response?.choices?.length) {
             recordProviderSuccess({ role: agentType, model: publicModel(usedModel), viaFallback: usedModel !== activeModel, router: viaRouter });
             recordLlmUsage({ role: agentType, step, provider: fallbackGateway && usedModel !== activeModel ? "fallback-last" : "openai-compatible", model: publicModel(usedModel), usage: () => normalizeOpenAiUsage(response.usage), wallMs: Date.now() - t0, promptChars: () => messagesChars(messages) });
@@ -716,6 +759,11 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
           }
         } catch (caught) {
           const error = publicError(caught);
+          if (answerBy != null && timeLeft() <= 250) { // the time ended, whatever was tried last
+            captureStep({ step, model: publicModel(usedModel), messages, tools: offeredTools, answer: null });
+            if (!caught?.ownDeadline) recordProviderFailure({ role: agentType, model: publicModel(usedModel), error });
+            throw Object.assign(new Error("no answer in the time that research leaves"), { researchTimeUp: true });
+          }
           if (providerMode === "system" && isSystemRoleError(error)) {
             providerMode = "user_embedded";
             // Mid-loop (gateway or Claude answered earlier steps) the history must survive the switch.
@@ -763,8 +811,8 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
                               error.status === 502 ||
                               error.status === 503 ||
                               error.status === 504;
-          if (isTransient && attempt < 2 && lastResortBy == null) {
-            const wait = (attempt + 1) * 3000;
+          const wait = (attempt + 1) * 3000;
+          if (isTransient && attempt < 2 && lastResortBy == null && wait < timeLeft()) {
             log("agent", `Transient LLM error (${errMsg}), retrying in ${wait / 1000}s (attempt ${attempt + 1}/3)`);
             await new Promise((r) => setTimeout(r, wait));
             continue;
@@ -781,6 +829,7 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         const errCode = response.error?.code;
         if (errCode === 502 || errCode === 503 || errCode === 529) {
           const wait = (attempt + 1) * 5000;
+          if (wait >= timeLeft()) break;
           if (attempt === 1 && usedModel !== FALLBACK_MODEL) {
             usedModel = FALLBACK_MODEL;
             log("agent", `Switching to fallback model ${FALLBACK_MODEL}`);
@@ -1048,8 +1097,9 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
       // Tools that send transactions run one at a time in the order of the calls, so each one's
       // checks (free slots, duplicates, balance) see what the previous one did. The rest run in parallel.
       let lastTx = null;
+      const callsDeploy = msg.tool_calls.some((t) => toolNameOf(t) === "deploy_position");
       const reads = research ? msg.tool_calls.filter((t) => RESEARCH_TOOL_NAMES.includes(toolNameOf(t))) : [];
-      const round = research?.startRound(reads, { withDeploy: msg.tool_calls.some((t) => toolNameOf(t) === "deploy_position") });
+      const round = research?.startRound(reads, { withDeploy: callsDeploy });
       const readsBefore = research?.readsSoFar();
       const toolResults = await Promise.all(msg.tool_calls.map((toolCall) => {
         if (!permitted.has(toolNameOf(toolCall))) return refuseToolCall(toolCall);
@@ -1060,10 +1110,12 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
       }));
 
       messages.push(...toolResults);
-      if (reads.length) {
+      // With research every permitted tool is a read or the deploy: what is left are calls that were refused.
+      const onlyRefused = !!research && !reads.length && !callsDeploy;
+      if (onlyRefused) research.refusedRound();
+      if (reads.length || onlyRefused) {
         if (round.n) research.logRound(readsBefore);
-        const note = research.afterRound();
-        if (note) messages.push(providerMode === "system" ? { role: "system", content: note } : { role: "user", content: `[SYSTEM REMINDER]\n${note}` });
+        tellResearchOver();
         if (research.exhausted()) {
           log("agent", "Giving up: the model still asks for data after its research was over");
           if (sawTxCall) return { content: "The model kept asking for data after its tool calls and gave no final answer. Review logs for what was done.", userMessage: goal };
@@ -1071,10 +1123,14 @@ async function runAgentLoop(goal, maxSteps, sessionHistory, agentType, model, ma
         }
       }
     } catch (error) {
+      if (error?.researchTimeUp) {
+        if (research.timeUp()) continue; // one more answer, for the decision alone
+        return researchOutOfTime();
+      }
       log("error", `Agent loop error at step ${step}: ${error.message}`);
 
       // If it's a rate limit, wait and retry (not behind the gateway: the whole chain has failed then)
-      if (error.status === 429 && !viaRouter) {
+      if (error.status === 429 && !viaRouter && timeLeft() > 31_000) {
         log("agent", "Rate limited, waiting 30s...");
         await sleep(30000);
         continue;

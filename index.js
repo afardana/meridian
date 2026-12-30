@@ -49,7 +49,7 @@ import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: readin
 import { candleRefusals, createAgentCandles } from "./candle-cache.js";
 import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
 import { contextManifest } from "./env-snapshot.js";
-import { createDeployResearch, createResearchCandles, createResearchReads, researchForCycle } from "./deploy-research.js"; // llm.deployResearchMode
+import { createDeployResearch, createFreshCheck, createResearchCandles, createResearchReads, researchForCycle } from "./deploy-research.js"; // llm.deployResearchMode
 import { deploySlippagePctFrom } from "./deploy-slippage.js";
 import { researchBlocked, researchPrompt } from "./deploy-research-config.js";
 import { currentContextMode, quickContext, roleContext, straddleNow } from "./env-readers.js";
@@ -63,12 +63,12 @@ import { closeLimitOrder, inspectLimitOrder, httpStatusForCloseResult, parseClos
 import { listOpenLimitOrders } from "./limit-orders.js";
 import { renderOrdersMenu, renderOrderCard, renderConfirmOrderCard, renderOrderCloseResult } from "./limit-order-menu.js";
 import { getTopCandidates, degenScore, quoteTokenRejectReason, effectiveAdmitLimit, recheckSharedCandidates, setDiscoveryRateGate } from "./tools/screening.js";
-import { createCandidateShare } from "./candidate-share.js";
+import { createCandidateShare, occupancyOf } from "./candidate-share.js";
 import { readSlotState, opportunityPositionMaxAgeMs } from "./opportunity-poll.js";
 import { candidateBlocks, cycleEvidence, screeningGoal } from "./screener-goal.js"; // what the screener reads
 import { factsOfCandidate } from "./deploy-facts.js";
 import { chatRole } from "./chat-routing.js";
-import { config, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
+import { config, readDeployResearchMode, reloadScreeningThresholds, computeDeployAmount, DEFAULT_LLM_MODEL, setSkimOffLatch } from "./config.js";
 import { evolveThresholds, getPerformanceSummary, getAllPerformance, recordCloseAudit, getCloseAuditQueue, getCloseAuditBackfillQueue, recordCloseAuditBackfill, markCloseAuditBackfillChecked, recordCloseAuditGroup, noteCloseAuditGroupPending, noteCloseAuditTxWindows, clearCloseAuditGroup, getCloseAuditBackfillSummary, recordPostCloseProbe, markPostCloseUnprobeable, getExitQualitySummary, applyStarvationRelaxation, recordMaxHoldCf, getMaxHoldEvolveState, exitFamilyOf, setLessonOwnerResolver, amendStraddleDecision, PERF_RECORD_CHANGED } from "./lessons.js";
 import "./signal-weights.js"; // registers its doc store before initAllDocStores(); lessons.js loads it only when it recalculates
 import { configKeySaves, DEPLOY_PREVIEW_BUDGET_MS, executeTool, markPreviewRefusals, previewDeploys, previewRefusedPools, registerCronRestarter, runupPendingText, settlePendingRunupEntries, sweepWalletDust, TX_TOOLS } from "./tools/executor.js";
@@ -809,19 +809,20 @@ const _poolDecisions = createDecisionMemory();
 /** The cycle's session for optional reads before the deploy decision (deploy-research.js), or null: no research. */
 function startDeployResearch({ passing, checks, bins, facts, depositUsd, tokenHostRefused, onKeptBack }) {
   const say = (text) => log("research", text);
+  const openNow = () => peekPositionsResult()?.positions ?? facts.positions;
   const allowed = () => researchBlocked(config.pnl); // asked again at the first read: a reload can change it
   return researchForCycle({
-    mode: config.llm.deployResearchMode, blocked: allowed(), log: say,
+    mode: readDeployResearchMode(), blocked: allowed(), log: say,
     create: () => createDeployResearch({
       passing, checks, bins, allowed, onKeptBack, onDeployed: noteDeployResearch, log: say, budgetMs: config.llm.deployResearchBudgetSec * 1000, refusedHosts: tokenHostRefused ? ["jupiter"] : [], tolerancePct: deploySlippagePctFrom(config.tx?.deploySlippagePct, { warn: null }),
       reads: createResearchReads({
         candles: researchCandles, holders: (mint) => getTokenHolders({ mint, limit: 100 }), poolsOfMint: listPoolsOfMint, poolRows: fetchPoolsAtTimeframe, memory: (pool) => getPoolMemory({ pool_address: pool }),
         lpStudy: (pool, budgetMs) => getCachedLpStudy(pool, { budgetMs }), depositUsd: () => depositUsd, screeningWindow: config.screening.timeframe || "1h",
       }),
-      freshCheck: async (pool) => {
-        const [again, bin] = await Promise.all([_discoveryRateGate.isPaused(Date.now()) ? new Map() : previewDeploys([pool], { ...facts, positions: peekPositionsResult()?.positions ?? facts.positions }), getPoolActiveBinFresh(pool.pool)]);
-        return { check: again.get(pool.pool), bin: bin.ok ? bin.active_bin : null };
-      },
+      freshCheck: createFreshCheck({
+        preview: async (pool) => (_discoveryRateGate.isPaused(Date.now()) ? null : (await previewDeploys([pool], { ...facts, positions: openNow() })).get(pool.pool)),
+        readBin: getPoolActiveBinFresh, recheck: (pools) => recheckSharedCandidates(pools, { occupancy: occupancyOf(openNow()) }),
+      }),
     }),
   });
 }

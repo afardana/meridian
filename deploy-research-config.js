@@ -7,7 +7,12 @@
 export const researchMode = (raw) => (raw === "shadow" || raw === "on" ? raw : "off");
 
 export const RESEARCH_BUDGET_DEFAULT_SEC = 45;
-/** llm.deployResearchBudgetSec: seconds from the first research call, model time included; 20 … 90, else the default. */
+/**
+ * llm.deployResearchBudgetSec: seconds from the first research call, model time included; 20 … 90, else the default.
+ * The hard end of the model's part is budget + answerMs (45 + 30 = 75 s): whatever hangs, the last answer is in or given
+ * up by then. A deploy call in that last answer is followed by the second look (checkMs, 5 s), the deploy itself (its
+ * own limits, as in every cycle), and at most answerMs for the report.
+ */
 export function researchBudgetSec(raw) {
   const n = typeof raw === "number" || (typeof raw === "string" && raw.trim()) ? Number(raw) : NaN;
   return Number.isFinite(n) ? Math.min(90, Math.max(20, n)) : RESEARCH_BUDGET_DEFAULT_SEC;
@@ -19,6 +24,7 @@ export const RESEARCH_LIMITS = Object.freeze({
   perHost: 2,          // at the same time to one source, so that its first refusal stops the rest
   readMs: 8000,        // one read
   decideMs: 12_000,    // kept for the deciding answer: no read runs into it
+  answerMs: 30_000,    // after the budget: for the one deciding answer; and again for the report after the deploy call
   confirmMs: 8000,     // the least time left for "confirm or decline"
   checkMs: 5000,       // the fresh deploy check and active bin
   resultChars: 1800,   // one read's answer

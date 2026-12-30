@@ -13,6 +13,8 @@
 // instead of the next answer. sc.timers = { "90000": 300 }: such a timer fires early. cli "hang": never answers.
 // run.research = { candidates: [{ pool, name }], bins, reads: { name: { ms?, hang?, data?, why?, refused? } }, fresh: [{ bin, check }],
 // budgetMs, limits }: a session of deploy-research.js with these reads; out.research = [{ record, asked, kept }].
+// sc.speed = N: a clock that runs N times faster (timers, Date.now, performance.now), so real limits can be waited for;
+// out.walls are then its milliseconds. A cli reply "HANG" never answers.
 // An answer is { status?, body?, hang?, hangBody? }; the last one repeats. No live endpoint is used.
 import fs from "node:fs";
 import http from "node:http";
@@ -31,6 +33,7 @@ console.error = (...a) => { out.logs.push(a.join(" ")); };
 const LOOP_WAITS = new Set([3000, 5000, 6000, 10000, 15000, 30000]);
 const realSetTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (fn, ms, ...rest) => {
+  if (sc.speed) return realSetTimeout(fn, ms / sc.speed, ...rest);
   if (sc.timers?.[ms]) return realSetTimeout(fn, sc.timers[ms], ...rest);
   if (!LOOP_WAITS.has(ms)) return realSetTimeout(fn, ms, ...rest);
   out.waits.push(ms);
@@ -38,9 +41,11 @@ globalThis.setTimeout = (fn, ms, ...rest) => {
 };
 let clockShift = 0;
 const realNow = Date.now;
-Date.now = () => realNow() + clockShift;
+const bootAt = realNow(), perfBootAt = performance.now();
+const fast = (t, t0) => (sc.speed ? t0 + (t - t0) * sc.speed : t);
+Date.now = () => Math.floor(fast(realNow(), bootAt)) + clockShift;
 const realPerfNow = performance.now.bind(performance);
-performance.now = () => realPerfNow() + clockShift; // the breaker's monotonic clock
+performance.now = () => fast(realPerfNow(), perfBootAt) + clockShift; // the breaker's monotonic clock
 
 function serve(name, answers) {
   let n = 0;
@@ -78,7 +83,9 @@ const fs = require("fs");
 const n = fs.readFileSync(${JSON.stringify(cliLog)}, "utf8").split("\\n").length - 1;
 fs.appendFileSync(${JSON.stringify(cliLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: fs.readFileSync(0, "utf8") }) + "\\n");
 const replies = ${JSON.stringify(sc.cli)};
-process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: replies[Math.min(n, replies.length - 1)] }));
+const text = replies[Math.min(n, replies.length - 1)];
+if (text === "HANG") setTimeout(() => {}, 20000);
+else process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: text }));
 `);
 }
 
@@ -128,14 +135,15 @@ async function sessionOf(spec) {
   }]));
   const fresh = [...(spec.fresh ?? [])];
   seen.session = createDeployResearch({
-    passing: spec.candidates.map((c) => ({ pool: { bin_step: 100, base: { mint: "m" }, ...c } })), bins: spec.bins ?? [], reads, budgetMs: spec.budgetMs ?? 45_000, limits: spec.limits, tolerancePct: 5,
+    passing: spec.candidates.map((c) => ({ pool: { bin_step: 100, base: { mint: "m" }, ...c } })), bins: spec.bins ?? [], reads, budgetMs: spec.budgetMs ?? 45_000,
+    limits: { ...(sc.speed ? {} : { answerMs: 30_100 }), ...spec.limits }, // half of 30 s would be taken for one of LOOP_WAITS tolerancePct: 5,
     freshCheck: async () => fresh.shift() ?? {}, onKeptBack: (why) => { seen.kept = why; }, onDeployed: (...a) => { seen.deployed = a; }, log: (text) => out.logs.push(text),
   });
   return seen;
 }
 for (const run of sc.runs) {
   if (run.shiftMs) clockShift += run.shiftMs;
-  const t0 = realNow();
+  const t0 = sc.speed ? Date.now() : realNow();
   const research = await sessionOf(run.research);
   try {
     const r = run.single ? { content: await singleCompletion({ role: run.role, model: run.model, system: "SYS", user: "Q", label: "single", ...run.single }) } : await agentLoop(run.goal ?? "Say hello", run.maxSteps ?? 4, run.history ?? [], run.role ?? "SCREENER", run.model ?? "claude-cli/claude-opus-5-5", run.maxOutputTokens ?? null, {
@@ -156,7 +164,7 @@ for (const run of sc.runs) {
   } catch (e) {
     out.results.push(`THROWN ${e.message}`);
   }
-  out.walls.push(realNow() - t0);
+  out.walls.push((sc.speed ? Date.now() : realNow()) - t0);
   if (research) (out.research ??= []).push({ record: research.session.record(), asked: research.asked, kept: research.kept, deployed: research.deployed ?? null });
 }
 if (fs.existsSync(cliLog)) out.cliInputs = fs.readFileSync(cliLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));

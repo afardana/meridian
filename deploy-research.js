@@ -13,7 +13,7 @@ import { mentionsBotShare } from "./bot-share.js";
 import { createCandleCache } from "./candle-cache.js";
 import { deployCheckLine } from "./deploy-check.js";
 import { POOL_TIMEFRAMES, PRICE_TIMEFRAMES, RESEARCH_LIMITS } from "./deploy-research-config.js";
-import { ageText, errorKind, pct, safeName, safeWhy } from "./env-snapshot.js";
+import { ageText, errorKind, pct, safeName, safeWhy, usdShort } from "./env-snapshot.js";
 import { formatTopLperStyle } from "./lper-signal.js";
 import { simulatePool } from "./pool-simulator.js";
 import { summarizeCandles } from "./straddle-decision.js";
@@ -163,11 +163,44 @@ const LABEL = {
   get_pool_memory: () => "pool memory", study_top_lpers: () => "top LPs", simulate_pool: (a) => `range simulation ${num(Math.abs(a.downside_pct), 0) ?? "?"} %`,
 };
 
+export const FOUND_MAX = 120;
+const of = (v, text) => (v == null ? null : text(v));
+/** What a read found, in one line for the operator: only figures and our own words, never a text from the source. */
+const FOUND = {
+  get_price_history: (d) => [`${pct(d.net_change_pct)} over ${d.bars} bars of ${d.bar}`, of(d.from_high_pct, (v) => `${pct(v)} from the high`), of(d.from_low_pct, (v) => `${pct(v)} from the low`), of(d.volume_usd_newer_half, (v) => `volume ${usdShort(d.volume_usd_older_half)} then ${usdShort(v)}`)],
+  get_token_holders: (d) => [of(d.largest_pct, (v) => `largest holder ${v}%`), of(d.top10_pct, (v) => `top 10 ${v}%`), of(d.wallets_over_1pct, (v) => `${v} over 1%`), of(d.largest_group_with_one_funder, (g) => `${g.wallets} with one funder ${g.pct}%`), of(d.token_fees_sol, (v) => `token fees ◎${v}`)],
+  get_token_pools: (d) => { const top = (k) => Math.max(...d.pools.map((p) => p[k] ?? -1)); return [`${d.pools.length} pools, ${d.pools.filter((p) => p.candidate).length} of them candidates`, top("fee_tier_pct") >= 0 ? `highest fee tier ${top("fee_tier_pct")}%` : null, top("tvl_usd") >= 0 ? `largest TVL ${usdShort(top("tvl_usd"))}` : null]; },
+  get_pool_detail: (d) => [of(d.fee_tvl_pct, (v) => `${d.window}: fees ${v}% of TVL`), of(d.volume_usd, (v) => `volume ${usdShort(v)}`), of(d.swaps, (v) => `${v} swaps`), of(d.price_change_pct, (v) => `price ${pct(v)}`), of(d.tvl_usd, (v) => `TVL ${usdShort(v)}`)],
+  get_pool_memory: (d) => (d.closes ? [`${d.closes} closes`, of(d.won_pct, (v) => `${v}% won`), of(d.avg_pnl_pct, (v) => `average ${pct(v)}`), of(d.last_closes?.[0]?.pnl_pct, (v) => `last ${pct(v)}`)] : ["no closes of this bot"]),
+  study_top_lpers: (d) => { const l = d.lps[0] ?? {}; return [`LPs read: ${d.lps.length}`, of(l.width_bins, (v) => `best: ${v} bins wide`), of(l.hold_h, (v) => `held ${v} h`), of(l.won_pct, (v) => `${v}% won`), of(l.open_pnl_pct, (v) => `open PnL ${pct(v)}`)]; },
+  simulate_pool: (d) => [`range to -${d.downside_pct}%`, of(d.bins_below, (v) => `${v} bins`), of(num(d.in_range_share_24h), (v) => `in range ${Math.round(v * 100)}% of 24h`), of(num(d.loss_at_adverse_move_pct, 1), (v) => `loss at that move ${v}%`), of(num(d.fees_vs_expected_loss, 1), (v) => `fees ${v}x the expected loss`)],
+};
+/** Whole parts up to FOUND_MAX characters; null when there is nothing to say. Never throws. */
+export function foundLine(name, data) {
+  try {
+    let out = "";
+    for (const part of FOUND[name](data)) if (part && out.length + part.length + 2 <= FOUND_MAX) out += `${out ? ", " : ""}${part}`;
+    return out || null;
+  } catch { return null; }
+}
+
+/**
+ * The second look at a chosen pool: the deploy check, the active bin, and the gates that can have changed while the
+ * model read (blacklists, cooldowns, held token: recheckSharedCandidates, no request).
+ * → { check, bin, blocked }: blocked = why it may not be deployed into any more, in our own words, or null.
+ */
+export const createFreshCheck = ({ preview, readBin, recheck }) => async (pool) => {
+  const [check, bin] = await Promise.all([preview(pool), readBin(pool.pool)]);
+  const gates = await recheck([pool]); // last, so that it sees what changed during the reads
+  // its reason is "<pool name>: <gate>", and the name is foreign text
+  return { check, bin: bin?.ok ? bin.active_bin : null, blocked: gates?.ok === true ? null : String(gates?.reason ?? "gates not readable").split(": ").at(-1) };
+};
+
 /**
  * passing: the cycle's candidates; checks: Map pool → previewDeploy result and bins: active bins in their order, both as
  * shown to the model. reads: createResearchReads(). allowed(): null, or why research may not start (asked at the first
  * read: a setting can have changed meanwhile). onKeptBack(why, pool): the model wanted a pool and the system did not deploy it.
- * onDeployed(position, stamp): a researched deploy landed. freshCheck(row): { check, bin }. tolerancePct: the deploy's price tolerance.
+ * onDeployed(position, stamp): a researched deploy landed. freshCheck(row): createFreshCheck(). tolerancePct: the deploy's price tolerance.
  */
 export function createDeployResearch({ passing, checks = new Map(), bins = [], reads, refusedHosts = [], budgetMs, allowed = () => null, freshCheck, tolerancePct = 5, limits = RESEARCH_LIMITS, onKeptBack = () => {}, onDeployed = () => {}, now = Date.now, log = () => {} }) {
   const L = { ...RESEARCH_LIMITS, ...limits };
@@ -181,13 +214,14 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
   for (const { pool: p } of passing) for (const o of p._poolChoice?.others ?? []) if (o?.pool && !pools.has(o.pool)) addSibling({ pool: o.pool, name: p.name, mint: p.base?.mint ?? null, row: null, window: null });
 
   const refused = new Set(refusedHosts), running = new Map(), answers = new Map(), list = [];
-  let rounds = 0, startedAt = null, endedAt = null, over = false, overWhy = null, told = false, late = 0, wrong = 0;
-  let changed = false, confirming = null, heldStep = null, ended = false;
+  let rounds = 0, startedAt = null, endedAt = null, over = false, overWhy = null, overBy = null, told = false, late = 0, wrong = 0;
+  let changed = false, confirming = null, heldStep = null, ended = false, acted = false, reportBy = null;
   const left = () => (startedAt == null ? budgetMs : startedAt + budgetMs - now());
   const readTime = () => left() - L.decideMs;
   const say = (text) => { try { log(`[RESEARCH] ${text}`); } catch { /* log only */ } };
   const nameOf = (address) => safeName(pools.get(address)?.name);
-  const close = (why) => { if (!over) { over = true; overWhy = why; } };
+  /** by: what ended it, for the record: model (its decision, or its failure) | time | rounds (rounds or reads) | refused. The first one stands. */
+  const close = (why, by) => { if (!over) { over = true; overWhy = why; overBy = by; } };
   const seconds = (ms) => Math.max(0, Math.round(ms / 1000));
 
   async function bounded(ms, work) {
@@ -218,6 +252,42 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     } finally { if (host) running.set(host, running.get(host) - 1); }
   }
 
+  /** The first call of the model starts the clock. → why it may not, or null. */
+  function begin() {
+    if (startedAt != null) return null;
+    let blocked;
+    try { blocked = allowed(); } catch { blocked = "the open positions are not known"; }
+    if (blocked) { close(`it may not start: ${blocked}`, "refused"); say(`not started: ${blocked}`); return blocked; }
+    startedAt = now();
+    return null;
+  }
+
+  /** An answer that held only calls of tools the screener does not have here is a round too, or it could ask for ever. */
+  function refusedRound() {
+    if (over) { late++; return; }
+    if (begin()) return;
+    rounds++;
+    say(`round ${rounds}: only tools that are not offered`);
+    if (rounds >= L.rounds) close(`${rounds} rounds`, list.length ? "rounds" : "refused");
+  }
+
+  /**
+   * When the answer asked for now must be there (ms), or null: research has not started, and the providers keep their
+   * own limits. While it is open that is the end of the budget; once over, answerMs more. After the deploy call the
+   * report has answerMs of its own, whatever the deploy took.
+   */
+  function answerBy() {
+    if (startedAt == null) return null;
+    if (acted) return (reportBy ??= now() + L.answerMs);
+    return startedAt + budgetMs + (over ? L.answerMs : 0);
+  }
+  /** No answer came by answerBy(). true: ask once more, for the decision alone; false: that was the last one. */
+  function timeUp() {
+    if (over || acted) return false;
+    close("its time is used up", "time");
+    return true;
+  }
+
   /**
    * The read calls of one model answer (`names`) are one round. `withDeploy`: the answer also carries a deploy call,
    * which is the decision, so its reads are not made. → { n, why }: how many of them may run, and why no more.
@@ -226,24 +296,20 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     if (!names.length) return { n: 0, why: null };
     if (withDeploy) return { n: 0, why: "not read: the same answer already decides with a deploy_position call" };
     if (over) { late++; return { n: 0, why: `research is over (${overWhy}); decide with what you have` }; }
-    if (startedAt == null) {
-      let blocked;
-      try { blocked = allowed(); } catch { blocked = "the open positions are not known"; }
-      if (blocked) { close(`it may not start: ${blocked}`); say(`not started: ${blocked}`); return { n: 0, why: `research is not possible now (${safeWhy(blocked, 90)}); decide with what you have` }; }
-      startedAt = now();
-    }
-    if (readTime() <= 0) { close("its time is used up"); return { n: 0, why: "research is over (its time is used up); decide with what you have" }; }
+    const blocked = begin();
+    if (blocked) return { n: 0, why: `research is not possible now (${safeWhy(blocked, 90)}); decide with what you have` };
+    if (readTime() <= 0) { close("its time is used up", "time"); return { n: 0, why: "research is over (its time is used up); decide with what you have" }; }
     rounds++;
     const n = Math.min(names.length, L.reads - list.length);
-    if (rounds >= L.rounds) close(`${rounds} rounds`);
-    if (list.length + n >= L.reads) close(`${L.reads} reads`);
+    if (rounds >= L.rounds) close(`${rounds} rounds`, "rounds");
+    if (list.length + n >= L.reads) close(`${L.reads} reads`, "rounds");
     return { n, why: `at most ${L.reads} reads; this one was not made` };
   }
 
   /** One read → what the model gets for it. Never throws. */
   async function read(name, args) {
     const t0 = now(), address = args?.pool_address;
-    const entry = { what: (LABEL[name] ?? (() => "read"))(args ?? {}), pair: null, ok: false, ms: 0 };
+    const entry = { what: (LABEL[name] ?? (() => "read"))(args ?? {}), pair: null, ok: false, ms: 0, found: null };
     list.push(entry);
     let r;
     try {
@@ -258,13 +324,14 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     } catch (e) { r = no(errorKind(e)); }
     entry.ok = r.ok === true;
     entry.ms = Math.max(0, Math.round(now() - t0));
+    if (entry.ok) entry.found = foundLine(name, r.data);
     entry.why = entry.ok ? null : safeWhy(r.why, 110);
     return entry.ok ? { pair: entry.pair, pool_address: address, ...r.data } : { pair: entry.pair, not_available: entry.why };
   }
 
   /** After a round: the log line, and once the message that research is over; null otherwise. */
   function afterRound() {
-    if (readTime() <= 0 && startedAt != null) close("its time is used up");
+    if (readTime() <= 0 && startedAt != null) close("its time is used up", "time");
     if (!over || told) return null;
     told = true;
     return `Research is over: ${overWhy}. Decide now with what you have, in your next answer: call deploy_position, or answer NO DEPLOY. Data that was not available says nothing about a candidate, except safety data, where unknown is a reason for caution.`;
@@ -281,38 +348,47 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     if (!target?.candidate) {
       const final = ++wrong > L.wrongPools;
       // The attempt is used without the model having judged the candidates: no declined mark for them.
-      if (final) onKeptBack("the model named no candidate pool in its deploy calls", address);
+      if (final) {
+        onKeptBack("the model named no candidate pool in its deploy calls", address);
+        close("no deploy is possible any more", "refused"); // nothing left to research for
+        told = acted = true;
+      }
       return { final, result: { blocked: true, attempt_used: final, reason: "This pool is not one of the candidates above. Nothing was executed.", next: final ? "Report NO DEPLOY." : "Call deploy_position with the pool_address of a candidate block, or answer NO DEPLOY." } };
     }
-    if (!rounds) { close("a pool is chosen"); told = true; return null; }
+    if (!rounds) { close("a pool is chosen", "model"); told = true; return null; }
     if (heldStep === step) return { final: false, result: { blocked: true, attempt_used: false, reason: "Not executed: read the update on your first deploy call in this answer." } };
-    close("a pool is chosen");
+    close("a pool is chosen", "model");
     told = true;
     if (confirming && confirming !== address) return stop(target, `only ${nameOf(confirming)} could still be confirmed`);
     const got = await bounded(L.checkMs, () => freshCheck(target.row));
+    if (got?.blocked) return stop(target, `a safety gate now excludes it (${safeWhy(got.blocked)})`);
     const check = got?.check ?? null, bin = Number.isFinite(got?.bin) ? got.bin : null, was = shown.get(address);
     const step1 = 1 + Number(target.row?.bin_step) / 1e4;
     const move = bin != null && was.bin != null && step1 > 1 ? (step1 ** (bin - was.bin) - 1) * 100 : null;
-    const moved = move != null && Math.abs(move) > tolerancePct + 1e-9, refusedNow = check?.status === "refused" && !was.refused;
-    if (!moved && !refusedNow) { finish(`deploy call for ${nameOf(address)}${confirming ? ", confirmed" : ""}`); return null; }
+    // Without both bins nobody knows how far the price ran while the model read: not deployed, and not judged either.
+    if (move == null) return stop(target, "how far its price moved meanwhile could not be read");
+    const moved = Math.abs(move) > tolerancePct + 1e-9, refusedNow = check?.status === "refused" && !was.refused;
+    if (!moved && !refusedNow) { finish(`deploy call for ${nameOf(address)}${confirming ? ", confirmed" : ""}`); acted = true; return null; }
     changed = true;
     const what = [moved ? `its price moved ${pct(move)} (active bin ${was.bin} to ${bin})` : null, refusedNow ? "the executor's checks would now refuse it" : null].filter(Boolean).join(" and ");
     if (!confirming && left() >= L.confirmMs) {
       confirming = address; heldStep = step;
-      shown.set(address, { refused: check?.status === "refused", bin: bin ?? was.bin });
+      shown.set(address, { refused: check?.status === "refused", bin });
       say(`${nameOf(address)}: ${what} since it was shown — asked to confirm or decline, ${seconds(left())} s left`);
       return { final: false, result: {
-        blocked: true, attempt_used: false, reason: `Not deployed yet: since you were shown this pool ${what}.`, deploy_check: deployCheckLine(check, now()).replace(/^deploy_check\s*/, ""), ...(bin == null ? {} : { active_bin: bin }),
+        blocked: true, attempt_used: false, reason: `Not deployed yet: since you were shown this pool ${what}.`, deploy_check: deployCheckLine(check, now()).replace(/^deploy_check\s*/, ""), active_bin: bin,
         next: "One last answer, no more data: call deploy_position again for this same pool to confirm, or answer NO DEPLOY.",
       } };
     }
     if (moved) return stop(target, `${what}, and there was ${confirming ? "no second chance" : "no time left"} to decide again`);
     finish(`deploy call for ${nameOf(address)}, ${what}`); // the executor refuses it and remembers why
+    acted = true;
     return null;
   }
   function stop(target, why) {
     onKeptBack(`after research ${why}`, target.pool);
     finish(`${nameOf(target.pool)} not deployed: ${why}`);
+    acted = true;
     return { final: true, result: { blocked: true, attempt_used: true, reason: `Not deployed by the system: ${why}. This is no judgment on the pool; the next cycle looks at it again.`, next: "Report NO DEPLOY and give this reason." } };
   }
 
@@ -323,12 +399,12 @@ export function createDeployResearch({ passing, checks = new Map(), bins = [], r
     say(`${rounds} round(s), ${list.length} read(s), ${((endedAt - startedAt) / 1000).toFixed(1)} s: ${how}${changed ? " (something changed while it researched)" : ""}`);
   }
 
-  /** { rounds, reads: [{ what, pair, ok, ms }], seconds, changed_after_check }, or null without a round. */
-  const record = () => (rounds ? { rounds, reads: list.map(({ what, pair, ok, ms }) => ({ what, pair, ok, ms })), seconds: num(((endedAt ?? now()) - startedAt) / 1000, 1), changed_after_check: changed } : null);
+  /** { rounds, reads: [{ what, pair, ok, ms, found }], seconds, changed_after_check, ended_by }, or null without a round. */
+  const record = () => (rounds ? { rounds, reads: list.map(({ what, pair, ok, ms, found }) => ({ what, pair, ok, ms, found })), seconds: num(((endedAt ?? now()) - startedAt) / 1000, 1), changed_after_check: changed, ended_by: overBy ?? "model" } : null);
 
   return {
     open: () => !over,
-    startRound, read, afterRound, logRound, beforeDeploy, finish, record,
+    answerBy, timeUp, refusedRound, startRound, read, afterRound, logRound, beforeDeploy, finish, record,
     readsSoFar: () => list.length,
     rounds: () => rounds,
     deployed: (position) => { try { if (rounds) onDeployed(position, researchStamp(record())); } catch { /* record only */ } },

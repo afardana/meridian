@@ -1006,6 +1006,7 @@ export const config = {
     decisionOutcomesMode: modeFor("decisionOutcomesMode", u.decisionOutcomesMode),
     // Optional read-only research of the SCREENER before a deploy decision (deploy-research.js): off | shadow (logs what
     // it would have allowed) | on. Unknown = off. Its time in seconds, 20 … 90. Operator only, no update_config key.
+    // The mode is read again before each question (readDeployResearchMode), the budget only here and in the reload.
     deployResearchMode: researchMode(u.deployResearchMode),
     deployResearchBudgetSec: researchBudgetSec(u.deployResearchBudgetSec),
   },
@@ -1243,6 +1244,15 @@ export function skimOffLatched() { return _skimOffLatch; }
 // state.js registers its degen-grace latch here (it imports this module, not the other way round).
 let _beforeReload = null;
 export function setBeforeConfigReload(fn) { _beforeReload = typeof fn === "function" ? fn : null; }
+
+/**
+ * llm.deployResearchMode as user-config.json has it now, read by the screening cycle right before its question: this
+ * file is not watched, so without it `off` would wait for a restart. A file that cannot be read is off.
+ */
+export function readDeployResearchMode() {
+  try { config.llm.deployResearchMode = researchMode(readJsonIfExists(USER_CONFIG_PATH).deployResearchMode); } catch { config.llm.deployResearchMode = "off"; }
+  return config.llm.deployResearchMode;
+}
 
 /**
  * Reload user-config.json and apply updated screening thresholds to the

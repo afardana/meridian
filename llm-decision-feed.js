@@ -22,7 +22,7 @@ import { getTrackedPositions, peekTrackedPosition } from "./state.js";
 import { isAddressShaped } from "./tool-args.js";
 import { fmtWib } from "./wib-time.js";
 
-export const FEED_LIMITS = Object.freeze({ entries: 150, bytes: 290_000, reason: 1500, candidates: 8, facts: 8, short: 160, label: 40, reads: 6 });
+export const FEED_LIMITS = Object.freeze({ entries: 150, bytes: 290_000, reason: 1500, candidates: 8, facts: 8, short: 160, label: 40, reads: 6, found: 120 });
 const KINDS = ["deploy", "straddle", "management", "position_agent"];
 const ACTIONS = ["deployed", "declined", "refused", "cash_out", "recentre", "close", "claim", "hold", "defer", "let_rule_act", "note", "no_answer"];
 const MODELS = ["Gateway model", "Claude Fable", "Claude Opus", "Claude Sonnet", "Claude Haiku", "Fallback model"];
@@ -205,13 +205,15 @@ const oneOf = (list, v) => (list.includes(v) ? v : null);
 const address = (v) => (isAddressShaped(v) ? v : null);
 const newId = () => `d_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
 
-/** What the screener read before it decided (deploy-research.js), or null. */
+/** What ended the research: the model's own decision (or failure), its time, its rounds / reads, or a refusal by the system. */
+const RESEARCH_ENDS = ["model", "time", "rounds", "refused"];
+/** What the screener read before it decided (deploy-research.js), or null. `found`: null for a read that failed. */
 function researchOf(r, line) {
   if (!r || !(num(r.rounds, 0) > 0)) return null;
   return {
     rounds: num(r.rounds, 0),
-    reads: (Array.isArray(r.reads) ? r.reads : []).slice(0, FEED_LIMITS.reads).map((x) => ({ what: line(x?.what, FEED_LIMITS.label), pair: line(x?.pair, FEED_LIMITS.label), ok: x?.ok === true, ms: num(x?.ms, 0) })).filter((x) => x.what),
-    seconds: num(r.seconds, 1), changed_after_check: r.changed_after_check === true,
+    reads: (Array.isArray(r.reads) ? r.reads : []).slice(0, FEED_LIMITS.reads).map((x) => ({ what: line(x?.what, FEED_LIMITS.label), pair: line(x?.pair, FEED_LIMITS.label), ok: x?.ok === true, ms: num(x?.ms, 0), found: line(x?.found, FEED_LIMITS.found) })).filter((x) => x.what),
+    seconds: num(r.seconds, 1), changed_after_check: r.changed_after_check === true, ended_by: oneOf(RESEARCH_ENDS, r.ended_by) ?? "model",
   };
 }
 
@@ -266,8 +268,8 @@ export function feedProblems(doc) {
     at(Array.isArray(e.candidates) && e.candidates.length <= FEED_LIMITS.candidates && e.candidates.every((c) => text(c.pair, FEED_LIMITS.label) && (c.pool === null || isAddressShaped(c.pool)) && typeof c.chosen === "boolean" && ["ok", "refused", "unknown"].includes(c.check) && text(c.check_why, FEED_LIMITS.short)), "candidates");
     at(Array.isArray(e.facts) && e.facts.length <= FEED_LIMITS.facts && e.facts.every((f) => f.label && f.value && text(f.label, FEED_LIMITS.label) && text(f.value, 80)), "facts");
     const r = e.research;
-    at(r === null || (JSON.stringify(Object.keys(r)) === '["rounds","reads","seconds","changed_after_check"]' && Number.isInteger(r.rounds) && r.rounds > 0 && number(r.seconds) && typeof r.changed_after_check === "boolean" && Array.isArray(r.reads) && r.reads.length <= FEED_LIMITS.reads
-      && r.reads.every((x) => JSON.stringify(Object.keys(x)) === '["what","pair","ok","ms"]' && !!x.what && text(x.what, FEED_LIMITS.label) && text(x.pair, FEED_LIMITS.label) && typeof x.ok === "boolean" && number(x.ms))), "research");
+    at(r === null || (JSON.stringify(Object.keys(r)) === '["rounds","reads","seconds","changed_after_check","ended_by"]' && RESEARCH_ENDS.includes(r.ended_by) && Number.isInteger(r.rounds) && r.rounds > 0 && number(r.seconds) && typeof r.changed_after_check === "boolean" && Array.isArray(r.reads) && r.reads.length <= FEED_LIMITS.reads
+      && r.reads.every((x) => JSON.stringify(Object.keys(x)) === '["what","pair","ok","ms","found"]' && text(x.found, FEED_LIMITS.found) && !!x.what && text(x.what, FEED_LIMITS.label) && text(x.pair, FEED_LIMITS.label) && typeof x.ok === "boolean" && number(x.ms))), "research");
     at(e.context === null, "context");
   });
   return out;

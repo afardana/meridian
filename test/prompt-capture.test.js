@@ -173,6 +173,6 @@ test("the real loop: a gateway run leaves a 0600 file in the data directory with
   const off = await drive({ promptCaptureEnabled: false });
   assert.deepEqual([off.finals, off.capture], [on.finals, null]);
   const agent = fs.readFileSync(path.join(WT, "agent.js"), "utf8");
-  assert.equal((agent.match(/captureStep\(\{/g) || []).length, 2);
+  assert.equal((agent.match(/captureStep\(\{/g) || []).length, 3); // an answer, no answer, no answer in the time research leaves
   assert.match(fs.readFileSync(path.join(WT, ".gitignore"), "utf8"), /^prompt-capture\/$/m);
 });
