@@ -12,7 +12,9 @@ import { modeFor } from "./rule-mode.js";
 
 export const tokenProfileMode = (raw) => modeFor("tokenProfileMode", raw);
 
-const STALE_MS = 10 * 60_000;
+const STALE_MS = 10 * 60_000, HOUR_MS = 3_600_000;
+/** A wallet that made more tokens than this is a launch service or a program, not one person's record (seen: up to 202,679). */
+export const SHARED_WALLET_TOKENS = 500;
 
 const num = (v) => (v == null || v === "" || typeof v === "boolean" || !Number.isFinite(Number(v)) ? null : Number(v));
 const flag = (v) => (typeof v === "boolean" ? v : null);
@@ -47,9 +49,12 @@ function factsLine(p, now) {
   const need = (label, v) => { if (v == null) missing.push(label); return v != null; };
   const born = need("launchpad", p.launchpad) ? `launched on ${p.launchpad}` : null;
   const left = born && p.created_at != null && p.graduated_at > p.created_at ? `, left it after ${ageText(p.graduated_at - p.created_at)}` : "";
-  const change = [["1h", p.holders_1h], ["24h", p.holders_24h]].filter(([, v]) => v != null).map(([w, v]) => `${pct(v)} in ${w}`);
+  // A change over a window longer than the token's life is a change from nothing (seen: +155,550% at 22 hours).
+  const lived = p.created_at == null ? Infinity : (p.at ?? now) - p.created_at;
+  const change = [["1h", p.holders_1h, HOUR_MS], ["24h", p.holders_24h, 24 * HOUR_MS]].filter(([, v, ms]) => v != null && lived >= ms).map(([w, v]) => `${pct(v)} in ${w}`);
   const held = [need("creator's holding", p.creator_pct) ? `creator holds ${share(p.creator_pct)}` : null, need("snipers", p.snipers_pct) ? `snipers ${share(p.snipers_pct)}` : null,
     need("insiders", p.insiders_pct) ? `insiders ${share(p.insiders_pct)}` : null, need("bundles", p.bundles_pct) ? `bundles ${share(p.bundles_pct)}${p.bundles_peak_pct != null ? ` (peak ${share(p.bundles_peak_pct)})` : ""}` : null].filter(Boolean);
+  const several = [p.creator_pct, p.snipers_pct, p.insiders_pct, p.bundles_pct].filter((v) => v > 0).length > 1; // one wallet can be in each of them
   const rights = p.mint_off != null && p.mint_off === p.freeze_off ? [authority("mint and freeze", p.mint_off)] : [authority("mint", p.mint_off), authority("freeze", p.freeze_off)].filter(Boolean);
   if (p.mint_off == null) missing.push("mint authority");
   if (p.freeze_off == null) missing.push("freeze authority");
@@ -58,8 +63,8 @@ function factsLine(p, now) {
     [born && `${born}${left}`, p.takeover ? "since taken over by its community" : null].filter(Boolean).join(", ") || null, need("Jupiter verification", p.verified) ? (p.verified ? "on Jupiter's verified list" : "not on Jupiter's verified list") : null,
     need("holders", p.holders) ? `holders ${count(p.holders)}${change.length ? `, ${change.join(", ")}` : ""}` : null,
     `X link: ${p.x ?? "none"}${p.x && p.followers != null ? ` with ${count(p.followers)} followers (not shown to be the token's own)` : ""}; website: ${p.website ? "given" : "none"}`,
-    rights.join(", ") || null, held.join(", ") || null,
-    need("creator's other tokens", p.creator_made) ? `creator's wallet made ${count(p.creator_made)} token${p.creator_made === 1 ? "" : "s"}${p.creator_graduated != null ? `, ${count(p.creator_graduated)} left the launchpad` : ""}` : null,
+    rights.join(", ") || null, held.length ? `${held.join(", ")}${several ? " (these can overlap)" : ""}` : null,
+    need("creator's other tokens", p.creator_made) ? p.creator_made > SHARED_WALLET_TOKENS ? `launched through a shared or automated wallet (${count(p.creator_made)} tokens), which does not tell who created it` : `creator's wallet made ${count(p.creator_made)} token${p.creator_made === 1 ? "" : "s"}${p.creator_graduated != null ? `, ${count(p.creator_graduated)} left the launchpad` : ""}` : null,
     missing.length ? `not stated: ${missing.join(", ")}` : null,
   ].filter(Boolean).join(" | ")}`;
 }

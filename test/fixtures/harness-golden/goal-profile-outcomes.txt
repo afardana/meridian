@@ -27,7 +27,7 @@ POOL: 2027-SOL | pool_address: ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd
   pool_price_change: 1h +4.2% (Meteora pool price)
   active_bin: 1
   1h: price+3.1%, net_buyers=40
-  token profile (Jupiter, 30 s old): launched on pump.fun, left it after 20m, since taken over by its community | holders 3,790, +1.5% in 1h, +99.5% in 24h | X link: a post; website: given | mint and freeze authority off | creator holds 0.4%, snipers 0.4%, insiders 1.4%, bundles 1.4% (peak 2.3%) | creator's wallet made 14 tokens, 8 left the launchpad | not stated: Jupiter verification
+  token profile (Jupiter, 30 s old): launched on pump.fun, left it after 20m, since taken over by its community | holders 3,790, +1.5% in 1h, +99.5% in 24h | X link: a post; website: given | mint and freeze authority off | creator holds 0.4%, snipers 0.4%, insiders 1.4%, bundles 1.4% (peak 2.3%) (these can overlap) | creator's wallet made 14 tokens, 8 left the launchpad | not stated: Jupiter verification
   the bot's earlier decisions on this token: 3 closed deploys in 30 days (3 in this pool), median +2.5%, mean -2.5%, 1 of 3 at -10% or worse; the operator stepped in on 1 of them, without it: median -11.3%, mean -11.3%, 1 of 2 at -10% or worse
   - 3h ago: declined this pool; its market cap went from $1.3M to $910k in the 3h since (-30%)
   - 3h ago: deployed ◎2 into this pool, closed after 60m: +2.5% net, trailing tp

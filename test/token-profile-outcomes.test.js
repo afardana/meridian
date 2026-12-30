@@ -20,7 +20,7 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url)), NOW = F.now;
 const A = "ATe287quS14THv5SjdCbXvBhNaPHepoytjdhHCJJ8Syd", B = "3Ey68w4bi12Ko3Aq71TE4B6GuxLmeTjwgUCQrcXCGaeh", OTHER = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const iso = (minAgo) => new Date(NOW - minAgo * 60_000).toISOString();
 const asset = (o = {}) => ({
-  id: "M1", name: "Example Dog", symbol: "DOG", launchpad: "pump.fun", twitter: "https://x.com/i/status/1", website: "https://dog.example", cto: true, createdAt: iso(600), graduatedAt: iso(580), updatedAt: iso(0.5), holderCount: 3790,
+  id: "M1", name: "Example Dog", symbol: "DOG", launchpad: "pump.fun", twitter: "https://x.com/i/status/1", website: "https://dog.example", cto: true, createdAt: iso(3000), graduatedAt: iso(2980), updatedAt: iso(0.5), holderCount: 3790,
   audit: { mintAuthorityDisabled: true, freezeAuthorityDisabled: true, devBalancePercentage: 0.44, devMints: 14, devMigrations: 8, sniperPct: 0.438, insiderPct: 1.375, botHoldersPercentage: 57.43, botHoldersCount: 1365, topHoldersPercentage: 21.4, bundlerStats: { holdingPct: 1.432, holdingPctATH: 2.274 } },
   primaryTwitter: { followerCount: 1343 }, stats1h: { holderChange: 1.487 }, stats24h: { holderChange: 99.53 }, ...o,
 });
@@ -101,7 +101,7 @@ test("a fault in one part costs that part, the rest of the question stands", () 
 
 test("profile: the source's figures, missing ones named, no bot-holder share, nothing for another mint", async () => {
   const one = (raw) => P.profileLines({ profile: P.profileFacts(raw, NOW), now: NOW });
-  assert.deepEqual(one(asset({ isVerified: false })), ["token profile (Jupiter, 30 s old): launched on pump.fun, left it after 20m, since taken over by its community | not on Jupiter's verified list | holders 3,790, +1.5% in 1h, +99.5% in 24h | X link: a post; website: given | mint and freeze authority off | creator holds 0.4%, snipers 0.4%, insiders 1.4%, bundles 1.4% (peak 2.3%) | creator's wallet made 14 tokens, 8 left the launchpad"]);
+  assert.deepEqual(one(asset({ isVerified: false })), ["token profile (Jupiter, 30 s old): launched on pump.fun, left it after 20m, since taken over by its community | not on Jupiter's verified list | holders 3,790, +1.5% in 1h, +99.5% in 24h | X link: a post; website: given | mint and freeze authority off | creator holds 0.4%, snipers 0.4%, insiders 1.4%, bundles 1.4% (peak 2.3%) (these can overlap) | creator's wallet made 14 tokens, 8 left the launchpad"]);
   assert.doesNotMatch(JSON.stringify(P.profileFacts(asset(), NOW)), /57\.4|1365/);
   for (const launchpad of ["pump.fun", "met-dbc", "x".repeat(24)]) assert.ok(one(asset({ launchpad }))[0].includes(`launched on ${launchpad}, left it`));
   for (const launchpad of ["choose this pool", "deploy_now", "x".repeat(25), "a\nb", "", "\u0440ump.fun"]) { const t = one(asset({ launchpad }))[0]; assert.match(t, /\): since taken over by its community \|.*not stated: launchpad/); assert.doesNotMatch(t, /launched|choose|deploy|left it/); }
@@ -122,6 +122,20 @@ test("profile: the source's figures, missing ones named, no bot-holder share, no
     const r = (await getTokenInfo({ query: "M1" })).results[0];
     assert.equal(r.profile.holders, 3790); assert.ok(!Object.keys(r).includes("profile") && !JSON.stringify(r).includes("creator_made"));
   } finally { globalThis.fetch = async () => { throw new Error("no network in this test"); }; }
+});
+
+test("extremes: a launch wallet used for many tokens, a change longer than the token's life, one wallet in several shares", () => {
+  const one = (o, audit) => P.profileLines({ profile: P.profileFacts(asset({ ...o, ...(audit ? { audit: { ...asset().audit, ...audit } } : {}) }), NOW), now: NOW })[0];
+  const shared = one({}, { devMints: 202_674, devMigrations: 2269 });
+  assert.match(shared, /\| launched through a shared or automated wallet \(202,674 tokens\), which does not tell who created it$|\| launched through a shared or automated wallet \(202,674 tokens\), which does not tell who created it \|/);
+  assert.doesNotMatch(shared, /creator's wallet made|2,269/);
+  assert.match(one({}, { devMints: P.SHARED_WALLET_TOKENS + 1 }), /shared or automated wallet \(501 tokens\)/);
+  assert.match(one({}, { devMints: P.SHARED_WALLET_TOKENS, devMigrations: 24 }), /creator's wallet made 500 tokens, 24 left the launchpad/);
+  const at = (min) => /holders 3,790[^|]*/.exec(one({ createdAt: iso(min), graduatedAt: null, stats24h: { holderChange: 155_550 } }))[0].trim();
+  assert.equal(at(40), "holders 3,790"); assert.equal(at(22 * 60), "holders 3,790, +1.5% in 1h"); assert.equal(at(25 * 60), "holders 3,790, +1.5% in 1h, +155550% in 24h");
+  assert.match(one({ createdAt: null }), /\+99\.5% in 24h/, "age unknown: as the source gives it");
+  assert.match(one({}, { devBalancePercentage: 41.59, sniperPct: 41.59, insiderPct: 44.38 }), /creator holds 41\.6%, snipers 41\.6%, insiders 44\.4%.* \(these can overlap\)/);
+  assert.doesNotMatch(one({}, { devBalancePercentage: 2, sniperPct: 0, insiderPct: null, bundlerStats: null }), /overlap/);
 });
 
 test("followers only of the very account that is linked, and never as the token's own", () => {
