@@ -65,6 +65,9 @@ export const RULE_MODE_SPECS = Object.freeze({
   // stop-confirm-shadow.js stopConfirmShadowMode() + config.js load (2026-12-30; no earlier parse).
   // Log only: enforce is not built, so anything but "off" reads as shadow.
   stopConfirmShadowMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
+  // trail-start-shadow.js trailStartShadowMode() + config.js load (2026-12-30; no earlier parse).
+  // Log only: enforce is not built, so anything but "off" reads as shadow.
+  trailStartShadowMode: spec({ allowed: OS, fallback: "shadow", normalize: "strict" }),
   // hold-limit-bounce-shadow.js holdLimitBounceConfig() + config.js load (2026-11-29; no earlier
   // parse). Log only: enforce is not built, so "enforce" and any unknown value read as shadow
   // (config.js keeps a stored "enforce" so index.js can log it once).

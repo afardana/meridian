@@ -42,7 +42,7 @@ export async function runTree(root, books, { steps = 144, segments = 2, agent = 
 export async function runCron(root, seed, userConfig, minutes = 20) {
   const dir = tmp("cron-");
   fs.mkdirSync(path.join(dir, "data"));
-  fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify({ pnlPollIntervalSec: 5, managementIntervalMin: 2, solMode: false, stopLossPct: -15, opportunityEnabled: false, dustSweepEnabled: false, stopConfirmShadowMode: "off", ...userConfig }));
+  fs.writeFileSync(path.join(dir, "data", "user-config.json"), JSON.stringify({ pnlPollIntervalSec: 5, managementIntervalMin: 2, solMode: false, stopLossPct: -15, opportunityEnabled: false, dustSweepEnabled: false, stopConfirmShadowMode: "off", trailStartShadowMode: "off", ...userConfig }));
   const out = path.join(dir, "out.json");
   fs.writeFileSync(path.join(dir, "cfg.json"), JSON.stringify({ root, out, seed, minutes }));
   await node([path.join(WT, "test/cron-jobs-driver.js"), path.join(dir, "cfg.json")], { ...process.env, MERIDIAN_DATA_DIR: path.join(dir, "data"), NODE_TEST_CONTEXT: "" });

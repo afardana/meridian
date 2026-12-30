@@ -1001,6 +1001,7 @@ const toolMap = {
       graceLockShadowDropPct: ["management", "graceLockShadowDropPct"], // pp under that peak that fires it (> 0)
       readingGuardMode: ["management", "readingGuardMode"], // off | shadow — reading guard on non-held positions (log only)
       stopConfirmShadowMode: ["management", "stopConfirmShadowMode"], // off | shadow — stop confirmed on the next reading (log only)
+      trailStartShadowMode: ["management", "trailStartShadowMode"], // off | shadow — higher trailing start by pool fee tier (log only)
       txUnindexedGuardMode: ["management", "txUnindexedGuardMode"], // off | shadow — transaction not yet in Meteora's record (enforce: operator only, user-config.json)
       flowGuardShadowMode: ["management", "flowGuardShadowMode"], // off | shadow — flow guard shadow on non-armed positions (log only)
       holdDownsideAlertEnabled: ["management", "holdDownsideAlertEnabled"],
@@ -1394,6 +1395,7 @@ const toolMap = {
       if (match[0] === "graceLockShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "readingGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       if (match[0] === "stopConfirmShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
+      if (match[0] === "trailStartShadowMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; } // log only: no enforce
       // off | shadow only: enforce makes readings not management-ready (pauses exits) and is set by the
       // operator in user-config.json (read at startup and on hot reload), never by a model.
       if (match[0] === "txUnindexedGuardMode" && !["off", "shadow"].includes(val)) { unknown.push(key); continue; }

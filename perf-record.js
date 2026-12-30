@@ -34,6 +34,7 @@ import { firstEntryRecordFields } from "./first-entry-probation.js";
 import { graceLockShadowRecordField } from "./grace-lock-shadow.js";
 import { readingGuardRecordField } from "./reading-guard-shadow.js";
 import { stopConfirmRecordFields } from "./stop-confirm-shadow.js";
+import { trailStartRecordFields } from "./trail-start-shadow.js";
 import { trailRereadRecordField } from "./trail-reread-shadow.js";
 import { holdLimitBounceRecordField } from "./hold-limit-bounce-shadow.js";
 import { tvlRelativeRecordFields } from "./tvl-relative-exit.js";
@@ -248,6 +249,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     reading_guard_shadow: readingGuardRecordField(tracked), // reading-guard-shadow.js: unexplained-PnL episodes on non-held readings — log only
     trail_reread_shadow: safeTrailRereadRecordField(tracked), // trail-reread-shadow.js: re-read at a trailing first breach vs the live confirmation — log only
     ...stopConfirmRecordFields(tracked, close.close_reason), // stop_confirm_shadow (stop-confirm-shadow.js): a stop confirmed on the next reading vs the live rule — log only; absent without one
+    ...trailStartRecordFields(tracked, close.close_reason), // trail_start_shadow (trail-start-shadow.js): the trailing close a higher start is compared with — log only; absent on other closes
     hold_limit_bounce_shadow: safeBounceRecordField(tracked, close.close_reason), // hold-limit-bounce-shadow.js: close on the first bounce after the hold-limit proof — log only
     flow_guard: flowGuardRecordField(tracked), // flow-guard.js: operator-armed flow stop (params, references, fire details) or null
     flow_guard_shadow: tracked.flow_guard_shadow ?? null, // flow-guard.js shadow: first would-fire of the default thresholds — log only

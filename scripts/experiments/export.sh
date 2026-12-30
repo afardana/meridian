@@ -30,4 +30,10 @@ sudo -u postgres psql -X -q -d meridian -At -c "$Q" 2>/dev/null || echo '[]'
 REMOTE
   python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,list); print('lane',sys.argv[2],len(d))" "$OUT/lane-$T.json.tmp" "$T" && mv "$OUT/lane-$T.json.tmp" "$OUT/lane-$T.json" || echo '[]' > "$OUT/lane-$T.json"
 done
+# Higher trailing start (trail-start-high-fee): the pools' paths after the trailing closes that carry the stamp, for
+# scripts/experiments/trail_start_sim.js. Read-only.
+ssh -o ConnectTimeout=15 "$HOST" 'bash -s' > "$OUT/trail-start-paths.json.tmp" <<'REMOTE' || echo '{"follows":[],"ticks":[]}' > "$OUT/trail-start-paths.json.tmp"
+cd /tmp && sudo -u postgres psql -X -q -d meridian -At -c "with f as (select position_address, pool_address, closed_at, exit_bin, followed_until from post_close_follows where position_address in (select r->>'position' from kv_store, jsonb_array_elements(doc->'performance') r where key='lessons' and r ? 'trail_start_shadow')) select json_build_object('follows', (select coalesce(json_agg(f),'[]') from f), 'ticks', (select coalesce(json_agg(t),'[]') from (select pool_address, at, seen, active_bin, bin_step from post_close_ticks k where exists (select 1 from f where f.pool_address=k.pool_address and k.at between f.closed_at and f.followed_until) order by at) t));"
+REMOTE
+python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('trailing closes followed',len(d['follows']),'path rows',len(d['ticks']))" "$OUT/trail-start-paths.json.tmp" && mv "$OUT/trail-start-paths.json.tmp" "$OUT/trail-start-paths.json"
 echo "exported to $OUT"

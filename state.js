@@ -27,12 +27,13 @@ import { mergeStraddleLeftover } from "./straddle-flow.js";
 import { mergeStraddleDecision } from "./straddle-decision.js";
 import { evaluateFirstEntryProbation, firstEntryProbationReason } from "./first-entry-probation.js";
 import { evaluateMaxHold, maxHoldConfig, maxHoldShadowLine, maxHoldShadowRecord } from "./max-hold.js";
-import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct } from "./capital-rebase.js";
+import { rescaleCapitalReferences, settleCapitalRebase, capitalRebaseLine, nextAvgCostBasisBounded, markAvgCostBasisPending, avgCostBasisPendingVerdict, avgCostBasisReadingClean, avgCostBasisNeedsPending, AVG_COST_BASIS_PENDING_MAX_MS, AVG_COST_BASIS_MAX_DIFF_FRAC, effectiveAvgCostBasis, avgCostBasisPnlPct, rowPctBaseSol } from "./capital-rebase.js";
 import { advanceTrailStraddleShadow, noteTrailStraddleShadowFire as stampTrailStraddleShadowFire } from "./trail-straddle-shadow.js";
 import { advanceGraceShadow, finishGraceShadow, graceShadowRecordField, resetGraceShadowForCapital } from "./grace-shadow.js";
 import { advanceGraceLockShadow, finishGraceLockShadow, interruptGraceLockShadow, graceLockShadowLine, resetGraceLockShadowForCapital } from "./grace-lock-shadow.js";
 import { advanceReadingGuardShadow, endReadingGuardShadow } from "./reading-guard-shadow.js";
 import { advanceStopConfirmShadow, endStopConfirmShadow } from "./stop-confirm-shadow.js";
+import { trailStartStamp, trailStartLine } from "./trail-start-shadow.js";
 import { advanceTrailRereadShadow, applyTrailRereadToPos, trailRereadWants, hasOpenTrailReread, releaseTrailReread, markTrailRereadSaveFailed, trailRereadNeedsCloseFinalise, noteTrailRereadDroppedAfterClose, trailRereadConfig, trailRereadEnforceBlocker, markTrailRereadEnforceFire, setTrailRereadEnforceFields } from "./trail-reread-shadow.js";
 import { startBounceShadow, advanceBounceShadow, endBounceShadow, isBounceShadowOpen, bounceShadowFireLine, bounceShadowEndLine, BOUNCE_SAVE_EVERY_MS } from "./hold-limit-bounce-shadow.js";
 import { graceWindow } from "./grace-release-shadow.js";
@@ -3315,6 +3316,28 @@ export function noteTrailStraddleShadowFire(position_address, pnlPct, mgmtConfig
   save(state);
   log("trail_straddle_shadow", r.line);
   return r;
+}
+
+/** Higher trailing start, LOG ONLY (trail-start-shadow.js): stamps the live trailing close about to be sent. Never throws. */
+export function noteTrailStartShadowFire(position_address, row, baseFeePct, mgmtConfig = config.management, nowMs = Date.now()) {
+  try {
+    const state = load();
+    const pos = posAt(state, position_address);
+    if (!pos || pos.closed) return null;
+    const stamp = trailStartStamp(pos, row, {
+      baseFeePct,
+      stopPct: Math.max(...Object.values(agentRuleView(pos, mgmtConfig, {}, nowMs).levels)),
+      pctBaseSol: rowPctBaseSol(row, pos.amount_sol, pos, redepositBasisMode(mgmtConfig)),
+    }, mgmtConfig, nowMs);
+    if (!stamp) return null;
+    pos.trail_start_shadow = stamp;
+    save(state);
+    log("trail_start_shadow", trailStartLine(pos.pool_name || position_address, stamp));
+    return stamp;
+  } catch (e) {
+    log("state_warn", `[TRAIL_START_SHADOW] ${position_address}: ${e.message}`);
+    return null;
+  }
 }
 
 /** Perf-record fields of the two 2026-10-19 shadows (three record sites, tools/dlmm.js). */

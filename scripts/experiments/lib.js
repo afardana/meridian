@@ -62,6 +62,8 @@ export const ownerOf = (r) => (r?.adopted ? "operator" : "bot");
 // derived from close_reason — exitFamilyOf) is one of exit_family, with since ≤ recorded_at ≤ asOf.
 // Optional tvl_lane: "degen" | "normal" (2026-12-27): only records STAMPED with that lane (never a
 // derived one), scouts left out.
+// Optional trail_start: { start, min_fee } (2026-12-30): records whose trail_start_shadow says that trailing
+// start would have held on, in pools with a base fee of at least min_fee %.
 // Second source (2026-11-27, fresh-top-lane): { source: "lane_paper_trades", lane: "paper" |
 // "operator", status?: "ended" | "open", since?: ISO } counts the lane's paper-trade rows
 // (fresh-lane-paper.js) — by ended_at when status is "ended" (the pass rule grades only ended
@@ -79,7 +81,8 @@ export function countSpecError(spec) {
     if (!COUNT_LANES.includes(spec.lane)) return `count.lane must be one of ${COUNT_LANES.join(" | ")}`;
     if (spec.status !== undefined && !["ended", "open"].includes(spec.status)) return "count.status must be ended | open";
   } else {
-    for (const k of Object.keys(spec)) if (!["source", "population", "exit_family", "since", "tvl_lane"].includes(k)) return `unknown count key ${k}`;
+    for (const k of Object.keys(spec)) if (!["source", "population", "exit_family", "since", "tvl_lane", "trail_start"].includes(k)) return `unknown count key ${k}`;
+    if (spec.trail_start !== undefined && !(Number(spec.trail_start?.start) > 0 && Number(spec.trail_start?.min_fee) >= 0)) return "count.trail_start needs start and min_fee";
     if (spec.tvl_lane !== undefined && !["degen", "normal"].includes(spec.tvl_lane)) return "count.tvl_lane must be degen | normal";
     if (!COUNT_POPULATIONS.includes(spec.population)) return `count.population must be one of ${COUNT_POPULATIONS.join(" | ")}`;
     if (spec.exit_family !== undefined) {
@@ -99,6 +102,7 @@ function countMatches(spec, r) {
     // (isStampedBotLane).
     if (!(spec.population === "bot" ? isStampedBotLane(r, spec.tvl_lane) : isStampedLane(r, spec.tvl_lane))) return false;
   } else if (!inPopulation({ population: spec.population }, r)) return false;
+  if (spec.trail_start !== undefined && !(r?.trail_start_shadow?.held_starts?.includes(spec.trail_start.start) && r.trail_start_shadow.base_fee_pct >= spec.trail_start.min_fee)) return false;
   const fams = spec.exit_family === undefined ? null : Array.isArray(spec.exit_family) ? spec.exit_family : [spec.exit_family];
   return !fams || fams.includes(exitFamilyOf(r));
 }

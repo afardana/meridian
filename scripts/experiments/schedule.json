@@ -46,6 +46,14 @@
       "on_met": "proposal to the operator (no enforce path exists; never automatic); drop at 25 when A does not gain or does not beat a stop 1.5 pp tighter; 2027-03-30 under 25 → closed insufficient",
       "on_met_kind": "proposal", "operator_question": null
     },
+    "trail-start-high-fee": {
+      "by": "replay", "recheck_days": 14,
+      "how": "after export.sh: node scripts/experiments/trail_start_sim.js --input .experiments/status/performance.json --paths .experiments/status/trail-start-paths.json; pass rule in docs/experiments/trail-start-high-fee.md",
+      "need": { "metric": "trailing closes in pools with a base fee >= 5 % that a 4 % start would have held on (counted from the stamps; the grade also needs the pool's path)", "target": 15, "count": { "population": "bot_and_operator", "exit_family": "trailing_tp", "trail_start": { "start": 4, "min_fee": 5 } } },
+      "time_arm": "2027-06-30", "report_by": "2027-03-31",
+      "on_met": "proposal to the operator (no enforce path exists; never automatic); drop at 15 with a sum at or under 0; 2027-06-30 under 15 → closed insufficient",
+      "on_met_kind": "proposal", "operator_question": null, "config_keys": ["trailStartShadowMode"]
+    },
     "flow-guard": {
       "by": "grader", "recheck_days": 1,
       "need": { "metric": "shadow would-fires (default flow thresholds, non-armed positions)", "target": 15 },

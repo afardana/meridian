@@ -86,7 +86,7 @@ Object.assign(config.management, {
   outOfRangeWaitMinutesBelow: 20, outOfRangeWaitMinutesAbove: 25, outOfRangeBinsToClose: 50, outOfRangeBinsToCloseUnfilled: 25,
   minFeePerTvl24h: 1, minAgeBeforeYieldCheck: 10, lowYieldPersistMinutes: 0, lowYieldClaimQuietMinutes: 0, lowYieldVerifyMinutes: 0, adoptGraceMinutes: 0,
   maxHoldMode: "enforce", maxHoldMinutes: 240, tvlFloorExitMode: "off", closeEffGateEnabled: false, adoptedProfitGraceMinutes: 20, harvestStraddleGraceMinutes: 15,
-  trailRereadShadowMode: "off", stopConfirmShadowMode: "off", roundTripFrozenTicks: 4,
+  trailRereadShadowMode: "off", stopConfirmShadowMode: "off", trailStartShadowMode: "off", roundTripFrozenTicks: 4,
 });
 Object.assign(config.management, cfg.management);
 config.screening.smartExodusAlertEnabled = false;
