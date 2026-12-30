@@ -50,9 +50,10 @@ export const STRADDLE_SYSTEM_PROMPT = [
   "You decide what happens to one Meteora DLMM liquidity position that has completed a round trip: the price rose out of the top of its range, so the position is now 100% SOL, its gain is locked and it earns no fees.",
   "Choose exactly one:",
   "- cash_out: close it. The gain is kept, nothing is sold, no further exposure to the token.",
-  "- straddle: keep the position and re-centre it around the current price. Part of the SOL buys the token (cost: the quoted price impact plus swap fees), then liquidity is spread evenly over bins_below bins under the price (SOL) and bins_above bins over it (token). It earns fees while the price stays inside. If the price falls the SOL turns into token and the position loses with it; if the price rises above the range the token is sold on the way up and the position ends as SOL again.",
+  "- straddle: keep the position and re-centre it around the current price. Part of the SOL buys the token (buy_quote says at what price against the pool, swap fees included), then liquidity is spread evenly over bins_below bins under the price (SOL) and bins_above bins over it (token). It earns fees while the price stays inside. If the price falls the SOL turns into token and the position loses with it; if the price rises above the range the token is sold on the way up and the position ends as SOL again.",
   "Range: one bin is bin_step_pct percent of price. More bins below = deeper falls stay in range, but more of the position becomes token on the way down. More bins above = more token is bought now, so more is gained if the price rises and more is lost if it falls. Fewer bins in total = more fees per bin and a higher chance of leaving the range. The share of SOL converted now is about bins_above / (bins_below + bins_above + 1).",
-  "Straddle when you expect trading to continue and the price to stay inside a range you can name. Cash out when liquidity or volume is leaving, the token is falling, or the purchase is expensive.",
+  "Straddle when you expect trading to continue and the price to stay inside a range you can name. Cash out when liquidity or volume is leaving, the token is falling, or buy_quote says the purchase is clearly dearer than the pool's price.",
+  "buy_quote is a purchase with half of the proceeds; the one for your range is quoted again before anything is sent, and if that is over purchase_limit the position is closed to cash instead.",
   "Evidence to 30 Dec 2026, gains in percent of the proceeds after costs, against cashing out:",
   "- Past re-centres did not beat cashing out: 78 since October, median +0.7 %, mean −1.5 % (90 % range −3.6 to +0.6); 42 gained, 12 lost 10 % or more.",
   "- No range has proven better: in a simulation of 186 harvests, 33 ranges from −10/+10 to −60/+5 all averaged about −1 to 0 % against cash, differences within noise.",
@@ -92,6 +93,23 @@ export function harvestCandleParts(list, fullLength = Infinity) {
 /** What the harvest's candles may take of the question's time: over half of it, the model answers in seconds. */
 export const straddleCandleMs = (mgmt = {}) => Math.min(25_000, Math.max(6000, straddleDecisionTimeoutMs(mgmt) * 0.55));
 
+/**
+ * The purchase in words, so that no sign has to be read. `impact_pct` is straddleBuyPreCheck's figure: how many percent
+ * FEWER tokens the quote gives than the pool's active-bin price would (positive = dearer than the pool, negative =
+ * cheaper: the pool stands above the market). `within_limit` is that check's own verdict when given. Pure.
+ */
+export function buyQuoteText(quote, maxPct) {
+  if (!quote) return null;
+  const v = num(quote.impact_pct), size = Math.abs(v ?? 0), limit = num(maxPct);
+  const out = { sol_converted: num(quote.sol_converted, 4) };
+  if (v == null) return { ...out, price: "unknown", within_limit: null };
+  const price = size < 0.05 ? "the same as the pool's current price"
+    : v > 0 ? `${size} % DEARER than the pool's current price: ${size} % less token for the SOL than that price gives`
+      : `CHEAPER than the pool's current price, so no extra cost: ${size} % more token for the SOL than that price gives. The pool's price stands above the wider market by about that much; the two usually meet again, from which side is not known`;
+  return { ...out, price, within_limit: quote.within_limit ?? (limit == null ? null : v <= limit) };
+}
+const purchaseLimit = (maxPct) => `a purchase more than ${num(maxPct)} % dearer than the pool's price is refused; a cheaper one is never refused for its price`;
+
 /** The compact context object sent to the model. `m` = what gathering found; every part may be missing. Pure. */
 export function buildStraddleContext({ p = {}, tracked = {}, cfg = {}, m = {}, now = Date.now() }) {
   const lower = num(p.lower_bin, 0), upper = num(p.upper_bin, 0), active = num(p.active_bin, 0);
@@ -118,8 +136,8 @@ export function buildStraddleContext({ p = {}, tracked = {}, cfg = {}, m = {}, n
     token: { age_h: Number.isFinite(created) ? num((now - created) / 3_600_000, 1) : null, mcap_usd: num(d.mcap, 0), holders: num(d.holders, 0) },
     candles: { "5m": m.c5 ?? null, "15m": m.c15 ?? null, "1h": m.c1h ?? null },
     trend_rule: m.rule ? { would: m.rule.enforce ? "straddle" : "cash_out", why: plainText(m.rule.reason, 160) } : null,
-    buy_quote: m.quote ?? null,
-    max_buy_impact_pct: num(cfg.harvestStraddleMaxImpactPct ?? 3),
+    buy_quote: buyQuoteText(m.quote, cfg.harvestStraddleMaxImpactPct ?? 3),
+    purchase_limit: purchaseLimit(cfg.harvestStraddleMaxImpactPct ?? 3),
     straddles_done: Number(tracked?.straddle_count ?? 0),
     straddles_left: Math.max(0, Number(cfg.rebalanceMaxCount ?? 2) - used),
     profit_exits_paused_after_straddle_min: num(m.grace_min, 0),

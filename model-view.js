@@ -27,6 +27,25 @@ export function solNamed(value, solMode) {
   return out;
 }
 
+// Signed costs: under zero the purchase was cheaper than the pool's price. A model reads "cost -0.4" as a cost.
+const SAVED = new Map([
+  ["entry_cost_sol", "entry_bought_under_pool_price_sol"], ["entry_cost_pct", "entry_bought_under_pool_price_pct"], ["net_cost_est_pct", "net_saving_est_pct"],
+  ["buy_impact_pct", "buy_cheaper_than_pool_price_pct"], ["buy_order_impact_pct", "buy_order_cheaper_than_pool_price_pct"],
+]);
+/** A negative cost under a name that says so, as a positive figure; the same object when there is none. */
+export function costsNamed(value) {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) { const out = value.map(costsNamed); return out.some((v, i) => v !== value[i]) ? out : value; }
+  let changed = false;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    const saved = typeof v === "number" && v < 0 && SAVED.has(k), next = saved ? -v : costsNamed(v);
+    out[saved ? SAVED.get(k) : k] = next;
+    changed ||= next !== v;
+  }
+  return changed ? out : value;
+}
+
 // Tools whose results are such rows. Others (wallet balances, simulations, pool data) hold real dollars.
 const SOL_TOOLS = new Set(["get_my_positions", "get_wallet_positions", "get_position_pnl", "claim_fees", "close_position", "rebalance_position"]);
 
@@ -71,7 +90,8 @@ export function toolResultForModel(tool, result, { solMode = false, screeningWin
   try {
     if (tool === "get_top_candidates") return candidates(result, screeningWindow);
     if (tool === "get_performance_history") return performanceHistory(result);
-    return SOL_TOOLS.has(tool) ? solNamed(result, solMode) : result;
+    if (tool === "deploy_position") return costsNamed(result);
+    return SOL_TOOLS.has(tool) ? costsNamed(solNamed(result, solMode)) : result;
   } catch { return result; }
 }
 

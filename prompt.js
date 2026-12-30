@@ -16,7 +16,7 @@ import { degenPromptSentence } from "./tvl-lane.js";
 import { runupEntryConfig, runupPromptSentence } from "./runup-entry.js";
 import { AGENT_KEYS } from "./position-agent-gate.js";
 import { jsonForModel } from "./market-pnl.js";
-import { performanceSummaryForModel, solNamed } from "./model-view.js";
+import { costsNamed, performanceSummaryForModel, solNamed } from "./model-view.js";
 import { trackedLpWalletCount } from "./smart-wallets.js";
 
 // The degen-lane settings (tvl-lane.js) are mechanical: no model decision needs them, so they are
@@ -54,7 +54,7 @@ export function buildSystemPrompt(agentType, portfolio, positions, stateSummary 
   const envBlock = env ? `${env}\n\n` : "";
   // Fields named *_usd that hold SOL under solMode are named *_sol for the model (model-view.js).
   const solMode = !!config.management.solMode;
-  positions = solNamed(positions, solMode);
+  positions = costsNamed(solNamed(positions, solMode));
   stateSummary = solNamed(stateSummary, solMode);
   // With no tracked wallet the smart-wallet signal can never appear: nothing is said about it.
   const wallets = trackedLpWalletCount() > 0;

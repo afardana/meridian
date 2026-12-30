@@ -201,7 +201,7 @@ test("each read: units and windows, small, no holder share of bots, foreign text
   const m = await get("get_pool_memory");
   assert.deepEqual([m.closes, m.won_pct, m.last_closes[0].closed, m.last_closes[0].held_min, m.notes_untrusted.length], [3, 67, "2h ago", 41, 1]); assert.equal(m.last_closes[0].reason_untrusted.length, 90);
   const l = await get("study_top_lpers"); assert.deepEqual(l.lps, [{ width_bins: 61, hold_h: 1.8, won_pct: 92, open_pnl_pct: 3.7, open_sol: 4.2, shape: "Spot" }]); assert.ok(!JSON.stringify(l).includes(OTHER));
-  const sim = await get("simulate_pool", { downside_pct: -40 }); assert.deepEqual([sim.downside_pct, sim.bins_below], [40, 51]); assert.ok(sim.in_range_share_24h > 0);
+  const sim = await get("simulate_pool", { downside_pct: -40 }); assert.deepEqual([sim.downside_pct, sim.bins_below], [40, 51]); assert.ok(sim.in_range_share_24h > 0); assert.ok(sim.loss_at_adverse_move_pct > 0, "a loss is a positive figure");
   for (const [n, a] of [["get_price_history", { timeframe: "3m" }], ["get_price_history", { timeframe: "toString" }], ["get_pool_detail", { timeframe: "1h&x=1" }], ["get_pool_detail", { timeframe: ["1h"] }], ["simulate_pool", {}], ["simulate_pool", { downside_pct: "x" }], ["simulate_pool", { downside_pct: 99 }], ["simulate_pool", { downside_pct: Infinity }]]) assert.ok((await get(n, a)).not_available, JSON.stringify([n, a]));
   const empty = D.createResearchReads({ candles: async () => ({ ok: true, candles: [] }), holders: async () => ({ holders: [] }), poolsOfMint: async () => [], poolRows: async () => [], memory: () => ({ known: false }), lpStudy: async () => null });
   const e = session({ reads: empty });
@@ -529,9 +529,13 @@ for (const BASE of BASES) test(`mode off equals ${BASE}: requests, tools, waits,
   fs.symlinkSync(fs.realpathSync(`${ROOT}node_modules`), `${dir}/node_modules`);
   const prompts = (root) => { const data = fs.mkdtempSync(path.join(os.tmpdir(), "research-data-")); tmp.push(data); return execFileSync(process.execPath, [`${ROOT}test/env-snapshot-driver.js`, root], { cwd: root, encoding: "utf8", maxBuffer: 1e8, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, MERIDIAN_DATA_DIR: data } }).split("@@")[1]; };
   const want = prompts(dir); assert.ok(want.length > 60_000);
-  // Against the older one without the last two: the harvest question's prompt and facts changed on purpose on 2026-12-30 (test/env-snapshot.test.js).
-  const same = BASE === BASES[0] ? [0, -2] : [0];
-  assert.deepEqual(JSON.parse(prompts(ROOT)).slice(...same), JSON.parse(want).slice(...same));
+  // Without the last two: the harvest question's prompt and facts changed on purpose on 2026-12-30 (test/env-snapshot.test.js).
+  const here = JSON.parse(prompts(ROOT)), there = JSON.parse(want);
+  assert.deepEqual(here.slice(0, -2), there.slice(0, -2));
+  if (BASE === BASES[1]) { // since then only what it says about the purchase
+    const rest = (text) => text.split("\n").filter((l) => !/^- straddle: |^Straddle when |^buy_quote is /.test(l));
+    assert.deepEqual(rest(here.at(-2)), rest(there.at(-2)));
+  }
   const many = calls(...Array.from({ length: 5 }, (_, i) => call("get_pool_memory", { pool_address: `P${i}`, x: 1 }, `c${i}`)), call("get_price_history", { pool_address: A }, "no"));
   const plain = { ...RUN, tools: { deploy_position: { result: { success: true } } } };
   const norm = (o) => JSON.stringify({ ...o, walls: null }).replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?/g, "T").replace(/\d\d:\d\d WIB/g, "W").replace(/(wall_ms=)\d+/g, "$1N").replace(/after \d+\.\ds/g, "after Ns").replace(/127\.0\.0\.1:\d+|gateway\.example:\d+/g, "H").replace(/llmfb-[A-Za-z0-9]+/g, "D").replace(/\(\d+ms\)/g, "(N)");

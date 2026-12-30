@@ -77,6 +77,29 @@ test("the question: compact, names cleaned, unknown parts are null", () => {
   assert.equal(D.summarizeCandles([]), null);
 });
 
+test("the purchase reaches the model in words: dearer or cheaper, by how much, inside the limit or not; no signed figure", async () => {
+  const { straddleBuyPreCheck } = await import("../tools/dlmm.js");
+  const quote = async (tokens) => { // the pool's price gives 100 tokens for ◎1
+    const r = await straddleBuyPreCheck({ swapSol: 1, solPerBase: 0.01, decX: 6, maxImpactPct: 2, getQuote: async () => ({ out_amount: tokens * 1e6 }) });
+    const c = D.buildStraddleContext({ cfg: { harvestStraddleMaxImpactPct: 2 }, m: { quote: { sol_converted: 1, impact_pct: Math.round(r.impactPct * 100) / 100, within_limit: r.ok } } });
+    assert.doesNotMatch(JSON.stringify([c.buy_quote, c.purchase_limit]), /impact|-\d|−/);
+    assert.equal(c.purchase_limit, "a purchase more than 2 % dearer than the pool's price is refused; a cheaper one is never refused for its price");
+    assert.equal(D.buyQuoteText({ sol_converted: 1, impact_pct: r.impactPct }, 2).within_limit, r.ok); // the same verdict when worked out here
+    return c.buy_quote;
+  };
+  const cheap = await quote(103.43); // Max-SOL 2026-12-30: impact −3.43, read as "exceeds 2% max"
+  assert.deepEqual([cheap.within_limit, cheap.sol_converted], [true, 1]);
+  assert.match(cheap.price, /^CHEAPER than the pool's current price, so no extra cost: 3\.43 % more token .*stands above the wider market/);
+  const dear = await quote(96.57);
+  assert.deepEqual([dear.within_limit, dear.price], [false, "3.43 % DEARER than the pool's current price: 3.43 % less token for the SOL than that price gives"]);
+  assert.equal((await quote(98.5)).within_limit, true);
+  assert.equal((await quote(100.01)).price, "the same as the pool's current price");
+  assert.deepEqual(D.buildStraddleContext({ m: { quote: { sol_converted: 0.5, impact_pct: null } } }).buy_quote, { sol_converted: 0.5, price: "unknown", within_limit: null });
+  assert.equal(D.buildStraddleContext({}).buy_quote, null);
+  assert.doesNotMatch(D.STRADDLE_SYSTEM_PROMPT, /impact/);
+  assert.match(D.STRADDLE_SYSTEM_PROMPT, /over purchase_limit the position is closed to cash instead/);
+});
+
 // ── The state machine ────────────────────────────────────────────────────────
 const HARVEST = { action: "ROUND_TRIP_HARVEST", rule: "round_trip", family: "harvest", reason: "Round-trip complete: 11 bins above range" };
 const row = (addr, o = {}) => ({ position: addr, pool: "POOL", pair: `${addr}-SOL`, pnl_pct: 3.2, active_bin: -420, lower_bin: -500, upper_bin: -431, bin_step: 100, total_value_sol: 1.03, ...o });

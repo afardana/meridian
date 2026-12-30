@@ -339,12 +339,16 @@ test("mode off: every prompt equals the base commit's, to the byte", (t) => {
   assert.ok(base.length > 60_000, `${base.length}`);
   const [a, b] = [JSON.parse(here), JSON.parse(base)]; // throws when the output was cut
   // The last two are the harvest question: its prompt states the re-centre study since 2026-12-30 and its facts carry
-  // `past_recentres` (test/recentre-history.test.js); everything else stays as in the base commit.
+  // `past_recentres` (test/recentre-history.test.js), and the purchase is told in words
+  // (test/straddle-llm-decision.test.js); everything else stays as in the base commit.
   assert.equal(a.length, b.length);
   assert.deepEqual(a.slice(0, -2), b.slice(0, -2));
-  const { past_recentres, ...facts } = JSON.parse(a.at(-1));
+  const { past_recentres, purchase_limit, buy_quote, ...facts } = JSON.parse(a.at(-1));
+  const { max_buy_impact_pct, buy_quote: figures, ...was } = JSON.parse(b.at(-1));
   assert.equal(past_recentres, null);
-  assert.deepEqual(facts, JSON.parse(b.at(-1)));
+  assert.deepEqual(facts, was);
+  assert.match(purchase_limit, new RegExp(`^a purchase more than ${max_buy_impact_pct} % dearer`));
+  assert.equal(buy_quote?.sol_converted, figures?.sol_converted);
 });
 
 test("wiring: the reads start before the deploy checks and are collected after them; exits are not in this path", () => {

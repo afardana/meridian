@@ -1051,7 +1051,7 @@ async function gatherStraddleContext({ p, tracked, quote, proceeds, candles }) {
         swapSol: sol, solPerBase, decX: p.token_x_decimals, maxImpactPct: Number(cfg.harvestStraddleMaxImpactPct ?? 3),
         getQuote: (amount) => getSwapQuote({ input_mint: config.tokens.SOL, output_mint: tracked.base_mint, amount, skip_taker: true }),
       });
-      return { sol_converted: sol, impact_pct: r.impactPct == null ? null : Math.round(r.impactPct * 100) / 100 };
+      return { sol_converted: sol, impact_pct: r.impactPct == null ? null : Math.round(r.impactPct * 100) / 100, within_limit: r.impactPct == null ? null : r.ok === true };
     }) : null,
   ]);
   const row = h1 || h24 || {};

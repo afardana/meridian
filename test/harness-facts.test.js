@@ -191,6 +191,16 @@ test("decision log: repeated skips are one entry with a count; anything else sta
   assert.equal(skip("Insufficient SOL (0.1 < 0.5)").count, undefined);
 });
 
+test("a cost under zero reaches a model under a name that says so; positive costs and the caller's object are untouched", () => {
+  const rows = { positions: [{ entry_cost_sol: -0.004, entry_cost_pct: -0.4, net_cost_est_pct: -0.1, exit_cost_est_pct: 0.3, pnl_pct: -2 }] }, before = structuredClone(rows);
+  const want = { positions: [{ entry_bought_under_pool_price_sol: 0.004, entry_bought_under_pool_price_pct: 0.4, net_saving_est_pct: 0.1, exit_cost_est_pct: 0.3, pnl_pct: -2 }] };
+  for (const solMode of [true, false]) assert.deepEqual(V.toolResultForModel("get_my_positions", rows, { solMode }), want);
+  assert.deepEqual(rows, before);
+  assert.deepEqual(V.toolResultForModel("deploy_position", { runup_entry: { buy_impact_pct: -1.2, buy_order_impact_pct: 0.3 } }), { runup_entry: { buy_cheaper_than_pool_price_pct: 1.2, buy_order_impact_pct: 0.3 } });
+  const paid = { entry_cost_pct: 0.4, a: [{ entry_cost_sol: 0 }] };
+  assert.equal(V.costsNamed(paid), paid);
+});
+
 test("units: SOL-carrying *_usd fields reach a model as *_sol, real dollars and other tools' data untouched", () => {
   const row = { unclaimed_fees_usd: 0.03, unclaimed_fees_true_usd: 5, pnl_usd: 1, pnl_sol: 2, liq_x_usd: 9, sub: [{ total_value_usd: 3 }] };
   const before = structuredClone(row);
