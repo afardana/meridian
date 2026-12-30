@@ -1,4 +1,4 @@
-// Last screening verdict of the model, kept in memory so that a "screening skipped" report
+// Last screening verdict of the model, kept in memory (and in decline-store.js for a restart) so that a "screening skipped" report
 // (declined-set fingerprint / verdict cache) does not erase what the model decided and why.
 // Display only: nothing here feeds a screening decision. Leaf module.
 import { fmtWib } from "./wib-time.js";
@@ -49,6 +49,9 @@ export function noteScreenVerdict({ at, text, deployed = false, candidates = [],
     return false;
   }
 }
+
+export const lastScreenVerdict = () => _last;
+export function restoreScreenVerdict(v) { if (v) _last = v; }
 
 export function resetScreenVerdict() {
   _last = null;

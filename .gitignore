@@ -78,6 +78,9 @@ fresh-lane-pending.json
 # Profit-skimmer send journal (append-only; the record of every skim sent — never delete by hand)
 skim-journal.jsonl
 flow-readings.jsonl
+# What the screener declined, for the next start (decline-store.js)
+screening-declines.json
+screening-declines.json.tmp
 # Run-up entries whose purchase is not settled yet (runup-pending.js)
 runup-pending.json
 runup-pending.json.corrupt-*

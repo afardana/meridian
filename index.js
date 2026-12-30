@@ -147,7 +147,7 @@ import { snapshotAgeMs } from "./position-read-coordinator.js";
 import { pollerSlotGate } from "./valuation-slot.js";
 import { runLedgerTruth } from "./ledger-truth.js";
 import { isManualOwner, ownerTag, tagPair } from "./owner-tag.js";
-import { tokenBestScore, tokenScoreText } from "./same-token-pool.js";
+import { deployRefusalEntries, onDeployRefusal, restoreDeployRefusals, tokenBestScore, tokenScoreText } from "./same-token-pool.js";
 import { isMintClosing } from "./mint-reservation.js";
 import { runupBuySignature } from "./runup-entry.js"; // two-sided entry after a price rise
 import { degenLaneConfig, graceMinutesFor } from "./tvl-lane.js";
@@ -162,7 +162,8 @@ import { createTrailRereadEnforcer } from "./trail-reread-enforce.js"; // trailR
 import { holdLimitBounceConfig } from "./hold-limit-bounce-shadow.js";
 import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
-import { noteScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
+import { lastScreenVerdict, noteScreenVerdict, restoreScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
+import { createDeclineWriter, readDeclines } from "./decline-store.js";
 import { decisionFeed, recentLlmDecisions, withFallbackLabels } from "./llm-decision-feed.js"; // record only; registers its doc store
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
@@ -1329,7 +1330,7 @@ let _screeningLastTriggered = 0; // epoch ms — prevents management from spammi
 // remember its fingerprint and skip re-asking the LLM about the IDENTICAL set for
 // opportunity.retriggerCooldownMin. Any change in the set (new pool, one drops out)
 // changes the fingerprint and re-enables the LLM immediately. Covers all trigger paths
-// (cron, post-management, opportunity poll). In-memory — clears on restart.
+// (cron, post-management, opportunity poll). In memory; decline-store.js brings it back after a restart.
 let _lastDeclinedCandidates = { fp: null, at: 0 };
 // Per-pool NO-DEPLOY verdict cache (Charon decision-cache pattern, 2026-07-30).
 // Finer-grained sibling of the fingerprint suppressor above: that one only skips
@@ -1339,9 +1340,27 @@ let _lastDeclinedCandidates = { fp: null, at: 0 };
 // invalidate a verdict). Cuts redundant LLM burn during droughts where the same
 // 1-3 pools cycle through screening for hours (claude-cli plan quota). Entries
 // only written on a genuine judgment decline (not no-tool fallbacks, not failed
-// deploy attempts); cleared entirely on any successful deploy. In-memory.
+// deploy attempts); cleared entirely on any successful deploy. In memory, restored as above.
 const _refusalMemory = new Map(); // pool → Map refusal → last seen: WOULD BE REFUSED marks the model was shown (screening-skip.js)
 const _verdictCache = new Map(); // pool_address → { at, mcap, holders, name }
+let saveDeclines = () => {}; // the agent process alone writes the file (keepDeclines); a CLI run must not replace it
+/** At start: what the process before this one was still waiting out, and from now on a copy for the next one. */
+function keepDeclines() {
+  const kept = readDeclines({ cooldownMin: config.opportunity.retriggerCooldownMin, verdictTtlMin: config.screening.verdictCacheTtlMin });
+  if (kept.declined.fp) _lastDeclinedCandidates = kept.declined;
+  for (const [pool, v] of kept.verdicts) _verdictCache.set(pool, v);
+  for (const [pool, seen] of kept.refusals) _refusalMemory.set(pool, seen);
+  restoreDeployRefusals(kept.marks);
+  restoreScreenVerdict(kept.last);
+  const n = kept.verdicts.length + kept.marks.length + (kept.declined.fp ? 1 : 0);
+  if (n) log("startup", `[SCREEN_DECLINES] restored: ${kept.declined.fp ? `a set declined ${Math.round((Date.now() - kept.declined.at) / 60_000)} min ago` : "no declined set"}, ${kept.verdicts.length} pool verdict(s), ${kept.marks.length} pool(s) refused at deploy`);
+  saveDeclines = createDeclineWriter(
+    () => ({ declined: _lastDeclinedCandidates, verdicts: _verdictCache, refusals: _refusalMemory, marks: deployRefusalEntries(), last: lastScreenVerdict() }),
+    { onError: (e) => log("cron_warn", `[SCREEN_DECLINES] not saved: ${e.code || e.message}`) },
+  );
+  onDeployRefusal(() => saveDeclines());
+}
+if (isMain) keepDeclines();
 // The early run of the two checks above (efficiency review L1) skips only when at least this much
 // of the cooldown / verdict window remains, because it runs before work the late run waits for:
 // the active-bin reads (getPool → DLMM.create through the RPC pool, 15 s per endpoint attempt with
@@ -3333,6 +3352,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     if (preview.skip) {
       rememberRefusals({ passing, checks, memory: _refusalMemory, declined: false, now: Date.now() });
       markPreviewRefusals(passing.map((c) => c.pool), checks, { onlyExpired: true });
+      saveDeclines();
       screenReport = reportScreeningSkip({ kind: "preview_refused", refused: preview.refused, checks, passing });
       recordFunnel();
       return screenReport;
@@ -3423,6 +3443,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       // Display only: remember the model's answer so later "skipped" reports can show it.
       noteScreenVerdict({ at: Date.now(), text: content, deployed: deployedThisCycle, candidates: passing, took: llmTiming.took() });
     }
+    saveDeclines(); // not waited for
     if (gateRefusal?.reason && outcome.decision) Object.assign(outcome.decision, { summary: "Deploy kept back by the system", reason: gateRefusal.reason });
     if (outcome.decision) {
       appendDecision({

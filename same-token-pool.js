@@ -183,10 +183,11 @@ export function higherFeePoolNote({ name, mint, pool, feePct }, now = Date.now()
   return `[POOL_FEE_PREF] ${name}: deploying into the ${pct(feePct)} % pool while an eligible ${pct(best)} % pool of the same token exists`;
 }
 
-// ── Pools the deploy check refused on a threshold of their own (in memory, lost on restart) ──
+// ── Pools the deploy check refused on a threshold of their own (in memory; decline-store.js keeps a copy for a restart) ──
 export const DEPLOY_REFUSAL_TTL_MS = 30 * 60_000;
 const DEPLOY_REFUSAL_MAX = 100;
 const _refused = new Map(); // pool → { at, reason }
+let _onRefusal = null;
 
 /** The live refusal of a pool, { at, reason }, or null. */
 export function deployRefusalOf(pool, now = Date.now()) {
@@ -206,6 +207,7 @@ export function noteDeployRefusal({ name, pool, mint, feePct, reason }, now = Da
   _refused.delete(pool); // re-insert: oldest first
   _refused.set(pool, { at: now, reason: String(reason) });
   if (_refused.size > DEPLOY_REFUSAL_MAX) _refused.delete(_refused.keys().next().value);
+  _onRefusal?.();
   if (now - _eligible.at > ELIGIBLE_POOLS_TTL_MS) return null;
   const pools = _eligible.byMint.get(mint) || [];
   if (!pools.some((o) => o.pool !== pool && !deployRefusalOf(o.pool, now))) return null;
@@ -213,4 +215,9 @@ export function noteDeployRefusal({ name, pool, mint, feePct, reason }, now = Da
   return `[POOL_FEE_PREF] ${name}: the ${fee == null ? "" : `${pct(fee)} % `}pool was refused at deploy (${reason}) — using the token's next eligible pool for 30 min`;
 }
 
-export function _resetDeployRefusalsForTests() { _refused.clear(); }
+/** For decline-store.js: the marks as [pool, { at, reason }], put back after a restart, and told of each new one. */
+export const deployRefusalEntries = () => [..._refused];
+export function restoreDeployRefusals(entries) { for (const [pool, e] of entries) _refused.set(pool, e); }
+export function onDeployRefusal(fn) { _onRefusal = fn; }
+
+export function _resetDeployRefusalsForTests() { _refused.clear(); _onRefusal = null; }

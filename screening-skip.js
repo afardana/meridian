@@ -119,7 +119,7 @@ export function screeningSkipDecision({
 
 // ── After the deploy check of each candidate (2026-12-29) ────────────────────────────────────
 export const REFUSAL_MEMORY_MAX = 300;
-const REFUSAL_MEMORY_MS = 24 * 60 * 60_000;
+export const REFUSAL_MEMORY_MS = 24 * 60 * 60_000;
 
 /** A refusal without its figures: "tx/min 1.32 …" and "tx/min 0.12 …" are the same status. */
 export const refusalKey = (reason) => String(reason ?? "").replace(/\d[\d.,]*/g, "#");
