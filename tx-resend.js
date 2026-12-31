@@ -110,6 +110,21 @@ function failedOnChain(signature, status) {
 }
 
 /**
+ * An error every caller can read. web3.js `sendAndConfirmTransaction` normally throws a
+ * SendTransactionError for a transaction that landed with an error, but when its first
+ * status read already shows the failure it rejects with the chain's RAW error
+ * value (`{"InstructionError":[3,{"Custom":1}]}` or a string): no message, not an Error. The
+ * straddle's funding retry reads the message, so faucet-SOL (2026-12-31 17:22) was unwound
+ * and closed with "undefined" instead of retried. Such a value becomes the error web3.js
+ * throws otherwise; a real Error (or anything with a message) is returned untouched.
+ */
+export function errorFromSend(e, signature = null) {
+  if (e instanceof Error || (typeof e === "object" && e !== null && typeof e.message === "string" && e.message)) return e;
+  if (!signature) return new Error(`Transaction resulted in an error. Status: (${JSON.stringify({ err: e ?? null })})`);
+  return failedOnChain(signature, { err: e ?? null });
+}
+
+/**
  * Sign `tx` once with a fresh blockhash, send it, and keep sending the same bytes until it is
  * confirmed or expired.
  *

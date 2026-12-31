@@ -5372,6 +5372,7 @@ const DEFAULT_TRAILING_OVERSHOOT_PCT = 0.5;
  * `overshootPct` is the first-breach margin that bypasses consecutive confirmation.
  */
 export function evaluateTrailingTakeProfit(peakPnlPct, currentPnlPct, opts = {}) {
+  if (currentPnlPct == null || currentPnlPct === "") return null; // no reading is not 0 %
   const peak = Number(peakPnlPct);
   const current = Number(currentPnlPct);
   const dropPct = Number(opts.dropPct);

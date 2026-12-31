@@ -2,7 +2,7 @@ import { withActivity } from "../tx-activity.js"; // in-flight count for /comman
 import { createPositionOpGuard } from "../position-op-guard.js"; // one wallet operation per position
 import { walletOps, ownSolProceeds, paceSend } from "../wallet-ops.js"; // exitRulesAlwaysOn: closes run beside a straddle
 import { noteAgentOperation } from "../state.js";
-import { closeResendSettings, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
+import { closeResendSettings, errorFromSend, resendApplies, sendSignedWithResend } from "../tx-resend.js"; // close re-broadcast (efficiency S1)
 import { exitFeeFloorSettings, selectExitFee, buildLbPairIndexTable, exitFeePoolKey, exitFeeFloorShadowLine, providerFeeEstimate } from "../exit-fee-floor.js"; // exit fee floor (efficiency S4)
 import { exitSwapEarlyEnabled, earlyExitSwapDecision, earlyDeclinedLine, settleSleepMs, closedPnlHoldMs, runPostLanding, verifyPositionClosed, cacheFallbackRow } from "../exit-swap-early.js"; // exit swap before the bookkeeping (efficiency S3)
 import {
@@ -602,7 +602,11 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       }
       // Look up the actual fee paid (includes priority fee), with retries.
       return await settledSend(conn, txHash, label, { deferFee: opts?.deferFee === true, slot, keepTx: opts?.keepTx === true, boundRead: opts?.boundRead });
-    } catch (e) {
+    } catch (thrown) {
+      // web3.js can reject with the chain's raw error value (no message, not an Error).
+      let sentSig = null;
+      try { sentSig = tx?.signature ? bs58.encode(tx.signature) : null; } catch { /* unsigned */ }
+      const e = errorFromSend(thrown, sentSig);
       // Capture the broadcast signature so the next attempt's guard can check
       // whether it landed before resubmitting. Expiry/timeout errors carry it on
       // `.signature`; otherwise scrape it from the message ("Signature <sig> …").
