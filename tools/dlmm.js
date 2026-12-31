@@ -95,7 +95,7 @@ import { expectedCloseBaseTokens } from "../exit-swap-wait.js";
 import { parseFeePerTvl24h } from "../fee-per-tvl.js";
 import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
-import { runupLandedAmounts, runupTrackedFields } from "../runup-entry-books.js"; // two-sided run-up entry (2026-12-28)
+import { runupCapitalSol, runupLandedAmounts, runupTrackedFields } from "../runup-entry-books.js"; // two-sided run-up entry (2026-12-28)
 import { straddleStageFlow, stageCLeftover, simulatedFlowRaw } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
 import { deploySlippagePctFrom, slippageToleranceBins, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
@@ -1251,8 +1251,9 @@ export async function trackLandedRunup(rec, signature = null, { bounded = (p) =>
       boughtRaw: buy.raw, sentRaw: deposit.amount_x_raw, decX: rec.dec_x, binStep: rec.bin_step, buildBin: t.active_bin,
     }),
   });
-  if (existing) claimRunupPosition(deposit.position, fields, { amount_sol: t.amount_sol, strategy: t.strategy });
-  else trackPosition({ ...t, amount_x: fields.runup_entry.deposited_tokens, gas_cost_sol: got.fee / 1e9 + (buy.gas_sol || 0), deployed_at: deposit.at, runup_fields: fields });
+  const capital = runupCapitalSol(t.amount_sol, fields);
+  if (existing) claimRunupPosition(deposit.position, fields, { amount_sol: capital, strategy: t.strategy });
+  else trackPosition({ ...t, amount_sol: capital, amount_x: fields.runup_entry.deposited_tokens, gas_cost_sol: got.fee / 1e9 + (buy.gas_sol || 0), deployed_at: deposit.at, runup_fields: fields });
   markPositionsMutated();
   invalidatePositionPnlCache(deposit.position, { poolAddress: rec.pool, signatures: signature ? [signature] : [] });
   requestPositionDiscovery("run-up entry settled");
@@ -1616,7 +1617,7 @@ export async function deployPosition({
   }
   if (runup) totalXLamports = new BN(runup.amount_x_raw);
   // Capital of the position: for a run-up entry the purchase counts too.
-  const capitalSol = runup ? runup.plan.total_sol : finalAmountY;
+  let capitalSol = runup ? runup.plan.total_sol : finalAmountY;
 
   const wallet = getWallet();
   const newPosition = Keypair.generate();
@@ -1756,11 +1757,17 @@ export async function deployPosition({
     // derive the real USD value deterministically from the SOL just deployed —
     // deploys are single-side SOL, so amount_sol × live SOL price is accurate.
     const solPriceNow = getSolPriceUsd();
+    const runupFields = runup ? runupBooks(landedTx) : runupStamp;
+    if (runup) {
+      const inPosition = runupCapitalSol(capitalSol, runupFields);
+      if (inPosition !== capitalSol) log("deploy", `[RUNUP_ENTRY] ${pool_name || pool_address.slice(0, 8)}: the price moved before the deposit landed — the pool did not take ${runupFields.runup_entry.leftover_tokens} of ${runupFields.runup_entry.bought_tokens} bought tokens; they stay in the wallet, capital ◎${capitalSol} → ◎${inPosition}`);
+      capitalSol = inPosition;
+    }
     const initialValueUsdFinal =
       solPriceNow > 0 ? capitalSol * solPriceNow : (initial_value_usd ?? null);
-    const runupFields = runup ? runupBooks(landedTx) : runupStamp;
     trackPosition({
       ...trackFields,
+      amount_sol: capitalSol,
       amount_x: runupFields?.runup_entry?.deposited_tokens ?? finalAmountX,
       initial_value_usd: initialValueUsdFinal,
       signal_snapshot: signalSnapshot,

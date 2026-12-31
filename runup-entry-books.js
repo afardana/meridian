@@ -33,11 +33,24 @@ export function runupLandedAmounts({ tx, wallet, baseMint, position, boughtRaw, 
   let leftover = (Number(boughtRaw) - Number(sentRaw)) / scale, source = "sent", bin = null;
   try {
     const d = tx ? tokenDeltaFromTx(tx, { owner: wallet, mint: baseMint }) : { ok: false };
-    if (d.ok && d.delta < 0) { leftover = bought + d.delta / scale; source = "landed"; }
+    // 0 is an answer too: with the price above the whole range the pool takes only SOL (2027-01-01).
+    if (d.ok && d.delta <= 0) { leftover = bought + d.delta / scale; source = "landed"; }
     bin = decodeDlmmActiveBins(withProgramIds(tx)).filter((e) => e.position === position).at(-1)?.active_bin ?? null;
   } catch { /* the sent figures stand */ }
   leftover = Math.min(bought, Math.max(0, leftover));
   return { deposited: bought - leftover, leftover, source, sol_per_base: binPriceSolPerToken(bin ?? buildBin, binStep, decX, 9) };
+}
+
+/**
+ * The capital that is IN the position. Normally the whole deploy amount (the headroom left out is
+ * dust). When the pool did not take a real part of the bought tokens, what those cost is taken off:
+ * they lie in the wallet, and the first readings are measured on this figure until Meteora has the
+ * deposit ($LEANBOY-SOL 2027-01-01: -8 % for five minutes with nothing lost).
+ */
+export function runupCapitalSol(totalSol, fields) {
+  const { bought_tokens: bought, leftover_tokens: left, buy_sol: paid } = fields?.runup_entry ?? {};
+  if (!(bought > 0 && paid > 0 && left > bought * 0.1)) return totalSol;
+  return r6(totalSol - paid * Math.min(1, left / bought));
 }
 
 /** The fields of the new position row (state.js trackPosition `runup_fields`). */

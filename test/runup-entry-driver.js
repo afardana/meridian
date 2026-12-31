@@ -116,7 +116,7 @@ export function scenario(o = {}) {
     getSignatureStatuses: async (sigs, c) => { if (c?.searchTransactionHistory && s.noHistory?.()) throw new Error("history down"); const at = s.node(), old = c?.searchTransactionHistory ? Infinity : 300; return { context: { slot: at }, value: sigs.map((x) => { const t = s.txs.get(x); return t && t.slot <= at && at - t.slot <= old ? { slot: t.slot, err: t.err ?? null, confirmationStatus: "confirmed" } : null; }) }; },
     getSlot: async () => s.node(),
     getEpochInfo: async () => { const at = s.node(); return { blockHeight: at, absoluteSlot: at }; },
-    getTransaction: async () => ({ meta: { err: null, fee: 7000 }, transaction: {} }),
+    getTransaction: async (sig) => (s.readable && sig === "DEPOSITSIG" ? s.landedTx : { meta: { err: null, fee: 7000 }, transaction: {} }),
     getParsedTokenAccountsByOwner: async () => { s.node(); return { value: [{ pubkey: "ATA" }] }; },
     getSignaturesForAddress: async () => { const at = s.node(); return [...s.txs].filter(([, t]) => t.slot <= at).map(([signature, t]) => ({ signature, slot: t.slot, err: t.err ?? null })); },
   };
@@ -144,6 +144,7 @@ export function scenario(o = {}) {
     const tok = (amount) => [{ accountIndex: 1, mint: MINT, owner: W, uiTokenAmount: { amount: amount.toString() } }];
     const landed = { meta: { err: null, fee: 7000, preTokenBalances: tok(pre), postTokenBalances: tok(s.base), innerInstructions: [{ index: 0, instructions: [{ programIdIndex: 2, data: bs58.encode(ev) }] }] },
       transaction: { message: { staticAccountKeys: [W, MINT, DLMM_PROGRAM] } } };
+    s.landedTx = landed;
     return { txHash: "DEPOSITSIG", fee: 7000, slot: s.slot, ...(keepTx ? { tx: s.txUnread ? null : landed } : {}) };
   };
   s.pool = {

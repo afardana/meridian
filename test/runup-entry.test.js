@@ -361,6 +361,28 @@ t("accounting: gross − entry cost + leftover = the wallet, at any price", asyn
   assert.equal(u.row.runup_entry.amounts_source, "sent"); near(u.row.runup_entry.leftover_tokens, Number(u.s.bought) / 1e8, 1e-4, "the headroom");
 });
 
+// $LEANBOY-SOL 2027-01-01: bought 8,790 tokens, the price passed the top of the range before the
+// deposit landed, the pool took only SOL and every token stayed in the wallet. Read as "deposited",
+// the position showed -8.1 % until Meteora had the deposit, then its capital was cut as a withdrawal.
+t("the pool takes none of the bought tokens: they are the leftover, the capital is what is in the position", async () => {
+  const { calculateAssetAwareValue } = await import("../tools/pnl.js");
+  const r = await go({ landedBin: -414, untaken: 1 });
+  const e = r.row.runup_entry, y = Number(r.builds[0].y);
+  assert.deepEqual([e.amounts_source, e.deposited_tokens, e.leftover_tokens], ["landed", 0, e.bought_tokens]);
+  assert.equal(r.row.amount_x, 0); near(r.row.straddle_leftover.tokens, e.bought_tokens, 1e-6, "all of it is sold later");
+  near(r.row.expected_net_deposit_sol, y / 1e9, 1e-9, "only the SOL went in");
+  near(r.row.amount_sol, y / 1e9, 1e-6, "capital"); assert.equal(r.res.amount_sol, r.row.amount_sol);
+  const f = { xRaw: 0, yRaw: y, feeXRaw: 0, feeYRaw: 0, active: -414, binStep: 100, decX: DEC, decY: 9, tokenXMint: MINT, tokenYMint: SOL };
+  near(calculateAssetAwareValue(f, { [SOL]: 100 }, 100, null, true, r.row).pctSol, 0, 1e-3, "the first reading, before Meteora has the deposit");
+  state.updatePnlAndCheckExits(r.res.position, { lower_bin: -474, upper_bin: -415, active_bin: -414, in_range: false, pnl_pct: 0, pnl_quality: "valid", net_deposit_sol: y / 1e9, net_deposit_usd: y / 1e7, age_minutes: 5, fee_per_tvl_24h: 5 }, { stopLossPct: -15 });
+  assert.equal(state.getTrackedPosition(r.res.position).amount_sol, r.row.amount_sol, "no made-up withdrawal"); assert.equal(state.getTrackedPosition(r.res.position).last_capital_rebase, undefined);
+  closeAll();
+  const half = await go({ untaken: 0.5 }), h = half.row.runup_entry;
+  near(half.row.amount_sol, 1 - h.buy_sol * h.leftover_tokens / h.bought_tokens, 1e-6, "a part not taken"); assert.ok(half.row.amount_sol < 1);
+  closeAll();
+  assert.equal((await go({ untaken: 0.01 })).row.amount_sol, 1, "the usual headroom changes nothing");
+});
+
 t("first readings: management-ready, near zero, no outside capital — before and after Meteora has the deposit", async () => {
   const { calculateAssetAwareValue } = await import("../tools/pnl.js");
   const r = await go();
@@ -557,6 +579,20 @@ t("killed while the deposit was being sent: a landed one becomes the bot's posit
   P.openPending(f); P._reloadPendingForTests(); await pass();
   const row = state.getTrackedPosition("SysvarC1ock11111111111111111111111111111111");
   assert.deepEqual([ownerTag(row).owner, row.entry_shape, row.amount_sol], ["bot", "runup_two_sided", 1]);
+  closeAll();
+  // the same, and the pool took none of the tokens: read from the transaction that was sent, on both looks
+  for (const second of [false, true]) {
+    const pos = second ? "SysvarRent111111111111111111111111111111111" : "SysvarC1ock11111111111111111111111111111111";
+    X._resetSlotsForTests(); CUR = scenario({ untaken: 1, landedBin: -414, readable: true }); T.bind(CUR); CUR.landBuy(0.081088); CUR.landDeposit({ ...probe.builds[0], position: pos });
+    const g = structuredClone(rec); g.deposit.position = pos; g.deposit.track.position = pos; g.deposit.signatures = ["DEPOSITSIG"];
+    if (second) { g.deposit.not_landed = true; g.recheck_at = 1; }
+    state.adoptOrphanPosition({ position: pos, pool: POOL, pair: "X-SOL", base_mint: MINT, lower_bin: -474, upper_bin: -415, active_bin: -414, bin_step: 100, age_minutes: 0 }, {});
+    P.openPending(g); P._reloadPendingForTests(); await pass();
+    const n = state.getTrackedPosition(pos);
+    assert.deepEqual([n.runup_entry.amounts_source, n.runup_entry.deposited_tokens], ["landed", 0]);
+    near(n.amount_sol, 1 - n.runup_entry.buy_sol, 1e-6, "capital"); near(n.expected_net_deposit_sol, n.amount_sol, 1e-6, "expected");
+    closeAll();
+  }
 });
 
 t("shutting down while the outcome is open: no 45 s wait, the record stays for the next start", async () => {

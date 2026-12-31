@@ -3419,9 +3419,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
           if (TX_TOOLS.has(name)) screenPollPhase("llm"); // Q1 shadow bookkeeping
           if (name === "deploy_position") {
             deployAttempted = true;
-            deploySucceeded = Boolean(success && result?.success !== false && !result?.error && !result?.blocked);
-            cycle.deploy ??= { pool: input?.pool_address, result, ok: deploySucceeded }; // the first call is the attempt
-            if (deploySucceeded) {
+            const landed = Boolean(success && result?.success !== false && !result?.error && !result?.blocked);
+            deploySucceeded ||= landed; // a second, refused call does not undo a deploy that landed
+            cycle.deploy ??= { pool: input?.pool_address, result, ok: landed }; // the first call is the attempt
+            if (landed) {
               deployedThisCycle = true;
               deployedPoolName = passing.find(c => c.pool?.pool === input?.pool_address)?.pool?.name ?? result?.pool_name ?? null;
             }

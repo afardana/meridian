@@ -392,9 +392,12 @@ async function resolveOne(mark, d) {
     say(`the interrupted deposit landed: position ${row.position} is tracked`);
     return close(outcome, row);
   };
+  // A row discovery adopted first was never settled here: the sent signature still names the deposit,
+  // so what the pool took is read (a failed or unread transaction books the amounts sent).
+  const sentAs = dep?.signature ?? dep?.signatures?.at(-1) ?? null;
   let floorSlot = dep?.slot ?? null;
   if (dep && !dep.not_landed) {
-    if (dep.landed || d.isTracked(dep.position)) return track(dep.signature ?? null);
+    if (dep.landed || d.isTracked(dep.position)) return track(sentAs);
     const s = await settleDeposit();
     if (s.outcome === "landed") { mark.update({ deposit: { ...rec.deposit, landed: true, signature: s.signature } }); return track(s.signature); }
     if (s.outcome === "unknown") { mark.update({ deposit: { ...rec.deposit, height_bound: s.height_bound ?? null } }); return { outcome: "open", why: s.why }; }
@@ -402,7 +405,7 @@ async function resolveOne(mark, d) {
     mark.update({ deposit: { ...rec.deposit, not_landed: true, slot: s.slot ?? null, height_bound: s.height_bound ?? null }, recheck_at: s.definitive ? null : d.now() + RECHECK_MS });
   } else if (rec.recheck_at && d.now() >= rec.recheck_at) {
     // The second look at a deposit that seemed to have expired.
-    const s = d.isTracked(dep.position) ? { outcome: "landed", signature: null } : await settleDeposit();
+    const s = d.isTracked(dep.position) ? { outcome: "landed", signature: sentAs } : await settleDeposit();
     if (s.outcome === "landed") { say("the deposit landed after it had been given up", "deploy_error"); return track(s.signature, "late"); }
     if (s.outcome === "unknown") return { outcome: "open", why: s.why };
     mark.update({ recheck_at: null });

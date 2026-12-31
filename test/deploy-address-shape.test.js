@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAddressShaped, MAX_DEPLOY_ADDRESS_REFUSALS } from "../tool-args.js";
@@ -150,4 +151,17 @@ test("GENERAL: same refusal; asking the operator for the address is accepted as 
   assert.deepEqual([close.tools.length, refusals(close)], [2, 0]);
   const denied = await go([[D(NAME)], "ok"], { role: "MANAGER", goal: "review" });
   assert.deepEqual([refusals(denied), executed(denied)], [0, 0], "a role without the tool gets the role refusal");
+});
+
+test("a refused second deploy call does not undo a deploy that landed in the same cycle", () => {
+  const src = readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const at = src.indexOf("const landed = Boolean(success && result?.success !== false");
+  assert.ok(at > 0);
+  const body = src.slice(at, src.indexOf("deployedThisCycle = true;", at)) + "}";
+  const run = new Function("calls", `let deploySucceeded = false; const cycle = {}, input = {};
+    for (const { success, result } of calls) { ${body} } return { deploySucceeded, ok: cycle.deploy.ok };`);
+  const ok = { success: true, result: { success: true } }, refused = { success: false, result: { blocked: true } };
+  assert.deepEqual(run([ok, refused]), { deploySucceeded: true, ok: true });
+  assert.deepEqual(run([refused, refused]), { deploySucceeded: false, ok: false });
+  assert.deepEqual(run([refused, ok]), { deploySucceeded: true, ok: false });
 });
