@@ -5218,10 +5218,10 @@ export function evaluateCloseEfficiency({
  * bins are missing/degenerate (fail-open: no base assumed → no impact cost).
  */
 // ── Round-trip harvest ────────────────────────────────────────────────────────
-const DEFAULT_ROUNDTRIP_MIN_PNL_PCT = 1.0;
-const DEFAULT_ROUNDTRIP_FROZEN_TICKS = 6;      // ~4.5 min at the ~45s poller cadence
-const DEFAULT_ROUNDTRIP_EPSILON_PCT = 0.05;    // pnl considered unchanged within this
-const DEFAULT_ROUNDTRIP_MIN_BINS_ABOVE = 5;
+export const DEFAULT_ROUNDTRIP_MIN_PNL_PCT = 1.0;
+export const DEFAULT_ROUNDTRIP_FROZEN_TICKS = 6;      // ~4.5 min at the ~45s poller cadence
+export const DEFAULT_ROUNDTRIP_EPSILON_PCT = 0.05;    // pnl considered unchanged within this
+export const DEFAULT_ROUNDTRIP_MIN_BINS_ABOVE = 5;
 const ROUNDTRIP_SHADOW_LOG_INTERVAL_MS = 10 * 60 * 1000;
 
 /**
@@ -5982,7 +5982,7 @@ export function noteUnverifiedRangeReading(position_address, positionData, mgmtC
 }
 
 /** A PnL of ≤ −90 % on a position that still holds value is a mispriced tick, not a loss. */
-function readsWorthlessWithValue(pos, positionData) {
+export function readsWorthlessWithValue(pos, positionData) {
   const pnl = positionData.pnl_pct;
   return pnl != null && !(Number(pnl) > -90) && !!pos.amount_sol && (positionData.total_value_usd ?? 0) > 0.01;
 }

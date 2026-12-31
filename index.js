@@ -1428,7 +1428,7 @@ function publishReportTracked(args = {}) {
       if (args.screeningFunnel) setLastScreeningFunnel(args.screeningFunnel);
       return;
     }
-    publishDashboardReport({ ...args, skimDestination: skimDestinationReportField(), skimThreshold: skimThresholdReportField() });
+    publishDashboardReport({ ...args, suspectReading: (address) => _lastValuation.get(address)?.suspect === true, skimDestination: skimDestinationReportField(), skimThreshold: skimThresholdReportField() });
     _lastReportPositionSet = new Set((args.positions || []).map((p) => p.position).filter(Boolean));
   } catch (e) {
     try { log("cron_warn", `report publish failed (non-fatal): ${e.message}`); } catch { /* never throw */ }

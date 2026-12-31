@@ -14,6 +14,7 @@ import { getLatestLedgerTruth } from "./ledger-truth.js";
 import { holdThinLimitConfig, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { reportNetCostFields } from "./net-cost.js";
 import { reportMarketPnlFields } from "./market-pnl.js";
+import { exitRulesView } from "./exit-rules-view.js";
 
 /**
  * Dashboard report publisher — the single source of truth for the web
@@ -107,6 +108,16 @@ export function reportAgentField(p) {
   try { const agent = agentRowField(peekTrackedPosition(p.position), positionAgentMode(config.management)); return agent ? { agent } : {}; } catch { return {}; }
 }
 
+/** `exit_rules`: the state of every exit rule for this position (exit-rules-view.js). Display only, on the report row only. */
+export function reportExitRulesField(p, suspectReading = null) {
+  try {
+    // The jump guard's verdict is not always on this row: with exitRulesAlwaysOn=enforce the poller judges its own copy.
+    const row = suspectReading?.(p.position) === true ? { ...p, pnl_pct_suspicious: true } : p;
+    const view = exitRulesView(row, peekTrackedPosition(p.position), config.management);
+    return view ? { exit_rules: view } : {};
+  } catch { return {}; }
+}
+
 export function reportHandsOffUntil(p) {
   if (p && Object.prototype.hasOwnProperty.call(p, "hands_off_until")) return p.hands_off_until ?? null;
   return null;
@@ -144,7 +155,7 @@ export function reportSkimThreshold(t) {
  * in which case the block is omitted. This function must NEVER fetch the AUM
  * itself, to stay a cheap, non-fatal, no-network publish step.
  */
-export function publishDashboardReport({ positions = [], actions = null, nextScreenSec = null, aum = null, screeningFunnel = null, skimDestination = null, skimThreshold = null } = {}) {
+export function publishDashboardReport({ positions = [], actions = null, nextScreenSec = null, aum = null, screeningFunnel = null, skimDestination = null, skimThreshold = null, suspectReading = null } = {}) {
   try {
     if (screeningFunnel) _lastScreeningFunnel = screeningFunnel;
     const solPrice = getSolPriceUsd();
@@ -207,6 +218,7 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...(peekTrackedPosition(p.position)?.entry_shape ? { entry_shape: peekTrackedPosition(p.position).entry_shape } : {}), // "runup_two_sided" (runup-entry.js); absent otherwise
         ...straddleDecisionReportField(peekTrackedPosition(p.position)), // straddle_decision_last (straddle-decision.js); absent without one
         ...reportAgentField(p), // agent: the position agent's last look and running deferral; absent when it never touched the position
+        ...reportExitRulesField(p, suspectReading), // exit_rules; absent for a position the bot does not track, or on a failure
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,

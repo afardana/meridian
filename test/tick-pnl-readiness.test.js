@@ -25,6 +25,7 @@ test("an unverified reading carries the flag, quality, reason and Meteora's figu
 
 test("a verified reading carries only the boolean; an unknown one carries nothing", () => {
   assert.deepEqual(N.tickPnlReadinessFields({ pnl_management_ready: true, pnl_quality: "valid" }), { pnl_management_ready: true });
+  assert.deepEqual(N.tickPnlReadinessFields({ pnl_management_ready: true, pnl_pct_suspicious: true }), { pnl_management_ready: true, pnl_suspect: true });
   assert.deepEqual(N.tickPnlReadinessFields({}), {});
   assert.deepEqual(N.tickPnlReadinessFields(null), {});
   assert.deepEqual(N.tickPnlReadinessFields({ pnl_management_ready: null }), {});

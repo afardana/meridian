@@ -432,7 +432,8 @@ export function tickNetCostFields(p) {
  */
 export function tickPnlReadinessFields(p) {
   const ready = p?.pnl_management_ready;
-  if (ready === true) return { pnl_management_ready: true };
+  // pnl_suspect only when set: a jump the bot's rules do not act on yet (assessValuation, index.js)
+  if (ready === true) return { pnl_management_ready: true, ...(p.pnl_pct_suspicious === true ? { pnl_suspect: true } : {}) };
   if (ready !== false) return {};
   const str = (v) => (typeof v === "string" && v ? v.slice(0, 120) : null);
   return {
