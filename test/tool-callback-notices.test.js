@@ -44,7 +44,7 @@ async function run(t, site, named) {
   calls = [];
   const [start, finish] = callbacks(site.marker);
   const liveMessage = await T.createLiveMessage("🔍 Cycle", "Evaluating", false);
-  const scope = { liveMessage, passing: [{ pool: { pool: POOL, name: "HEDWIG-SOL" } }], actionPositions: [{ position: POS, pair: "HEDWIG-SOL" }], TX_TOOLS: new Set(["deploy_position", "close_position"]), STATE_CHANGING_TOOLS: new Set(["close_position"]), screenPollPhase() {}, markStateChanged() {} };
+  const scope = { liveMessage, passing: [{ pool: { pool: POOL, name: "HEDWIG-SOL" } }], actionPositions: [{ position: POS, pair: "HEDWIG-SOL" }], TX_TOOLS: new Set(["deploy_position", "close_position"]), STATE_CHANGING_TOOLS: new Set(["close_position"]), screenPollPhase() {}, markStateChanged() {}, cycle: {} };
   const make = (code) => new Function(...Object.keys(scope), `let deployAttempted, attemptedPool, deploySucceeded, deployedThisCycle, deployedPoolName; return ${code};`)(...Object.values(scope));
   const args = named ? site.args : undefined;
   await make(start)({ name: site.tool, args, step: 0 });

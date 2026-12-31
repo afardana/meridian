@@ -30,6 +30,7 @@ token-blacklist.json
 strategy-library.json
 decision-log.json
 llm-decisions.json
+screening-cycles.json
 hivemind-cache.json
 signal-weights.json
 .heartbeat

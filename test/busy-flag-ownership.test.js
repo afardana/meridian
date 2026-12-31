@@ -601,7 +601,7 @@ test("the guards catch the mutants (an await / throwing call between check, take
   // the old management shape: work between the take and the try
   assert.throws(() => checkTakePairing(mutate('  const releaseManagementFlag = _managementFlag.take("management_cycle");\n', '  const releaseManagementFlag = _managementFlag.take("management_cycle");\n  writeHeartbeat("management");\n')), /inert declarations and a try/);
   // the old screening shape: an await between the pre-check and the main try
-  assert.throws(() => checkScreeningRelease(mutate("    return screenReport;\n  }\n  try {\n    // First in the main try", "    return screenReport;\n  }\n  liveMessage = await createLiveMessage(\"x\");\n  try {\n    // First in the main try")), /main try must follow the pre-check IMMEDIATELY/);
+  assert.throws(() => checkScreeningRelease(mutate("    return endCycle(cycle, screenReport);\n  }\n  try {\n    // First in the main try", "    return endCycle(cycle, screenReport);\n  }\n  liveMessage = await createLiveMessage(\"x\");\n  try {\n    // First in the main try")), /main try must follow the pre-check IMMEDIATELY/);
   // the old close-slot shape: the response head between the take and the try
   assert.throws(() => checkCloseSlot(mutate("  _commandCloseInFlight = true;\n  const sendProgress", "  _commandCloseInFlight = true;\n  res.writeHead(200);\n  const sendProgress")), /inert declarations and a try/);
   // the agy hold without its time bound

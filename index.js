@@ -164,6 +164,7 @@ import { stopAllBounceFollowers } from "./hold-limit-bounce-follower.js";
 import { fmtWib } from "./wib-time.js";
 import { lastScreenVerdict, noteScreenVerdict, restoreScreenVerdict, skipReportWithVerdict } from "./screen-verdict-memo.js";
 import { createDeclineWriter, readDeclines } from "./decline-store.js";
+import { endCycle } from "./screening-cycles.js"; // record only; registers its doc store
 import { decisionFeed, recentLlmDecisions, withFallbackLabels } from "./llm-decision-feed.js"; // record only; registers its doc store
 import { getOpenLimitOrderValue } from "./limit-orders.js";
 import { getActiveStrategy } from "./strategy-library.js";
@@ -2927,6 +2928,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
   writeHeartbeat("screening");
 
   // Hard guards — don't even run the agent if preconditions aren't met
+  const cycle = {}; // this cycle's facts for the dashboard (screening-cycles.js buildCycle); nothing here reads them
+  cycle.startedAt = _screeningLastTriggered;
   let prePositions, preBalance;
   let liveMessage = null;
   let screenReport = null;
@@ -2953,9 +2956,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
     if (solVol.volatile) {
       log("cron", `Screening skipped — SOL volatility guard: ${solVol.changePct.toFixed(1)}% ${solVol.direction} move in 1h`);
       screenReport = `Screening skipped — SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}`;
+      cycle.skipped = `SOL moved ${solVol.changePct.toFixed(1)}% ${solVol.direction} within an hour`;
       appendDecision({ type: "skip", actor: "SCREENER", summary: `SOL volatility: ${solVol.changePct.toFixed(1)}% ${solVol.direction}` });
       releaseScreeningBusy();
-      return screenReport;
+      return endCycle(cycle, screenReport);
     }
 
     // A failed position read answers { positions: [], error } — not "no positions". Handled like
@@ -2972,6 +2976,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       const skipReason = `Max positions reached (${activeManagedPositions}/${config.risk.maxPositions}${excludeHold ? " managed" : ""})`;
       log("cron", `Screening skipped — ${skipReason}`);
       screenReport = `Screening skipped — ${skipReason}.`;
+      cycle.skipped = skipReason;
       setLastScreeningFunnel({
         ts: new Date().toISOString(),
         total_scanned: 0,
@@ -2991,7 +2996,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         reason: skipReason,
       });
       releaseScreeningBusy();
-      return screenReport;
+      return endCycle(cycle, screenReport);
     }
     const minRequired = config.management.deployAmountSol + config.management.gasReserve;
     const isDryRun = process.env.DRY_RUN === "true";
@@ -3002,6 +3007,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       const skipReason = `Insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired})`;
       log("cron", `Screening skipped — ${skipReason} needed for deploy + gas)`);
       screenReport = `Screening skipped — ${skipReason} needed for deploy + gas.`;
+      cycle.skipped = skipReason;
       setLastScreeningFunnel({
         ts: new Date().toISOString(),
         total_scanned: 0,
@@ -3021,16 +3027,17 @@ export async function runScreeningCycle({ silent = false } = {}) {
         reason: skipReason,
       });
       releaseScreeningBusy();
-      return screenReport;
+      return endCycle(cycle, screenReport);
     }
   } catch (e) {
     try {
+      cycle.failed = `Pre-check failed: ${e.message}`;
       log("cron_error", `Screening pre-check failed: ${e.message}`);
       screenReport = `🚨 <b>Screening pre-check failed:</b> <code>${escapeHTML(e.message)}</code>`;
     } finally {
       releaseScreeningBusy(); // same order as before; also when log() throws (it appends to a file)
     }
-    return screenReport;
+    return endCycle(cycle, screenReport);
   }
   try {
     // First in the main try since 2026-12-01 (its finally releases `_screeningBusy`): a rejected
@@ -3056,6 +3063,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     if (timingGate.gated && timingGate.action === "skip") {
       const msg = `⏸️ Deploy-timing gate: skipping this cycle — ${timingGate.reason}.`;
       log("cron", msg);
+      cycle.skipped = `Deploy-timing gate: ${timingGate.reason}`;
       appendDecision({ type: "no_deploy", actor: "SCREENER", summary: "Timing gate skip", reason: timingGate.reason });
       return msg;
     }
@@ -3079,7 +3087,9 @@ export async function runScreeningCycle({ silent = false } = {}) {
 
     // Fetch top candidates, then recon each sequentially with a small delay to avoid 429s
     const topCandidates = await candidateShare.fetchOrReuse({ limit: 10, positions: prePositions?.error ? null : prePositions?.positions }).catch((e) => ({ _error: e.message }));
+    cycle.search = topCandidates;
     if (topCandidates?._error) {
+      cycle.failed = `The pool search failed: ${topCandidates._error}`;
       screenReport = `🚨 <b>Screening failed:</b> <code>${escapeHTML(topCandidates._error)}</code>`;
       return screenReport;
     }
@@ -3158,6 +3168,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       return true;
     });
 
+    Object.assign(cycle, { all: allCandidates, passing, filteredOut });
     funnelRan = true; // the funnel executed to completion this cycle (empty or not)
 
     // Every way out of this cycle records its funnel for the dashboard card (an early
@@ -3204,6 +3215,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     if (passing.length === 1) {
       const skipReason = getLoneCandidateSkipReason(passing[0]);
       if (skipReason) {
+        cycle.notAsked = { kind: "lone", reason: skipReason };
         const candidateName = passing[0].pool?.name || "unknown";
         const funnelBlock = buildFunnelReport(funnelStageCounts, funnelAllFiltered);
         screenReport = [
@@ -3268,6 +3280,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         }
         if (early.kind === "verdict_cache") pruneVerdictCache(_verdictCache, { ttlMs: early.verdict.ttlMs, now: Date.now() });
         candidatesReachedLLM = true; // as on the late skip: candidates existed, not a starvation cycle
+        cycle.notAsked = { kind: early.kind, declined: early.declined };
         screenReport = reportScreeningSkip({ kind: early.kind, declined: early.declined, verdict: early.verdict, passing });
         log("cron", `[SCREEN_SKIP_EARLY] ${early.kind} — skipped before the active-bin reads (${passing.length}) and the LP study${config.screening.lpStudyEnabled ? ` (${Math.min(passing.length, config.screening.lpStudyMaxPools ?? 4)} pool(s))` : " (off)"}`);
         recordFunnel();
@@ -3300,6 +3313,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     let attemptedPool = null;
     let deploySucceeded = false;
     let gateRefusal = null; // Q1: set when the exclusive section deferred a deploy (enforce only)
+    cycle.refusal = () => (gateRefusal ? { reason: gateRefusal.reason, pool: attemptedPool } : null);
     candidatesReachedLLM = true; // ≥1 candidate survived the funnel and is being evaluated by the LLM
 
     // Declined-candidates suppressor — identical set was declined by the LLM within the
@@ -3312,6 +3326,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     });
     const candidateFp = declinedLate.fp;
     if (declinedLate.skip) {
+      cycle.notAsked = { kind: "declined_set", declined: declinedLate };
       screenReport = reportScreeningSkip({ kind: "declined_set", declined: declinedLate, passing });
       recordFunnel();
       return screenReport;
@@ -3325,6 +3340,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       });
       pruneVerdictCache(_verdictCache, { ttlMs: verdict.ttlMs, now }); // prune expired
       if (verdict.skip) {
+        cycle.notAsked = { kind: "verdict_cache" };
         screenReport = reportScreeningSkip({ kind: "verdict_cache", verdict, passing });
         recordFunnel();
         return screenReport;
@@ -3353,6 +3369,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       rememberRefusals({ passing, checks, memory: _refusalMemory, declined: false, now: Date.now() });
       markPreviewRefusals(passing.map((c) => c.pool), checks, { onlyExpired: true });
       saveDeclines();
+      cycle.notAsked = { kind: "preview_refused", refused: preview.refused, checks };
       screenReport = reportScreeningSkip({ kind: "preview_refused", refused: preview.refused, checks, passing });
       recordFunnel();
       return screenReport;
@@ -3379,6 +3396,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       hasDegen: passing.some((c) => c.pool?._degenLane),
     });
     llmTiming = createLlmTiming();
+    cycle.asked = true;
     const { content, noToolFallback } = await agentLoop(goal, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
         llmTiming,
         decisionTrace: decisionFeed.screeningTrace({ passing, checks, research: () => research?.record() ?? null }),
@@ -3390,7 +3408,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         ...(_screeningCycleMode === "enforce" ? { toolGate: (name, run) => screeningToolGate(name, run, (r) => { gateRefusal = r; }) } : {}),
         onToolStart: async ({ name, args: input }) => {
           if (TX_TOOLS.has(name)) screenPollPhase("deploy"); // Q1 shadow bookkeeping
-          if (name === "deploy_position") { deployAttempted = true; attemptedPool = input?.pool_address ?? attemptedPool; }
+          if (name === "deploy_position") { deployAttempted = true; attemptedPool = input?.pool_address ?? attemptedPool; cycle.attempted ??= input?.pool_address ?? "?"; }
           let poolName = null;
           if (input?.pool_address) {
             poolName = passing.find(c => c.pool?.pool === input.pool_address)?.pool?.name;
@@ -3402,6 +3420,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
           if (name === "deploy_position") {
             deployAttempted = true;
             deploySucceeded = Boolean(success && result?.success !== false && !result?.error && !result?.blocked);
+            cycle.deploy ??= { pool: input?.pool_address, result, ok: deploySucceeded }; // the first call is the attempt
             if (deploySucceeded) {
               deployedThisCycle = true;
               deployedPoolName = passing.find(c => c.pool?.pool === input?.pool_address)?.pool?.name ?? result?.pool_name ?? null;
@@ -3414,7 +3433,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
           await liveMessage?.toolFinish(name, result, success, { poolName, amountSol: input?.amount_y || input?.amount_sol, covers: false });
         },
       });
-    screenPollPhase("other"); // Q1 shadow bookkeeping
+    screenPollPhase("other"); cycle.answer = { content, failed: noToolFallback === true }; // Q1 shadow bookkeeping
     // Declined fingerprint, verdict cache and decision log (screening-poller.js
     // screeningOutcomeBookkeeping — the parent's inline logic, plus the Q1 gate refusal).
     // candidateFp is the sorted pool addresses (screening-skip.js); null is never stored. Per-pool
@@ -3480,11 +3499,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
       log("cron_warn", `Failed to compile screening funnel telemetry: ${funnelErr.message}`);
     }
   } catch (error) {
+    cycle.failed = `The cycle stopped on an error: ${error?.message}`;
     log("cron_error", `Screening cycle failed: ${error.message}`);
     recordError("llm_error", `Screening cycle failed: ${error.message}`);
     screenReport = `🚨 <b>Screening cycle failed:</b> <code>${escapeHTML(error.message)}</code>`;
   } finally {
     releaseScreeningBusy();
+    endCycle(cycle); // every way out of the main part, once
     // Cycle-based starvation tracking + relaxer (deadlock breaker). Never allowed
     // to break the cycle — fully try/catch-isolated.
     if (candidatesReachedLLM || funnelRan) {

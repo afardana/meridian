@@ -414,7 +414,8 @@ test("the texts agent.js returns in the model's place are known; no rule reads t
   for (const [, t] of agent.matchAll(/content: "([^"]{20,})"/g)) assert.equal(F.reportReason(t), null, t);
   const users = ["", "tools", "db"].flatMap((d) => fs.readdirSync(path.join(root, d)).filter((f) => f.endsWith(".js")).map((f) => path.join(d, f)))
     .filter((f) => f !== "llm-decision-feed.js" && /llm-decisions|from "[^"]*llm-decision-feed|import\("[^"]*llm-decision-feed/.test(fs.readFileSync(path.join(root, f), "utf8")));
-  assert.deepEqual(users.sort(), ["cli.js", "decision-outcomes.js", "index.js"]); // the last but one: only through index.js, for the deploy question
+  assert.deepEqual(users.sort(), ["cli.js", "decision-outcomes.js", "index.js", "screening-cycles.js"]); // the second: only through index.js, for the deploy question
+  assert.match(fs.readFileSync(path.join(root, "screening-cycles.js"), "utf8"), /import \{ cleanText, reportReason \} from "\.\/llm-decision-feed\.js";/); // the cleaner only
   assert.doesNotMatch(fs.readFileSync(path.join(root, "decision-outcomes.js"), "utf8"), /import .*llm-decision-feed/);
   const index = fs.readFileSync(path.join(root, "index.js"), "utf8");
   assert.doesNotMatch(index, /decisionFeed\.(?!seed|touch|noteStraddle|noteAgent|screeningTrace|managementTrace|chatTrace)/);
