@@ -18,6 +18,7 @@ import {
   requestPositionDiscovery,
   waitForPositionReadsIdle,
 } from "./dlmm.js";
+import { positionNftReason } from "../token-amount.js";
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, tokenHistoryHas } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
 import { waitForCloseTokens, shouldWaitForCloseTokens, remainderUsd, remainderAboveCeilingMessage, fmtTokens, STRICT_EXIT_SWAP_LABELS, resolveExitSwapToken } from "../exit-swap-wait.js";
@@ -1838,6 +1839,12 @@ async function sellBaseToSol(baseMint, label, { urgent, expectedTokens, expected
           } else if (r.valueSource === "pool_price") {
             log("executor", `[EXIT_SWAP] ${token.symbol || sym0}: no market price — valued at the pool price ($${token.usd.toFixed(2)})`);
           }
+        }
+        // Before every sell path (dust sweep, after close, after claim), priced or not.
+        const nft = token ? positionNftReason(token) : null;
+        if (nft) {
+          log("executor_warn", `[EXIT_SWAP] ${token.symbol || sym0}: not sold — ${nft}`);
+          return { swapped: swapSent, result: null, token: null };
         }
         if (token) lastToken = token;
         if (Number(balances?.sol_price) > 0) lastSolPrice = Number(balances.sol_price);

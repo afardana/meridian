@@ -296,3 +296,15 @@ test("wiring: the three after-close / after-claim call sites use the strict labe
   // the close result says so when the wallet could not be read
   assert.match(src, /if \(balance_unreadable && !swapped\) \{\s*\/\/[^\n]*\n\s*result\.auto_swapped = false;/);
 });
+
+test("a position / order NFT is never sold: unpriced or priced, by no sell path", async () => {
+  for (const label of ["after close", "after claim", "dust sweep"]) {
+    for (const usd of [null, 3]) {
+      const { deps, calls } = makeDeps({ pooledSeq: [ok([{ mint: MINT, symbol: "POS", balance: 1, amount_raw: "1", decimals: 0, usd }])] });
+      const r = await swapBaseToSolWithRetry(MINT, label, { deps });
+      assert.equal(r.swapped, false, `${label} ${usd}`);
+      assert.deepEqual(calls.swaps, [], `${label} ${usd}`);
+      assert.equal(calls.quotes, 0);
+    }
+  }
+});

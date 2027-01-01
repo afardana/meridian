@@ -29,7 +29,7 @@ import { callRpc, registerRpcConnection, RPC_CONNECTION_OPTIONS, rawRpcRequest }
 import { closedAccounts } from "../ata-close-ledger.js";
 import { fetchWithDeadline } from "../http-deadline.js";
 import { observeFetch } from "../service-latency.js"; // latency figures of the dashboard
-import { parsedTokenQuantity, sumTokenQuantities, rawToNumber, toRawBigInt, isScaledUiBalance } from "../token-amount.js"; // real quantity = raw ÷ 10^decimals (2026-12-21)
+import { parsedTokenQuantity, sumTokenQuantities, rawToNumber, toRawBigInt, isScaledUiBalance, positionNftReason } from "../token-amount.js"; // real quantity = raw ÷ 10^decimals (2026-12-21)
 
 let _connection = null;
 let _wallet = null;
@@ -817,6 +817,9 @@ async function swapTokenInner({
         decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
       }
       amountStr = Math.floor(amount * Math.pow(10, decimals)).toString();
+      // the last barrier for a swap asked for by hand or by a model: one unit of a 0-decimals mint
+      const nft = positionNftReason({ amount_raw: amountStr, decimals });
+      if (nft) throw new Error(`Swap refused: ${nft}`);
     }
 
     // ─── Get Swap V2 order (unsigned tx + requestId) ───────────
@@ -1347,6 +1350,14 @@ async function burnAndCloseTokenAccountInner(mintAddress) {
       return { success: false, reason: "Account does not exist" };
     }
 
+    // The last barrier under /burn and scripts/burn_token.js. No price is known here, so an
+    // amount of 1 with unreadable decimals is refused too.
+    const nft = positionNftReason({ amount_raw: balanceInfo.value.amount, decimals: balanceInfo.value.decimals });
+    if (nft) {
+      log("wallet_warn", `Burn of ${mintStr} refused: ${nft}`);
+      return { success: false, reason: nft };
+    }
+
     const amountRaw = BigInt(balanceInfo.value.amount || "0");
     const decimals = balanceInfo.value.decimals ?? 0;
     // Reported quantity = what is burned (raw ÷ 10^decimals); the RPC's uiAmount is scaled for a
@@ -1513,7 +1524,7 @@ async function sweepEmptyTokenAccountsInner({ max = 25 } = {}) {
 /**
  * /burn rails (operator Telegram menu, 2026-09-26). Pure: decides whether a wallet token
  * may be burned via the menu. A token is burnable only when it is not SOL/USDC, not the
- * base token of an OPEN tracked position, and worth at most `maxUsd` (unpriced balances
+ * base token of an OPEN tracked position, not a position / order NFT, and worth at most `maxUsd` (unpriced balances
  * count as $0 — the card shows the raw balance so the operator sees what is destroyed).
  * @returns {{ ok: boolean, reason: string|null }}
  */
@@ -1523,6 +1534,8 @@ export function evaluateBurnEligibility(token, { openMints = new Set(), maxUsd =
   if (mint === solMint) return { ok: false, reason: "native/wrapped SOL" };
   if (usdcMint && mint === usdcMint) return { ok: false, reason: "USDC" };
   if (openMints.has(mint)) return { ok: false, reason: "base token of an open position" };
+  const nft = positionNftReason(token);
+  if (nft) return { ok: false, reason: nft };
   const usd = Number(token?.usd) || 0;
   const cap = Number(maxUsd);
   if (Number.isFinite(cap) && cap >= 0 && usd > cap) return { ok: false, reason: `worth $${usd.toFixed(2)} > burnMaxUsd $${cap}` };

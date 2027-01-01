@@ -37,3 +37,24 @@ test("/burn is a confirm-gated Telegram menu, never an LLM tool", () => {
   const tg = fs.readFileSync(new URL("../telegram.js", import.meta.url), "utf8");
   assert.match(tg, /command: "burn"/);
 });
+
+// DLMM Pro (2027-01-01): the wallet holds a position (or limit order) as an NFT. Unpriced, it
+// read as a $0 dust token.
+test("burn rails: a position / order NFT is never burnable, priced or not", () => {
+  const fx = JSON.parse(fs.readFileSync(new URL("./fixtures/dlmm-pro-txs.json", import.meta.url), "utf8"));
+  const { mint, uiTokenAmount } = fx.txs.open.tx.meta.postTokenBalances.find((b) => b.owner === fx.wallet && b.uiTokenAmount.decimals === 0);
+  const nft = { mint, balance: 1, amount_raw: uiTokenAmount.amount, decimals: uiTokenAmount.decimals, usd: null };
+  for (const usd of [null, 0, 0.5, 40]) {
+    const r = evaluateBurnEligibility({ ...nft, usd }, { usdcMint: USDC });
+    assert.equal(r.ok, false, String(usd));
+    assert.match(r.reason, /NFT/);
+  }
+  // decimals unreadable: refused without a price unless the quantity rules an NFT out
+  assert.match(evaluateBurnEligibility({ mint, balance: 1, usd: null }).reason, /NFT/);
+  assert.match(evaluateBurnEligibility({ mint, usd: 0 }).reason, /NFT/);
+  assert.equal(evaluateBurnEligibility({ mint, balance: 1, usd: 0.3 }).ok, true);
+  // ordinary tokens, as before
+  assert.equal(evaluateBurnEligibility({ mint, balance: 1, amount_raw: "1000000", decimals: 6, usd: null }).ok, true);
+  assert.equal(evaluateBurnEligibility({ mint, balance: 0.000001, amount_raw: "1", decimals: 6, usd: 0 }).ok, true);
+  assert.equal(evaluateBurnEligibility({ mint, balance: 5, amount_raw: "5", decimals: 0, usd: 0 }).ok, true);
+});

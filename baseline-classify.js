@@ -1,6 +1,6 @@
 // baseline-classify.js — pure classification of one wallet transaction for the baseline ledger
 // of the operator's own deposits/withdrawals (tools/wallet.js `getBaselineDeposits`). Leaf
-// module: imports only close-audit.js (itself a leaf), so a script can load it without state.js.
+// module: imports only leaf modules, so a script can load it without state.js.
 //
 // 2026-11-25: three Jupiter "QR code pay" payments (the wallet's SOL swapped to USDC and the
 // USDC delivered straight to a merchant's account) were not booked as withdrawals. The plain
@@ -11,6 +11,7 @@
 // on an account the wallet does not own.
 
 import { isPositionOperation, walletDeltas } from "./close-audit.js";
+import { isDlmmProOperation } from "./venues/dlmm-pro/ops.js";
 
 const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
 const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
@@ -86,7 +87,8 @@ const rawAmount = (b) => {
  * Is this a PAYMENT routed through a swap (Jupiter "QR code pay", "swap and send")? Pure.
  * All of:
  *   - succeeded, signed by the wallet, not a liquidity-position operation (deploy / add /
- *     remove / claim / rebalance / close / zap) and not a DLMM limit-order place / cancel;
+ *     remove / claim / rebalance / close / zap), not a DLMM limit-order place / cancel and not a
+ *     DLMM Pro position or limit-order operation;
  *   - NO token other than wSOL changed on any wallet-owned account (nothing came back, and no
  *     token was spent — a bot swap, an untracked buy, a zap's swap leg all deliver tokens to
  *     the wallet; a sale or a burn takes them out);
@@ -107,7 +109,7 @@ export function classifySwapPayment(parsedTx, walletStr) {
   const keys = accountKeys.map(keyOf);
   const wi = keys.indexOf(walletStr);
   if (wi < 0 || !accountKeys[wi]?.signer) return NOT;
-  if (isPositionOperation(tx)) return NOT;
+  if (isPositionOperation(tx) || isDlmmProOperation(tx)) return NOT;
   if ((tx.meta.logMessages || []).some((l) => typeof l === "string" && LIMIT_ORDER_OP.test(l))) return NOT;
 
   const pre = tx.meta.preTokenBalances || [];
@@ -226,13 +228,14 @@ export async function walkSignaturesInOrder(sortedSigs, fetchTx, handle, { isAbo
 /**
  * Is this wallet transaction a swap between SOL and ONE other token? Pure.
  * Returns { mint, sol, tokens } — the wallet's SOL-equivalent change (native + its own wSOL
- * accounts, fees included) and the token change — or null: a liquidity-position operation, no
+ * accounts, fees included) and the token change — or null: a liquidity-position operation
+ * (a DLMM Pro position or limit order too: its NFT moving against SOL is not a swap), no
  * token or more than one token moved, SOL and token moving the same way (a transfer, an
  * airdrop, a burn), or less than ◎0.0001 moved. Used by the baseline scan to keep the swaps of
  * tokens that are not any position's base token (ledger-truth `untracked_token_swaps_sol`).
  */
 export function classifyTokenSwap(parsedTx, walletStr) {
-  if (!parsedTx || parsedTx.meta?.err || isPositionOperation(parsedTx)) return null;
+  if (!parsedTx || parsedTx.meta?.err || isPositionOperation(parsedTx) || isDlmmProOperation(parsedTx)) return null;
   const mints = new Set();
   for (const b of [...(parsedTx.meta?.preTokenBalances || []), ...(parsedTx.meta?.postTokenBalances || [])]) {
     if (b?.owner === walletStr && b.mint && b.mint !== WSOL_MINT_STR) mints.add(b.mint);

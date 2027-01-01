@@ -88,6 +88,24 @@ export function sumTokenQuantities(parts) {
   return { balance: rawToNumber(raw, decimals), amount_raw: raw.toString(), decimals, ui_balance: ui };
 }
 
+/**
+ * Why a wallet token must never be burned or sold: it is, or may be, the NFT that holds a DLMM
+ * Pro position or a limit order (decimals 0, raw amount exactly 1) — destroying or selling it
+ * loses what it stands for. Another NFT has the same shape and is refused too. null = an
+ * ordinary token. `token` = { amount_raw, decimals, balance, usd } (a wallet snapshot row).
+ * With unreadable decimals it is refused only when nothing else rules an NFT out: no price, and
+ * a quantity that is exactly 1 or unreadable.
+ */
+export function positionNftReason(token) {
+  const raw = toRawBigInt(token?.amount_raw);
+  if (raw != null && validDecimals(token.decimals)) {
+    return token.decimals === 0 && raw === 1n ? "position or order NFT (or another NFT)" : null;
+  }
+  if (Number(token?.usd) > 0) return null;
+  const quantity = Number(token?.balance ?? token?.amount_raw);
+  return Number.isFinite(quantity) && quantity !== 1 ? null : "position or order NFT (or another NFT): decimals unreadable, no price";
+}
+
 /** Does the UI figure differ from the real quantity (a scaled-UI mint)? Tolerates float dust. */
 export function isScaledUiBalance(balance, uiBalance) {
   const b = Number(balance);

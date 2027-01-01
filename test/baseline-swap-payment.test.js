@@ -158,3 +158,57 @@ test("backfill --apply refuses unless the agent and its watchdog are stopped", (
   assert.equal(agentStoppedVerdict([app("meridian", "stopped"), app("meridian-watchdog", "stopped"), app("meridian-syncer", "stopped")], HEARTBEAT_STALE_MS + 1).ok, true);
   assert.equal(agentStoppedVerdict([app("meridian", "errored"), app("meridian-watchdog", "stopped")], null).ok, true);
 });
+
+// ── DLMM Pro (2027-01-01): the position / order NFT moving against SOL is not a swap ──
+const pro = JSON.parse(fs.readFileSync(new URL("./fixtures/dlmm-pro-txs.json", import.meta.url), "utf8"));
+const { isDlmmProOperation, DLMM_PRO_PROGRAM_ID } = await import("../venues/dlmm-pro/ops.js");
+// The real open with its instruction names replaced; a name mapped to null is dropped.
+const renamed = (names) => {
+  const tx = clone(pro.txs.open.tx);
+  tx.meta.logMessages = tx.meta.logMessages.flatMap((l) => {
+    const name = l.match(/^Program log: Instruction: (OpenPosition|AddLiquidity)$/)?.[1];
+    if (!name) return [l];
+    return names[name] ? [`Program log: Instruction: ${names[name]}`] : [];
+  });
+  return tx;
+};
+
+test("DLMM Pro: the real open, close and re-open are operations, never booked", () => {
+  for (const name of ["open", "close", "reopen"]) {
+    const { tx } = pro.txs[name];
+    assert.equal(isDlmmProOperation(tx), true, name);
+    assert.equal(classifyTokenSwap(tx, pro.wallet), null, name);
+    assert.equal(classifySwapPayment(tx, pro.wallet).isPayment, false, name);
+    assert.equal(classifyBaselineWithdrawal(tx, pro.wallet), null, name);
+  }
+});
+
+test("DLMM Pro: names other programs do not log (empty open, limit orders) are not a token swap", () => {
+  for (const op of ["OpenPosition", "OpenLimitOrder", "CancelLimitOrder", "CloseLimitOrder"]) {
+    const tx = renamed({ OpenPosition: op });
+    assert.equal(isDlmmProOperation(tx), true, op);
+    assert.equal(classifyTokenSwap(tx, pro.wallet), null, op);
+  }
+});
+
+test("DLMM Pro: a Jupiter swap routed through a Pro pool stays a swap", () => {
+  const { tx } = pro.txs.jupiter_swap;
+  assert.ok(tx.meta.logMessages.includes(`Program ${DLMM_PRO_PROGRAM_ID} invoke [2]`), "the route really invokes Pro");
+  assert.equal(isDlmmProOperation(tx), false);
+  const s = classifyTokenSwap(tx, pro.wallet);
+  assert.ok(s && s.sol > 0 && s.tokens < 0, JSON.stringify(s));
+});
+
+test("DLMM Pro: the same names logged by another program, before or after a Pro call, do not count", () => {
+  const other = "OtherProgram1111111111111111111111111111111";
+  const logs = [
+    `Program ${other} invoke [1]`,
+    `Program ${DLMM_PRO_PROGRAM_ID} invoke [2]`,
+    "Program log: Instruction: Swap",
+    "Program log: success",
+    `Program ${DLMM_PRO_PROGRAM_ID} success`,
+    "Program log: Instruction: ClosePosition",
+    `Program ${other} success`,
+  ];
+  assert.equal(isDlmmProOperation({ meta: { logMessages: logs } }), false);
+});
