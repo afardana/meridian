@@ -17,6 +17,7 @@ const key = (n) => web3.Keypair.fromSeed(Buffer.alloc(32, n)).publicKey;
 const bot = await loadProBot({ stopLossPct: -15, adoptedProfitGraceMinutes: 0, closeAuditEnabled: false, netCostEstimateEnabled: false, ...cfg.config }, { root: cfg.root });
 globalThis.Date = class extends Date { constructor(...a) { if (a.length) super(...a); else super(now); } static now() { return now; } };
 const { S, I, dlmm, imp, config } = bot;
+config.management.pnlExtremeDivergencePct = 1e9; // a divergent reading is asked again sooner since 2027-01-01 (test/divergence-refetch.test.js)
 const out = [];
 
 world.price = 1e-5;

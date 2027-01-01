@@ -1213,7 +1213,7 @@ describe("config", () => {
   test("off runs no guard code; no new row field; the flat stamp never reaches a row", () => {
     const src = fs.readFileSync(new URL("../tools/pnl.js", import.meta.url), "utf8");
     assert.match(src, /const txGuardOn = txGuardMode !== "off";/);
-    assert.match(src, /const cacheHit = !!\(ageOk && sigsMatch\);\s+let data;\s+if \(cacheHit && !txRetryDue\) \{/);
+    assert.match(src, /const cacheHit = !!\(ageOk && sigsMatch\);[\s\S]{0,400}?let data;\s+if \(cacheHit && !txRetryDue && !divergent\.length\) \{/);
     assert.match(src, /if \(!txGuardOn && _txGuard\.size\(\) > 0\) _txGuard\.reset\(\);/, "off: the tracker is emptied");
     assert.match(src, /if \(!positionAddress \|\| txUnindexedGuardMode\(config\.management\) === "off"\) return;/, "off: no own-transaction note is kept");
     assert.match(src, /const txRetryDue = txGuardOn && /);

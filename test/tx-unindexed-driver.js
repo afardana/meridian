@@ -35,6 +35,7 @@ config.pnl.depositCacheTtlSec = 300;
 config.pnl.signatureCheckIntervalSec = 60;
 config.management.marketPnlDisplayEnabled = false;
 config.management.redepositBasisMode = "off";
+config.management.pnlExtremeDivergencePct = 1e9; // a divergent reading is asked again sooner since 2027-01-01 (test/divergence-refetch.test.js)
 if (cfg.mode !== "base") config.management.txUnindexedGuardMode = cfg.mode;
 const mgmt = { ...config.management, stopLossPct: -12, trailingTakeProfit: true, trailingTriggerPct: 2, trailingDropPct: 1 };
 
