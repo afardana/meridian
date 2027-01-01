@@ -8,7 +8,7 @@ import { DLMM_PRO, noteProPool } from "./venue.js";
 
 /** A Pro read may hold the DLMM rows back for at most this long after they are ready. */
 export const PRO_EXTRA_WAIT_MS = 2_500;
-export const PRO_RECORD_TIMEOUT_MS = 2_000;
+export const PRO_RECORD_TIMEOUT_MS = 1_500; // the API hangs at times; the last good basis serves then
 const REGRESSION_MAX = 3;
 const REGRESSION_MAX_MS = 30_000;
 const UNREADABLE_BACKOFF_MS = 5 * 60_000;
@@ -120,7 +120,27 @@ export function proReportedPct(record, poolPriceSol) {
 // ─── A position that could not be read ───────────────────────────────────────
 
 const _lastRow = new Map(); // position → last good scan row
-export const rememberProRow = (row) => { _lastRow.set(row.position, row); };
+export const rememberProRow = (row) => {
+  _lastRow.set(row.position, row);
+  if (row.pnl_quality === "valid" && row.total_value_sol + row.fee_x_amount_raw + row.fee_y_amount_raw > 0) _funded.set(row.position, row.pnl_sol_rule);
+};
+
+const _funded = new Map(); // position → SOL PnL of the last valid reading that held something
+const _emptySince = new Map();
+const EMPTY_ACCEPT_MS = 15 * 60_000;
+/**
+ * An account that is still open but holds nothing and owes no fees reads as a total loss until
+ * Meteora shows the withdrawal that emptied it. → why such a reading is not valid, or null.
+ * Accounted for = a withdrawal is known and the loss did not jump by a quarter of the deposits since
+ * the last reading with contents; or the reading has stood 15 minutes with a withdrawal known.
+ */
+export function proEmptyProblem(f, { withdrawSol, pnlSol, depositsSol, tracked }, now = Date.now()) {
+  if ([f.xRaw, f.yRaw, f.feeXRaw, f.feeYRaw].some((v) => Number(v) > 0)) { _emptySince.delete(f.position); return null; }
+  if (!_emptySince.has(f.position)) _emptySince.set(f.position, now);
+  const last = _funded.get(f.position) ?? tracked?.last_clean_pnl?.pnl_sol ?? null;
+  const settled = withdrawSol > 0 && (last == null || pnlSol >= last - depositsSol / 4 || now - _emptySince.get(f.position) >= EMPTY_ACCEPT_MS);
+  return settled ? null : "the position is empty and Meteora does not show the withdrawal yet";
+}
 
 const WHY = {
   rpc: "the position could not be read from the chain",
@@ -132,6 +152,8 @@ const WHY = {
   unknown_layout: "the position has a layout this version does not know",
   wrong_owner: "the position account belongs to another program",
 };
+// No answer about the position, as opposed to one that cannot be understood.
+const MISSED = new Set(["rpc", "behind", "slow", "absent"]);
 /** Kept open and visible, with its last figures, but no rule may act on it. */
 export function unreadableProRow(tracked, { problem, detail = null }) {
   const last = _lastRow.get(tracked.position) ?? {
@@ -144,6 +166,8 @@ export function unreadableProRow(tracked, { problem, detail = null }) {
     age_minutes: tracked.deployed_at ? Math.floor((Date.now() - Date.parse(tracked.deployed_at)) / 60_000) : null,
   };
   const text = WHY[problem] ?? problem;
+  const since = _episodes.get(tracked.position)?.since;
+  const missed = MISSED.has(problem) && since != null && Date.now() - since < REGRESSION_MAX_MS;
   const elsewhere = problem === "not_held" ? { total_value_usd: 0, total_value_true_usd: 0, unclaimed_fees_usd: 0, unclaimed_fees_true_usd: 0 } : {}; // not the wallet's money
   return {
     ...last,
@@ -151,6 +175,7 @@ export function unreadableProRow(tracked, { problem, detail = null }) {
     active_bin: null, price_active: null, side: null, bins_outside: null,
     fee_per_tvl_24h: null, pnl_pct_reported: null, pnl_pct_diff: null,
     instruction: tracked.instruction ?? null, hold_mode: tracked.hold_mode === true, hold_reason: tracked.hold_reason ?? null,
+    ...(missed ? { reading_missed: true } : {}), // position-step.js: skip the tick, keep a counting exit signal
     pnl_pct_suspicious: true, pnl_management_ready: false, pnl_quality: "unreadable",
     pnl_quality_reason: detail && problem !== "rpc" ? `${text} (${detail})` : text,
   };
@@ -228,6 +253,6 @@ export function noteProReadable(position, pair, problem, now = Date.now()) {
 export function tellPro(msg) { try { _notify?.(msg); } catch { /* a message never breaks a read */ } }
 
 export function resetProRowsForTests() {
-  for (const m of [_seen, _missingNft, _lastRow, _badUntil, _created, _episodes]) m.clear();
+  for (const m of [_seen, _missingNft, _lastRow, _funded, _emptySince, _badUntil, _created, _episodes]) m.clear();
 }
 export { discoverProPositions, readProPositions, noteProPool };

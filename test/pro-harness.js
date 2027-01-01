@@ -26,7 +26,7 @@ export const realTimeout = globalThis.setTimeout;
 
 /** Everything the fake world knows; the tests change it directly. */
 export const world = {
-  slot: 1000, rpcDown: false, rpcDelayMs: 0, apiDown: false, solUsd: 60, tokenUsd: null, price: null,
+  slot: 1000, rpcDown: false, rpcDelayMs: 0, apiDown: false, apiHangs: false, solUsd: 60, tokenUsd: null, price: null,
   accounts: new Map(), records: new Map(), poolRow: {}, tokens: new Map(), sims: null, answer: null,
   calls: [], urls: [], sent: [], swaps: [], messages: [], sendStep: null, dlmm: null, sigTimes: new Map(), proceeds: 1000, skew: 0, opened: [],
 };
@@ -181,6 +181,7 @@ async function fakeFetch(url, init) {
   }
   if (u.startsWith("https://dlmm-pro.datapi.meteora.ag/")) {
     if (world.apiDown) return json({ error: "down" }, 503);
+    if (world.apiHangs) return new Promise((_, no) => init?.signal?.addEventListener("abort", () => no(init.signal.reason)));
     const status = new URL(u).searchParams.get("status");
     const rows = [...world.records.values()].filter((r) => status === "all" || r.is_closed === (status === "closed"));
     return json({ data: rows, page: 1, pages: 1 });
@@ -228,7 +229,8 @@ function submit(tx) {
   world.slot += 2;
   const step = world.sendStep?.(world.sent.length, names);
   if (step?.fail) { entry.refused = true; throw new Error(step.fail); }
-  if (step?.expire) { entry.expired = true; lost.add(sig); world.height += 1000; return sig; }
+  if (step?.expire) { entry.expired = true; if (step.lands) land(tx); // on chain, but no node ever says so
+    lost.add(sig); world.height += 1000; return sig; }
   land(tx);
   statuses.set(sig, { slot: world.slot, confirmationStatus: "confirmed", err: null });
   return sig;

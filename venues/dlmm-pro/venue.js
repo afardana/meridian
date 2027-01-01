@@ -61,13 +61,5 @@ const _pools = new Set();
 export const noteProPool = (pool) => { if (pool) _pools.add(pool); };
 export const isProPool = (pool) => _pools.has(pool);
 
-/** Last sentence of the adoption message; "" for a DLMM position. Plain text. */
-export function proAdoptionNote(tracked) {
-  if (!isProPosition(tracked)) return "";
-  return tracked.hold_mode === true && /^DLMM Pro: /.test(String(tracked.hold_reason))
-    ? ` It is ON HOLD: ${tracked.hold_reason.slice("DLMM Pro: ".length)}. No stop or profit rule acts on it until you release it (only the TVL exit still can).`
-    : " The exit rules act on it as on a DLMM position.";
-}
-
 export const proMark = (x) => (isProPosition(x) ? "PRO" : "");
 export const meteoraPoolUrl = (pool) => (pool ? `https://app.meteora.ag/${isProPool(pool) ? "dlmm-pro" : "dlmm"}/${pool}` : null);

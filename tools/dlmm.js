@@ -106,7 +106,7 @@ import { proSeen, proSeenSlot, tellPro } from "../venues/dlmm-pro/rows.js";
 import { fetchProClosedRecord } from "../venues/dlmm-pro/api.js";
 import { buildProClose, buildProClaim } from "../venues/dlmm-pro/tx.js";
 import { readProPoolState } from "../venues/dlmm-pro/pool.js";
-import { runProClose, proRefusalError, expectedBaseOf } from "../venues/dlmm-pro/close.js";
+import { runProClose, proRefusalError, customErrorOf, expectedBaseOf } from "../venues/dlmm-pro/close.js";
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
 import { deploySlippagePctFrom, slippageToleranceBins, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
 
@@ -3335,10 +3335,15 @@ function proPoolView(tracked, item = null) {
 }
 const proTarget = (tracked, wallet, conn) => ({ rpc: conn, owner: wallet.publicKey.toString(), position: tracked.position, pool: tracked.pool, nft_mint: tracked.nft_mint ?? null });
 
-const _proTold = new Map(); // position → what was already told
-function tellProOnce(tracked, key, text) {
-  if (_proTold.get(tracked.position) === key) return;
-  _proTold.set(tracked.position, key);
+const PRO_TELL_EVERY_MS = 6 * 3_600_000;
+const PRO_REFUSALS_BEFORE_BACKOFF = 3;
+const _proTold = new Map(); // position|reason code → when it was told
+const _proRefusals = new Map(); // position → closes refused in a row
+/** One message per position and reason code, again after six hours. */
+function tellProOnce(tracked, code, text) {
+  const key = `${tracked.position}|${code}`;
+  if (Date.now() - _proTold.get(key) < PRO_TELL_EVERY_MS) return;
+  _proTold.set(key, Date.now());
   tellPro({ position: tracked.position, pair: tracked.pool_name || tracked.position.slice(0, 8), text });
 }
 
@@ -3595,7 +3600,8 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
         const proPool = proPoolView(tracked, done.expected);
         await bookProWithdrawal(tracked, done, { pool: proPool, txs: closeTxHashes, row: preCloseCachedPos });
         const error = `DLMM Pro: the liquidity was withdrawn but the position stays open: ${done.left_open.why}`;
-        tellProOnce(tracked, error, `Its free liquidity was withdrawn, but the position stays open: ${done.left_open.why}. A rule that still wants it closed tries again.`);
+        _proRefusals.delete(position_address);
+        tellProOnce(tracked, "left_open", `Its free liquidity was withdrawn, but the position stays open: ${done.left_open.why}. A rule that still wants it closed tries again.`);
         return {
           success: false, chain_blocked: true, partial: "position_left_open", error, position: position_address, pool: poolAddress,
           pool_name: tracked.pool_name ?? null, txs: closeTxHashes, close_txs: closeTxHashes, base_mint: done.expected.token_x_mint,
@@ -3854,6 +3860,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       },
       markClosed: () => {
         recordClose(position_address, reason || "agent decision");
+        _proRefusals.delete(position_address);
         invalidatePositionDiscovery(position_address);
         requestPositionDiscovery("local close");
       },
@@ -4203,9 +4210,13 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     };
   } catch (error) {
     log("close_error", error.message);
-    if (error.chain_blocked && tracked && !tracked.closed) {
-      // The chain refuses the close: one message per reason, and the caller backs off.
-      tellProOnce(tracked, error.message, `It cannot be closed now: ${error.message.replace(/^DLMM Pro: /, "")}. A rule that still wants it closed tries again.`);
+    const refusal = !pro || tracked.closed ? null : error.code && error.words ? error
+      : customErrorOf(error) != null ? { code: `program:${customErrorOf(error)}`, words: `Meteora's program refuses it (error ${customErrorOf(error)})` } : null;
+    const refused = refusal ? (_proRefusals.get(position_address) ?? 0) + 1 : 0;
+    if (refusal) _proRefusals.set(position_address, refused);
+    if (refusal && (refusal.chain_blocked || refused >= PRO_REFUSALS_BEFORE_BACKOFF)) {
+      // Trying again at once cannot help, or has not helped twice: one message per reason, and the caller backs off.
+      tellProOnce(tracked, refusal.emptied ? "left_open" : refusal.code, `It cannot be closed now: ${refusal.words}. A rule that still wants it closed tries again.`);
       return { success: false, chain_blocked: true, error: error.message, position: position_address };
     }
     // Closed (only the bookkeeping failed) or untracked: neither resumed nor stopped, the plain error.

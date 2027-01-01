@@ -40,7 +40,8 @@ import { graceWindow } from "./grace-release-shadow.js";
 import { topSourceFields } from "./top-lists.js";
 import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, laneOfRecord, noteAdoptionGraceEnded, tvlLaneOf } from "./tvl-lane.js";
 import { isManualOwner } from "./owner-tag.js";
-import { isProPosition, proAdoptionNote, proMark, proRangeFields, proTrackedFields } from "./venues/dlmm-pro/venue.js";
+import { isProPosition, proMark, proRangeFields, proTrackedFields } from "./venues/dlmm-pro/venue.js";
+import { proAdoptionNote } from "./venues/dlmm-pro/texts.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
@@ -7276,7 +7277,7 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
     await sendTelegramMessage(
       adopted
         ? isProPosition(p)
-          ? `🩹 <b>Position adopted</b>\n${escTg(p.pair)} ${proMark(p)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open in the wallet but not in the bot's records.${escTg(proAdoptionNote(peekTrackedPosition(posId)))}`
+          ? `🩹 <b>Position adopted</b>\n${escTg(p.pair)} ${proMark(p)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open in the wallet but not in the bot's records.${escTg(proAdoptionNote(peekTrackedPosition(posId), config.management))}`
           : `🩹 <b>Untracked position adopted</b>\n${escTg(p.pair)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open on-chain but not in the bot's records (likely a deploy that reported failure yet landed). Now managed normally.`
         : `🚨 <b>Untracked position — could not adopt</b>\n${escTg(p.pair)} (<code>${escTg(posId)}</code>) is open on-chain but not in the bot's records, and adopting it failed.\n<b>Action:</b> try /adopt, or manage it in the Meteora UI.`
     , "HTML").catch(e => log("telegram_error", `Failed to send orphaned alert: ${e.message}`));

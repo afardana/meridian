@@ -49,6 +49,7 @@ export function createPollerPositionStep(deps) {
       }
       return;
     }
+    if (p.reading_missed) return; // no new reading (DLMM Pro, ≤ 30 s): a counting exit signal neither advances nor restarts
     if (p.pnl_management_ready === false) {
       registerExitSignal(p.position, null, confirmTicks);
       _agentHooks.onUnready(p);
@@ -271,7 +272,7 @@ export function createManagementExitStep(deps) {
         return;
       }
     }
-    if (valuationUnsafe && !operatorHold) {
+    if (valuationUnsafe && !operatorHold && !p.reading_missed) { // missed: as in the poller step
       registerExitSignal(p.position, null, 1);
       _agentHooks.onUnready(p);
       trailRereadAfter(p, { source: "management", notReady: true }); // log only: the live streak was just cleared

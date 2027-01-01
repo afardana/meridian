@@ -57,7 +57,7 @@ import { DLMM_PRO, isProPosition, proManaged } from "../venues/dlmm-pro/venue.js
 import { fetchProPositions, hasProTotals } from "../venues/dlmm-pro/api.js";
 import {
   PRO_EXTRA_WAIT_MS, PRO_RECORD_TIMEOUT_MS, judgeProReading, proFlatItem, proReportedPct, rememberProRow, unreadableProRow,
-  proSeen, proNotHeld, proDiscoveryHint, proCreatedMs, noteProReadable, noteUntrackedUnreadable, noteProPool, discoverProPositions, readProPositions,
+  proSeen, proNotHeld, proEmptyProblem, proDiscoveryHint, proCreatedMs, noteProReadable, noteUntrackedUnreadable, noteProPool, discoverProPositions, readProPositions,
 } from "../venues/dlmm-pro/rows.js";
 
 // ─── Public-infra PnL engine ───────────────────────────────────
@@ -1661,12 +1661,15 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
   const extremeLimit = Math.max(10, Number(config.management?.pnlExtremeDivergencePct ?? 50));
   // Meteora's reported pct lags the same way while a flow is pending — not evidence.
   const extremeDivergence = !flowPending && pnlPctDiff != null && pnlPctDiff > extremeLimit;
+  const emptyReason = f.venue === DLMM_PRO ? proEmptyProblem(f, { withdrawSol, pnlSol, depositsSol, tracked }) : null;
   const quality = metadataMissing
     ? "missing_asset_metadata"
     : priceMissing
       ? "missing_price"
       : depositsMissing
         ? "missing_deposits"
+        : emptyReason
+          ? "withdrawal_unindexed"
         : extremeDivergence
           ? "extreme_divergence"
           : "valid";
@@ -1676,6 +1679,8 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
       ? "one or more held assets are unpriced"
       : depositsMissing
         ? "Meteora deposit basis unavailable"
+        : emptyReason
+          ? emptyReason
         : extremeDivergence
           ? `reported/derived PnL differs by ${pnlPctDiff.toFixed(2)}pp`
           : null;

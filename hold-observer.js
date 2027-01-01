@@ -70,7 +70,7 @@ export function observeHeldPosition(p, tracked, { source, deps, cfg = {}, confir
     try { noteHoldPathReading(p.position, p); } catch { /* mfe / mae / max bins: record only */ }
   }
   if (!management) {
-    if (p.pnl_quality !== "unreadable") if (p.pnl_quality !== "unreadable") recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
+    if (p.pnl_quality !== "unreadable") recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
   }
   if (capitalChanged) return null;
 

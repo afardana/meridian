@@ -46,7 +46,8 @@ import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { noteDeployResearch, setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
 import { positionTxActivityAt, proDiscoveryReason } from "./tools/pnl.js"; // position agent: reading-proof.js; DLMM Pro
-import { isProPosition, proAdoptionNote, proManaged } from "./venues/dlmm-pro/venue.js";
+import { isProPosition, proManaged } from "./venues/dlmm-pro/venue.js";
+import { proAdoptionNote } from "./venues/dlmm-pro/texts.js";
 import { setProNotice } from "./venues/dlmm-pro/rows.js";
 import { candleRefusals, createAgentCandles } from "./candle-cache.js";
 import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
@@ -2210,7 +2211,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
             CLOSE_RETRY_MAX_MS,
           );
           _closeRetryState.set(p.position, { retryAt: Date.now() + delayMs, delayMs });
-          log("cron_warn", `[CLOSE_BACKOFF] ${p.pair}: RPC/rate-limit failure; retrying in ${Math.round(delayMs / 1000)}s`);
+          log("cron_warn", `[CLOSE_BACKOFF] ${p.pair}: ${res?.chain_blocked ? "close refused by the chain" : "RPC/rate-limit failure"}; retrying in ${Math.round(delayMs / 1000)}s`);
         }
       }
       // escapeHTML: these lines land in a parse_mode=HTML Telegram message, and close
@@ -2669,8 +2670,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
 
       // Plan 18: no per-row $ in solMode — the header carries the wallet total in $.
-      const val = dualCur(p.total_value_usd, null);
-      const unclaimed = dualCur(p.unclaimed_fees_usd, null);
+      const val = neverRead(p) ? "unknown" : dualCur(p.total_value_usd, null);
+      const unclaimed = neverRead(p) ? "unknown" : dualCur(p.unclaimed_fees_usd, null);
       const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : (act.hold_mode ? `On Hold${handsOffRowSuffix(getTrackedPosition(p.position))}` : act.action) + flowGuardRowSuffix(getTrackedPosition(p.position)) + deferralSuffix(getTrackedPosition(p.position), Date.now());
       // pnl_pct is the API's (lags fee accrual); pnl_pct_derived is the local
       // fee-inclusive total (balance + unclaimed fees − deposit). Show Σ when
@@ -2681,7 +2682,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
       }
       pnlStr += netPnlSuffix(p); // two-sided positions: estimated net of entry + exit swap costs
       const pnlNum = p.pnl_pct_derived ?? p.pnl_pct ?? 0;
-      const pnlEmoji = pnlNum >= 0 ? "📈" : "📉";
+      const pnlEmoji = neverRead(p) ? "❔" : pnlNum >= 0 ? "📈" : "📉";
       const yieldStr = p.fee_per_tvl_24h != null ? `${p.fee_per_tvl_24h.toFixed(1)}%` : "?%";
 
       // Two compact lines per position: identity/status/action, then the numbers.
@@ -3953,7 +3954,7 @@ export function startCronJobs() {
           return;
         }
         const dwellSeconds = Math.max(10, Math.round((Date.now() - candidate.firstSeenAt) / 1000));
-        await sendMessage(`🩹 <b>Position Adopted</b>\n<code>${p.position.slice(0, 8)}…</code> (${tagPair(escapeHTML(p.pair), current)}) remained untracked for ~${dwellSeconds}s and was adopted — now tracked and protected. PnL baseline = value at adoption.${escapeHTML(proAdoptionNote(current))}${degenAdoptionNote(current)}`, "HTML");
+        await sendMessage(`🩹 <b>Position Adopted</b>\n<code>${p.position.slice(0, 8)}…</code> (${tagPair(escapeHTML(p.pair), current)}) remained untracked for ~${dwellSeconds}s and was adopted — now tracked and protected. PnL baseline = value at adoption.${escapeHTML(proAdoptionNote(current, config.management))}${degenAdoptionNote(current)}`, "HTML");
       } catch (error) {
         log("telegram_error", `Position adoption notification failed: ${error.message}`);
       }
@@ -7187,14 +7188,17 @@ export function ownerOf(p) {
 }
 
 /** One row of the /positions list. Pure given `owner` (the tracked position, or the row itself). */
+/** DLMM Pro after a restart with an unreadable chain: open, but without any figure. */
+const neverRead = (p) => p.pnl_quality === "unreadable" && p.total_value_usd == null;
+
 export function renderPositionsListRow(p, i, { solMode = config.management.solMode, owner = ownerOf(p) } = {}) {
   const cur = solMode ? "◎" : "$";
   // Dual display: under solMode the *_usd fields carry SOL; the *_true_usd
   // fields carry real USD. Σ = fee-inclusive total PnL (pnl_pct_derived).
-  const dual = (val, trueUsd) => solMode && trueUsd != null && trueUsd !== 0
+  const dual = (val, trueUsd) => neverRead(p) ? "unknown" : solMode && trueUsd != null && trueUsd !== 0
     ? `${cur}${val} ($${Number(trueUsd).toFixed(2)})`
     : `${cur}${val}`;
-  const pnl = (p.pnl_usd ?? 0) >= 0 ? `+${cur}${p.pnl_usd}` : `-${cur}${Math.abs(p.pnl_usd)}`;
+  const pnl = neverRead(p) ? "unknown" : (p.pnl_usd ?? 0) >= 0 ? `+${cur}${p.pnl_usd}` : `-${cur}${Math.abs(p.pnl_usd)}`;
   const pct = (p.pnl_pct != null ? ` (${p.pnl_pct >= 0 ? "+" : ""}${p.pnl_pct}%` +
     (p.pnl_pct_derived != null && Math.abs(p.pnl_pct_derived - p.pnl_pct) >= 0.05
       ? `, Σ${p.pnl_pct_derived >= 0 ? "+" : ""}${p.pnl_pct_derived}%` : "") + ")" : "") + netPnlSuffix(p);
@@ -7233,7 +7237,7 @@ export function renderPositionsMenu(positions) {
 
   const posButtons = positions.map((p, i) => {
     const holdChip = p.hold_mode ? "🛡️" : (p.in_range ? "🟢" : "🔴");
-    const valStr = `${cur}${Number(p.total_value_usd || 0).toFixed(2)}`;
+    const valStr = neverRead(p) ? "value unknown" : `${cur}${Number(p.total_value_usd || 0).toFixed(2)}`;
     return [{
       text: `${i + 1}. ${tagPair(p.pair, ownerOf(p))} (${holdChip}) · ${valStr}`,
       callback_data: `pos:view:${i}`,
@@ -7254,10 +7258,10 @@ const fmtPrice = (v) => (Number(v) > 0 ? Number(v).toPrecision(4) : "?");
 
 export function renderPositionActionCard(pos, idx) {
   const cur = config.management.solMode ? "◎" : "$";
-  const dual = (val, trueUsd) => config.management.solMode && trueUsd != null && trueUsd !== 0
+  const dual = (val, trueUsd) => neverRead(pos) ? "unknown" : config.management.solMode && trueUsd != null && trueUsd !== 0
     ? `${cur}${val} ($${Number(trueUsd).toFixed(2)})`
     : `${cur}${val}`;
-  const pnl = (pos.pnl_usd ?? 0) >= 0 ? `+${cur}${pos.pnl_usd}` : `-${cur}${Math.abs(pos.pnl_usd)}`;
+  const pnl = neverRead(pos) ? "unknown" : (pos.pnl_usd ?? 0) >= 0 ? `+${cur}${pos.pnl_usd}` : `-${cur}${Math.abs(pos.pnl_usd)}`;
   const pct = pos.pnl_pct != null ? ` (${pos.pnl_pct >= 0 ? "+" : ""}${pos.pnl_pct}%` +
     (pos.pnl_pct_derived != null && Math.abs(pos.pnl_pct_derived - pos.pnl_pct) >= 0.05
       ? `, Σ${pos.pnl_pct_derived >= 0 ? "+" : ""}${pos.pnl_pct_derived}%` : "") + ")" : "";
@@ -7278,7 +7282,7 @@ export function renderPositionActionCard(pos, idx) {
     `• <b>PnL:</b> <code>${pnl}${pct}</code>`,
     `• <b>Unclaimed Fees:</b> <code>${dual(pos.unclaimed_fees_usd, pos.unclaimed_fees_true_usd)}</code>`,
     isProPosition(pos)
-      ? `• <b>Range:</b> <code>${fmtPrice(pos.price_lower)} → ${fmtPrice(pos.price_upper)}</code> SOL (now <code>${fmtPrice(pos.price_active)}</code>)`
+      ? `• <b>Range:</b> <code>${fmtPrice(pos.price_lower)} → ${fmtPrice(pos.price_upper)}</code> ${escapeHTML(pos.token_y_symbol || String(pos.pair).split(/[-/]/).pop())} (now <code>${fmtPrice(pos.price_active)}</code>)`
       : `• <b>Range Bins:</b> <code>${pos.lower_bin} → ${pos.upper_bin}</code> (active: <code>${pos.active_bin}</code>)`,
     `• <b>Age:</b> <code>${pos.age_minutes ?? "?"}m</code>`,
     pos.instruction ? `• <b>Instruction:</b> <i>${escapeHTML(pos.instruction)}</i>` : null,

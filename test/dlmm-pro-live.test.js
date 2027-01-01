@@ -35,7 +35,7 @@ beforeEach(() => {
   for (const t of S.getTrackedPositions(true)) S.recordClose(t.position, "test over");
   world.records.clear();
   for (const p of world.opened.splice(0)) { world.accounts.delete(p.position); world.accounts.delete(p.nft); }
-  Object.assign(world, { rpcDown: false, apiDown: false, rpcDelayMs: 0, tokenUsd: null, sims: null, sendStep: null, answer: null, dlmm: null, poolRow: {}, proceeds: 1000 });
+  Object.assign(world, { rpcDown: false, apiDown: false, apiHangs: false, rpcDelayMs: 0, tokenUsd: null, sims: null, sendStep: null, answer: null, dlmm: null, poolRow: {}, proceeds: 1000 });
   world.sent.length = world.swaps.length = world.messages.length = world.calls.length = world.urls.length = 0;
   world.tokens.set(mint, 0);
   world.slot += 100;
@@ -80,8 +80,8 @@ test("adoption: open before the key = on hold in the same write, and no rule act
   assert.equal(closes().length, 0);
   assert.ok(Math.abs((await rowOf(p)).pnl_pct + 24) < 0.1);
   assert.ok(t.hold_peak_pnl_pct < -20, "the held high starts at the first reading, not at 0");
-  const { proAdoptionNote } = await import("../venues/dlmm-pro/venue.js");
-  assert.match(proAdoptionNote(t), /ON HOLD: it was already open/);
+  const { proAdoptionNote } = await import("../venues/dlmm-pro/texts.js");
+  assert.match(proAdoptionNote(t, config.management), /ON HOLD: it was already open/);
 
   // the operator's release is final: also when the row is lost and adopted again
   S.setPositionHold(p.position, false);
@@ -394,12 +394,11 @@ test("Meteora has switched something off: the free liquidity comes out and is so
   assert.ok(Math.abs(row.pnl_pct + 9) < 0.5, `${row.pnl_pct} (10 % down, 0.02 of fees)`);
   assert.ok(Math.abs(t.pending_flow.net_sol_expected - (2 - value)) < 1e-3, JSON.stringify(t.pending_flow));
   assert.ok(Math.abs(t.total_fees_claimed_sol - 0.02) < 1e-6);
-  assert.equal(t.amount_sol, 2 - 0.2 > 0 ? t.amount_sol : null);
   // Again: nothing is left to take out, nothing is sent, no second message.
   const sent = world.sent.length;
   const again = await close(); await close();
   assert.deepEqual([again.success, again.chain_blocked, world.sent.length], [false, true, sent]);
-  assert.equal(world.messages.filter((m) => /cannot be closed|stays open/.test(m)).length <= 2, true);
+  assert.equal(world.messages.filter((m) => /cannot be closed|stays open/.test(m)).length, 1);
   const told = world.messages.length; await close();
   assert.equal(world.messages.length, told);
   world.sims = null;
@@ -611,4 +610,128 @@ test("low yield: closed once Meteora's figure and the position's own fees agree,
   assert.equal(dead.closed, true, String(JSON.stringify(dead.low_yield_unverified))); assert.match(dead.close_reason, /Low yield.*verified: own fees 0\.00%/);
   const alive = await run(true);
   assert.equal(alive.closed, false); assert.ok(alive.low_yield_unverified?.own_pct > 1, JSON.stringify(alive.low_yield_unverified));
+});
+
+test("the adoption message names exactly what can still close a held position under the modes in force", async () => {
+  const { proAdoptionNote } = await import("../venues/dlmm-pro/texts.js");
+  const held = { venue: "dlmm_pro", hold_mode: true, hold_reason: "DLMM Pro: it was already open" };
+  const off = { tvlFloorExitMode: "off", holdTakeProfitMode: "off", holdThinPoolLimitMode: "off" };
+  assert.equal(proAdoptionNote(held, off), " It is ON HOLD: it was already open. No rule closes it until you release it. Fees are still claimed.");
+  const prod = { ...off, tvlFloorExitMode: "enforce", tvlFloorExitUsd: 5000, holdTakeProfitMode: "enforce", holdTakeProfitPct: 45 };
+  assert.match(proAdoptionNote(held, prod), /only these can close it: the TVL exit \(pool under \$5,000\), the take-profit at 45 %\. Fees are still claimed\.$/);
+  const all = proAdoptionNote({ ...held, flow_guard: { armed_at: "x" } }, { ...prod, holdThinPoolLimitMode: "enforce", positionAgentMode: "on" });
+  assert.match(all, /-25 % limit/); assert.match(all, /flow guard you armed/); assert.match(all, /position agent/);
+  assert.doesNotMatch(proAdoptionNote(held, { ...prod, holdTakeProfitMode: "shadow" }), /take-profit/);
+  assert.match(proAdoptionNote({ venue: "dlmm_pro" }, prod), /exit rules act on it/);
+  assert.equal(proAdoptionNote({ hold_mode: true }, prod), "");
+});
+
+const stopSpec = (p) => new Map([[p.position, { action: "CLOSE", reason: "Stop loss: x", rule: "stop_loss", family: "stop_loss", urgent: true }]]);
+test("a close the chain keeps refusing: retried at once twice, then backed off, one message per reason; two reasons in turn do not spam", async () => {
+  const p = H.openPosition(); const t = await adopt(p);
+  const row = await rowOf(p);
+  let custom = 6019;
+  world.sims = () => ({ err: { InstructionError: [2, { Custom: custom }] }, logs: [] });
+  let attempts = 0;
+  const run = async (ticks, between = () => {}) => { for (let i = 0; i < ticks; i++) { world.skew += 5000; between(i); if (!/backoff/.test(await I.__execute([row], stopSpec(p), {}))) attempts++; } };
+  const told = () => world.messages.filter((m) => /cannot be closed/.test(m));
+  await run(2);
+  assert.deepEqual([attempts, told().length], [2, 0]);
+  await run(58);
+  assert.ok(attempts <= 7, `${attempts} tries in 60 ticks`);
+  assert.equal(told().length, 1); assert.match(told()[0], /Meteora's program refuses it \(ExceededSlippage\)/);
+  await run(600, (i) => { custom = Math.floor(i / 40) % 2 ? 6019 : 6050; });
+  assert.equal(told().length, 2);
+  world.sims = null; world.skew += 10 * 60_000;
+  await I.__execute([row], stopSpec(p), {});
+  assert.equal(t.closed, true);
+});
+
+test("a withdrawal that landed without being confirmed is booked and its tokens are sold", async () => {
+  const p = H.openPosition();
+  atPnl(-10); const t = await adopt(p);
+  world.sims = (names) => (names.some((n) => /^ClosePosition/.test(n)) ? { err: { InstructionError: [3, { Custom: 6053 }] }, logs: [] } : null);
+  world.sendStep = () => ({ expire: true, lands: true });
+  const r = await bot.executor.executeTool("close_position", { position_address: p.position, reason: "Stop loss: x", urgent: true });
+  assert.equal(r.partial, "position_left_open", r.error);
+  assert.equal(world.swaps.length, 1);
+  assert.ok(Math.abs(t.pending_flow.net_sol_expected - 0.2) < 1e-3);
+  const row = await rowOf(p);
+  assert.ok(row.pnl_management_ready && Math.abs(row.pnl_pct + 10) < 0.2, `${row.pnl_pct}`);
+
+  // the send itself ends with an unknown outcome
+  const { runProClose } = await import("../venues/dlmm-pro/close.js");
+  const expected = { amount_x: 10, amount_y: 1, fee_x: 0, price: 1 };
+  const partial = { ok: true, remaining: 1, expected, partial: "position_left_open", why: "w", withdraws: { x: 10, y: 1, fees: true }, transactions: [{ transaction: {} }] };
+  const builds = [partial, { ok: false, code: "blocked", reason: "r", emptied: true }];
+  const done = await runProClose({ build: async () => builds.shift(), send: async () => { throw new Error("outcome unknown"); } });
+  assert.deepEqual(done.left_open, { why: "w", withdraws: { x: 10, y: 1, fees: true } });
+  // still there: the failure stays a failure
+  await assert.rejects(runProClose({ build: async () => partial, send: async () => { throw new Error("outcome unknown"); } }), /outcome unknown/);
+});
+
+test("an empty account that still exists is never a valid total loss before Meteora shows the withdrawal", async () => {
+  const p = H.openPosition();
+  atPnl(-10); const t = await adopt(p);
+  H.setRanges(p, [[-54784, -49920, 0]]);
+  for (let i = 0; i < 4; i++) {
+    const r = (await tick()).find((x) => x.position === p.position);
+    assert.deepEqual([r.pnl_management_ready, r.pnl_quality], [false, "withdrawal_unindexed"]);
+  }
+  assert.equal(t.closed, false); assert.equal(closes().length, 0);
+  // an older, smaller withdrawal does not explain it
+  H.setRecord(p, { deposits: 2, withdrawals: 0.3 }); world.skew += 6 * 60_000;
+  assert.equal((await rowOf(p)).pnl_quality, "withdrawal_unindexed");
+  H.setRecord(p, { deposits: 2, withdrawals: 1.8 }); world.skew += 6 * 60_000;
+  const r = await rowOf(p);
+  assert.deepEqual([r.pnl_quality, r.pnl_pct], ["valid", -10]);
+});
+
+test("a missed reading keeps a counting exit signal, for 30 seconds at most", async () => {
+  const once = async (skewMs) => {
+    const p = H.openPosition();
+    atPnl(-10); const t = await adopt(p); await tick();
+    atPnl(-24); await tick();
+    assert.equal(t.closed, false); assert.equal(t.pending_exit_count, 1);
+    const good = world.slot;
+    world.answer = (method, params) => (method === "getMultipleAccounts" ? { context: { slot: good - 50 }, value: params[0].map((k) => world.accounts.get(k) ?? null) } : undefined);
+    await tick({ seconds: 5 });
+    assert.equal(t.pending_exit_count, 1, "neither advanced nor cleared");
+    if (skewMs) { world.rpcDown = true; await tick({ seconds: skewMs / 1000 }); world.rpcDown = false; }
+    world.answer = null;
+    return { t };
+  };
+  const a = await once(0);
+  atPnl(-24.5); await tick();
+  assert.equal(a.t.closed, true, "the next reading confirms");
+  const b = await once(40_000);
+  assert.ok(!b.t.pending_exit_count, "a longer silence starts over");
+});
+
+test("Meteora's API hangs: the tick waits at most 1.5 s for it, once a minute, and goes on with the last good basis", async () => {
+  assert.ok(ROWS.PRO_RECORD_TIMEOUT_MS <= 1500);
+  const p = H.openPosition();
+  atPnl(-10); await adopt(p);
+  world.apiHangs = true; world.skew += 6 * 60_000;
+  world.urls.length = 0;
+  for (let i = 0; i < 5; i++) {
+    const r = (await tick()).find((x) => x.position === p.position);
+    assert.ok(r.pnl_management_ready && Math.abs(r.pnl_pct + 10) < 0.2, `${r.pnl_quality} ${r.pnl_pct}`);
+  }
+  assert.equal(world.urls.filter((u) => /dlmm-pro\.datapi/.test(u)).length, 1);
+});
+
+test("never read since the start: unknown, not zero or null; the range names the pool's own quote token", async () => {
+  const p = H.openPosition(); const t = await adopt(p);
+  const good = I.__card(await rowOf(p), 0).text;
+  assert.match(good, /Range:.*SOL/);
+  assert.match(I.__card({ ...(await rowOf(p)), token_y_symbol: "USDC" }, 0).text, /<\/code> USDC \(now/);
+  ROWS.resetProRowsForTests(); world.rpcDown = true;
+  const row = await rowOf(p);
+  for (const text of [I.renderPositionsListRow(row, 0), I.__card(row, 0).text]) {
+    assert.match(text, /unknown/); assert.doesNotMatch(text, /null|undefined|◎/);
+  }
+  const cycle = String(await I.runManagementCycle({ silent: true }));
+  assert.match(cycle, /💰<code>unknown<\/code>/);
+  assert.equal(t.closed, false);
 });
