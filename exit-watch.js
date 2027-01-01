@@ -63,8 +63,12 @@ export function createExitWatch({ pollMs = 5000, now = Date.now, log = () => {},
     return () => { if (jobs.get(addr) === mine) jobs.delete(addr); };
   }
 
+  /** A DLMM Pro row can come from an earlier read than the result it is in: its own time counts. */
+  const rowReadAt = (p, readAt) => Math.min(readAt, Number.isFinite(p.read_started_at) ? p.read_started_at : readAt);
+
   /** Why the reading `p` (its read began at `readAt`) must not be judged, or null. */
   function gate(p, readAt, { again = false } = {}) { // again: the cycle judges a reading the poller could not finish
+    readAt = rowReadAt(p, readAt);
     const addr = p.position, t = now();
     const j = jobs.get(addr);
     if (j && !jobHung(addr, j, t)) return `${j.label} is being executed`;
@@ -99,7 +103,7 @@ export function createExitWatch({ pollMs = 5000, now = Date.now, log = () => {},
     const addr = p.position;
     if (why) { stats.skipped++; skipped.set(addr, why); return null; }
     const mine = now();
-    seen.set(addr, { readAt, row: p });
+    seen.set(addr, { readAt: rowReadAt(p, readAt), row: p });
     evaluating.set(addr, mine);
     return (whyNot = null) => { if (evaluating.get(addr) === mine) evaluating.delete(addr); finished(addr, whyNot); };
   }

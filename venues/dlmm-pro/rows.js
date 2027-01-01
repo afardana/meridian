@@ -146,6 +146,7 @@ const WHY = {
   rpc: "the position could not be read from the chain",
   behind: "the chain answer was older than the last reading",
   slow: "the chain read took too long",
+  overtaken: "the chain read began before the last transaction on the position",
   absent: "the position account was not found; this is being confirmed",
   not_held: "the NFT of this position is no longer in the wallet",
   unreadable: "the position or its pool could not be read completely",
@@ -153,9 +154,9 @@ const WHY = {
   wrong_owner: "the position account belongs to another program",
 };
 // No answer about the position, as opposed to one that cannot be understood.
-const MISSED = new Set(["rpc", "behind", "slow", "absent"]);
+const MISSED = new Set(["rpc", "behind", "slow", "absent", "overtaken"]);
 /** Kept open and visible, with its last figures, but no rule may act on it. */
-export function unreadableProRow(tracked, { problem, detail = null }) {
+export function unreadableProRow(tracked, { problem, detail = null }, { operationEndedAt = null } = {}) {
   const last = _lastRow.get(tracked.position) ?? {
     position: tracked.position, pool: tracked.pool, pair: tracked.pool_name, base_mint: tracked.base_mint ?? null,
     venue: DLMM_PRO, nft_mint: tracked.nft_mint ?? null,
@@ -167,6 +168,8 @@ export function unreadableProRow(tracked, { problem, detail = null }) {
   };
   const text = WHY[problem] ?? problem;
   const since = _episodes.get(tracked.position)?.since;
+  // The last value cannot be counted beside the wallet: there is none, or the account has changed or gone since.
+  const unread = last.total_value_usd == null || problem === "absent" || problem === "overtaken" || operationEndedAt > last.read_started_at;
   const missed = MISSED.has(problem) && since != null && Date.now() - since < REGRESSION_MAX_MS;
   const elsewhere = problem === "not_held" ? { total_value_usd: 0, total_value_true_usd: 0, unclaimed_fees_usd: 0, unclaimed_fees_true_usd: 0 } : {}; // not the wallet's money
   return {
@@ -175,6 +178,7 @@ export function unreadableProRow(tracked, { problem, detail = null }) {
     active_bin: null, price_active: null, side: null, bins_outside: null,
     fee_per_tvl_24h: null, pnl_pct_reported: null, pnl_pct_diff: null,
     instruction: tracked.instruction ?? null, hold_mode: tracked.hold_mode === true, hold_reason: tracked.hold_reason ?? null,
+    ...(unread && problem !== "not_held" ? { pro_unread: true } : {}), // the balance sampler skips (index.js)
     ...(missed ? { reading_missed: true } : {}), // position-step.js: skip the tick, keep a counting exit signal
     pnl_pct_suspicious: true, pnl_management_ready: false, pnl_quality: "unreadable",
     pnl_quality_reason: detail && problem !== "rpc" ? `${text} (${detail})` : text,
@@ -234,7 +238,7 @@ let _notify = null;
 export const setProNotice = (fn) => { _notify = fn; };
 const _episodes = new Map(); // position → { since, told }
 /** One log line and one message per spell of unreadable answers: at once for a layout, after 5 min for the RPC. */
-export function noteProReadable(position, pair, problem, now = Date.now()) {
+export function noteProReadable(position, pair, problem, { quiet = false, now = Date.now() } = {}) {
   if (!problem) {
     const e = _episodes.get(position);
     if (!e) return;
@@ -244,6 +248,7 @@ export function noteProReadable(position, pair, problem, now = Date.now()) {
   }
   const e = _episodes.get(position) ?? { since: now, told: false, logged: false };
   _episodes.set(position, e);
+  if (quiet) return;
   if (!e.logged) { e.logged = true; log("pnl_warn", `[DLMM_PRO] ${pair} ${position.slice(0, 8)}: ${WHY[problem.problem] ?? problem.problem}${problem.detail ? ` (${problem.detail})` : ""} — no rule acts on it until it can be read`); }
   const lasting = ["unknown_layout", "wrong_owner", "not_held"].includes(problem.problem);
   if (e.told || !(lasting || now - e.since >= RPC_ALERT_AFTER_MS)) return;

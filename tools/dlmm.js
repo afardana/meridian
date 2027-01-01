@@ -1950,6 +1950,7 @@ let _positionsCacheAt = 0;
 // remembered as not current (`_positionsCacheSeq` ≠ `_positionsMutationSeq`), and only a
 // `maxAgeMs` caller (the opportunity poller's slot pre-check) refuses such a cache.
 let _positionsMutationSeq = 0;
+let _positionsMutatedAt = 0;
 let _positionsCacheSeq = -1;
 // Read result → the mutation counter at the moment that read started (results are shared
 // between callers; restrictPositionResultToTracked builds a new object, so look up the raw one).
@@ -1962,6 +1963,7 @@ export const peekPositionsResult = () => _positionsCache;
 function markPositionsMutated() {
   _positionsCacheAt = 0;
   _positionsMutationSeq++;
+  _positionsMutatedAt = Date.now();
 }
 // Shared position-read broker. `known` reads are the fast-poll/management path;
 // `discovery` reads include the owner scan. A discovery request arriving while a
@@ -2768,7 +2770,7 @@ function deriveLpAgentPnlPct(lpData, solMode = false) {
 }
 
 // ─── Get My Positions ──────────────────────────────────────────
-export async function getMyPositions({ force = false, silent = false, wallet_address = null, discovery = false, persist = true, maxAgeMs = null, independentAfterMs = null } = {}) {
+export async function getMyPositions({ force = false, silent = false, wallet_address = null, discovery = false, persist = true, maxAgeMs = null, independentAfterMs = null, proWaitMs = null } = {}) { // proWaitMs: how long DLMM Pro rows may hold this read back (null = as usual)
   await ensureStateInitialized();
   let walletOverride = null;
   try {
@@ -2801,9 +2803,9 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
   // DLMM Pro rows are read beside the DLMM ones and added to whichever result those give.
   const loadPositionsInner = async (requestedDiscovery = discovery) => {
     if (!useLocalWallet || !proManaged(config.management)) return loadDlmmPositions(requestedDiscovery);
-    const pro = startProRead(walletAddress, { discovery: requestedDiscovery });
+    const pro = startProRead(walletAddress, { discovery: requestedDiscovery, mutatedAt: () => _positionsMutatedAt, endedAt: positionOperationEndedAt });
     const dlmm = await loadDlmmPositions(requestedDiscovery);
-    return mergeProRows(dlmm, await pro.rows());
+    return mergeProRows(dlmm, await pro.rows(proWaitMs));
   };
   const loadDlmmPositions = async (requestedDiscovery = discovery) => { try {
     // ── Primary path: public infra (on-chain RPC + Jupiter + Meteora deposits) ──

@@ -1218,6 +1218,15 @@ let _screeningBusy = false;  // prevents overlapping screening cycles
 // from running twice; they stop neither the poller nor each other's cycles nor the chat. What may not overlap is
 // decided per operation in wallet-ops.js.
 let _alwaysOn = null;
+/** The open positions the exit rules are expected to see: without DLMM Pro ones while dlmmProMode is off. */
+const watchedPositions = () => getTrackedPositions(true).filter((r) => !isProPosition(r) || proManaged(config.management));
+/** One line and one message at start when such positions are left alone. */
+export function noteUnmanagedPro() {
+  const n = getTrackedPositions(true).length - watchedPositions().length;
+  if (!n) return;
+  log("startup", `[DLMM_PRO] ${n} open DLMM Pro position(s) are not managed: dlmmProMode is off`);
+  sendHTML(`⚠️ <b>DLMM Pro is switched off</b>\n${n} open DLMM Pro position${n === 1 ? " is" : "s are"} not read and no exit rule acts on ${n === 1 ? "it" : "them"}. Watch and close in Meteora.`).catch(() => {});
+}
 const _exitWatch = createExitWatch({
   opOf: (addr) => positionOperation(addr), opEndedAt: (addr) => positionOperationEndedAt(addr),
   log: (line) => log("exit_rules", line),
@@ -3706,6 +3715,10 @@ async function recordBalanceHistory({ freshPositions = true } = {}) {
       return;
     }
     const aum = wallet.aum || {};
+    if (aum.pro_unread) {
+      log("state", "[Balance History] Skipping sample: a DLMM Pro position has no current value");
+      return;
+    }
     if (aum.untracked_position_count > 0 && aum.valuation_complete !== true) {
       log("state", `[Balance History] Skipping sample: ${aum.untracked_position_count} newly discovered position(s) have incomplete valuation`);
       return;
@@ -4276,7 +4289,7 @@ export function startCronJobs() {
   _exitWatch.configure({ pollMs: pnlPollMs });
   _alwaysOn = _exitRules !== "enforce" ? null : createAlwaysOnPoller({
     watch: _exitWatch, gap: _pollGap, log: (line) => log("exit_rules", line), readTimeoutMs: Math.max(2 * pnlPollMs, 10_000),
-    open: () => getTrackedPositions(true),
+    open: watchedPositions,
     read: () => {
       _pnlPollBusy = _pnlPollTickActive = true; // the read only: discovery and adoption keep out of its way
       return getMyPositions({ force: true, silent: true, independentAfterMs: pnlPollMs });
@@ -4423,7 +4436,7 @@ export function startCronJobs() {
         // reader can temporarily return a partial set; marking that partial
         // result complete would make the dashboard close still-live rows.
         const liveTickPositions = (result.positions || []).filter((p) => !peekTrackedPosition(p.position)?.closed);
-        const expectedPositionIds = new Set(getTrackedPositions(true).map((p) => p.position));
+        const expectedPositionIds = new Set(watchedPositions().map((p) => p.position));
         const tickPositionIds = new Set(liveTickPositions.map((p) => p.position));
         const completeTick = expectedPositionIds.size === tickPositionIds.size
           && [...expectedPositionIds].every((position) => tickPositionIds.has(position));
@@ -9966,6 +9979,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
   } catch (e) {
     log("startup_warn", `start notice skipped: ${e?.message || e}`);
   }
+  noteUnmanagedPro();
   startCronJobs();
   void settlePendingRunupEntries(); // a purchase a killed process left open; never throws
   maybeRunMissedBriefing().catch(() => { });

@@ -2285,7 +2285,11 @@ export async function computePositions(walletAddress, { discovery = false } = {}
 const proRequest = (method, params) => callRpcMethod(method, params);
 const PRO_JOIN_MAX_MS = 10_000;
 const PRO_PRICE_TTL_MS = 15_000; // a SOL-quoted row's SOL figures do not depend on these prices
-let _proLoad = null; // { key, at, promise }
+const PRO_KEPT_MAX_MS = 12_000; // a complete read may serve for the next ones this long
+const PRO_LATE_MAX = 2;
+let _proLoad = null; // { key, discovery, at, promise }: the read in flight
+let _proDone = null; // { key, at, got }: the last complete one
+let _proLate = 0; // reads in a row that were not back in time
 let _proPrices = null; // { key, at, prices }
 let _proUntracked = { at: null, rows: [] }; // open in the wallet, not adopted yet (AUM)
 
@@ -2345,38 +2349,60 @@ async function loadProReads(walletAddress, targets, discovery) {
  * Start reading the wallet's Pro positions. → { rows(extraMs) }: the rows, waiting at most
  * `extraMs` from that call. A tracked position is missing from them only when its account is gone;
  * one that could not be read comes as a row no rule acts on.
+ *
+ * When this read is late, the last complete one serves while it is under twelve seconds old; after two
+ * late reads in a row nobody waits any more until one is in time again. No load that began before
+ * `mutatedAt()` (the bot's last transaction on any position) is joined or reused, and no row is
+ * built for a position whose own operation ended after the load began (`endedAt(position)`): its
+ * amounts and the claim ledger would be of different moments. Every row carries when its load began
+ * (`read_started_at`), for the always-on exit rules.
  */
-export function startProRead(walletAddress, { discovery = false } = {}) {
+export function startProRead(walletAddress, { discovery = false, mutatedAt = () => 0, endedAt = () => null } = {}) {
   const tracked = getTrackedPositions(true).filter((t) => t?.position && isProPosition(t));
   const targets = tracked.map(({ position, pool }) => ({ position, pool }));
   for (const t of targets) noteProPool(t.pool);
-  const key = `${walletAddress}|${discovery}|${targets.map((t) => t.position).sort()}`;
-  if (!(_proLoad?.key === key && Date.now() - _proLoad.at < PRO_JOIN_MAX_MS)) {
-    const entry = { key, at: Date.now() };
+  const key = `${walletAddress}|${targets.map((t) => t.position).sort()}`;
+  const current = (l, maxMs = PRO_JOIN_MAX_MS) => l?.key === key && Date.now() - l.at < maxMs && l.at >= mutatedAt();
+  if (!(current(_proLoad) && _proLoad.discovery === discovery)) {
+    const entry = { key, discovery, at: Date.now() };
     entry.promise = (targets.length || discovery ? loadProReads(walletAddress, targets, discovery) : Promise.resolve(null))
-      .catch((e) => ({ failed: e }))
+      .then((got) => {
+        if (got && !(_proDone?.at > entry.at)) _proDone = { key, at: entry.at, got };
+        if (got && Date.now() - entry.at <= PRO_EXTRA_WAIT_MS) _proLate = 0;
+        return got;
+      }, (e) => ({ failed: e }))
       .finally(() => { if (_proLoad === entry) _proLoad = null; });
     _proLoad = entry;
   }
-  const load = _proLoad.promise;
+  const own = _proLoad;
   return {
-    async rows(extraMs = PRO_EXTRA_WAIT_MS) {
+    async rows(extraMs = null) {
+      const wait = extraMs ?? (_proLate >= PRO_LATE_MAX ? 0 : PRO_EXTRA_WAIT_MS);
       let timer = null;
-      const got = await Promise.race([load, new Promise((r) => { timer = setTimeout(() => r({ slow: true }), extraMs); })]);
+      let got = await Promise.race([own.promise, new Promise((r) => { timer = setTimeout(() => r({ slow: true }), wait); })]);
       clearTimeout(timer);
       if (!got) return [];
+      let at = own.at, kept = false;
+      if (got.slow) {
+        if (extraMs == null) _proLate++;
+        if (current(_proDone, PRO_KEPT_MAX_MS)) { ({ at, got } = _proDone); kept = true; }
+      }
       const solMode = !!config.management?.solMode;
       const isTracked = new Set(targets.map((t) => t.position));
+      const overtaken = (position) => endedAt(position) > at;
       const rows = [], untracked = [];
       for (const t of tracked) {
-        const problem = got.slow ? { problem: "slow" } : got.failed ? { problem: "unreadable", detail: got.failed.message } : got.problems.get(t.position);
+        const problem = got.slow ? { problem: "slow" } : got.failed ? { problem: "unreadable", detail: got.failed.message }
+          : got.problems.get(t.position) ?? (overtaken(t.position) ? { problem: "overtaken" } : null);
         if (!problem) continue;
-        noteProReadable(t.position, t.pool_name || t.position.slice(0, 8), problem);
-        rows.push(unreadableProRow(t, problem));
+        noteProReadable(t.position, t.pool_name || t.position.slice(0, 8), problem, { quiet: extraMs === 0 || problem.problem === "overtaken" });
+        rows.push(unreadableProRow(t, problem, { operationEndedAt: endedAt(t.position) }));
       }
       for (const f of got.flats || []) {
+        if (overtaken(f.position) || (kept && !isTracked.has(f.position))) continue;
         try {
           const row = buildPosition(f, got.prices, got.prices[config.tokens.SOL] ?? null, got.records[f.position], solMode, null);
+          row.read_started_at = at;
           if (isTracked.has(f.position)) { rememberProRow(row); noteProRow(f.position, row); noteProReadable(f.position, row.pair, null); rows.push(row); }
           else untracked.push({ ...row, venue_created_ms: got.created.get(f.position) ?? null });
         } catch (e) {
@@ -2386,7 +2412,7 @@ export function startProRead(walletAddress, { discovery = false } = {}) {
         }
       }
       if (got.prices) markPriceFallbackRows([...rows, ...untracked], got.prices);
-      if (discovery && !got.slow && !got.failed) _proUntracked = { at: new Date().toISOString(), rows: untracked };
+      if (discovery && !kept && !got.slow && !got.failed) _proUntracked = { at: new Date().toISOString(), rows: untracked };
       return [...rows, ...untracked];
     },
   };
@@ -2414,7 +2440,7 @@ export async function proDiscoveryReason(walletAddress) {
   const hint = await proDiscoveryHint({ rpc: proRequest, owner: walletAddress, trackedOpen: open });
   return hint?.added.length ? "a DLMM Pro position that is not tracked" : hint?.gone.length ? "a DLMM Pro position left the wallet" : null;
 }
-export function resetProReadForTests() { _proLoad = null; _proPrices = null; _proUntracked = { at: null, rows: [] }; PRO_RECORDS.lastSignatureCheckAt = 0; PRO_RECORDS.active = new Set(); }
+export function resetProReadForTests() { _proLoad = _proDone = null; _proLate = 0; _proPrices = null; _proUntracked = { at: null, rows: [] }; PRO_RECORDS.lastSignatureCheckAt = 0; PRO_RECORDS.active = new Set(); }
 
 // ─── Trailing re-read shadow: an isolated valuation read (efficiency E4, 2026-12-01) ────────────
 // trail-reread-shadow.js / docs/experiments/trailing-reread-confirm.md. LOG ONLY.

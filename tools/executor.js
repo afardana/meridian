@@ -27,6 +27,7 @@ import { getCachedSymbol, getJupiterPrices } from "./pnl.js";
 import { studyTopLPers } from "./study.js";
 import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons, classifyOutcome, getAllPerformance, exitFamilyOf, amendExitSwapBuildShadow } from "../lessons.js";
 import { countPositionsTowardCap, positionReadProblem } from "../position-cap.js";
+import { proManaged } from "../venues/dlmm-pro/venue.js";
 import { holdOverrideActive, describeHoldOverride } from "../hold-override.js";
 import { tokenCreatedFromPoolRow, isValidYoungTokenHours } from "../hold-thin-limit.js";
 import { isValidTvlDistressValue, TVL_DISTRESS_NUMERIC_KEYS } from "../tvl-floor-distress.js";
@@ -1811,7 +1812,8 @@ async function sellBaseToSol(baseMint, label, { urgent, expectedTokens, expected
             };
           }
         }
-        const balances = await d.getWalletBalances(mintOverride ? { mintOverride } : {});
+        // Selling does not wait for a slow DLMM Pro read (only the wallet total uses the positions).
+        const balances = await d.getWalletBalances({ ...(mintOverride ? { mintOverride } : {}), ...(proManaged(config.management) ? { proWaitMs: 0 } : {}) });
         let token = balances.tokens?.find((t) => t.mint === baseMint);
         // Strict labels: an unknown value is sold like an urgent exit (no hold, no cap) — see the header.
         let valueUnknown = false;

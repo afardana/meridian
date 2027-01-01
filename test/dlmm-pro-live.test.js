@@ -263,6 +263,9 @@ test("chain down, slow or an unknown layout: the row stays, no rule acts, it is 
   assert.ok(world.messages.some((m) => /can be read again/.test(m)));
 
   world.rpcDelayMs = 400; // longer than the bound of the harness clock
+  assert.equal((await rowOf(p)).pnl_quality, "valid", "the last read still serves");
+  world.skew += 15_000;
+  await new Promise((r) => H.realTimeout(r, 1500));
   const slow = await rowOf(p);
   assert.equal(slow.pnl_quality, "unreadable"); assert.match(slow.pnl_quality_reason, /too long/);
   world.rpcDelayMs = 0;
@@ -734,4 +737,104 @@ test("never read since the start: unknown, not zero or null; the range names the
   const cycle = String(await I.runManagementCycle({ silent: true }));
   assert.match(cycle, /💰<code>unknown<\/code>/);
   assert.equal(t.closed, false);
+});
+
+test("a slow chain: the last complete read serves the next ticks, a stop still fires, and nobody keeps waiting", async () => {
+  const p = H.openPosition();
+  atPnl(-10); const t = await adopt(p);
+  world.messages.length = 0;
+  Object.assign(world, { realTime: true, rpcDelayMs: 2700 });
+  const waits = [];
+  try {
+    atPnl(-24);
+    for (let i = 0; i < 7 && !t.pending_exit_count; i++) {
+      atPnl(-24 - i / 10);
+      const from = performance.now();
+      world.slot += 10;
+      const rows = (await dlmm.getMyPositions({ force: true, silent: true })).positions;
+      waits.push(performance.now() - from);
+      for (const r of rows) await I.__step(r, { confirmTicks: 2, screenFirstTick: false, tickReadSlots: {} });
+      await new Promise((r) => H.realTimeout(r, 2800)); // the poll interval
+      world.skew += 2200;
+    }
+  } finally { Object.assign(world, { realTime: false, rpcDelayMs: 0 }); }
+  assert.ok(waits.length <= 4 && waits.at(-1) < 500, waits.map(Math.round).join());
+  assert.equal(t.pending_exit_count, 1, "the stop counts on a reading that came late");
+  atPnl(-25); await tick();
+  assert.equal(t.closed, true);
+});
+
+test("a read that began before a claim ended is neither used nor joined after it", async () => {
+  const p = H.openPosition({ pending: [0n, 100_000_000n] });
+  atPnl(-10); const t = await adopt(p);
+  const truth = (await rowOf(p)).pnl_pct;
+  let release = null;
+  world.answer = (method, params) => {
+    if (method !== "getMultipleAccounts" || release) return undefined;
+    const old = { context: { slot: world.slot }, value: params[0].map((k) => world.accounts.get(k) ?? null) };
+    return new Promise((r) => { release = () => r(old); });
+  };
+  const during = dlmm.getMyPositions({ force: true, silent: true });
+  while (!release) await new Promise((r) => H.realTimeout(r, 1));
+  const claim = await dlmm.claimFees({ position_address: p.position });
+  assert.equal(claim.success, true, claim.error);
+  await new Promise((r) => H.realTimeout(r, 3)); world.claimed = Date.now();
+  const after = pnl.startProRead(H.wallet.publicKey.toBase58(), { mutatedAt: () => world.claimed, endedAt: dlmm.positionOperationEndedAt });
+  release();
+  const old = (await during).positions.find((r) => r.position === p.position);
+  assert.ok(old.pnl_management_ready === false, `ready at ${old.pnl_pct} % for a true ${truth} %`);
+  const [row] = await after.rows();
+  assert.ok(row.pnl_management_ready && Math.abs(row.pnl_pct - truth) < 0.1, `${row.pnl_pct} for ${truth}`);
+  assert.equal(t.closed, false);
+});
+
+test("every Pro row says when its read began, and the always-on rules go by that time", async () => {
+  const p = H.openPosition(); await adopt(p);
+  const from = Date.now(); const row = await rowOf(p);
+  assert.ok(row.read_started_at >= from && row.read_started_at <= Date.now());
+  const { createExitWatch } = await import("../exit-watch.js");
+  let ended = null;
+  const w = createExitWatch({ opEndedAt: () => ended });
+  w.begin({ position: "A", read_started_at: 100 }, 200)();
+  assert.equal(w.begin({ position: "A", read_started_at: 100 }, 300), null, "the same reading again");
+  ended = 400;
+  assert.equal(w.begin({ position: "A", read_started_at: 350 }, 500), null, "older than the operation");
+  assert.ok(w.begin({ position: "A", read_started_at: 450 }, 500));
+  assert.ok(w.begin({ position: "B" }, 500), "a DLMM row goes by the result's time");
+});
+
+test("the balance sample is skipped while a Pro position has no current value, also right after it vanished", async () => {
+  const p = H.openPosition(); await adopt(p);
+  const aum = async () => { world.realBalances = true; try { return (await bot.imp("tools/wallet.js").then((m) => m.getWalletBalances({}))).aum; } finally { world.realBalances = false; } };
+  assert.equal((await aum()).pro_unread, undefined);
+  const file = path.join(bot.dir, "balance-history.json");
+  const samples = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).length : 0);
+  const sample = async () => { world.realBalances = true; world.skew += 10 * 60_000; const n = samples(); await I.__sample(); world.realBalances = false; return samples() - n; };
+  assert.equal(await sample(), 1);
+  ROWS.resetProRowsForTests(); world.rpcDown = true;
+  const never = await rowOf(p);
+  assert.equal(never.pro_unread, true);
+  world.rpcDown = false;
+  await read();
+  H.removePosition(p);
+  assert.equal(await sample(), 0, "the value it had may be in the wallet already");
+});
+
+test("selling after a close does not wait for a slow Pro read", async () => {
+  const p = H.openPosition(); await adopt(p);
+  world.balanceArgs.length = 0;
+  await bot.executor.executeTool("close_position", { position_address: p.position, reason: "x" });
+  assert.ok(world.balanceArgs.some((a) => a?.proWaitMs === 0));
+});
+
+test("switched off with a Pro position open: said once at the start, and not missed by the exit-rule watch", async () => {
+  const p = H.openPosition(); await adopt(p);
+  assert.ok(I.__watched().some((r) => r.position === p.position));
+  I.noteUnmanagedPro(); assert.equal(world.messages.length, 0);
+  config.management.dlmmProMode = "off";
+  try {
+    assert.ok(!I.__watched().some((r) => r.position === p.position));
+    I.noteUnmanagedPro();
+    assert.equal(world.messages.length, 1); assert.match(world.messages[0], /1 open DLMM Pro position is not read/);
+  } finally { config.management.dlmmProMode = "manage"; }
 });

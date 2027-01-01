@@ -28,7 +28,7 @@ export const realTimeout = globalThis.setTimeout;
 export const world = {
   slot: 1000, rpcDown: false, rpcDelayMs: 0, apiDown: false, apiHangs: false, solUsd: 60, tokenUsd: null, price: null,
   accounts: new Map(), records: new Map(), poolRow: {}, tokens: new Map(), sims: null, answer: null,
-  calls: [], urls: [], sent: [], swaps: [], messages: [], sendStep: null, dlmm: null, sigTimes: new Map(), proceeds: 1000, skew: 0, opened: [],
+  calls: [], urls: [], sent: [], swaps: [], messages: [], sendStep: null, dlmm: null, sigTimes: new Map(), proceeds: 1000, skew: 0, opened: [], balanceArgs: [], realBalances: false,
 };
 
 let pro;
@@ -55,7 +55,7 @@ export async function loadProBot(userConfig, { root = ROOT } = {}) {
   };
   const byUrl = Object.fromEntries(Object.entries(edits).map(([f, heads]) => [pathToFileURL(path.join(root, f)).href, heads]));
   const indexUrl = pathToFileURL(path.join(root, "index.js")).href;
-  registerHooks({ load(url, ctx, next) { const r = next(url, ctx); if (url === indexUrl) return { ...r, source: `${r.source}\nexport { pollerPositionStep as __step, executeManagementActions as __execute, buildExitAction as __buildExit, renderPositionActionCard as __card, startTvlLiquidityRefCaptures as __liqRefs, captureAdoptedEntryMetrics as __enrich, trailRereadAfter as __trailReread };` }; return byUrl[url] ? { ...r, source: byUrl[url].reduce(stub, String(r.source)) } : r; } });
+  registerHooks({ load(url, ctx, next) { const r = next(url, ctx); if (url === indexUrl) return { ...r, source: `${r.source}\nexport { pollerPositionStep as __step, executeManagementActions as __execute, buildExitAction as __buildExit, renderPositionActionCard as __card, startTvlLiquidityRefCaptures as __liqRefs, captureAdoptedEntryMetrics as __enrich, trailRereadAfter as __trailReread, recordBalanceHistory as __sample, watchedPositions as __watched };` }; return byUrl[url] ? { ...r, source: byUrl[url].reduce(stub, String(r.source)) } : r; } });
   globalThis.fetch = fakeFetch;
   // Short waits; a deadline (the Pro read's 2.5 s, an HTTP timeout) still comes after the fakes answer.
   globalThis.setTimeout = (fn, ms, ...a) => realTimeout(fn, [2000, 2500, 4000, 8000, 10000, 15000].includes(ms) ? 300 : Math.min(ms ?? 0, 5), ...a);
@@ -245,6 +245,8 @@ const conn = {
   getLatestBlockhash: async () => ({ blockhash: new web3.PublicKey(Buffer.alloc(32, (world.height % 250) + 1)).toBase58(), lastValidBlockHeight: world.height + 150 }),
   getLatestBlockhashAndContext: async () => ({ context: { slot: world.slot }, value: await conn.getLatestBlockhash() }),
   getEpochInfo: async () => ({ blockHeight: world.height, absoluteSlot: world.slot }),
+  getBalance: async () => 1e9,
+  getParsedTokenAccountsByOwner: async () => ({ value: [] }),
   getSignatureStatuses: async (sigs) => ({ context: { slot: world.slot }, value: sigs.map((s) => statuses.get(s) ?? null) }),
   getSignaturesForAddress: async (k) => rpc("getSignaturesForAddress", [k.toBase58()]),
   getRecentPrioritizationFees: async () => [],
@@ -287,7 +289,7 @@ const fakes = {
   getConnection: () => conn,
   sleep: async () => {},
   sendAndConfirmWithRetry: (orig, ...a) => { world.label = a[3]; return orig(...a); },
-  getWalletBalances: async () => ({ sol: 1, sol_price: world.solUsd, tokens: [...world.tokens].filter(([, n]) => n > 0).map(([m, n]) => ({ mint: m, symbol: "SF", balance: n, amount_raw: String(n * 1e6), decimals: 6, usd: n * world.price * world.solUsd })) }),
+  getWalletBalances: async (orig, a) => (world.balanceArgs.push(a), world.realBalances) ? orig(a) : ({ sol: 1, sol_price: world.solUsd, tokens: [...world.tokens].filter(([, n]) => n > 0).map(([m, n]) => ({ mint: m, symbol: "SF", balance: n, amount_raw: String(n * 1e6), decimals: 6, usd: n * world.price * world.solUsd })) }),
   readWalletMintBalance: async (_o, m) => ({ balance: world.tokens.get(m) ?? 0, amount_raw: String((world.tokens.get(m) ?? 0) * 1e6), decimals: 6, slot: world.slot }),
   getSwapQuote: async () => { throw new Error("no quote"); },
   swapToken: async (_o, a) => { const sold = world.tokens.get(a.input_mint) ?? 0; world.swaps.push({ ...a, sold }); world.tokens.set(a.input_mint, 0); return { success: true, tx: "swap", amount_in: sold, amount_out: Math.round(sold * world.price * 1e9) }; },

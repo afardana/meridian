@@ -284,7 +284,7 @@ export const walletReadAt = (snapshot) => (snapshot && typeof snapshot === "obje
 /** The newest successful snapshot of this process, or null. No request. */
 export const peekWalletSnapshot = () => _lastSnapshot;
 
-export async function getWalletBalances({ freshPositions = true, mintOverride = null } = {}) {
+export async function getWalletBalances({ freshPositions = true, mintOverride = null, proWaitMs = null } = {}) {
   let walletAddress;
   try {
     walletAddress = getWallet().publicKey.toString();
@@ -341,9 +341,10 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
       const positionPubkeys = [];
       let aumUntrackedPositionCount = 0;
       let aumValuationComplete = true;
+      let aumProUnread = false;
       try {
         const { getMyPositions } = await import("./dlmm.js");
-        const result = await getMyPositions({ force: freshPositions, silent: true });
+        const result = await getMyPositions({ force: freshPositions, silent: true, ...(proWaitMs != null ? { proWaitMs } : {}) });
         const aumPositions = new Map(
           (Array.isArray(result?.positions) ? result.positions : [])
             .filter((p) => p?.position)
@@ -374,7 +375,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
 
         for (const p of aumPositions.values()) {
             const val = p.total_value_usd || 0;
-            if (p.pnl_quality === "unreadable" && p.total_value_usd == null) aumValuationComplete = false; // DLMM Pro, never read yet
+            if (p.pro_unread) { aumValuationComplete = false; aumProUnread = true; } // DLMM Pro: no value, or one that may be in the wallet by now
             const unclaimed = p.unclaimed_fees_usd || 0;
 
             if (config.management.solMode) {
@@ -516,6 +517,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
           // tell whether the sample's idle SOL still matches the open set — mgmt-header.js).
           position_count: positionPubkeys.length,
           valuation_complete: aumValuationComplete,
+          ...(aumProUnread ? { pro_unread: true } : {}),
           total_sol: Math.round(totalSol * 1e6) / 1e6,
           total_usd: Math.round(totalUsdVal * 100) / 100,
         },
