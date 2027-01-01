@@ -507,7 +507,8 @@ export const config = {
     // startup — deliberately NOT an update_config key.
     singleInstanceLockMode: modeFor("singleInstanceLockMode", u.singleInstanceLockMode),
     // DLMM Pro positions (venues/dlmm-pro/, plan 21): off (default; also any unknown value) |
-    // manage (read, adopt, exit, claim, close) | deploy (manage + the bot opens them, release C).
+    // manage (read, adopt, exit, claim, close) | deploy (manage + Pro pools compete in screening and the
+    // bot opens them, venues/dlmm-pro/screen.js and open.js).
     // dlmmProHoldOpenedBefore (ISO): one created before it, or at an unknown time, is adopted ON
     // HOLD. OPERATOR ONLY: user-config.json, read at startup — never update_config, not shown to a model.
     dlmmProMode: dlmmProMode(u),

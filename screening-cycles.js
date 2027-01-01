@@ -48,6 +48,8 @@ const REASONS = [
   [rx("^holders # < #"), "entry", "other"],
   [rx("^mcap \\$# outside #–#"), "entry", "other", "range"],
   [rx("^bin step # outside #–#"), "entry", "bin_step", "range"],
+  [rx("^DLMM Pro: price step # % > # %"), "entry", "bin_step"],
+  [rx("^DLMM Pro: "), "entry", "other", null],
   [rx("^window dump #% ≤ #%"), "entry", "price_falling"],
   [rx("^volume/TVL # < #"), "entry", "low_volume"],
   [rx("^volume/TVL "), "entry", "low_volume", null],

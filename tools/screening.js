@@ -10,6 +10,8 @@ import { recordTvlSnapshot, checkTvlDrain } from "../tvl-guard.js";
 import { detectPvpRival } from "../pvp.js";
 import { RUG_FLOOR_TVL_USD } from "../tvl-floor-exit.js";
 import { modeFor } from "../rule-mode.js";
+import { noteProPool } from "../venues/dlmm-pro/venue.js";
+import { isProRow, proDeploys, proPoolReject, proRowFields, rowBinStep } from "../venues/dlmm-pro/screen.js"; // DLMM Pro pools compete in the same admission (plan 21, release C)
 import { degenLaneConfig, tvlLaneOf } from "../tvl-lane.js";
 import { MIN_OWN_TX_PER_MIN, byFeeTier, collectTokenTx, deployRefusalOf, feeTierPct, noteEligiblePools, noteTokenTx, passesOnToken, sameTokenPreference, tokenTxOf, tokenTxText, txFloorScope } from "../same-token-pool.js";
 import { mergeTopLists, noteTopSource, tokenAgeAllowed, topListUrl, topWindows } from "../top-lists.js";
@@ -323,6 +325,10 @@ export async function discoverPoolsBroad() {
     s.maxTokenAgeHours != null ? `base_token_created_at>=${Date.now() - s.maxTokenAgeHours * 3_600_000}` : null,
   ].filter(Boolean).join("&&");
 
+  // DLMM Pro: one request beside the others, with the same limits. It never counts as an answer of the
+  // main search, and its failure is only logged.
+  const proSearch = proDeploys(config.management) ? discoverProPools(s, envelopeFilters) : null;
+
   // Configured category first, then one volume-ranked alternate ("top").
   const categories = [s.category];
   if (!categories.includes("top")) categories.push("top");
@@ -376,11 +382,40 @@ export async function discoverPoolsBroad() {
   const topExtra = await discoverTopPerformers(s, byAddr);
   requests += topExtra.requests;
 
+  if (proSearch) {
+    const pro = await proSearch;
+    requests += pro.requests;
+    for (const p of pro.rows) if (!byAddr.has(p.pool_address)) byAddr.set(p.pool_address, p);
+    for (const p of byAddr.values()) if (isProRow(p)) noteProPool(p.pool_address); // links, price and candles go by pool
+  }
+
   const searchError = answered ? null : `pool search failed: ${lastError}`;
   if (searchError && byAddr.size === 0) throw new Error(searchError);
 
   const rawPools = await applyVolatilityTimeframe([...byAddr.values()], s.timeframe);
   return { pools: rawPools.map(condensePool), universe: byAddr.size, requests, ...(searchError ? { searchError } : {}) };
+}
+
+/**
+ * DLMM Pro pools inside the envelope: the DLMM query's own clauses with the pool type exchanged and the bin-step
+ * band left out (a Pro pool has none; the API drops every Pro pool for such a clause). One page: there are
+ * about ten of them over $10k. Respects and feeds the shared rate gate. Never throws. → { rows, requests }
+ */
+async function discoverProPools(s, envelopeFilters) {
+  if (_rateGate?.isPaused(Date.now())) { log("screening", "[DLMM_PRO] pools not searched: discovery API paused after a rate limit"); return { rows: [], requests: 0 }; }
+  try {
+    const filters = envelopeFilters.split("&&").filter((f) => !f.startsWith("dlmm_bin_step")).map((f) => (f === "pool_type=dlmm" ? "pool_type=dlmm_pro" : f)).join("&&");
+    const url = `${POOL_DISCOVERY_BASE}/pools?page_size=${RANK_FETCH_PAGE_SIZE}&filter_by=${encodeURIComponent(filters)}&timeframe=${s.timeframe}&category=top`;
+    const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Pool discovery (DLMM Pro)" });
+    _rateGate?.note(res, Date.now());
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const rows = (await res.json())?.data;
+    if (!Array.isArray(rows)) throw new Error("the answer has no pool list");
+    return { rows: rows.filter((p) => p?.pool_address && isProRow(p)), requests: 1 };
+  } catch (err) {
+    log("screening", `[DLMM_PRO] pool search failed (DLMM pools are not affected): ${err.message}`);
+    return { rows: [], requests: 1 };
+  }
 }
 
 // Steady-lane width hints removed 2026-09-26 (audit 01 §5 Q10): the lane has no special width or waivers.
@@ -488,17 +523,35 @@ const TOP_PERFORMERS_TIMEFRAME = "24h";
 // single_ownership) never fire: only the server can keep a flagged pool out. If it ever refused a clause the
 // list would be skipped and logged, never read without them.
 const SAFETY_CLAUSES = ["base_token_has_critical_warnings=false", "quote_token_has_critical_warnings=false", "base_token_has_high_single_ownership=false"];
-const TOP_PERFORMERS_URL = `${POOL_DISCOVERY_BASE}/pools?page_size=20&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=${encodeURIComponent(["pool_type=dlmm", ...SAFETY_CLAUSES].join("&&"))}`;
+/** A DLMM Pro pool, while the bot opens positions there. */
+const proRow = (p) => proDeploys(config.management) && isProRow(p);
+const topPerformersUrl = (types, pageSize) => `${POOL_DISCOVERY_BASE}/pools?page_size=${pageSize}&category=top&timeframe=${TOP_PERFORMERS_TIMEFRAME}&filter_by=${encodeURIComponent([`pool_type=${types}`, ...SAFETY_CLAUSES].join("&&"))}`;
+const TOP_PERFORMERS_URL = topPerformersUrl("dlmm", 20);
+// While the bot opens Pro positions the same request names both pool types (the 1h and 2h lists and the steady
+// pass filter on DLMM's own fields, so Pro pools would cost a request each there and are left out).
+const TOP_PERFORMERS_URL_WITH_PRO = topPerformersUrl("[dlmm,dlmm_pro]", 40);
+const top24hUrl = () => (proDeploys(config.management) ? TOP_PERFORMERS_URL_WITH_PRO : TOP_PERFORMERS_URL);
+/** The first `limit` DLMM pools as ever, and the Pro pools the list ranks before the last of them. */
+function top24hRows(data, limit) {
+  const out = [];
+  let dlmm = 0;
+  for (const p of Array.isArray(data) ? data : []) {
+    if (dlmm >= limit) break;
+    if (!p?.pool_address || !(p.pool_type === "dlmm" || proRow(p))) continue;
+    if (p.pool_type === "dlmm") dlmm++;
+    out.push(p);
+  }
+  return out;
+}
 /**
  * Top Performers discovery: Ingest top DLMM pools directly from Meteora Top Performers tab.
  * Endpoint: category=top&timeframe=24h&filter_by=pool_type=dlmm + SAFETY_CLAUSES
  */
 export async function fetchMeteoraTopPerformers({ limit = 10 } = {}) {
-  const res = await fetchWithDeadline(TOP_PERFORMERS_URL, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
+  const res = await fetchWithDeadline(top24hUrl(), {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Top performers" });
   if (!res.ok) throw new Error(`Top performers API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
-  const rows = Array.isArray(data?.data) ? data.data : [];
-  return rows.filter((p) => p?.pool_address && p.pool_type === "dlmm").slice(0, limit);
+  return top24hRows(data?.data, limit);
 }
 
 /**
@@ -547,13 +600,13 @@ async function fetchTopLists(windows, limit, s) {
   const age = { minHours: s.minTokenAgeHours, maxHours: s.maxTokenAgeHours };
   const read = async (window) => {
     const own = window === TOP_PERFORMERS_TIMEFRAME;
-    const url = own ? TOP_PERFORMERS_URL : topListUrl(POOL_DISCOVERY_BASE, window, topListLimits(s, now));
+    const url = own ? top24hUrl() : topListUrl(POOL_DISCOVERY_BASE, window, topListLimits(s, now));
     const res = await fetchWithDeadline(url, {}, { timeoutMs: POOL_DETAIL_TIMEOUT_MS, label: "Top performers" });
     if (!own) _rateGate?.note(res, Date.now());
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const data = (await res.json())?.data;
+    if (own) return top24hRows(data, limit); // as before: the first rows, whatever they are
     const rows = (Array.isArray(data) ? data : []).filter((p) => p?.pool_address && p.pool_type === "dlmm");
-    if (own) return rows.slice(0, limit); // as before: the first rows, whatever they are
     return rows.filter((p) => quoteTokenRejectReason(p) == null && Number(p.tvl) >= RANK_ENVELOPE.minTvl && tokenAgeAllowed(p.token_x?.created_at, age, now)).slice(0, limit);
   };
   const done = await Promise.allSettled(asked.map(read));
@@ -1270,7 +1323,8 @@ export function condensePool(p) {
       mint: p.token_y?.address,
     },
     pool_type: p.pool_type,
-    bin_step: p.dlmm_params?.bin_step || null,
+    bin_step: (proRow(p) ? rowBinStep(p) : p.dlmm_params?.bin_step) || null,
+    ...(proRow(p) ? proRowFields(p) : {}), // DLMM Pro only: venue, price_step_pct, pro_params …
     fee_pct: p.fee_pct,
     dynamic_fee_pct: p.dynamic_fee_pct != null ? fix(p.dynamic_fee_pct, 4) : null,
     // Plan #12: surfaced by the steady-pool (24h) envelope pass, not the 1h burst envelope.
@@ -1502,7 +1556,9 @@ export function admitByFeeRate(pools, { screening: s, limit, tokenTx = tokenTxRe
     if (p.single_ownership === true) { reject("high single ownership"); continue; }
     if (holders != null && holders < RANK_ENVELOPE.minHolders) { reject(`holders ${holders} < ${RANK_ENVELOPE.minHolders}`); continue; }
     if (mcap != null && (mcap < RANK_ENVELOPE.minMcap || mcap > RANK_ENVELOPE.maxMcap)) { reject(`mcap $${Math.round(mcap)} outside ${RANK_ENVELOPE.minMcap}–${RANK_ENVELOPE.maxMcap}`); continue; }
-    if (binStep != null && (binStep < minBinStep || binStep > maxBinStep)) { reject(`bin step ${binStep} outside ${minBinStep}–${maxBinStep}`); continue; }
+    const proReject = proRow(p) ? proPoolReject(p) : null; // a Pro pool has no bin step: its own rules instead
+    if (proReject) { reject(proReject); continue; }
+    if (!proRow(p) && binStep != null && (binStep < minBinStep || binStep > maxBinStep)) { reject(`bin step ${binStep} outside ${minBinStep}–${maxBinStep}`); continue; }
     const isTop = !!(p.top_performer || p._isTopPerformer);
     const change = numeric(p.price_change_pct);
     if (change != null && change <= -20 && !isTop) { reject(`window dump ${change.toFixed(1)}% ≤ −20%`); continue; }

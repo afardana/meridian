@@ -10,6 +10,7 @@ import { errorKind, figure, pct, usdShort, ageText } from "./env-snapshot.js";
 import { barsFrom5m, createCandleCache } from "./candle-cache.js";
 import { FLOW_SNAPSHOT_MAX_AGE_MS, FLOW_SNAPSHOT_MAX_AHEAD_MS } from "./flow-guard.js";
 import { summarizeCandles } from "./straddle-decision.js";
+import { isProCandidate } from "./venues/dlmm-pro/screen.js";
 
 export const DOSSIER_BUDGET_MS = 4000;
 /** collect(): what the reads may still take once the deploy checks are done; inside the budget as well. */
@@ -254,7 +255,7 @@ export function assembleContext({ context, manifest, passing, parts, checks, bin
   filled.forEach((c, i) => {
     const p = parts.get(c.pool.pool) || {};
     lines.set(c.pool.pool, dossierLines({ parts: p, last: memory.last(c.pool.pool, decisions), pool: c.pool, now }));
-    entries.push(...candidateEntries({ pool: c.pool, parts: p, check: checks.get(c.pool.pool), ti: c.ti, story: hasStory(c), lpStudy: lpAsked.has(c.pool.pool) ? lpStudies[c.pool.pool] ?? null : undefined, activeBin: bins[i], now }));
+    entries.push(...candidateEntries({ pool: c.pool, parts: p, check: checks.get(c.pool.pool), ti: c.ti, story: hasStory(c), lpStudy: lpAsked.has(c.pool.pool) && !isProCandidate(c.pool) /* its block says there is none */ ? lpStudies[c.pool.pool] ?? null : undefined, activeBin: bins[i], now }));
   });
   const extra = addExtraParts({ context, extraParts, filled, lines, entries });
   const m = manifest("SCREENER", entries);

@@ -352,7 +352,7 @@ export function createDecisionFeed({ store, archive = archiveHistory, now = Date
 
   function deployEntry({ args, result, by }, content) {
     const range = result?.bin_range ?? {};
-    const bins = (a, b, fallback) => (num(a) != null && num(b) != null ? num(a) - num(b) : fallback ?? null);
+    const bins = (a, b, fallback) => (num(a) != null && num(b) != null ? Math.max(0, num(a) - num(b)) : fallback ?? null); // a DLMM Pro range ends under the price
     const dry = result?.dry_run === true, ok = worked(result);
     return {
       kind: "deploy", action: ok || dry ? "deployed" : "refused", ...by, reason: reportReason(content),

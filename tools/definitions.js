@@ -1,5 +1,6 @@
 import { config, deployBinsBelowLimit } from "../config.js";
 import { NO_STORY } from "../token-story.js";
+import { PRO_TOOL_NOTE, proDeploys } from "../venues/dlmm-pro/screen.js";
 import { RUNUP_BOUNDS, runupEntryConfig, runupRangeOffered } from "../runup-entry.js";
 
 export const tools = [
@@ -101,7 +102,7 @@ HARD RULES:
 - Range: Never deploy a tiny range. Total bins must be at least the configured minimum, with a hard floor of 35 bins.
 - For single-side SOL deploys (amount_y only, amount_x=0), do not request upside exposure:
   use bins_below only, keep bins_above=0, and the upper bin will be pinned to the current active bin.
-
+${proDeploys(config.management) ? `${PRO_TOOL_NOTE}\n` : ""}
 Guidelines (only when user hasn't specified):
 - Strategy: omit the strategy field — the system will use the configured default from config.strategy.strategy
 - Bins: choose from configured minBinsBelow/maxBinsBelow by positive volatility. The hard lower floor is 35 bins.

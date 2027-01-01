@@ -17,7 +17,12 @@ import {
   straddleBuyPreCheck,
   requestPositionDiscovery,
   waitForPositionReadsIdle,
+  proOpenCheck,
 } from "./dlmm.js";
+import { noteProPool } from "../venues/dlmm-pro/venue.js";
+import { isProRow, proDeploys, proPoolReject, rowBinStep, PRO_MAX_PRICE_STEP_PCT } from "../venues/dlmm-pro/screen.js"; // DLMM Pro pools (plan 21, release C)
+import { PRO_OPEN_RENT_SOL } from "../venues/dlmm-pro/open.js";
+import { unsettledOwnOpen } from "../venues/dlmm-pro/own-opens.js";
 import { positionNftReason } from "../token-amount.js";
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, tokenHistoryHas } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
@@ -78,7 +83,7 @@ import { GRACE_BACKSTOP_UPDATE_MODES } from "../grace-backstop.js";
 import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, notedTokenTx, passesOnToken, sameTokenPreference, txFloorScope, MIN_OWN_TX_PER_MIN, TX_FLOOR_SCOPES } from "../same-token-pool.js";
 import { topSourceOf, topWindowsInput } from "../top-lists.js";
-import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupRangeNoteText, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
+import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupRangeNoteText, runupFallbackStamp, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintClose, beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
@@ -551,10 +556,23 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
     };
   }
 
-  const actualBinStep = poolDetailBinStep(detail);
+  // A DLMM Pro pool has no bin step; its own rules take the band's place, first on the row, then on chain.
+  const pro = proDeploys(config.management) && isProRow(detail);
+  if (pro && !existingPosition) {
+    noteProPool(args.pool_address);
+    const proReject = proPoolReject(detail);
+    if (proReject) return { pass: false, poolRefusal, reason: `${proReject}.` };
+    try {
+      const chain = await proOpenCheck(args.pool_address, deadline == null ? 5_000 : Math.max(0, deadline - Date.now()));
+      if (!chain.ok) return { pass: false, ...(chain.unreadable ? { unverified: true } : { poolRefusal }), reason: `${chain.reason}.` };
+    } catch (error) {
+      return { pass: false, unverified: true, reason: `Could not read the DLMM Pro pool before deploy: ${error.message}` };
+    }
+  }
+  const actualBinStep = pro ? rowBinStep(detail) : poolDetailBinStep(detail);
   const minStep = numberOrNull(config.screening.minBinStep);
   const maxStep = numberOrNull(config.screening.maxBinStep);
-  const binStepCheck = binStepDecision({ binStep: actualBinStep, minBinStep: minStep, maxBinStep: maxStep, existingPosition });
+  const binStepCheck = pro ? { refuse: false } : binStepDecision({ binStep: actualBinStep, minBinStep: minStep, maxBinStep: maxStep, existingPosition });
   if (binStepCheck.refuse) return { pass: false, reason: binStepCheck.reason, poolRefusal };
   if (binStepCheck.entryRuleOnly) {
     say("executor", `[BIN_STEP] ${args.pool_name || args.pool_address.slice(0, 8)}: bin_step ${actualBinStep} is outside the ${minStep}–${maxStep} band — entry rule only, not applied to a position already held`);
@@ -562,7 +580,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
 
   if (preview) {
     return {
-      pass: true, baseMint, scoutTier, binStep: actualBinStep,
+      pass: true, baseMint, scoutTier, binStep: actualBinStep, ...(pro ? { pro } : {}),
       readings: { tvl, minTvl: inDegenBand ? degenCfg.minTvlUsd : minTvl, txPerMin, minTx: effectiveMinTx, ...(txFloor.viaToken ? { tokenTxPerMin: tokenTx.token } : {}) },
       ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}),
     };
@@ -664,7 +682,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
   // deploy block's duplicate-token check (duplicateBaseTokenDecision) since 2026-12-01;
   // before that it was returned but never used.
   const poolFacts = factsOfPoolRow({ binStep: actualBinStep, feeTvlRatio: feeActiveTvlRatio, organicScore: numberOrNull(detail?.token_x?.organic_score) });
-  return { pass: true, poolName: detail?.name, entryMarketData, poolFacts, baseMint, scoutTier, binStep: actualBinStep, feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
+  return { pass: true, poolName: detail?.name, entryMarketData, poolFacts, baseMint, scoutTier, binStep: actualBinStep, ...(pro ? { pro } : {}), feePct: feeTierPct(detail), ...(tvlFloor.degen === true ? { degenLane: { tvlUsd: tvl, sharePct: degenCfg.sharePct } } : {}) };
 }
 
 /**
@@ -747,7 +765,7 @@ async function simulatePoolDeployment({
     timeframe: tf,
     downside_pct,
     upside_pct,
-    bin_step: detail.dlmm_params?.bin_step ?? null,
+    bin_step: proDeploys(config.management) ? rowBinStep(detail) : detail.dlmm_params?.bin_step ?? null,
   });
 
   return {
@@ -2438,11 +2456,11 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
           pool: result.pool || args.pool_address,
           priceRange: result.price_range,
           rangeCoverage: result.range_coverage,
-          binStep: result.bin_step,
+          binStep: result.venue ? null : result.bin_step,
           baseFee: result.base_fee,
           lazy: !!args.lazy,
-          strategy: args.strategy || trackedNew?.strategy,
-          binCount: result.runup_entry && !result.runup_entry.fallback
+          strategy: result.venue ? "one even range" : args.strategy || trackedNew?.strategy,
+          binCount: result.venue ? null : result.runup_entry && !result.runup_entry.fallback
             ? result.runup_entry.bins_below + result.runup_entry.bins_above + 1
             : (Number(args.bins_below) || 0) + (Number(args.bins_above) || 0) + 1 || null,
           entryShape: runupEntryText(result.runup_entry),
@@ -2451,7 +2469,7 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
           feeTvl24h: trackedNew?.fee_tvl_ratio ?? null,
           volatility: trackedNew?.volatility ?? null,
           momentum: trackedNew?.organic_momentum?.classification ?? null,
-          owner: { adopted: false, tvl_lane: trackedNew?.tvl_lane ?? null }, // 🤖 + the lane mark
+          owner: { adopted: false, tvl_lane: trackedNew?.tvl_lane ?? null, ...(result.venue ? { venue: result.venue } : {}) }, // 🤖 + the PRO and lane marks
         }).catch((e) => log("telegram_error", `notifyDeploy failed: ${e.message}`));
       } else if (name === "close_position") {
         // Resolve currencies explicitly before notifying: under solMode the
@@ -2698,6 +2716,12 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
  */
 async function deployWithRunup(deploy, args, plan) {
   const pair = args.pool_name || String(args.pool_address).slice(0, 8);
+  if (plan.pro) {
+    // A two-sided DLMM Pro entry is not built: the SOL-only range, with the reason on the record.
+    const why = "a DLMM Pro pool takes a SOL-only range";
+    log("deploy", `[RUNUP_ENTRY] ${pair}: ${why} (pool +${plan.change_pct} % in ${plan.timeframe || "the window"})`);
+    return deploy(args, { runupStamp: plan.mode === "enforce" ? { runup_entry: runupFallbackStamp(plan, why) } : { runup_entry_shadow: { ...runupShadowStamp(plan), fallback: why } } });
+  }
   const rangeNote = runupRangeNoteText(plan);
   if (rangeNote) log("deploy", `[RUNUP_ENTRY] ${pair}: ${rangeNote}`);
   if (plan.mode !== "enforce") {
@@ -2825,10 +2849,15 @@ function deployAmountRefusal(amountY, { scoutTier, minDeploySol }) {
   return null;
 }
 
-function deployBalanceRefusal(amountY, sol) {
+function deployBalanceRefusal(amountY, sol, { pro = false } = {}) {
   const gasReserve = config.management.gasReserve;
-  const minRequired = amountY + gasReserve;
-  return sol < minRequired ? `Insufficient SOL: have ${sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve).` : null;
+  const minRequired = amountY + gasReserve + (pro ? PRO_OPEN_RENT_SOL : 0);
+  return sol < minRequired ? `Insufficient SOL: have ${sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve${pro ? ` + ${PRO_OPEN_RENT_SOL} account rent` : ""}).` : null;
+}
+/** A DLMM Pro deploy into this pool or token whose send ended without proof: it may still show up. */
+function ownOpenRefusal(pool, mint) {
+  const open = unsettledOwnOpen({ pool, mint });
+  return open ? "An earlier DLMM Pro deploy into this token ended without proof whether it was opened; the bot waits 10 minutes for it to show up." : null;
 }
 
 /** An earlier run-up entry that is not settled, or records that cannot be read (enforce writes them). */
@@ -2851,6 +2880,7 @@ export function entryLimitsInForce() {
     minTx: getMinTxPerMinForTimeframe(s.timeframe || "1h", s.minTxPerMin),
     minFee: numberOrNull(s.minFeeActiveTvlRatio), minFee24h: feeFloor24hPct(), minVolumeTvl: numberOrNull(s.minVolumeTvlRatio),
     minBinStep: numberOrNull(s.minBinStep), maxBinStep: numberOrNull(s.maxBinStep),
+    ...(proDeploys(config.management) ? { proMaxStepPct: PRO_MAX_PRICE_STEP_PCT } : {}),
     postStopHours: cool.mode === "enforce" ? cool.hours : null,
   };
 }
@@ -2934,10 +2964,12 @@ export async function previewDeploy({ pool_address, pool_name = null, amountSol,
     const amountProblem = deployAmountRefusal(amount, { scoutTier: t.scoutTier, minDeploySol });
     if (amountProblem) return refused(amountProblem);
     const live = process.env.DRY_RUN !== "true";
-    const balanceProblem = live && balanceSol != null ? deployBalanceRefusal(amount, balanceSol) : null;
+    const balanceProblem = live && balanceSol != null ? deployBalanceRefusal(amount, balanceSol, { pro: t.pro }) : null;
     if (balanceProblem) return refused(balanceProblem);
     const runup = openRunupRefusal(pool_address, t.baseMint);
     if (runup) return refused(runup.reason);
+    const ownOpen = ownOpenRefusal(pool_address, t.baseMint);
+    if (ownOpen) return refused(ownOpen);
     if (live && isPoolOnCooldown(pool_address)) return refused("Pool on cooldown.");
     if (live && isBaseMintOnCooldown(t.baseMint)) return refused("Token on cooldown.");
     return { status: "ok", at, readings: t.readings, free: slots.max - slots.counted, amountSol: amount, cap };
@@ -2989,9 +3021,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       stripCallerDeployTags(args);
 
       // Reject pools with bin_step out of configured range
+      if (poolThresholds.pro) args.bin_step = poolThresholds.binStep; // 1 % price steps, whatever the caller passed
       const minStep = config.screening.minBinStep;
       const maxStep = config.screening.maxBinStep;
-      if (args.bin_step != null && (args.bin_step < minStep || args.bin_step > maxStep)) {
+      if (!poolThresholds.pro && args.bin_step != null && (args.bin_step < minStep || args.bin_step > maxStep)) {
         return {
           pass: false,
           reason: `bin_step ${args.bin_step} is outside the allowed range of [${minStep}-${maxStep}].`,
@@ -3183,13 +3216,15 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       // Check SOL balance
       if (process.env.DRY_RUN !== "true") {
         const balance = await getWalletBalances();
-        const balanceProblem = deployBalanceRefusal(amountY, balance.sol);
+        const balanceProblem = deployBalanceRefusal(amountY, balance.sol, { pro: poolThresholds.pro });
         if (balanceProblem) return { pass: false, reason: balanceProblem };
       }
 
       const runupProblem = openRunupRefusal(args.pool_address, poolThresholds.baseMint);
       if (runupProblem?.damaged) tellPendingProblem();
       if (runupProblem) return { pass: false, reason: runupProblem.reason };
+      const ownOpen = ownOpenRefusal(args.pool_address, poolThresholds.baseMint);
+      if (ownOpen) return { pass: false, reason: ownOpen };
 
       // Run-up entry (runup-entry.js): decided last, on the final size. The range is the executor's
       // own; a caller asking for bins above the price was refused earlier.
@@ -3200,7 +3235,7 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         })
         : null;
       if (!runup && (askedRunup.below != null || askedRunup.above != null)) log("executor", `[RUNUP_ENTRY] ${args.pool_name || String(args.pool_address).slice(0, 8)}: runup_bins ignored, this deploy is not a run-up entry`);
-      return { pass: true, ...(runup ? { runup } : {}) };
+      return { pass: true, ...(runup ? { runup: poolThresholds.pro ? { ...runup, pro: true } : runup } : {}) };
     }
 
     case "rebalance_position": {

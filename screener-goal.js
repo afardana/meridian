@@ -20,6 +20,7 @@ import { topListsLine } from "./top-lists.js";
 import { peekPoolEntry } from "./pump-gate.js";
 import { poolChoiceLine } from "./same-token-pool.js";
 import { NO_STORY, tokenStory } from "./token-story.js";
+import { isProCandidate, proCandidateLine } from "./venues/dlmm-pro/screen.js";
 import { degenCandidateLine, degenLaneConfig, degenPromptSentence } from "./tvl-lane.js";
 import { log } from "./logger.js";
 
@@ -62,7 +63,7 @@ export function cycleEvidence(passing, { lpStudies = {}, trackedWallets = 0 } = 
   return {
     story: passing.some((c) => tokenStory(c.n)),
     flow: passing.some((c) => flowLine(c.pool)),
-    lpStudy: !config.screening.lpStudyEnabled || passing.some((c) => lpStudyLine(lpStudies[c.pool.pool])),
+    lpStudy: !config.screening.lpStudyEnabled || passing.every((c) => isProCandidate(c.pool)) || passing.some((c) => lpStudyLine(lpStudies[c.pool.pool])),
     wallets: trackedWallets > 0,
   };
 }
@@ -97,7 +98,8 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
   const lines = [
     `POOL: ${pool.name} | pool_address: ${pool.pool}`,
     `  ${deployCheckLine(check, now)}`,
-    `  metrics: bin_step=${pool.bin_step}, fee_pct=${pool.fee_pct}%, fee_tvl=${pool.fee_active_tvl_ratio != null ? `${pool.fee_active_tvl_ratio}% per ${window}` : "?"}, vol_${window}=$${pool.volume_window}, tvl=$${pool.tvl ?? pool.active_tvl}, volatility_${volWindow}=${pool.volatility}, mcap=$${pool.mcap}, organic=${pool.organic_score}${pool.token_age_hours != null ? `, age=${pool.token_age_hours}h` : ""}`,
+    proCandidateLine(pool),
+    `  metrics: ${isProCandidate(pool) ? `price_step=${pool.price_step_pct}%` : `bin_step=${pool.bin_step}`}, fee_pct=${pool.fee_pct}%, fee_tvl=${pool.fee_active_tvl_ratio != null ? `${pool.fee_active_tvl_ratio}% per ${window}` : "?"}, vol_${window}=$${pool.volume_window}, tvl=$${pool.tvl ?? pool.active_tvl}, volatility_${volWindow}=${pool.volatility}, mcap=$${pool.mcap}, organic=${pool.organic_score}${pool.token_age_hours != null ? `, age=${pool.token_age_hours}h` : ""}`,
     efficiency,
     sim,
     flowLine(pool),
@@ -121,10 +123,10 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
       ? `pool_price_change: ${window} ${Number(pool.price_change_pct) >= 0 ? "+" : ""}${Number(pool.price_change_pct).toFixed(1)}% (Meteora pool price)`
       : null,
     // The executor decides on the screening window's change; a row over another window cannot tell.
-    sameWindow ? runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: s.timeframe }, runupEntryConfig(s, config.management)) : null,
-    sameWindow ? runupRange(pool, check?.amountSol ?? deploySol, now) : null,
+    sameWindow && !isProCandidate(pool) ? runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: s.timeframe }, runupEntryConfig(s, config.management)) : null,
+    sameWindow && !isProCandidate(pool) ? runupRange(pool, check?.amountSol ?? deploySol, now) : null,
     evidence.wallets ? `smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map((w) => w.name).join(", ")})` : ""}` : null,
-    activeBin != null ? `active_bin: ${activeBin}` : null,
+    activeBin != null ? `active_bin: ${activeBin}${isProCandidate(pool) ? " (the price, counted in 1 % steps)" : ""}` : null,
     priceChange != null ? `1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${ti?.stats_1h?.net_buyers ?? "?"}` : null,
     ...extra, // candidate-dossier.js, only with contextSnapshotMode on
     story ? `narrative_untrusted: ${sanitizeUntrustedPromptText(story, 500)}` : evidence.story ? `story: ${NO_STORY}` : null,

@@ -18,6 +18,7 @@ import { formatTopLperStyle } from "./lper-signal.js";
 import { simulatePool } from "./pool-simulator.js";
 import { summarizeCandles } from "./straddle-decision.js";
 import { isAddressShaped } from "./tool-args.js";
+import { isProCandidate, rowBinStep } from "./venues/dlmm-pro/screen.js";
 
 const num = (v, d = 2) => (v == null || v === "" || typeof v === "boolean" || !Number.isFinite(Number(v)) ? null : Number(Number(v).toFixed(d)));
 const word = (v) => (typeof v === "string" ? v.replace(/[^\w.-]/g, "").slice(0, 20) || null : null);
@@ -101,7 +102,7 @@ export function createResearchReads({ candles, holders, poolsOfMint, poolRows, m
             tvl_usd: num(f?.tvl ?? p.tvl, 0), [`volume_usd_${screeningWindow}`]: num(f?.volume, 0), [`fee_tvl_pct_${screeningWindow}`]: num(f?.fee_active_tvl_ratio, 3),
           };
         }),
-        note: `only pools with candidate=true can be deployed into; at most 6, over $5,000 TVL${why ? `; fee tier and volume not available (${why})` : ""}`,
+        note: `only pools with candidate=true can be deployed into; at most 6, over $5,000 TVL${[...pools.values()].some((p) => p.mint === mint && isProCandidate(p.row)) ? "; DLMM Pro pools are not in this list" : ""}${why ? `; fee tier and volume not available (${why})` : ""}`,
       } };
     },
     async get_pool_detail(p, { timeframe = "5m" }) {
@@ -143,7 +144,7 @@ export function createResearchReads({ candles, holders, poolsOfMint, poolRows, m
       if (!r) return no("no figures for this pool yet; ask for its detail first");
       const usd = depositUsd();
       if (!(usd > 0)) return no("no SOL price to size it");
-      const binStep = Number(r.bin_step ?? r.dlmm_params?.bin_step);
+      const binStep = Number(r.bin_step ?? rowBinStep(r));
       const sim = simulatePool({ deposit_usd: usd, active_tvl: r.active_tvl ?? r.tvl, fee_active_tvl_ratio: r.fee_active_tvl_ratio, volatility: r.volatility, timeframe: window, downside_pct: down, bin_step: binStep > 0 ? binStep : null });
       if (sim.error) return no("the pool's figures do not allow it");
       const e = sim.estimates;

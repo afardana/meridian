@@ -19,6 +19,8 @@
 import { config } from "../config.js";
 import { fetchWithDeadline } from "../http-deadline.js";
 import { log } from "../logger.js";
+import { proDeploys } from "../venues/dlmm-pro/screen.js";
+import { isProPool } from "../venues/dlmm-pro/venue.js";
 import {
   StudySourceError, toSourceError, scanPoolPositions, readRanges, runChainStudy, renderChainStudy,
   num, roundOrNull, avgOrNull, isAddress, rangeStyle, countValues, requestTime, MAX_OWNERS,
@@ -126,6 +128,7 @@ async function ownWalletAddress() {
 export async function studyTopLPers({ pool_address, limit = 4 } = {}, { budgetMs = STUDY_BUDGET_MS } = {}) {
   const pool = String(pool_address ?? "").trim();
   if (!isAddress(pool)) return { pool: pool || null, error: "LP study: pool_address is missing or not a valid address.", patterns: {}, lpers: [] };
+  if (proDeploys(config.management) && isProPool(pool)) return { pool, error: "The top-LPer study is not available for DLMM Pro pools.", patterns: {}, lpers: [] };
   const n = Math.min(MAX_OWNERS, Math.max(1, Math.floor(num(limit) ?? 4)));
   const hit = _cache.get(pool);
   if (hit && Date.now() - hit.at < hit.ttl) return { ...hit.render(n), age_min: Math.round((Date.now() - hit.at) / 60_000) };

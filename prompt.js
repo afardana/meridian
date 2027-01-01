@@ -14,6 +14,7 @@ import { config, deployBinsBelowLimit } from "./config.js";
 import { minDeployAmountSol } from "./deploy-sizing.js";
 import { degenPromptSentence } from "./tvl-lane.js";
 import { runupEntryConfig, runupPromptSentence } from "./runup-entry.js";
+import { proDeploys } from "./venues/dlmm-pro/screen.js";
 import { AGENT_KEYS } from "./position-agent-gate.js";
 import { jsonForModel } from "./market-pnl.js";
 import { costsNamed, performanceSummaryForModel, solNamed } from "./model-view.js";
@@ -210,7 +211,7 @@ ${config.strategy.targetDownsidePct != null
 ${deployBinsBelowLimit() > 69
   ? `- Maximum ${deployBinsBelowLimit() + 1} total bins (bins_below <= ${deployBinsBelowLimit()}). Fees per unit of capital fall as the range gets wider: take the width the formula gives, never more.`
   : `- Maximum 70 total bins (bins_below <= 69): every deployment must fit within one Meteora position account to remain eligible for 1-click rebalancing on the Meteora UI.`}
-- Bin steps must be [${config.screening.minBinStep}-${config.screening.maxBinStep}].
+- Bin steps must be [${config.screening.minBinStep}-${config.screening.maxBinStep}].${proDeploys(config.management) ? " Does not apply to a candidate whose block says venue: DLMM Pro." : ""}
 - Pick ONE pool only if it qualifies. Otherwise explain why none qualify.
 
 ${lessons ? `LESSONS LEARNED:\n${lessons}\n` : ""}${envBlock}Timestamp: ${new Date().toISOString()}

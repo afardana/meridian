@@ -1052,7 +1052,7 @@ test("the candidate line: enforce only, at or over the threshold", () => {
   assert.equal(line(31), "  runup_entry: pool +31.0 % in 1h — a deploy here opens 54 bins below / 5 above (≈ 8 % bought as the token)");
   assert.equal(line(19.9), null); assert.equal(line(null), null);
   for (const mode of ["shadow", "off"]) { assert.equal(line(31, { ...cfg, mode }), null); assert.equal(R.runupPromptSentence({ ...cfg, mode }), null); }
-  assert.match(read("screener-goal.js"), /sameWindow \? runupCandidateLine\(\{ changePct: pool\.price_change_pct, binStep: pool\.bin_step, timeframe: s\.timeframe \}/);
+  assert.match(read("screener-goal.js"), /sameWindow && !isProCandidate\(pool\) \? runupCandidateLine\(\{ changePct: pool\.price_change_pct, binStep: pool\.bin_step, timeframe: s\.timeframe \}/);
 });
 
 // ── Settings ─────────────────────────────────────────────────────────────────

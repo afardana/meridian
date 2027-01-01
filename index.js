@@ -7008,7 +7008,7 @@ function formatCandidatesList(candidates, { title = "Screened Candidates", times
       ? ` · Flow: <code>${pool._intelScore.breakdown.smart_flow_ratio > 0 ? "+" : ""}${pool._intelScore.breakdown.smart_flow_ratio}</code>`
       : "";
     const poolLink = pool.pool ? `<a href="${meteoraPool(pool.pool)}">${escapeHTML(pool.name)}</a>` : escapeHTML(pool.name);
-    return `<b>${i + 1}. ${poolLink}</b>\n   • Fee/aTVL: <code>${feeTvl}%</code> · Vol: <code>$${vol}</code>${active}${source}${criBadge}${smartFlow}`;
+    return `<b>${i + 1}. ${poolLink}${isProPosition(pool) ? " PRO" : ""}</b>\n   • Fee/aTVL: <code>${feeTvl}%</code> · Vol: <code>$${vol}</code>${active}${source}${criBadge}${smartFlow}`;
   });
   const at = timestamp ? fmtWib(timestamp, "time_s") : null;
   const timeStr = at ? ` · <i>${at}</i>` : "";

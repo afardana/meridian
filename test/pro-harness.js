@@ -175,6 +175,9 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 async function fakeFetch(url, init) {
   const u = String(url);
   world.urls.push(u);
+  const mine = world.fetch?.(u); // a test's own answer: rows, or an Error / status
+  if (mine instanceof Error) throw mine;
+  if (mine !== undefined) return typeof mine === "number" ? json({}, mine) : json(mine);
   if (u.includes("datapi.jup.ag")) {
     const asked = new URL(u).searchParams.get("query").split(",");
     return json(asked.map((id) => ({ id, symbol: id === SOL ? "SOL" : id === mint ? "SF" : id.slice(0, 4), usdPrice: id === SOL ? world.solUsd : world.tokenUsd ?? world.price * world.solUsd, updatedAt: new Date().toISOString() })));
@@ -230,7 +233,7 @@ function submit(tx) {
   const step = world.sendStep?.(world.sent.length, names);
   if (step?.fail) { entry.refused = true; throw new Error(step.fail); }
   if (step?.expire) { entry.expired = true; if (step.lands) land(tx); // on chain, but no node ever says so
-    lost.add(sig); world.height += 1000; return sig; }
+    lost.add(sig); world.height += 1001; /* another blockhash */ return sig; }
   land(tx);
   statuses.set(sig, { slot: world.slot, confirmationStatus: "confirmed", err: null });
   return sig;
@@ -241,6 +244,8 @@ const conn = {
   commitment: "confirmed",
   _rpcRequest: async (method, params) => ({ jsonrpc: "2.0", id: 1, result: await rpc(method, params) }),
   getAccountInfo: async (k) => { if (world.rpcDown) throw new Error("RPC down"); return info(k); },
+  getAccountInfoAndContext: async (k) => { if (world.rpcDown || world.accountReadsFail) throw new Error("RPC down"); return { context: { slot: world.slot }, value: info(k) }; },
+  getSlot: async () => world.slot,
   getMultipleAccountsInfo: async (keys) => keys.map(info),
   getLatestBlockhash: async () => ({ blockhash: new web3.PublicKey(Buffer.alloc(32, (world.height % 250) + 1)).toBase58(), lastValidBlockHeight: world.height + 150 }),
   getLatestBlockhashAndContext: async () => ({ context: { slot: world.slot }, value: await conn.getLatestBlockhash() }),
@@ -252,17 +257,43 @@ const conn = {
   getRecentPrioritizationFees: async () => [],
   getTransaction: async () => ({ meta: { fee: 7000 } }),
   sendRawTransaction: async (wire) => submit(web3.Transaction.from(wire)),
-  sendTransaction: async (tx, signers) => { tx.recentBlockhash = (await conn.getLatestBlockhash()).blockhash; tx.sign(...signers); return submit(tx); },
-  confirmTransaction: async () => ({ context: { slot: world.slot }, value: { err: null } }),
+  sendTransaction: async (tx, signers) => { Object.assign(tx, (({ blockhash, lastValidBlockHeight }) => ({ recentBlockhash: blockhash, lastValidBlockHeight }))(await conn.getLatestBlockhash())); tx.sign(...signers); return submit(tx); },
+  confirmTransaction: async (s) => {
+    const sig = s?.signature ?? s;
+    if (lost.has(sig)) throw new web3.TransactionExpiredBlockheightExceededError(sig);
+    return { context: { slot: world.slot }, value: { err: null } };
+  },
 };
 
 const proName = (ix) => pro.DlmmProInstruction[pro.identifyDlmmProInstruction({ data: new Uint8Array(ix.data) })];
 const namesOf = (tx) => tx.instructions.filter((ix) => ix.programId.toBase58() === PRO).map(proName);
+/** An open with its deposit: the position account with the liquidity the SOL buys, and the NFT in the wallet. */
+function landOpen(tx) {
+  const find = (n) => tx.instructions.find((ix) => ix.programId.toBase58() === PRO && proName(ix) === n);
+  const as = (ix) => ({ programAddress: PRO, accounts: ix.keys.map((k) => ({ address: k.pubkey.toBase58(), role: 0 })), data: new Uint8Array(ix.data) });
+  const open = pro.parseOpenPositionInstruction(as(find("OpenPosition")));
+  const { maxAmountY } = pro.parseAddLiquidityImbalanceInstruction(as(find("AddLiquidityImbalance"))).data.parameters;
+  const { tickLowerId, tickUpperId } = open.data.parameters.tickRanges[0];
+  const now = pro.getPoolDecoder().decode(bytes(world.accounts.get(POOL)));
+  const liquidity = pro.getLiquidityFromAmounts({ maxTokenX: 0n, maxTokenY: maxAmountY.value, tickLowerId, tickUpperId, tickCurrentId: now.tickCurrentId, currentSqrtPrice: now.sqrtPrice });
+  const nftMint = new web3.PublicKey(open.accounts.nftMint.address);
+  const head = Buffer.from(bytes(CASE.accounts[CASE.position]).subarray(0, 144));
+  nftMint.toBuffer().copy(head, 40);
+  const position = open.accounts.position.address, nft = open.accounts.nftAccount.address;
+  world.accounts.set(position, raw(PRO, Buffer.concat([head, ...slotsOf([[tickLowerId, tickUpperId, liquidity, 0n]], [0n, 0n])])));
+  const d = Buffer.alloc(165);
+  nftMint.toBuffer().copy(d, 0); wallet.publicKey.toBuffer().copy(d, 32); d.writeBigUInt64LE(1n, 64); d[108] = 1;
+  world.accounts.set(nft, raw(T22, d));
+  const p = { position, nftMint: nftMint.toBase58(), nft, createdMs: Date.now(), ticks: [tickLowerId, tickUpperId], lamports: maxAmountY.value };
+  world.sigTimes.set(position, Math.floor(Date.now() / 1000));
+  world.opened.push(p);
+}
 /** What a landed transaction does to the world, as far as the bot can see it. */
 function land(tx) {
   for (const ix of tx.instructions) {
     if (ix.programId.toBase58() !== PRO) continue;
     const name = proName(ix);
+    if (name === "OpenPosition") { landOpen(tx); continue; }
     const keys = ix.keys.map((k) => k.pubkey.toBase58());
     const position = keys.find((k) => world.accounts.get(k)?.owner === PRO && bytes(world.accounts.get(k))[0] === 191);
     if (!position) continue;
@@ -289,7 +320,7 @@ const fakes = {
   getConnection: () => conn,
   sleep: async () => {},
   sendAndConfirmWithRetry: (orig, ...a) => { world.label = a[3]; return orig(...a); },
-  getWalletBalances: async (orig, a) => (world.balanceArgs.push(a), world.realBalances) ? orig(a) : ({ sol: 1, sol_price: world.solUsd, tokens: [...world.tokens].filter(([, n]) => n > 0).map(([m, n]) => ({ mint: m, symbol: "SF", balance: n, amount_raw: String(n * 1e6), decimals: 6, usd: n * world.price * world.solUsd })) }),
+  getWalletBalances: async (orig, a) => (world.balanceArgs.push(a), world.realBalances) ? orig(a) : ({ sol: world.walletSol ?? 1, sol_price: world.solUsd, tokens: [...world.tokens].filter(([, n]) => n > 0).map(([m, n]) => ({ mint: m, symbol: "SF", balance: n, amount_raw: String(n * 1e6), decimals: 6, usd: n * world.price * world.solUsd })) }),
   readWalletMintBalance: async (_o, m) => ({ balance: world.tokens.get(m) ?? 0, amount_raw: String((world.tokens.get(m) ?? 0) * 1e6), decimals: 6, slot: world.slot }),
   getSwapQuote: async () => { throw new Error("no quote"); },
   swapToken: async (_o, a) => { const sold = world.tokens.get(a.input_mint) ?? 0; world.swaps.push({ ...a, sold }); world.tokens.set(a.input_mint, 0); return { success: true, tx: "swap", amount_in: sold, amount_out: Math.round(sold * world.price * 1e9) }; },

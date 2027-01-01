@@ -336,7 +336,7 @@ test("what the deploy re-validates at send time (source-level: executor.js has n
   assert.match(deployCase, /const positions = await getMyPositions\(\{ force: true \}\);/);
   assert.match(deployCase, /const slots = deploySlotDecision\(positions\.positions, args\.pool_address\);\n\s+if \(slots\.reason\) return/);
   assert.match(deployCase, /duplicateBaseTokenDecision\(\{/);
-  assert.match(deployCase, /const balance = await getWalletBalances\(\);\n\s+const balanceProblem = deployBalanceRefusal\(amountY, balance\.sol\);/);
+  assert.match(deployCase, /const balance = await getWalletBalances\(\);\n\s+const balanceProblem = deployBalanceRefusal\(amountY, balance\.sol, \{ pro: poolThresholds\.pro \}\);/);
   assert.match(deployCase, /const amountProblem = deployAmountRefusal\(amountY, /);
   // the amount itself is the model's argument (from the goal text's Deploy: figure); it is bounded,
   // not recomputed from the fresh balance (positionSizePct)

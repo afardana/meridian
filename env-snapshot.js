@@ -171,7 +171,7 @@ export function limitsLines(p) {
     tvl, has(l.maxTvl) ? `TVL ≤ ${usdFull(l.maxTvl)}` : null, has(l.minTx) ? `tx/min ≥ ${figure(l.minTx)}` : null,
     has(l.minFee) ? `fee/TVL ≥ ${figure(l.minFee, 3)}% per ${l.window} or ≥ ${figure(l.minFee24h, 2)}% per 24h` : null,
     has(l.minVolumeTvl) ? `volume/TVL ≥ ${figure(l.minVolumeTvl, 3)} per ${l.window}` : null,
-    `bin step ${figure(l.minBinStep, 0)}-${figure(l.maxBinStep, 0)}`,
+    `bin step ${figure(l.minBinStep, 0)}-${figure(l.maxBinStep, 0)}${l.proMaxStepPct ? ` (DLMM Pro pools instead: price step ≤ ${figure(l.proMaxStepPct)}%)` : ""}`,
     l.postStopHours != null ? `no pool within ${figure(l.postStopHours)}h of a stop there` : null,
   ].filter(Boolean).join(" | ")}`,
   `one deploy attempt per cycle, refused ones count; also refused if the price moves > ${figure(l.slippagePct)}% before it lands`];

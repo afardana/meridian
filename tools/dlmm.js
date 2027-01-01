@@ -100,13 +100,21 @@ import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
 import { runupCapitalSol, runupLandedAmounts, runupTrackedFields } from "../runup-entry-books.js"; // two-sided run-up entry (2026-12-28)
 import { straddleStageFlow, stageCLeftover, simulatedFlowRaw } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
-import { isProPosition, isProPool, proManaged, proRefusal } from "../venues/dlmm-pro/venue.js";
+import { DLMM_PRO, isProPosition, isProPool, proManaged, proRefusal } from "../venues/dlmm-pro/venue.js";
 import { mergeProRows, startProRead } from "./pnl.js";
-import { proSeen, proSeenSlot, tellPro } from "../venues/dlmm-pro/rows.js";
+import { judgeProReading, proSeen, proSeenSlot, readProPositions, tellPro } from "../venues/dlmm-pro/rows.js";
 import { fetchProClosedRecord } from "../venues/dlmm-pro/api.js";
-import { buildProClose, buildProClaim } from "../venues/dlmm-pro/tx.js";
+import { buildProClose, buildProClaim, buildProOpen } from "../venues/dlmm-pro/tx.js";
 import { readProPoolState } from "../venues/dlmm-pro/pool.js";
-import { runProClose, proRefusalError, customErrorOf, expectedBaseOf } from "../venues/dlmm-pro/close.js";
+import { customErrorOf, runProClose, proRefusalError, expectedBaseOf } from "../venues/dlmm-pro/close.js";
+// the bot opens Pro positions itself (dlmmProMode "deploy", plan 21 release C)
+import { proDeploys } from "../venues/dlmm-pro/screen.js";
+import { openSteps, proOpenRange, readProOpenState, runProOpen, stepsForDownside, PRICE_ERROR, PRO_ROW_FIELDS, TICK_ARRAY_RENT_SOL } from "../venues/dlmm-pro/open.js";
+import { tickToPrice } from "../venues/dlmm-pro/bins.js";
+import { proPositionAddress } from "../venues/dlmm-pro/read.js";
+import { forgetOwnOpen, noteOwnOpen, ownOpenUnknown } from "../venues/dlmm-pro/own-opens.js";
+import { settleTx, withDeadline } from "../tx-settle.js";
+import { isDraining } from "../tx-activity.js";
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
 import { deploySlippagePctFrom, slippageToleranceBins, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
 
@@ -1027,7 +1035,11 @@ export async function getPoolMetadata(poolAddress) {
 // ─── Get Active Bin ────────────────────────────────────────────
 export async function getActiveBin({ pool_address }) {
   pool_address = normalizeMint(pool_address);
-  if (isProPool(pool_address)) throw new Error("This is a DLMM Pro pool: it has ticks, not bins");
+  if (isProPool(pool_address)) {
+    if (!proDeploys(config.management)) throw new Error("This is a DLMM Pro pool: it has ticks, not bins");
+    const s = await readProPoolState({ rpc: callRpcMethod, pool: pool_address });
+    return { binId: s.active_bin, price: s.price, pricePerLamport: null, note: "DLMM Pro pool: binId counts 1 % price steps, price is the exact pool price (SOL per token)" };
+  }
   const pool = await getPool(pool_address);
   const activeBin = await pool.getActiveBin();
 
@@ -1372,6 +1384,7 @@ export async function deployPosition({
 }, { runup = null, runupStamp = null } = {}) {
   await ensureStateInitialized();
   pool_address = normalizeMint(pool_address);
+  if (proDeploys(config.management) && isProPool(pool_address)) return deployProPosition({ ...arguments[0], pool_address }, { runupStamp });
   let activeStrategy = strategy || config.strategy.strategy;
   let activeBinsBelow = bins_below;
   let activeBinsAbove = bins_above;
@@ -1940,6 +1953,181 @@ export async function deployPosition({
 }
 
 const POSITIONS_CACHE_TTL = 5 * 60_000; // 5 minutes
+
+// ─── DLMM Pro: open (venues/dlmm-pro/open.js) ───────────────────
+const PRO_SETTLE_MS = 60_000;
+
+/** Would the chain let the bot open in this Pro pool now? → readProOpenState's answer; throws when it cannot be read. */
+export const proOpenCheck = (pool, timeoutMs = 3_000) => withDeadline(readProOpenState({ rpc: callRpcMethod, pool }), timeoutMs);
+
+/** The one shape a Pro range can have is an even one. → why another was not taken, or null; throws for a word that is no shape. */
+function proShapeNote({ strategy, shape, volatility }) {
+  const wanted = strategy || config.strategy.strategy;
+  const dynamic = wanted === "dynamic" || wanted === "mixed";
+  const legacy = dynamic ? (Number(volatility) >= (config.strategy.dynamicVolatilityThreshold ?? 1.5) ? "bid_ask" : "spot") : canonicalShape(wanted);
+  if (!legacy) throw new Error(`Invalid strategy: ${wanted}. Use spot, curve, or bid_ask.`);
+  const pick = resolveDeployShape({ shape, strategy, defaultShape: config.strategy.defaultShape });
+  if (!pick.ok) throw new Error(`Invalid shape: ${shape}. Use spot, curve, or bid_ask (bidask).`);
+  const asked = pick.shape ?? legacy;
+  return asked === "spot" ? null : `shape ${asked} is not possible on DLMM Pro: opened as an even (spot) range`;
+}
+
+/** Depth of the range in 1 % steps, from the arguments or the settings, inside the limits every deploy has. */
+function proSteps1Pct({ bins_below, bins_above, downside_pct, upside_pct }) {
+  if (Number(bins_above ?? 0) > 0 || Number(upside_pct ?? 0) > 0) throw new Error("Single-side SOL deploy cannot use bins_above or upside_pct. Use amount_y with bins_below only.");
+  const st = config.strategy, limit = deployBinsBelowLimit(), min = Math.max(MIN_SAFE_BINS_BELOW, Number(st.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
+  const target = Number(st.targetDownsidePct);
+  let steps;
+  if (downside_pct != null) {
+    if (!(Number(downside_pct) > 0 && Number(downside_pct) < 100)) throw new Error("downside_pct must be a number above 0 and under 100.");
+    steps = stepsForDownside(Number(downside_pct));
+  } else if (bins_below != null) steps = Number(bins_below);
+  else if (st.targetDownsidePct != null && target > 0 && target < 100) steps = Math.max(min, Math.min(limit, st.maxBinsBelow ?? limit, stepsForDownside(target)));
+  else steps = Number(st.defaultBinsBelow ?? st.minBinsBelow);
+  if (!Number.isInteger(steps) || steps < 0) throw new Error("Invalid bin range: bins_below must be a whole number.");
+  steps = Math.min(steps, limit);
+  if (steps < min) throw new Error(`Invalid deploy range: total bins ${steps} is below minimum ${min}. Refusing 1-bin/tiny-range deploy.`);
+  return steps;
+}
+
+/**
+ * Open a DLMM Pro position for the bot: one even SOL-only range under the price. The checks, stamps and
+ * bookkeeping of a DLMM deploy; the transaction is built from the chain and its NFT keypair is made once, so
+ * however often it is sent there can be one position at most.
+ */
+async function deployProPosition(args, { runupStamp = null } = {}) {
+  const { pool_address, volatility } = args;
+  const pair = args.pool_name || pool_address.slice(0, 8);
+  const say = (m) => log("deploy", `[DLMM_PRO] ${pair}: ${m}`);
+  const vol = volatility == null ? null : Number(volatility);
+  if (vol != null && !(vol > 0 && vol < Infinity)) throw new Error(`Invalid volatility ${volatility} — refusing deploy because the volatility feed is unusable.`);
+  const shapeNote = proShapeNote(args);
+  const steps = proSteps1Pct(args);
+  const amountY = Number(args.amount_y ?? args.amount_sol ?? await fallbackDeployAmountY(args));
+  if (Number(args.amount_x ?? 0) !== 0) throw new Error("Unsupported deploy amount: this agent only supports single-side SOL deploys. Use amount_y/amount_sol and keep amount_x=0.");
+  if (!(amountY > 0 && amountY < Infinity)) throw new Error("Invalid deploy amount: provide a positive amount_y/amount_sol.");
+
+  const dryRun = process.env.DRY_RUN === "true";
+  if (!dryRun && isPoolOnCooldown(pool_address)) return { success: false, error: "Pool on cooldown — was recently closed with a cooldown reason. Try a different pool." };
+  const conn = getConnection();
+  const readState = () => readProOpenState({ rpc: conn, pool: pool_address });
+  const first = await readState();
+  if (!first.ok) return { success: false, error: `Deploy refused — ${first.reason}` };
+  const baseMint = first.base_mint;
+  if (!dryRun && isBaseMintOnCooldown(baseMint)) return { success: false, error: "Token on cooldown — recently closed out-of-range too many times. Try a different token." };
+
+  const rangeAt = (s) => proOpenRange({ tick: s.tick, tickSpacing: s.tick_spacing, binsBelow: steps });
+  const priceOf = (tick) => tickToPrice(tick, first.decimals_x, first.decimals_y);
+  if (dryRun) {
+    const r = rangeAt(first);
+    return { dry_run: true, would_deploy: { venue: DLMM_PRO, pool_address, strategy: "spot", bins_below: steps, amount_y: amountY, ...r, price_range: { min: priceOf(r.lower_tick), max: priceOf(r.upper_tick) }, ...(shapeNote ? { note: shapeNote } : {}) }, message: "DRY RUN — no transaction sent" };
+  }
+
+  const wallet = getWallet();
+  const owner = wallet.publicKey.toString();
+  const nft = Keypair.generate();
+  const nftMint = nft.publicKey.toString();
+  const position = proPositionAddress(nftMint);
+  const slippagePct = deploySlippagePctFrom(config.tx?.deploySlippagePct);
+  /** Everything the tracked row takes from this deploy, for a range on a price. */
+  const rowFor = ({ lower_tick, upper_tick, sqrt_price, side }) => {
+    const b = openSteps({ lower_tick, upper_tick, sqrt_price, side });
+    return {
+      ...Object.fromEntries(PRO_ROW_FIELDS.map((k) => [k, args[k]])),
+      position, pool: pool_address, base_mint: baseMint, strategy: "spot",
+      bin_range: { min: b.min, max: b.max, bins_below: steps, bins_above: 0 }, bin_step: 100, active_bin: b.active,
+      volatility: vol, amount_sol: amountY, amount_x: 0,
+      scout: args.scout || undefined, probe: args.probe || undefined, low_conviction: args.low_conviction || undefined,
+      fee_efficiency: getFeeEfficiencyForPool(pool_address), organic_momentum: getOrganicMomentumForPool(pool_address),
+      pro_fields: { venue: DLMM_PRO, nft_mint: nftMint, price_range: { lower: priceOf(lower_tick), upper: priceOf(upper_tick) } },
+      runup_fields: runupStamp,
+    };
+  };
+
+  const build = (s) => {
+    const r = rangeAt(s);
+    noteOwnOpen(position, rowFor({ ...r, sqrt_price: s.sqrt_price })); // before anything can land
+    return buildProOpen({ rpc: conn, owner, pool: pool_address, ...r, amount_y_raw: BigInt(Math.floor(amountY * 1e9)), price_band_pct: slippagePct, reference_sqrt_price: s.reference_sqrt_price, nft_keypair: nft });
+  };
+  const positionKey = new PublicKey(position);
+  const exists = async () => { try { return (await conn.getAccountInfo(positionKey, "confirmed")) != null; } catch { return null; } };
+  const send = (tx, rebuild) => sendAndConfirmWithRetry(conn, tx, [wallet, nft], "deploy:dlmmPro", undefined, { rebuild });
+  say(`opening a DLMM Pro range ${steps} steps of 1 % deep (tick spacing ${first.tick_spacing}) with ◎${amountY}, position ${position}${shapeNote ? `; ${shapeNote}` : ""}`);
+
+  let sent, built, late = null;
+  try {
+    ({ sent, built } = await runProOpen({ state: readState, first, build, send, exists, log: say }));
+  } catch (error) {
+    log("deploy_error", `[DLMM_PRO] ${pair}: ${error.message}`);
+    const priceMoved = error.code === "price_moved" || customErrorOf(error) === PRICE_ERROR;
+    const failed = { success: false, ...(priceMoved ? { price_tolerance_refused: true } : {}), error: priceMoved ? `Deploy refused by the price tolerance: the pool's price moved too far while the deploy was being built and sent (deploySlippagePct=${slippagePct})` : error.message };
+    if (error.unsent) { forgetOwnOpen(position); return failed; }
+    // A reported failure is not a failure: the position account and the signatures decide.
+    const until = Date.now() + PRO_SETTLE_MS, o = error.open;
+    const r = await settleTx({ conn, signatures: o.signatures, complete: o.complete, lastValidBlockHeight: o.last_valid_block_height, account: positionKey, left: () => until - Date.now(), stopping: isDraining, sleep });
+    if (r.outcome === "failed" || (r.outcome === "expired" && r.definitive)) { forgetOwnOpen(position); return failed; }
+    if (r.outcome === "expired") { ownOpenUnknown(position, { blocks: false }); return failed; } // should it show up after all, it is the bot's
+    if (r.outcome !== "landed") {
+      ownOpenUnknown(position);
+      requestPositionDiscovery("DLMM Pro deploy with an unknown outcome");
+      tellPro({ position, pair, text: `The deploy of ◎${amountY} reported an error and it is not known whether the position was opened. If it shows up, the bot tracks it as its own; until then it does not deploy into this token for 10 minutes.` });
+      return { ...failed, error: `${failed.error} — it is not known whether the position was opened (${r.why}); the bot tracks it if it shows up` };
+    }
+    say(`the position exists although its send failed (${error.message}) — tracked as usual`);
+    const signature = r.signature ?? o.signatures.at(-1) ?? null;
+    built = o.built;
+    late = error.message;
+    sent = { txHash: signature, fee: signature ? await fetchTxFeeLamports(conn, signature, { attempts: 2 }) : 5000, slot: r.slot };
+  }
+
+  // What is really on chain: a repeat may have been built for another price than the one that landed.
+  let item = null;
+  for (let n = 0; n < 2 && !item; n++) {
+    if (n) await sleep(1000);
+    const read = await withDeadline(readProPositions({ rpc: conn, positions: [{ position, pool: pool_address }], owner }), 5_000).catch(() => null);
+    const got = read?.get(position);
+    if (got && !got.error) { item = got; judgeProReading(position, item, read.slot); }
+  }
+  if (!item) {
+    // Reads of a node behind the deploy must not count as "gone".
+    const slot = sent.slot ?? await conn.getSignatureStatuses([sent.txHash]).then((x) => x?.value?.[0]?.slot, () => null);
+    if (slot > 0) judgeProReading(position, {}, slot);
+  }
+  const range = item ? { lower_tick: item.ranges[0].lower_tick, upper_tick: item.ranges[0].upper_tick } : built;
+  const price = item?.price ?? first.price;
+  const row = rowFor({ lower_tick: range.lower_tick, upper_tick: range.upper_tick, sqrt_price: item?.sqrt_price ?? first.sqrt_price, side: item?.side });
+  // Rent of the position comes back on close; the rent of a tick array this deploy created does not.
+  const gas = sent.fee / 1e9 + built.new_tick_arrays * TICK_ARRAY_RENT_SOL;
+  log("deploy", `SUCCESS — 1 tx: ${sent.txHash} | gas: ${gas.toFixed(6)} SOL${built.new_tick_arrays ? ` (${built.new_tick_arrays} new tick array(s) included)` : ""}`);
+
+  markPositionsMutated();
+  invalidatePositionPnlCache(position, { poolAddress: pool_address, signatures: [sent.txHash].filter(Boolean) });
+  const signals = config.darwin?.enabled ? getAndClearStagedSignals(pool_address, baseMint) : null;
+  const solUsd = getSolPriceUsd();
+  trackPosition({ ...row, initial_value_usd: solUsd > 0 ? amountY * solUsd : args.initial_value_usd ?? null, signal_snapshot: signals, token_age_hours: signals?.token_age_hours ?? null, gas_cost_sol: gas });
+  forgetOwnOpen(position);
+  requestPositionDiscovery("local deploy");
+
+  const [min, max] = [priceOf(range.lower_tick), priceOf(range.upper_tick)];
+  const coverage = { downside_pct: (1 - min / price) * 100, upside_pct: Math.max(0, (max / price - 1) * 100), width_pct: (max / min - 1) * 100, active_price: price };
+  appendDecision({
+    type: "deploy", actor: "SCREENER", pool: pool_address, pool_name: args.pool_name, position,
+    intel_score: signals?.intel_total != null ? { total: signals.intel_total, safety: signals.intel_safety, yield: signals.intel_yield, momentum: signals.intel_momentum, trust: signals.intel_trust } : null,
+    summary: `Deployed ${amountY} SOL on DLMM Pro, one even range`,
+    reason: `Range ${min.toPrecision(4)} → ${max.toPrecision(4)} SOL under a price of ${price.toPrecision(4)}${shapeNote ? `; ${shapeNote}` : ""}`,
+    risks: [vol != null ? `volatility ${vol}` : null, args.fee_tvl_ratio != null ? `fee/TVL ${args.fee_tvl_ratio}%` : null].filter(Boolean),
+    metrics: { amount_sol: amountY, strategy: "spot", active_bin: row.active_bin, min_bin: row.bin_range.min, max_bin: row.bin_range.max, downside_pct: args.downside_pct ?? null, upside_pct: null, gas_cost_sol: gas },
+  });
+  return {
+    success: true, venue: DLMM_PRO, position, nft_mint: nftMint, pool: pool_address, pool_name: args.pool_name,
+    bin_range: { min: row.bin_range.min, max: row.bin_range.max, active: row.active_bin }, price_range: { min, max }, range_coverage: coverage,
+    bin_step: 100, tick_spacing: first.tick_spacing, base_fee: first.base_fee_pct, strategy: "spot", amount_x: 0, amount_y: amountY,
+    note: `DLMM Pro: bins are 1 % price steps${shapeNote ? `; ${shapeNote}` : ""}`,
+    ...(runupStamp?.runup_entry ? { runup_entry: runupStamp.runup_entry } : {}),
+    ...(late ? { recovered_after_error: true, error_reported: late } : {}),
+    txs: [sent.txHash].filter(Boolean), gas_cost_sol: gas,
+  };
+}
 
 let _positionsCache = null;
 let _positionsCacheAt = 0;

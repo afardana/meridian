@@ -42,6 +42,7 @@ import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, laneOfRecord, no
 import { isManualOwner } from "./owner-tag.js";
 import { isProPosition, proMark, proRangeFields, proTrackedFields } from "./venues/dlmm-pro/venue.js";
 import { proAdoptionNote } from "./venues/dlmm-pro/texts.js";
+import { forgetOwnOpen, ownOpenOf } from "./venues/dlmm-pro/own-opens.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
@@ -2079,6 +2080,17 @@ export function applyAdoptionBasis(tracked, lifetime) {
 
 export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} } = {}) {
   if (!p || !p.position) return false;
+  // A DLMM Pro position the bot is opening, or opened by a send that reported an error: never the operator's.
+  const own = ownOpenOf(p.position);
+  if (own?.state === "sending") { log("state", `${p.position} is the bot's own deploy, still being booked — not adopted`); return false; }
+  if (own) {
+    trackPosition({
+      ...own.row, bin_range: { ...own.row.bin_range, min: p.lower_bin ?? own.row.bin_range.min, max: p.upper_bin ?? own.row.bin_range.max },
+      strategy_source: "bot_recovery", deployed_at: new Date(own.at).toISOString(), initial_note: "the deploy reported an error but the position exists: tracked as the bot's own",
+    });
+    forgetOwnOpen(p.position);
+    return true;
+  }
   const state = load();
   const existing = posAt(state, p.position);
   const eventHint = recentDeploymentStrategy(state, p.position);

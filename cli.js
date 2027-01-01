@@ -277,6 +277,7 @@ switch (subcommand) {
       enriched.push({
         pool: pool.pool,
         name: pool.name,
+        ...(pool.venue ? { venue: pool.venue, bin_step_note: pool.bin_step_note } : {}),
         bin_step: pool.bin_step,
         fee_pct: pool.fee_pct,
         fee_active_tvl_ratio: pool.fee_active_tvl_ratio,
