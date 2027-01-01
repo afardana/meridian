@@ -148,12 +148,12 @@ const READ_REASONS = {
   unreadable: "the position or its pool could not be read completely",
 };
 
-async function openContext({ rpc, owner, position, pool, nft_mint, nft_account }, action) {
+async function openContext({ rpc, owner, position, pool, nft_mint, nft_account, minContextSlot = null }) {
   const request = toRequest(rpc);
   const wallet = String(owner);
   const nft = nft_account ?? (nft_mint ? ata(nft_mint, wallet, TOKEN_2022_PROGRAM_ID) : null);
-  const got = await loadProPosition({ request, position, pool, owner: wallet, extra: nft ? [nft] : [] });
-  if (got.status === "gone") return refuse("gone", "the position account no longer exists");
+  const got = await loadProPosition({ request, position, pool, owner: wallet, extra: nft ? [nft] : [], minContextSlot });
+  if (got.status === "gone") return { ...refuse("gone", "the position account no longer exists"), slot: got.slot };
   if (got.status !== "ok") return refuse(got.status, `${READ_REASONS[got.status]}${got.detail ? ` (${got.detail})` : ""}`);
   const nftAccount = nft ?? ata(got.decoded.nftMint, wallet, TOKEN_2022_PROGRAM_ID);
   const { side, decoded, accounts } = got;
@@ -165,7 +165,6 @@ async function openContext({ rpc, owner, position, pool, nft_mint, nft_account }
     || new PublicKey(held.subarray(32, 64)).toBase58() !== wallet || held.readBigUInt64LE(64) !== 1n) {
     return refuse("not_owner", "the wallet does not hold this position's NFT");
   }
-  if (side.gates[action]) return refuse("blocked", side.gates[action]);
   const { pro, kit } = await loadProSdk();
   const client = await createProClient({ request, snapshot: accounts, slot: got.slot });
   const signer = kit.createNoopSigner(kit.address(wallet));
@@ -205,6 +204,12 @@ async function rewardClaims(ctx, slots) {
 }
 
 /**
+ * What a simulation refused, with the local reading of the pool's switches when that explains it.
+ * The switches never veto anything by themselves: the chain decides.
+ */
+const refusedBy = (packed, gate) => (packed.code === "simulation_failed" && gate ? { ...packed, code: "blocked", reason: gate } : packed);
+
+/**
  * Remove everything, claim fees (and farm rewards), close, unwrap SOL.
  *
  * One transaction when it fits. Otherwise an ordered list: each transaction empties and deletes
@@ -214,18 +219,28 @@ async function rewardClaims(ctx, slots) {
  * on chain. Only the first transaction is simulated here, so building again before each send also
  * gives every transaction its own simulation (`remaining` says how many are left).
  *
- * slippage_pct: price move in percent, either way, the minimum amounts allow for; null = none asked.
+ * When the whole close is refused (a part switched off by Meteora, locked liquidity), the free
+ * liquidity is taken out with the fees, or without them, and the position stays open:
+ * `partial: "position_left_open"`, `why`, and `withdraws` { x, y, fees } in whole tokens.
+ *
+ * slippage_pct: price move in percent, either way, the minimum amounts allow for. Default none: a
+ * withdrawal is not a swap, and a minimum only stops an exit in a fast move. Anything that is not a
+ * usable percent reads as none, so a setting can never block a close.
  * min_parts forces a split (probe and tests).
  * → { ok: true, transactions: [{ transaction, signers, format, bytes, compute_limit, compute_units, simulated }],
  *     remaining, expected: item } | { ok: false, code, reason }
  */
-export async function buildProClose({ rpc, owner, position, pool = null, nft_mint = null, nft_account = null, slippage_pct = 5, min_parts = 1 }) {
-  if (slippage_pct !== null && !validPct(slippage_pct)) return refuse("bad_input", "slippage_pct must be between 0 and 100, or null");
-  const ctx = await openContext({ rpc, owner, position, pool, nft_mint, nft_account }, "close");
+export async function buildProClose({ rpc, owner, position, pool = null, nft_mint = null, nft_account = null, slippage_pct = null, min_parts = 1, minContextSlot = null }) {
+  const pct = slippage_pct != null && validPct(Number(slippage_pct)) ? Number(slippage_pct) : null;
+  const ctx = await openContext({ rpc, owner, position, pool, nft_mint, nft_account, minContextSlot });
   if (!ctx.ok) return ctx;
   const { pro, client, base, slots, side, item, decoded, signer } = ctx;
-  if (item.has_permanent_lock) return refuse("locked", `${item.locked_pct} % of the liquidity is locked, part of it for good: this position can never be closed`);
-  if (item.has_vesting_lock) return refuse("locked", `${item.locked_pct} % of the liquidity is still vesting`);
+  const locked = item.has_permanent_lock ? `${item.locked_pct} % of the liquidity is locked, part of it for good`
+    : item.has_vesting_lock ? `${item.locked_pct} % of the liquidity is still vesting` : null;
+  const removal = async (funded, expectedLayoutVersion) => (await client.position.removeLiquidityByBps({
+    ...base, tickRanges: rangesOf(funded),
+    parameters: { ...withdrawalMinimums(pro, side, funded, pct), expectedLayoutVersion, bps: 10_000, bitmap: bitmapOf(pro, funded) },
+  })).instructions;
 
   const plan = async (n) => {
     const groups = tailGroups(slots, n);
@@ -234,12 +249,7 @@ export async function buildProClose({ rpc, owner, position, pool = null, nft_min
       const expectedLayoutVersion = (decoded.layoutVersion + i) & 0xffff;
       const funded = group.filter((s) => s.liquidity > 0n);
       const parts = [];
-      if (funded.length) {
-        parts.push((await client.position.removeLiquidityByBps({
-          ...base, tickRanges: rangesOf(funded),
-          parameters: { ...withdrawalMinimums(pro, side, funded, slippage_pct), expectedLayoutVersion, bps: 10_000, bitmap: bitmapOf(pro, funded) },
-        })).instructions);
-      }
+      if (funded.length) parts.push(await removal(funded, expectedLayoutVersion));
       // Removing everything already brought the fees up to date: the claim needs no refresh.
       const claim = (await client.position.claimFee({ ...base, tickRanges: rangesOf(group), bitmap: bitmapOf(pro, group) })).instructions;
       const refresh = claim.findIndex((ix) => ix.programAddress === PRO_PROGRAM_ID);
@@ -254,13 +264,37 @@ export async function buildProClose({ rpc, owner, position, pool = null, nft_min
       return merge(parts);
     }));
   };
-  const packed = await pack({ request: ctx.request, payer: ctx.wallet, signers: [], plan, maxParts: slots.length, minParts: min_parts });
-  return packed.ok ? { ...packed, remaining: packed.transactions.length, expected: item } : packed;
+  const full = locked ? refuse("locked", locked) : await pack({ request: ctx.request, payer: ctx.wallet, signers: [], plan, maxParts: slots.length, minParts: min_parts });
+  if (full.ok) return { ...full, remaining: full.transactions.length, expected: item };
+  const refused = refusedBy(full, side.gates.close);
+
+  const free = slots.filter((s) => BigInt(item.ranges[s.index].unlocked_liquidity) > 0n);
+  if (!free.length) return { ...refused, emptied: true }; // nothing left that could be lost
+  if (full.code === "too_large") return refused;
+  for (const withFees of [true, false]) {
+    const takeOut = (n) => Promise.all(tailGroups(free, n).map(async (group) => {
+      const parts = [await removal(group, decoded.layoutVersion)];
+      if (withFees) {
+        const claim = (await client.position.claimFee({ ...base, tickRanges: rangesOf(group), bitmap: bitmapOf(pro, group) })).instructions;
+        const refresh = claim.findIndex((ix) => ix.programAddress === PRO_PROGRAM_ID);
+        parts.push(claim.filter((_, k) => k !== refresh));
+      }
+      return merge(parts);
+    }));
+    const packed = await pack({ request: ctx.request, payer: ctx.wallet, signers: [], plan: takeOut, maxParts: free.length });
+    if (!packed.ok) continue;
+    const sumOf = (key, decimals) => free.reduce((sum, s) => sum + (Number(item.ranges[s.index][key]) * Number(item.ranges[s.index].unlocked_liquidity)) / Number(item.ranges[s.index].liquidity), 0) / 10 ** decimals;
+    return {
+      ...packed, remaining: packed.transactions.length, expected: item, partial: "position_left_open", why: refused.reason,
+      withdraws: { x: sumOf("amount_x_raw", item.decimals_x), y: sumOf("amount_y_raw", item.decimals_y), fees: withFees },
+    };
+  }
+  return refused;
 }
 
 /** Claim the fees of every range, unwrap SOL. Same result shape as buildProClose; the transactions are independent. */
-export async function buildProClaim({ rpc, owner, position, pool = null, nft_mint = null, nft_account = null }) {
-  const ctx = await openContext({ rpc, owner, position, pool, nft_mint, nft_account }, "claim");
+export async function buildProClaim({ rpc, owner, position, pool = null, nft_mint = null, nft_account = null, minContextSlot = null }) {
+  const ctx = await openContext({ rpc, owner, position, pool, nft_mint, nft_account, minContextSlot });
   if (!ctx.ok) return ctx;
   const { pro, client, base, slots, item } = ctx;
   if (item.fee_x_raw === "0" && item.fee_y_raw === "0") return refuse("nothing_to_claim", "the position has no unclaimed fees");
@@ -268,7 +302,7 @@ export async function buildProClaim({ rpc, owner, position, pool = null, nft_min
     (await client.position.claimFee({ ...base, tickRanges: rangesOf(group), bitmap: bitmapOf(pro, group) })).instructions,
   ])));
   const packed = await pack({ request: ctx.request, payer: ctx.wallet, signers: [], plan, maxParts: slots.length });
-  return packed.ok ? { ...packed, remaining: packed.transactions.length, expected: item } : packed;
+  return packed.ok ? { ...packed, remaining: packed.transactions.length, expected: item } : refusedBy(packed, ctx.side.gates.claim);
 }
 
 // ─── Open ────────────────────────────────────────────────────────────────────
@@ -291,7 +325,7 @@ export async function buildProClaim({ rpc, owner, position, pool = null, nft_min
  */
 export async function buildProOpen({
   rpc, owner, pool, lower_tick, upper_tick, amount_y_raw, amount_x_raw = 0n, price_band_pct = 5,
-  reference_sqrt_price = null, shape = "spot", nft_keypair = Keypair.generate(),
+  reference_sqrt_price = null, shape = "spot", nft_keypair = Keypair.generate(), minContextSlot = null,
 }) {
   if (shape !== "spot") return refuse("shape", `shape "${shape}" is not supported on DLMM Pro, only spot`);
   if (!validPct(price_band_pct)) return refuse("bad_input", "price_band_pct must be between 0 and 100");
@@ -302,7 +336,7 @@ export async function buildProOpen({
   const request = toRequest(rpc);
   const wallet = String(owner);
   const { pro, kit } = await loadProSdk();
-  const loaded = await loadProPool({ request, pool, owner: wallet });
+  const loaded = await loadProPool({ request, pool, owner: wallet, minContextSlot });
   if (loaded.problem) return refuse("unreadable", `the pool could not be read (${loaded.problem})`);
   const { info, side, accounts, slot } = loaded;
   if (info.token_y_mint !== SOL) return refuse("quote", "token Y of this pool is not SOL");
@@ -322,6 +356,12 @@ export async function buildProOpen({
   // The program goes by its current tick, which can sit one under a price exactly on the edge.
   const solOnly = side.pool.tickCurrentId >= upper_tick;
   if (now < low) return refuse("bad_range", "the whole range is above the price: it would take token X only");
+  // A two-sided deposit lands only while the price is inside the range: past an edge the program
+  // would take one token only.
+  if (!solOnly) {
+    if (band.min < low) band.min = low;
+    if (band.max >= high) band.max = high - 1n;
+  }
   if (!solOnly && x === 0n) return refuse("needs_token_x", "the price is inside the range, so the deposit needs token X as well");
 
   const budget = { maxTokenX: solOnly ? 0n : afterTransferFee(side.mintX, x), maxTokenY: afterTransferFee(side.mintY, y), tickLowerId: lower_tick, tickUpperId: upper_tick };
@@ -331,7 +371,7 @@ export async function buildProOpen({
   let least;
   try {
     liquidity = liquidityAt(now);
-    least = (solOnly ? [now] : [now, band.min > low ? band.min : low, band.max < high ? band.max : high - 1n]).map(liquidityAt).reduce((a, b) => (b < a ? b : a));
+    least = (solOnly ? [now] : [now, band.min, band.max]).map(liquidityAt).reduce((a, b) => (b < a ? b : a));
   } catch (e) {
     return refuse("amount", `the amounts fund no liquidity in this range (${e?.message ?? e})`);
   }

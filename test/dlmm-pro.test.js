@@ -208,7 +208,7 @@ test("a position with a gap: empty ranges do not count, and the price between tw
   assert.ok(q.upper_bin < p0.upper_bin && q.bins_outside >= 1);
 });
 
-test("locked and vesting liquidity is reported and refuses a close; a run-out schedule does not", async () => {
+test("locked and vesting liquidity is reported and comes out only in its free part; a run-out schedule closes", async () => {
   const lock = (offset, schedule = null) => chain("one_range_in", { edit: (a, c) => edited(a, c.position, (d) => {
     const total = d.readBigUInt64LE(144);
     d.writeBigUInt64LE(total / 2n, 144);
@@ -222,17 +222,61 @@ test("locked and vesting liquidity is reported and refuses a close; a run-out sc
   assert.equal(p.has_permanent_lock, true);
   assert.ok(Math.abs(p.locked_pct - 50) < 0.1);
   assert.equal(p.amount_y_raw, plain.amount_y_raw, "locked liquidity still has its value");
-  const refused = await buildProClose({ rpc: forever.rpc, owner: OWNER, position: forever.position });
-  assert.equal(refused.code, "locked");
-  assert.match(refused.reason, /never/);
+  const half = await buildProClose({ rpc: forever.rpc, owner: OWNER, position: forever.position });
+  assert.deepEqual([half.ok, half.partial, half.withdraws.fees], [true, "position_left_open", true], half.reason);
+  assert.match(half.why, /locked, part of it for good/);
+  assert.ok(Math.abs(half.withdraws.x / p.amount_x - 0.5) < 1e-6 && Math.abs(half.withdraws.y / p.amount_y - 0.5) < 1e-6);
+  assert.ok(!(await instructionNames(half.transactions[0].transaction)).includes("ClosePosition"));
+  const all = chain("one_range_in", { edit: (a, c) => edited(a, c.position, (d) => { d.copy(d, 160, 144, 160); d.fill(0, 144, 160); }) });
+  const refused = await buildProClose({ rpc: all.rpc, owner: OWNER, position: all.position });
+  assert.deepEqual([refused.ok, refused.code, refused.emptied], [false, "locked", true]);
   // header: vesting at 120 = cliff u64, period u64, 3 × u16, initialize u8
   const schedule = (cliff) => (d) => { const at = 144 - 24; d.writeBigUInt64LE(cliff, at); d.writeBigUInt64LE(10n, at + 8); d.writeUInt16LE(3, at + 20); d[at + 22] = 1; };
   const running = lock(32, schedule(1n << 62n));
   assert.equal((await look(running)).has_vesting_lock, true);
-  assert.equal((await buildProClose({ rpc: running.rpc, owner: OWNER, position: running.position })).code, "locked");
+  assert.equal((await buildProClose({ rpc: running.rpc, owner: OWNER, position: running.position })).partial, "position_left_open");
   const over = lock(32, schedule(1n));
   assert.equal((await look(over)).has_vesting_lock, false);
   assert.equal((await buildProClose({ rpc: over.rpc, owner: OWNER, position: over.position })).ok, true);
+});
+
+test("one pass that saw the position beats a later, lagging answer: never gone", async () => {
+  const c = chain("one_range_in");
+  let n = 0;
+  const lagging = (slotOf) => async (m, p) => {
+    const r = await c.rpc(m, p);
+    if (m !== "getMultipleAccounts" || ++n === 1) return { ...r, context: { slot: 900 } };
+    return { context: { slot: slotOf }, value: p[0].map((k, i) => (k === c.position ? null : r.value[i])) };
+  };
+  for (const slot of [800, 950]) {
+    forgetProReadCaches(); n = 0;
+    const at = (await readProPositions({ rpc: lagging(slot), positions: [c.position] })).get(c.position);
+    assert.equal(at?.error, "rpc", `slot ${slot}`);
+    forgetProReadCaches(); n = 0;
+    await assert.rejects(buildProClose({ rpc: lagging(slot), owner: OWNER, position: c.position }), /disagree/);
+  }
+  // the builders hand the slot they need to the node
+  const asked = [];
+  await buildProClose({ rpc: (m, p) => { if (m === "getMultipleAccounts") asked.push(p[1].minContextSlot); return c.rpc(m, p); }, owner: OWNER, position: c.position, minContextSlot: 77 });
+  assert.ok(asked[0] === 77);
+});
+
+test("only the closing part is refused: the liquidity still comes out, without the fees when the claim is refused too", async () => {
+  const off = (...bad) => chain("one_range_in", { sim: (tx) => { const list = tx.instructions.map((ix) => ix.data.subarray(0, 8).toString("hex")); return bad.some((b) => list.includes(b)) ? { err: { InstructionError: [3, { Custom: 6053 }] } } : {}; } });
+  const { pro } = await loadProSdk();
+  const id = (name) => Buffer.from(pro[`get${name}DiscriminatorBytes`]()).toString("hex");
+  const close = async (c) => { const r = await buildProClose({ rpc: c.rpc, owner: OWNER, position: c.position }); return [r.partial, r.withdraws?.fees, r.ok && (await instructionNames(r.transactions[0].transaction)).filter((n) => /Claim|Close|Remove/.test(n))]; };
+  assert.deepEqual(await close(off(id("ClosePosition"))), ["position_left_open", true, ["RemoveLiquidityByBps", "ClaimFee"]]);
+  assert.deepEqual(await close(off(id("ClosePosition"), id("ClaimFee"))), ["position_left_open", false, ["RemoveLiquidityByBps"]]);
+  assert.deepEqual(await close(off(id("RemoveLiquidityByBps"))), [undefined, undefined, false]);
+});
+
+test("discovery: an account the node could not parse is decoded or fails the listing, never skipped", async () => {
+  const c = chain("one_range_in");
+  const list = (data) => async (m, p) => (m === "getTokenAccountsByOwner" ? { value: [{ pubkey: c.nft, account: { data } }] } : c.rpc(m, p));
+  assert.equal((await discoverProPositions({ rpc: list(nftAccount(c.mint).data), owner: OWNER }))[0].position, c.position);
+  forgetProReadCaches();
+  for (const bad of [["AAAA", "base64"], ["x", "base58"], null, {}]) await assert.rejects(discoverProPositions({ rpc: list(bad), owner: OWNER }), /unreadable/);
 });
 
 test("discovery: position NFTs only, one scan plus one read, then from the cache", async () => {
@@ -265,7 +309,11 @@ test("the circuit breaker, a closed pool and a launch pool block the right actio
   const [b, c] = await gates(breaker(["RemoveLiquidity"]));
   assert.match(b.close, /circuit breaker.*RemoveLiquidity/);
   assert.deepEqual([b.open, b.claim], [null, null]);
-  assert.equal((await buildProClose({ rpc: c.rpc, owner: OWNER, position: c.position })).code, "blocked");
+  // Our reading of the switch vetoes nothing: the chain is asked, and its refusal gets the plain reason.
+  assert.equal((await buildProClose({ rpc: c.rpc, owner: OWNER, position: c.position })).ok, true);
+  const off = chain("one_range_in", { edit: breaker(["RemoveLiquidity"]), sim: () => ({ err: { InstructionError: [2, { Custom: 6053 }] } }) });
+  const no = await buildProClose({ rpc: off.rpc, owner: OWNER, position: off.position });
+  assert.deepEqual([no.ok, no.code], [false, "blocked"]); assert.match(no.reason, /circuit breaker/);
   assert.match((await gates(breaker(["ClaimFee"])))[0].claim, /ClaimFee/);
   assert.match((await gates(breaker(["AddLiquidity"])))[0].open, /AddLiquidity/);
   const fields = pro.getPoolDecoder().decode(bytes(FX.cases.one_range_in.accounts[FX.cases.one_range_in.pool]));
@@ -321,15 +369,17 @@ for (const name of ["one_range_in", "many_ranges"]) {
     const remove = t.transaction.instructions.find((i) => i.data.subarray(0, 8).equals(Buffer.from(pro.getRemoveLiquidityByBpsDiscriminatorBytes())));
     const { parameters } = pro.getRemoveLiquidityByBpsInstructionDataDecoder().decode(new Uint8Array(remove.data));
     assert.equal(parameters.bps, 10_000);
-    assert.ok(parameters.minAmountX > 0n && parameters.minAmountX < BigInt(r.expected.amount_x_raw));
-    assert.ok(parameters.minAmountY > 0n && parameters.minAmountY < BigInt(r.expected.amount_y_raw));
+    assert.deepEqual([parameters.minAmountX, parameters.minAmountY], [0n, 0n], "no minimum unless asked for");
     // SOL is unwrapped last: a CloseAccount (9) of the wallet's wSOL account.
     const last = t.transaction.instructions.at(-1);
     assert.deepEqual([...last.data], [9]);
     assert.equal(last.keys[0].pubkey.toBase58(), ataOf(SOL, "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"));
-    const free = await buildProClose({ rpc: c.rpc, owner: OWNER, position: c.position, slippage_pct: null });
-    const ix = free.transactions[0].transaction.instructions.find((i) => i.data.subarray(0, 8).equals(remove.data.subarray(0, 8)));
-    assert.equal(pro.getRemoveLiquidityByBpsInstructionDataDecoder().decode(new Uint8Array(ix.data)).parameters.minAmountX, 0n);
+    for (const [slippage_pct, asked] of [["5", true], [5, true], ["soon", false], [0, false], [-1, false], [NaN, false], [{}, false]]) {
+      const own = await buildProClose({ rpc: c.rpc, owner: OWNER, position: c.position, slippage_pct });
+      const ix = own.transactions[0].transaction.instructions.find((i) => i.data.subarray(0, 8).equals(remove.data.subarray(0, 8)));
+      const min = pro.getRemoveLiquidityByBpsInstructionDataDecoder().decode(new Uint8Array(ix.data)).parameters.minAmountX;
+      assert.equal(min > 0n && min < BigInt(own.expected.amount_x_raw), asked, `${slippage_pct}`);
+    }
   });
 }
 
@@ -365,7 +415,6 @@ test("close and claim refuse with a plain reason", async () => {
   assert.equal(await code(chain("one_range_in", { edit: (a) => a.delete(c.nft) })), "not_owner");
   assert.equal(await code(chain("one_range_in", { edit: (a) => a.set(c.nft, nftAccount(c.mint, SYSTEM)) })), "not_owner");
   assert.equal(await code(chain("one_range_in", { edit: (a) => a.set(c.nft, nftAccount(c.mint, OWNER, 0n)) })), "not_owner");
-  assert.equal(await code(c, { slippage_pct: 0 }), "bad_input");
   const failing = chain("one_range_in", { sim: () => ({ err: { InstructionError: [2, { Custom: 6019 }] } }) });
   const r = await buildProClose({ rpc: failing.rpc, ...at });
   assert.deepEqual([r.ok, r.code, r.custom], [false, "simulation_failed", 6019]);
@@ -418,7 +467,9 @@ test("open: SOL only, the price band both ways, and what it refuses", async () =
   const around = { upper_tick: range.upper_tick + 2 * pool.tickSpacing };
   assert.equal(await code(around), "needs_token_x");
   assert.equal(await code({ lower_tick: range.upper_tick + pool.tickSpacing, ...around }), "bad_range");
-  assert.equal((await buildProOpen({ ...entry, ...around, amount_x_raw: 10n ** 11n })).ok, true);
+  const both = await buildProOpen({ ...entry, ...around, amount_x_raw: 10n ** 11n, price_band_pct: 40 });
+  assert.equal(both.ok, true, both.reason);
+  assert.deepEqual([BigInt(both.band.min_sqrt_price), BigInt(both.band.max_sqrt_price)], [range.lower_tick, around.upper_tick].map(pro.getSqrtPriceFromTickId).map((s, i) => s - BigInt(i)), "never past an edge of the range");
   const swapped = chain("one_range_in", { edit: (a, k) => a.set(k.pool, raw(PRO_PROGRAM_ID, pro.getPoolEncoder().encode({ ...pool, tokenXMint: pool.tokenYMint, tokenYMint: pool.tokenXMint }))) });
   assert.equal((await buildProOpen({ ...entry, rpc: swapped.rpc })).code, "quote");
   assert.equal(await code({ pool: SYSTEM }), "unreadable");
@@ -463,15 +514,22 @@ test("API rows take a DLMM record's names, and missing stays missing", () => {
 
 test("API: pages are followed, a failed page fails the read, a closed record is waited for", async () => {
   const at = { wallet: OWNER, pool: "pool" };
+  const totals = Object.fromEntries(["deposits", "withdrawals", "fees"].map((k) => [`all_time_${k}`, { total: { sol: 1, usd: 60 } }]));
+  let bare = false;
   const pages = (fail = null) => async (url) => {
     const page = Number(new URL(url).searchParams.get("page"));
-    return page === fail ? answer({}, 500) : answer({ pages: 2, data: [{ position_address: `p${page}`, is_closed: page === 2 }] });
+    return page === fail ? answer({}, 500) : answer({ pages: 2, data: [{ position_address: `p${page}`, is_closed: page === 2, ...(bare ? {} : totals) }] });
   };
   assert.deepEqual((await A.fetchProPositions({ ...at, fetchImpl: pages() })).map((r) => r.positionAddress), ["p1", "p2"]);
+  const full = Array.from({ length: 100 }, (_, i) => ({ position_address: `q${i}` }));
+  await assert.rejects(A.fetchProPositions({ ...at, fetchImpl: async () => answer({ data: full }) }), /page count/);
+  await assert.rejects(A.fetchProPositions({ ...at, fetchImpl: async () => answer({ pages: 1, data: [{ is_closed: false }] }) }), /without a position address/);
   await assert.rejects(A.fetchProPositions({ ...at, fetchImpl: pages(2) }), /HTTP 500/);
   await assert.rejects(A.fetchProPositions({ ...at, fetchImpl: async () => answer({}) }), /malformed/);
   assert.equal(await A.fetchProClosedRecord({ ...at, position: "p1", fetchImpl: pages() }), null);
   assert.equal((await A.fetchProClosedRecord({ ...at, position: "p2", fetchImpl: pages() })).positionAddress, "p2");
+  bare = true;
+  assert.equal(await A.fetchProClosedRecord({ ...at, position: "p2", fetchImpl: pages() }), null, "closed, but without its totals: not yet");
   assert.equal(await A.fetchProPool({ pool: "x", fetchImpl: async () => answer({}, 404) }), null);
   await assert.rejects(A.fetchProPool({ pool: "x", fetchImpl: async () => answer({}, 500) }), /HTTP 500/);
   await assert.rejects(A.fetchProPool({ pool: "x", timeoutMs: 20, fetchImpl: () => new Promise(() => {}) }), /within 20 ms/);

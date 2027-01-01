@@ -29,6 +29,7 @@
  *       close and the external reconcile added / passed the raw stored value; identical for
  *       numeric inputs).
  */
+import { proRecordFields } from "./venues/dlmm-pro/venue.js";
 import { adoptionPrePnlSol, holdRecordFields, profitShadowRecordFields, redepositRecordFields } from "./state.js";
 import { firstEntryRecordFields } from "./first-entry-probation.js";
 import { graceLockShadowRecordField } from "./grace-lock-shadow.js";
@@ -204,6 +205,7 @@ export function buildPerfRecord({ source, tracked, close, extra = {} }) {
     capital_rebase: capitalRebaseRecordField(tracked), // external capital changes (capital-rebase.js) — record only
     avg_cost_basis: avgCostBasisRecordField(tracked), // cost basis of what is left after a partial withdrawal — record only
     range_width_bins: rangeWidthBins(tracked.bin_range),
+    ...proRecordFields(tracked), // DLMM Pro: venue, nft_mint, price_range; absent on DLMM
     entry_price_change_pct: tracked.entry_price_change_pct ?? null,
     entry_price_change_24h_pct: tracked.entry_price_change_24h_pct ?? null,
     pump_gate_would_skip: tracked.pump_gate_would_skip ?? null,

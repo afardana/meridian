@@ -374,6 +374,7 @@ export async function getWalletBalances({ freshPositions = true, mintOverride = 
 
         for (const p of aumPositions.values()) {
             const val = p.total_value_usd || 0;
+            if (p.pnl_quality === "unreadable" && p.total_value_usd == null) aumValuationComplete = false; // DLMM Pro, never read yet
             const unclaimed = p.unclaimed_fees_usd || 0;
 
             if (config.management.solMode) {

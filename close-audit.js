@@ -39,6 +39,7 @@
 
 import { fmtWib } from "./wib-time.js";
 import { isRunupEntry } from "./runup-entry.js";
+import { isDlmmProPositionOperation, isDlmmProLimitOrderOperation } from "./venues/dlmm-pro/ops.js";
 import { unsupportedTxVersion, readAfterVersionRefusal, rawRpcRequest, rawTxMentions } from "./tx-version.js";
 
 const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -141,7 +142,7 @@ const MIN_SWAP_SOL = 1e-4;
  */
 const POSITION_OP = /Instruction: (InitializePosition|AddLiquidity|RemoveLiquidity|RemoveAllLiquidity|ClaimFee|ClaimReward|RebalanceLiquidity|ClosePosition)/;
 export function isPositionOperation(tx) {
-  return (tx?.meta?.logMessages || []).some((l) => typeof l === "string" && POSITION_OP.test(l));
+  return (tx?.meta?.logMessages || []).some((l) => typeof l === "string" && POSITION_OP.test(l)) || isDlmmProPositionOperation(tx);
 }
 
 /**
@@ -157,7 +158,7 @@ export function isPositionOperation(tx) {
  */
 const LIMIT_ORDER_OP = /Instruction: (PlaceLimitOrder|CancelLimitOrder|CloseLimitOrderIfEmpty)/;
 export function isLimitOrderOperation(tx) {
-  return (tx?.meta?.logMessages || []).some((l) => typeof l === "string" && LIMIT_ORDER_OP.test(l));
+  return (tx?.meta?.logMessages || []).some((l) => typeof l === "string" && LIMIT_ORDER_OP.test(l)) || isDlmmProLimitOrderOperation(tx);
 }
 
 /**

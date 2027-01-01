@@ -40,6 +40,7 @@ import { graceWindow } from "./grace-release-shadow.js";
 import { topSourceFields } from "./top-lists.js";
 import { adoptionGraceClosed, degenLaneConfig, graceMinutesFor, laneOfRecord, noteAdoptionGraceEnded, tvlLaneOf } from "./tvl-lane.js";
 import { isManualOwner } from "./owner-tag.js";
+import { isProPosition, proAdoptionNote, proMark, proRangeFields, proTrackedFields } from "./venues/dlmm-pro/venue.js";
 import { modeFor } from "./rule-mode.js";
 import { graceBackstopConfig, effectiveGraceBackstopPct, graceBackstopReason, graceBackstopShadowLine, noteGraceBackstopHit, noteGraceBackstopAbove } from "./grace-backstop.js";
 import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdoptionLine, preAdoptionVerdict, reRangedByOtherCounters, reRangedForPctBasis, redepositBasisMode, redepositLine, redepositRecordField, REDEPOSIT_EVENTS_KEPT } from "./redeposit-basis.js";
@@ -1504,6 +1505,9 @@ function newTrackedRow({
   // adoption time. Close paths subtract it so an adopted operator account's
   // recorded PnL covers the bot-managed span only (see applyAdoptionBasis).
   adoption_basis = null,
+  // DLMM Pro (venues/dlmm-pro/venue.js): venue, nft_mint, price_range and, for a position that
+  // was already open at the release, the hold. Set at adoption only; absent on DLMM rows.
+  pro_fields = null,
   // Run-up entry (runup-entry.js, 2026-12-28): entry_shape + runup_entry + its entry cost and
   // leftover, or runup_entry_shadow; absent on every other deploy.
   runup_fields = null,
@@ -1646,6 +1650,7 @@ function newTrackedRow({
     management_armed: !adopted,
     management_armed_at: adopted ? null : new Date().toISOString(),
     ...(runup_fields || {}),
+    ...(pro_fields || {}),
   };
 }
 
@@ -2244,6 +2249,7 @@ export function adoptOrphanPosition(p, { reason = "reconciliation", extra = {} }
     // Meteora fields). null when the indexer has nothing yet → close paths then
     // score the whole lifetime as before (and say so in [ADOPTION_BASIS]).
     adoption_basis: buildAdoptionBasis(p, undefined, adoptedAmountSol),
+    pro_fields: proTrackedFields(p, config.management),
     deployed_at: deployedAt,
     initial_note: note,
     adopted: true,
@@ -4178,6 +4184,15 @@ function clearCloseInProgress(pos) {
   if (pos.close_in_progress != null) pos.close_in_progress = null;
 }
 
+/** What a close could take out is out and the position stays open (DLMM Pro): nothing is left to resume. */
+export function endCloseProgress(position_address) {
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!pos?.close_in_progress) return;
+  clearCloseInProgress(pos);
+  save(state);
+}
+
 let _closeDroppedNotifier = null;
 /** index.js registers one Telegram line per half-finished close the operator stopped. */
 export function setCloseDroppedNotifier(fn) { _closeDroppedNotifier = typeof fn === "function" ? fn : null; }
@@ -5982,6 +5997,20 @@ export function noteUnverifiedRangeReading(position_address, positionData, mgmtC
   return { rangeChanged: sync.rangeChanged };
 }
 
+/** Price range and NFT of a DLMM Pro row kept on the tracked row (record and card; no rule reads them). */
+export function noteProRow(position_address, row) {
+  const seen = peekTrackedPosition(position_address);
+  if (!seen || seen.closed || !isProPosition(seen)) return;
+  const { price_range } = proRangeFields(row);
+  const same = !price_range || (seen.price_range?.lower === price_range.lower && seen.price_range?.upper === price_range.upper);
+  if (same && (seen.nft_mint || !row.nft_mint)) return;
+  const state = load();
+  const pos = posAt(state, position_address);
+  if (!same) pos.price_range = price_range;
+  pos.nft_mint ??= row.nft_mint;
+  save(state);
+}
+
 /** A PnL of ≤ −90 % on a position that still holds value is a mispriced tick, not a loss. */
 export function readsWorthlessWithValue(pos, positionData) {
   const pnl = positionData.pnl_pct;
@@ -7246,7 +7275,9 @@ export async function reconcileStateWithChain({ minAgeMinutes = 5, deps = null }
 
     await sendTelegramMessage(
       adopted
-        ? `🩹 <b>Untracked position adopted</b>\n${escTg(p.pair)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open on-chain but not in the bot's records (likely a deploy that reported failure yet landed). Now managed normally.`
+        ? isProPosition(p)
+          ? `🩹 <b>Position adopted</b>\n${escTg(p.pair)} ${proMark(p)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open in the wallet but not in the bot's records.${escTg(proAdoptionNote(peekTrackedPosition(posId)))}`
+          : `🩹 <b>Untracked position adopted</b>\n${escTg(p.pair)} (<code>${escTg(String(posId).slice(0, 8))}…</code>) was open on-chain but not in the bot's records (likely a deploy that reported failure yet landed). Now managed normally.`
         : `🚨 <b>Untracked position — could not adopt</b>\n${escTg(p.pair)} (<code>${escTg(posId)}</code>) is open on-chain but not in the bot's records, and adopting it failed.\n<b>Action:</b> try /adopt, or manage it in the Meteora UI.`
     , "HTML").catch(e => log("telegram_error", `Failed to send orphaned alert: ${e.message}`));
   }

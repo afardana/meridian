@@ -45,7 +45,9 @@ import { flowGuardMode, parseFlowGuardBody, parseFlowGuardModeBody, flowGuardRef
 import { applyFlowGuardMode } from "./flow-guard-config.js";
 import { prefetchArmedFlowGuardInputs, checkFlowGuard, runFlowGuardShadowDetached } from "./flow-guard-cycle.js";
 import { noteDeployResearch, setFlowGuard, noteFlowGuardReading, noteFlowGuardMark, noteFlowGuardShadowReading } from "./state.js";
-import { positionTxActivityAt } from "./tools/pnl.js"; // position agent: reading-proof.js
+import { positionTxActivityAt, proDiscoveryReason } from "./tools/pnl.js"; // position agent: reading-proof.js; DLMM Pro
+import { isProPosition, proAdoptionNote, proManaged } from "./venues/dlmm-pro/venue.js";
+import { setProNotice } from "./venues/dlmm-pro/rows.js";
 import { candleRefusals, createAgentCandles } from "./candle-cache.js";
 import { assembleContext, auditRead, createDecisionMemory, createDossierCandles, flowRead, DOSSIER_SETTLE_MS, isRefusal, retryMissing, startDossier } from "./candidate-dossier.js"; // llm.contextSnapshotMode
 import { contextManifest } from "./env-snapshot.js";
@@ -1503,6 +1505,7 @@ function schedulerStopSteps() {
     ..._cronTasks.map((task, i) => [`cron task ${i}`, () => task.stop()]),
     ["pnl poll interval", () => { if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval); }],
     ["pnl discovery interval", () => { if (_cronTasks._pnlDiscoveryInterval) clearInterval(_cronTasks._pnlDiscoveryInterval); }],
+    ["DLMM Pro discovery interval", () => { if (_cronTasks._proDiscoveryInterval) clearInterval(_cronTasks._proDiscoveryInterval); }],
     ["adoption burst interval", () => { if (_cronTasks._adoptionBurstInterval) clearInterval(_cronTasks._adoptionBurstInterval); }],
     ["pnl discovery retry timer", () => {
       if (_pnlDiscoveryRetryTimer) {
@@ -2201,7 +2204,7 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
           sendHTML(`🚨 <b>Close still not finished</b> — ${tagPair(`<code>${escapeHTML(p.pair)}</code>`, heldNow)}\n${stuck.attempts} more tries since ${fmtWib(stuck.started_at, "datetime")}, ${stuck.landed} of ${stuck.total} transactions landed. Last error: ${escapeHTML(stuck.last_error)}. The bot keeps trying; /hold stops it.`).catch(() => {});
         }
         const rateLimited = /429|too many requests|rate.?limit|rpc/i.test(errorText);
-        if (rateLimited) {
+        if (rateLimited || res?.chain_blocked) { // chain_blocked: the DLMM Pro program refuses the close
           const delayMs = Math.min(
             retryState?.delayMs ? retryState.delayMs * 2 : CLOSE_RETRY_INITIAL_MS,
             CLOSE_RETRY_MAX_MS,
@@ -2632,7 +2635,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
           : limit == null
             ? "auto-close disabled (config)"
             : `auto-close ${fmtDuration(p.minutes_out_of_range ?? 0)}/${fmtDuration(limit)}`;
-        OorDetail = `\n   └ <i>bin ${activeBin ?? "?"} vs ${direction === "Below" ? lowerBin : upperBin} (${direction === "Below" ? "-" : "+"}${binDiff}) · ${autoCloseText}</i>`;
+        OorDetail = p.side === "gap" ? "\n   └ <i>between two of its ranges · no range rule acts</i>" : `\n   └ <i>bin ${activeBin ?? "?"} vs ${direction === "Below" ? lowerBin : upperBin} (${direction === "Below" ? "-" : "+"}${binDiff}) · ${autoCloseText}</i>`;
       }
 
       // LP Trend compared to previous cycle snapshot (increasing ↗, decreasing ↘, flat →)
@@ -2683,7 +2686,7 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
 
       // Two compact lines per position: identity/status/action, then the numbers.
       const ageStr = p.age_minutes != null ? fmtDuration(p.age_minutes) : "?";
-      let line = `<b>${index + 1}.</b> <a href="https://app.meteora.ag/dlmm/${p.pool}"><b>${tagPair(escapeHTML(p.pair), ownerOf(p))}</b></a> ${trendArrow} · ${statusText} · <b>${statusLabel}</b>` +
+      let line = `<b>${index + 1}.</b> <a href="${meteoraPool(p.pool)}"><b>${tagPair(escapeHTML(p.pair), ownerOf(p))}</b></a> ${trendArrow} · ${statusText} · <b>${statusLabel}</b>` +
                  `\n   💰<code>${val}</code> · ${pnlEmoji} ${pnlStr} · ⏱️ ${ageStr} · 💎<code>${unclaimed}</code> · ${yieldStr}/24h` +
                  OorDetail;
 
@@ -3950,7 +3953,7 @@ export function startCronJobs() {
           return;
         }
         const dwellSeconds = Math.max(10, Math.round((Date.now() - candidate.firstSeenAt) / 1000));
-        await sendMessage(`🩹 <b>Position Adopted</b>\n<code>${p.position.slice(0, 8)}…</code> (${tagPair(escapeHTML(p.pair), current)}) remained untracked for ~${dwellSeconds}s and was adopted — now tracked and protected. PnL baseline = value at adoption.${degenAdoptionNote(current)}`, "HTML");
+        await sendMessage(`🩹 <b>Position Adopted</b>\n<code>${p.position.slice(0, 8)}…</code> (${tagPair(escapeHTML(p.pair), current)}) remained untracked for ~${dwellSeconds}s and was adopted — now tracked and protected. PnL baseline = value at adoption.${escapeHTML(proAdoptionNote(current))}${degenAdoptionNote(current)}`, "HTML");
       } catch (error) {
         log("telegram_error", `Position adoption notification failed: ${error.message}`);
       }
@@ -4242,6 +4245,13 @@ export function startCronJobs() {
     writeHeartbeat("pnl_discovery");
     runPnlDiscovery().catch((e) => log("cron_warn", `PnL discovery failed (ignored): ${e.message}`));
   }, pnlDiscoveryMs);
+  // DLMM Pro: the wallet's position NFTs are listed every 30 s (one request), because the socket
+  // above reports DLMM accounts only. A new or vanished one starts a discovery scan at once.
+  const proDiscoveryInterval = !proManaged(config.management) ? null : setInterval(() => {
+    const wallet = getWalletAddress();
+    if (!wallet || _pnlDiscoveryBusy) return;
+    proDiscoveryReason(wallet).then((why) => { if (why) queuePnlDiscovery(0, why); }).catch(() => {});
+  }, PRO_DISCOVERY_MS);
   // Run once immediately so a manually deployed position is not delayed until
   // the first discovery interval, while the fast poller remains independent.
   runPnlDiscovery().catch((e) => log("cron_warn", `Initial PnL discovery failed (ignored): ${e.message}`));
@@ -4680,6 +4690,7 @@ export function startCronJobs() {
   // Store interval refs so stopCronJobs can clear them
   _cronTasks._pnlPollInterval = pnlPollInterval;
   _cronTasks._pnlDiscoveryInterval = pnlDiscoveryInterval;
+  _cronTasks._proDiscoveryInterval = proDiscoveryInterval;
   _cronTasks._adoptionBurstInterval = adoptionBurstInterval;
   _cronTasks._opportunityPollInterval = opportunityPollInterval;
 
@@ -5831,7 +5842,8 @@ async function measureEntryCostFor(positionAddress) {
     const purchases = findZapPurchases({ posTxs: txs.posTxs, walletTxs: txs.walletTxs, wallet, baseMint, positionAddress, skipTimes: straddleTimes(cur) });
     // Fallback reference when a deposit carries no event: the bin the bot saw at that moment.
     const lastEv = Array.isArray(cur.rebalance_events) && cur.rebalance_events.length ? cur.rebalance_events[cur.rebalance_events.length - 1] : null;
-    const hintBin = cur.entry_cost_cursor_slot != null ? (lastEv?.active_bin ?? null) : (cur.active_bin_at_deploy ?? null);
+    const hintBin = isProPosition(cur) ? null // 1 % steps are too coarse to price a purchase: "unavailable" instead of a wrong premium
+      : cur.entry_cost_cursor_slot != null ? (lastEv?.active_bin ?? null) : (cur.active_bin_at_deploy ?? null);
     const res = measureEntryCost({ purchases, binStep: cur.bin_step, decX, decY, hintBin });
     const patch = {
       ...mergeEntryCost(cur, { kind: "measured", cost_sol: res.cost_sol, events: res.events, at: nowIso, detail: res.detail.slice(0, 3) }),
@@ -7141,6 +7153,12 @@ async function applySettingsMenuCallback(msg) {
 
 // ─── Interactive Position Manager ─────────────────────────────
 
+const PRO_DISCOVERY_MS = 30_000;
+// DLMM Pro: a position that cannot be read, or whose close the chain refuses (rows.js, tools/dlmm.js).
+setProNotice(({ position, pair, text }) => {
+  sendHTML(`⚠️ <b>DLMM Pro</b> — ${tagPair(`<code>${escapeHTML(pair)}</code>`, ownerOf({ position }))}\n${escapeHTML(text)}`).catch(() => {});
+});
+
 /** Wait (≤ 6 s) for the adoption enricher's entry TVL so the adoption message can name the lane; no wait while the lane is off. */
 async function waitForEntryTvl(position, { maxMs = 6_000, stepMs = 500 } = {}) {
   if (degenLaneConfig(config.screening).mode === "off") return;
@@ -7232,6 +7250,8 @@ export function renderPositionsMenu(positions) {
   return { text: summary, keyboard: [...posButtons, ...controls] };
 }
 
+const fmtPrice = (v) => (Number(v) > 0 ? Number(v).toPrecision(4) : "?");
+
 export function renderPositionActionCard(pos, idx) {
   const cur = config.management.solMode ? "◎" : "$";
   const dual = (val, trueUsd) => config.management.solMode && trueUsd != null && trueUsd !== 0
@@ -7257,7 +7277,9 @@ export function renderPositionActionCard(pos, idx) {
     `• <b>Value:</b> <code>${dual(pos.total_value_usd, pos.total_value_true_usd)}</code>`,
     `• <b>PnL:</b> <code>${pnl}${pct}</code>`,
     `• <b>Unclaimed Fees:</b> <code>${dual(pos.unclaimed_fees_usd, pos.unclaimed_fees_true_usd)}</code>`,
-    `• <b>Range Bins:</b> <code>${pos.lower_bin} → ${pos.upper_bin}</code> (active: <code>${pos.active_bin}</code>)`,
+    isProPosition(pos)
+      ? `• <b>Range:</b> <code>${fmtPrice(pos.price_lower)} → ${fmtPrice(pos.price_upper)}</code> SOL (now <code>${fmtPrice(pos.price_active)}</code>)`
+      : `• <b>Range Bins:</b> <code>${pos.lower_bin} → ${pos.upper_bin}</code> (active: <code>${pos.active_bin}</code>)`,
     `• <b>Age:</b> <code>${pos.age_minutes ?? "?"}m</code>`,
     pos.instruction ? `• <b>Instruction:</b> <i>${escapeHTML(pos.instruction)}</i>` : null,
     links ? `\n🔗 ${links}` : null,
@@ -7271,7 +7293,7 @@ export function renderPositionActionCard(pos, idx) {
     [holdBtn],
     [
       { text: "🏁 Close Position", callback_data: `pos:confirmclose:${idx}` },
-      { text: "🔄 Rebalance (≤70)", callback_data: `pos:rebal:${idx}` },
+      ...(isProPosition(pos) ? [] : [{ text: "🔄 Rebalance (≤70)", callback_data: `pos:rebal:${idx}` }]),
     ],
     [
       { text: "⬅️ All Positions", callback_data: "pos:list" },

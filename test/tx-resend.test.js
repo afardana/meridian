@@ -808,7 +808,8 @@ test("wiring: one caller, inside the activity-tracked send loop; the caller's re
   assert.doesNotMatch(read("tools/executor.js"), /closeResend/);
   assert.match(inner, /if \(typeof e\?\.signature === "string" && e\.signature\) \{\n\s+lastSig = e\.signature;/);
   // Only the two transactions that close the position account go through the "account decides" wrapper.
-  assert.equal((dlmm.match(/await sendCloseTx\(closeConnection, /g) || []).length, 2);
+  assert.equal((dlmm.match(/await sendCloseTx\(closeConnection, /g) || []).length, 3);
+  assert.match(dlmm, /await sendCloseTx\(closeConnection, tx, \[wallet\], "close:dlmmPro", positionPubKey, \{ \.\.\.closeSendOpts, rebuild \}\);/);
   assert.match(dlmm, /await sendCloseTx\(closeConnection, tx, \[wallet\], "close:removeLiquidity", positionPubKey, closeSendOpts\);/);
   assert.match(dlmm, /await sendCloseTx\(closeConnection, closeTx, \[wallet\], "close:emptyAccount", positionPubKey, closeSendOpts\);/);
   assert.match(dlmm, /const landed = await closeLandedDespiteUnknownOutcome\(e, conn, positionPubKey, label\);\n\s+if \(!landed\) throw e;/);

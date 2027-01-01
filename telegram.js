@@ -1,4 +1,5 @@
 import { tagPair } from "./owner-tag.js";
+import { meteoraPoolUrl } from "./venues/dlmm-pro/venue.js";
 import { runupEntryText } from "./runup-entry.js";
 import fs from "fs";
 import { log } from "./logger.js";
@@ -1133,7 +1134,7 @@ export function fmtDuration(minutes) {
 // Deep-link helpers (Telegram renders inline <a href> links).
 export const solscanTx = (tx) => (tx ? `https://solscan.io/tx/${tx}` : null);
 export const solscanAcct = (addr) => (addr ? `https://solscan.io/account/${addr}` : null);
-export const meteoraPool = (pool) => (pool ? `https://app.meteora.ag/dlmm/${pool}` : null);
+export const meteoraPool = meteoraPoolUrl; // dlmm or dlmm-pro
 
 // Helper to balance tags
 function balanceTags(html) {

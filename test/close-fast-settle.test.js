@@ -114,7 +114,7 @@ test("wiring in closePosition: only with the key, only the two closing transacti
   assert.ok(close.length > 1000, "the close body was found");
   assert.match(close, /const closeSendOpts = fastSettle \? \{ deferFee: true \} : undefined;/);
   assert.equal((close.match(/, closeSendOpts\);/g) || []).length, 2, "removeLiquidity and emptyAccount");
-  assert.equal((close.match(/if \(feePromise\) closeFeePromises\.push\(feePromise\); else closeGasLamports \+= fee;/g) || []).length, 2);
+  assert.equal((close.match(/if \(feePromise\) closeFeePromises\.push\(feePromise\); else closeGasLamports \+= fee;/g) || []).length, 3, "and the DLMM Pro close");
   // The standalone claim inside a close keeps the awaited fee.
   assert.match(close, /await sendAndConfirmWithRetry\(closeConnection, tx, \[wallet\], "close:claimFees"\);/);
   // Key off: the two reads after the landing stay one after the other, and the slot is asked for.

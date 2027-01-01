@@ -13,6 +13,7 @@
 import { log as defaultLog } from "./logger.js";
 import { modeFor } from "./rule-mode.js";
 import { canonicalShape } from "./bin-shape.js";
+import { isProPosition, proRefusal } from "./venues/dlmm-pro/venue.js";
 import { WIDE_RANGE, canRecentreInPlace } from "./wide-range.js";
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -22,6 +23,7 @@ export function evaluateHarvestStraddle({ tracked, cfg = {}, trend = null }) {
   const base = { mode, enforce: false, eligible: false, params: null };
   if (mode === "off") return { ...base, reason: "harvestStraddleMode=off" };
   if (!tracked) return { ...base, reason: "untracked position" };
+  if (isProPosition(tracked)) return { ...base, reason: proRefusal("Re-centring") };
   if (tracked.hold_mode === true) return { ...base, reason: "operator HOLD" };
   const maxCount = Math.max(0, Number(cfg.rebalanceMaxCount ?? 2));
   const count = Number(tracked.rebalance_count ?? 0) + Number(tracked.straddle_count ?? 0);

@@ -83,16 +83,23 @@ export async function fetchProPositions({ wallet, pool, status = "all", timeoutM
       { timeoutMs, label: "DLMM Pro positions", fetchImpl },
     );
     if (!Array.isArray(body?.data)) throw new Error("DLMM Pro positions: malformed answer");
-    out.push(...body.data.map(mapProPosition).filter(Boolean));
-    if (page >= (num(body.pages) ?? 1)) return out;
+    const rows = body.data.map(mapProPosition);
+    if (rows.includes(null)) throw new Error("DLMM Pro positions: a row without a position address");
+    out.push(...rows);
+    const pages = num(body.pages);
+    if (pages === undefined && rows.length >= PAGE_SIZE) throw new Error("DLMM Pro positions: a full page without a page count");
+    if (page >= (pages ?? 1)) return out;
     if (page >= MAX_PAGES) throw new Error(`DLMM Pro positions: more than ${MAX_PAGES} pages`);
   }
 }
 
-/** The closed record of one position, or null while the API does not list it as closed. */
+/** Has a record its three SOL totals? Without them it has no basis, and missing must never count as zero. */
+export const hasProTotals = (r) => [r?.allTimeDeposits, r?.allTimeWithdrawals, r?.allTimeFees].every((t) => Number.isFinite(t?.total?.sol));
+
+/** The closed record of one position, or null while the API does not list it as closed with its totals. */
 export async function fetchProClosedRecord({ wallet, pool, position, timeoutMs, fetchImpl }) {
   const list = await fetchProPositions({ wallet, pool, status: "closed", timeoutMs, fetchImpl });
-  return list.find((r) => r.positionAddress === position && r.isClosed === true) ?? null;
+  return list.find((r) => r.positionAddress === position && r.isClosed === true && hasProTotals(r)) ?? null;
 }
 
 /** One pool row → the fields the bot uses, whole-token prices; USD and percent as the API gives them. */

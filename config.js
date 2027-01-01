@@ -1,5 +1,6 @@
 import fs from "fs";
 import { REPO_ROOT, repoPath, dataPath } from "./repo-root.js";
+import { dlmmProMode } from "./venues/dlmm-pro/venue.js";
 import { RUG_FLOOR_TVL_USD, TVL_FLOOR_EXIT_MODES, TVL_FLOOR_DEFAULT_MIN_READINGS, TVL_FLOOR_DEFAULT_MIN_MINUTES } from "./tvl-floor-exit.js";
 import { holdThinLimitConfig, HOLD_THIN_LIMIT_MODES, avgCostBasisEnabled, holdThinYoungTokenHours } from "./hold-thin-limit.js";
 import { normalizeReauditSince } from "./close-audit.js";
@@ -505,6 +506,12 @@ export const config = {
     // refuse the start). Absent / unknown → warn. Operator only: user-config.json, read at
     // startup — deliberately NOT an update_config key.
     singleInstanceLockMode: modeFor("singleInstanceLockMode", u.singleInstanceLockMode),
+    // DLMM Pro positions (venues/dlmm-pro/, plan 21): off (default; also any unknown value) |
+    // manage (read, adopt, exit, claim, close) | deploy (manage + the bot opens them, release C).
+    // dlmmProHoldOpenedBefore (ISO): one created before it, or at an unknown time, is adopted ON
+    // HOLD. OPERATOR ONLY: user-config.json, read at startup — never update_config, not shown to a model.
+    dlmmProMode: dlmmProMode(u),
+    dlmmProHoldOpenedBefore: u.dlmmProHoldOpenedBefore ?? null,
     // One Telegram line when the daemon starts and one when it begins to stop
     // (lifecycle-notify.js; fire-and-forget, the PM2 / non-TTY daemon only). false = none.
     lifecycleNotifyEnabled: u.lifecycleNotifyEnabled !== false && u.lifecycleNotifyEnabled !== "false",

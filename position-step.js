@@ -55,7 +55,7 @@ export function createPollerPositionStep(deps) {
       trailRereadAfter(p, { source: "poller", notReady: true }); // log only: the live streak was just cleared
       // tx-unindexed guard: the range bookkeeping the evaluator would do, without peak or exit (state.js)
       try { noteUnverifiedRangeReading(p.position, p, config.management); } catch (e) { log("state_warn", `[TX_UNINDEXED] ${p.pair}: ${e.message}`); }
-      recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
+      if (p.pnl_quality !== "unreadable") recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
       return;
     }
     const valuation = assessValuation(p);
@@ -65,7 +65,7 @@ export function createPollerPositionStep(deps) {
     // Persist this tick's already-computed price/bin data (DATA CAPTURE ONLY —
     // no new RPC calls, no behavior change; ground truth for the replay harness).
     // recordTick is synchronous + never-throws + no-ops unless pg + capture on.
-    recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
+    if (p.pnl_quality !== "unreadable") recordTick({ pool_address: p.pool, position_address: p.position, active_bin: p.active_bin, pnl_pct: p.pnl_pct, source: "poller" });
 
     // Detect an exit signal this tick (rule-based exits, then deterministic close rules).
     // Supply this position's own snapshot count so the low-yield exit's history

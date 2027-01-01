@@ -13,6 +13,8 @@
 // A bot deploy that landed despite a reported failure is recovered through the adoption path
 // (adopted = true, strategy_source "bot_recovery" / "bot_deploy_recovered"): still the bot's.
 
+import { isProPosition } from "./venues/dlmm-pro/venue.js";
+
 const BOT = Object.freeze({ owner: "bot", emoji: "🤖", label: "Bot" });
 const MANUAL = Object.freeze({ owner: "manual", emoji: "🧑", label: "Manual" });
 
@@ -41,5 +43,5 @@ export function laneTag(posOrRecord) {
 export function tagPair(pair, owner) {
   if (owner == null) return String(pair);
   const lane = laneTag(owner);
-  return `${ownerTag(owner).emoji} ${pair}${lane ? ` ${lane}` : ""}`;
+  return `${ownerTag(owner).emoji} ${pair}${isProPosition(owner) ? " PRO" : ""}${lane ? ` ${lane}` : ""}`;
 }

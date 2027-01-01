@@ -2,6 +2,7 @@ import { PublicKey } from "@solana/web3.js";
 import fs from "fs";
 import { log } from "../logger.js";
 import { repoPath } from "../repo-root.js";
+import { isProPosition } from "../venues/dlmm-pro/venue.js";
 import { getTrackedPosition, getTrackedPositions, markOutOfRange, markInRange, setOpenPoolsListener } from "../state.js";
 import { createSyncScheduler, diffPoolSets } from "../socket-sync.js";
 import { installReconnectBackoff } from "../ws-backoff.js";
@@ -537,11 +538,11 @@ function isPoolAddress(pool) {
  * newly subscribed for a closed position. One pass over the rows (called per sync and once a
  * minute by the backstop, never from save()).
  */
-function desiredPoolSet(positions = getTrackedPositions(false), nowMs = Date.now()) {
+export function desiredPoolSet(positions = getTrackedPositions(false), nowMs = Date.now()) {
   const want = new Set();
   const closedAt = new Map(); // subscribed pool -> latest closed_at among its rows
   for (const p of positions) {
-    if (!p || typeof p.pool !== "string" || !p.pool) continue;
+    if (!p || typeof p.pool !== "string" || !p.pool || isProPosition(p)) continue; // a Pro pool is not an lbPair: polled only
     if (!p.closed) { if (isPoolAddress(p.pool)) want.add(p.pool); continue; } // a malformed address would retry forever
     if (!_subscriptions.has(p.pool)) continue;
     // A closed_at in the future (bad clock / imported row) is ignored rather than clamped to now

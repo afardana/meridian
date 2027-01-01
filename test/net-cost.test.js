@@ -382,7 +382,7 @@ test("display: an unknown base side or a stale zero rate gives no exit estimate 
   const qi = N.netCostCardFields({ amount_sol: 0.4, entry_cost_sol: 0, entry_cost_events: 0, entry_cost_source: "none", exit_cost_est_impact_pct: 0, exit_cost_est_gas_sol: 0.000025, exit_cost_est_at: "2026-10-12T02:32:53.496Z" }, ROW_QI_ABOVE, {});
   assert.deepEqual([qi.exit_cost_est_sol, qi.exit_cost_est_pct, qi.net_cost_partial], [0.000025, 0.01, false]);
   // tools/pnl.js hands the display the same amounts the row carries
-  assert.match(src("tools/pnl.js"), /liq_x_amount: xHuman, fee_x_amount: feeXHuman,\s+price_active: priceOfBin\(f\.active\), token_y_mint: tokenYMint,/);
+  assert.match(src("tools/pnl.js"), /liq_x_amount: xHuman, fee_x_amount: feeXHuman,\s+price_active: f\.price \?\? priceOfBin\(f\.active\), token_y_mint: tokenYMint,/);
 });
 
 test("self-heal: a zero rate on a position that holds base token is re-quoted at once", () => {

@@ -36,7 +36,7 @@ function managementForPrompt() {
   const {
     degenLaneMode, degenGraceMinutes,
     harvestStraddleDecisionMode, harvestStraddleDecisionTimeoutSec, harvestStraddleLlmMinSideBins, harvestStraddleLlmMinBins, harvestStraddleLlmMaxBins,
-    stopConfirmShadowMode, trailStartShadowMode, ...rest
+    stopConfirmShadowMode, trailStartShadowMode, dlmmProMode, dlmmProHoldOpenedBefore, ...rest
   } = config.management; // eslint-disable-line no-unused-vars
   for (const k of AGENT_KEYS) delete rest[k]; // the position agent's bounds are the operator's
   return rest;

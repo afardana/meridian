@@ -1,4 +1,5 @@
 import { agentRowField, positionAgentMode } from "./position-agent-gate.js";
+import { proReportFields } from "./venues/dlmm-pro/venue.js";
 import { makeDocStore } from "./db/doc-store.js";
 import { usePg, query } from "./db/pool.js";
 import { dataPath } from "./repo-root.js";
@@ -219,6 +220,7 @@ export function publishDashboardReport({ positions = [], actions = null, nextScr
         ...straddleDecisionReportField(peekTrackedPosition(p.position)), // straddle_decision_last (straddle-decision.js); absent without one
         ...reportAgentField(p), // agent: the position agent's last look and running deferral; absent when it never touched the position
         ...reportExitRulesField(p, suspectReading), // exit_rules; absent for a position the bot does not track, or on a failure
+        ...proReportFields(p), // DLMM Pro: venue, nft_mint, side, bins_outside, range_count; absent on DLMM
         flow_guard: p.flow_guard ?? null, // operator-armed flow guard summary (flow-guard.js flowGuardSummary), else null
         ...reportAvgCostBasisFields(p), // hold_thin_limit_pnl_pct, avg_cost_basis_sol
         // Display-only cost estimates (net-cost.js): two_sided, entry_cost_*, exit_cost_est_*,

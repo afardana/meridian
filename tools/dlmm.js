@@ -47,7 +47,9 @@ import {
   claimRunupPosition,
   recordReconciledClose,
   pendingFlowFor,
+  recordPendingFlow,
   noteCloseProgress,
+  endCloseProgress,
   closeStoppedByOperator,
   dropRevokedCloseResume,
   takeOverCloseInProgress,
@@ -77,6 +79,7 @@ import {
 } from "./pnl.js";
 import {
   callRpc,
+  callRpcMethod,
   callRpcWithConnection,
   maskUrl,
   registerRpcConnection,
@@ -97,6 +100,13 @@ import { fetchWithDeadline, POOL_DETAIL_TIMEOUT_MS } from "../http-deadline.js";
 import { maskAddressesIn } from "../skim-policy.js";
 import { runupCapitalSol, runupLandedAmounts, runupTrackedFields } from "../runup-entry-books.js"; // two-sided run-up entry (2026-12-28)
 import { straddleStageFlow, stageCLeftover, simulatedFlowRaw } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
+import { isProPosition, isProPool, proManaged, proRefusal } from "../venues/dlmm-pro/venue.js";
+import { mergeProRows, startProRead } from "./pnl.js";
+import { proSeen, proSeenSlot, tellPro } from "../venues/dlmm-pro/rows.js";
+import { fetchProClosedRecord } from "../venues/dlmm-pro/api.js";
+import { buildProClose, buildProClaim } from "../venues/dlmm-pro/tx.js";
+import { readProPoolState } from "../venues/dlmm-pro/pool.js";
+import { runProClose, proRefusalError, expectedBaseOf } from "../venues/dlmm-pro/close.js";
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
 import { deploySlippagePctFrom, slippageToleranceBins, isBinSlippageToleranceError, binSlippageRefusalText, toleranceLogLine, refreshedActiveBinId, depositWithToleranceRebuild } from "../deploy-slippage.js"; // deposit price tolerance (2026-12-21)
 
@@ -534,6 +544,12 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
           } catch (statusErr) {
             log("tx_retry", `${label}: could not verify prior tx status (${statusErr?.message || statusErr}); resubmitting`);
           }
+        }
+        if (opts?.rebuild) { // DLMM Pro: a repeat is built from the chain again, never sent as it was
+          const again = await opts.rebuild();
+          if (!again) return { txHash: lastSig, fee: 5000, slot: null }; // the account is gone: an earlier attempt landed
+          tx = again;
+          await prependPriorityFee(tx, urgency);
         }
         const { blockhash } = await conn.getLatestBlockhash("confirmed");
         tx.recentBlockhash = blockhash;
@@ -1011,6 +1027,7 @@ export async function getPoolMetadata(poolAddress) {
 // ─── Get Active Bin ────────────────────────────────────────────
 export async function getActiveBin({ pool_address }) {
   pool_address = normalizeMint(pool_address);
+  if (isProPool(pool_address)) throw new Error("This is a DLMM Pro pool: it has ticks, not bins");
   const pool = await getPool(pool_address);
   const activeBin = await pool.getActiveBin();
 
@@ -1034,6 +1051,7 @@ export async function getActiveBin({ pool_address }) {
  */
 export async function getPoolOnChainTvlUsd(poolAddress) {
   try {
+    if (isProPool(poolAddress)) return await proPoolOnChainTvlUsd(poolAddress);
     const pool = await getPool(normalizeMint(poolAddress));
     const quoteMint = pool.lbPair.tokenYMint.toString();
     if (quoteMint !== config.tokens.SOL) return { ok: false, reason: "quote token is not SOL" };
@@ -1068,6 +1086,18 @@ export async function getPoolOnChainTvlUsd(poolAddress) {
   }
 }
 
+/** getPoolOnChainTvlUsd of a DLMM Pro pool: the same figures from its vaults and exact price. Throws into its caller. */
+async function proPoolOnChainTvlUsd(pool) {
+  const solUsd = getSolPriceUsd();
+  if (!(solUsd > 0) || isSolPriceStale()) return { ok: false, reason: "SOL price missing or stale" };
+  const s = await readProPoolState({ rpc: callRpcMethod, pool });
+  if (s.token_y_mint !== config.tokens.SOL) return { ok: false, reason: "quote token is not SOL" };
+  return {
+    ok: true, tvl_usd: (s.x * s.price + s.y) * solUsd, x: s.x, y: s.y, active_bin: s.active_bin, sol_usd: solUsd,
+    price: s.price, bin_step: s.bin_step, dec_x: s.dec_x, dec_y: s.dec_y, slot: s.slot,
+  };
+}
+
 /**
  * The pool's active bin read from chain now (flow guard, flow-guard.js: its on-chain price
  * ring). The pair account is read through the RPC failover wrapper (callRpc, "confirmed") and
@@ -1079,6 +1109,10 @@ export async function getPoolActiveBinFresh(poolAddress, { timeoutMs = 3_000 } =
   try {
     const read = (async () => {
       const addr = normalizeMint(poolAddress);
+      if (isProPool(addr)) {
+        const s = await readProPoolState({ rpc: callRpcMethod, pool: addr });
+        return { ok: true, active_bin: s.active_bin, bin_step: s.bin_step, at: new Date().toISOString() };
+      }
       const pool = await getPool(addr); // cached SDK instance: only its coder is used
       const info = await callRpc((c) => c.getAccountInfo(new PublicKey(addr), "confirmed"), { method: "getAccountInfo" });
       if (!info?.data) return { ok: false, reason: "pool account not found" };
@@ -2071,6 +2105,7 @@ export async function getPositionPnl({ pool_address, position_address }) {
       log("pnl_warn", `RPC PnL lookup failed; falling back to direct Meteora PnL path: ${error.message}`);
     }
   }
+  if (isProPosition(getTrackedPosition(position_address))) return { error: "The DLMM Pro position cannot be read right now" };
   try {
     const byAddress = await fetchDlmmPnlForPool(pool_address, walletAddress);
     const p = byAddress[position_address];
@@ -2523,7 +2558,10 @@ export async function fetchClosedPositionPnl(position_address, {
   const url = `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl?user=${walletAddress}&status=closed&pageSize=100&page=1`;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      const res = await fetchWithDeadline(url, {}, { timeoutMs: CLOSED_PNL_TIMEOUT_MS, label: "Meteora closed pnl" });
+      const proEntry = isProPosition(tracked)
+        ? await fetchProClosedRecord({ wallet: walletAddress, pool: poolAddress, position: position_address, timeoutMs: CLOSED_PNL_TIMEOUT_MS }) : undefined;
+      if (proEntry) return closedEntryFigures(proEntry, tracked);
+      const res = proEntry === null ? { ok: false } : await fetchWithDeadline(url, {}, { timeoutMs: CLOSED_PNL_TIMEOUT_MS, label: "Meteora closed pnl" });
       if (res.ok) {
         const data = await res.json();
         const entry = (data.positions || []).find((p) => p.positionAddress === position_address);
@@ -2760,7 +2798,14 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
     if (result && typeof result === "object") _readStartSeq.set(result, startSeq);
     return result;
   };
-  const loadPositionsInner = async (requestedDiscovery = discovery) => { try {
+  // DLMM Pro rows are read beside the DLMM ones and added to whichever result those give.
+  const loadPositionsInner = async (requestedDiscovery = discovery) => {
+    if (!useLocalWallet || !proManaged(config.management)) return loadDlmmPositions(requestedDiscovery);
+    const pro = startProRead(walletAddress, { discovery: requestedDiscovery });
+    const dlmm = await loadDlmmPositions(requestedDiscovery);
+    return mergeProRows(dlmm, await pro.rows());
+  };
+  const loadDlmmPositions = async (requestedDiscovery = discovery) => { try {
     // ── Primary path: public infra (on-chain RPC + Jupiter + Meteora deposits) ──
     // No LPAgent / agentmeridian dependency, so the poller runs aggressively on
     // fully public resources. Falls through to the Meteora-API path on any error.
@@ -3199,6 +3244,10 @@ async function claimFeesUnchecked({ position_address }) {
     return { success: false, error: "Position already closed — fees were claimed during close" };
   }
 
+  const proProblem = proOperationProblem(tracked, position_address);
+  if (proProblem) return { success: false, error: proProblem };
+  if (isProPosition(tracked)) return claimProFees(tracked);
+
   try {
     log("claim", `Claiming fees for position: ${position_address}`);
     const wallet = getWallet();
@@ -3261,6 +3310,85 @@ async function claimFeesUnchecked({ position_address }) {
       asset_mints: [pool.lbPair.tokenXMint.toString(), pool.lbPair.tokenYMint.toString()],
       gas_cost_sol: claim_gas_sol,
       ...(claimRefPriceSol != null ? { claim_ref_price_sol: claimRefPriceSol } : {}),
+    };
+  } catch (error) {
+    log("claim_error", error.message);
+    return { success: false, error: error.message };
+  }
+}
+
+// ─── DLMM Pro: claim and the chain part of a close (venues/dlmm-pro/) ──
+/** Why a position operation must not start because of its venue, or null. */
+function proOperationProblem(tracked, position_address) {
+  if (isProPosition(tracked)) return proManaged(config.management) ? null : "This is a DLMM Pro position and dlmmProMode is off: the bot does not touch it. Use Meteora.";
+  return !tracked && proSeen(position_address) ? "This DLMM Pro position is not adopted yet; try again in a minute" : null;
+}
+
+/** The parts of an SDK pool object that the shared code after a claim or close reads. */
+function proPoolView(tracked, item = null) {
+  const a = tracked.asset_profile || {};
+  return {
+    lbPair: { tokenXMint: item?.token_x_mint ?? a.token_x_mint ?? tracked.base_mint, tokenYMint: item?.token_y_mint ?? a.token_y_mint ?? config.tokens.SOL },
+    tokenX: { mint: { decimals: item?.decimals_x ?? a.token_x_decimals } },
+    tokenY: { mint: { decimals: item?.decimals_y ?? a.token_y_decimals } },
+  };
+}
+const proTarget = (tracked, wallet, conn) => ({ rpc: conn, owner: wallet.publicKey.toString(), position: tracked.position, pool: tracked.pool, nft_mint: tracked.nft_mint ?? null });
+
+const _proTold = new Map(); // position → what was already told
+function tellProOnce(tracked, key, text) {
+  if (_proTold.get(tracked.position) === key) return;
+  _proTold.set(tracked.position, key);
+  tellPro({ position: tracked.position, pair: tracked.pool_name || tracked.position.slice(0, 8), text });
+}
+
+/**
+ * Book what a close took out of a position that stays open: the fees as a claim, the liquidity as
+ * our own flow, so the valuation counts it at once and Meteora's later figure is not taken for the
+ * operator's withdrawal. Amounts are the position's own, never a wallet balance difference.
+ */
+async function bookProWithdrawal(tracked, done, { pool, txs, row }) {
+  const { withdraws } = done.left_open;
+  const item = done.expected;
+  const outSol = withdraws.x * item.price + withdraws.y;
+  const before = Number(tracked.expected_net_deposit_sol ?? row?.net_deposit_sol ?? tracked.amount_sol) || 0;
+  const solUsd = getSolPriceUsd();
+  const beforeUsd = Number(row?.net_deposit_usd ?? before * solUsd) || 0;
+  if (withdraws.fees) recordClaim(tracked.position, await valueClaimableFees(pool, { feeX: item.fee_x_raw, feeY: item.fee_y_raw }, tracked.position));
+  recordPendingFlow(tracked.position, { net_sol_expected: before - outSol, net_usd_expected: beforeUsd - outSol * solUsd, reason: `close left the position open: −◎${outSol.toFixed(4)}` });
+  endCloseProgress(tracked.position);
+  markPositionsMutated();
+  invalidatePositionPnlCache(tracked.position, { poolAddress: tracked.pool, signatures: txs });
+  log("close_warn", `[DLMM_PRO] ${tracked.pool_name || tracked.position.slice(0, 8)}: ◎${outSol.toFixed(4)} withdrawn, position left open — ${done.left_open.why}`);
+}
+
+async function claimProFees(tracked) {
+  const position_address = tracked.position;
+  try {
+    log("claim", `Claiming fees for DLMM Pro position: ${position_address}`);
+    const wallet = getWallet();
+    const conn = getConnection();
+    const built = await buildProClaim(proTarget(tracked, wallet, conn));
+    if (!built.ok) throw proRefusalError(built);
+    const item = built.expected;
+    const pool = proPoolView(tracked, item);
+    const claimed = await valueClaimableFees(pool, { feeX: item.fee_x_raw, feeY: item.fee_y_raw }, position_address);
+    const txHashes = [];
+    let gas = 0;
+    noteOwnPositionTx(position_address);
+    for (const t of built.transactions) {
+      const { txHash, fee } = await sendAndConfirmWithRetry(conn, t.transaction, [wallet], "claim:dlmmPro", undefined, ownTxSendOpts(position_address));
+      txHashes.push(txHash);
+      gas += fee;
+    }
+    log("claim", `SUCCESS txs: ${txHashes.join(", ")} | gas: ${(gas / 1e9).toFixed(6)} SOL | claimed: ◎${claimed.sol.toFixed(6)}`);
+    markPositionsMutated();
+    invalidatePositionPnlCache(position_address, { poolAddress: tracked.pool, signatures: txHashes });
+    recordClaim(position_address, claimed);
+    return {
+      success: true, position: position_address, txs: txHashes, base_mint: item.token_x_mint,
+      asset_mints: [item.token_x_mint, item.token_y_mint], gas_cost_sol: gas / 1e9,
+      ...(item.token_y_mint === WSOL_MINT ? { claim_ref_price_sol: item.price } : {}),
     };
   } catch (error) {
     log("claim_error", error.message);
@@ -3363,6 +3491,9 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     log("safety_block", `close_position blocked for ${position_address}: ${blockReason}`);
     return { success: false, blocked: true, reason: blockReason, position: position_address };
   }
+  const proProblem = proOperationProblem(tracked, position_address);
+  if (proProblem) return { success: false, error: proProblem, position: position_address };
+  const pro = isProPosition(tracked);
   if (process.env.DRY_RUN === "true") {
     return { dry_run: true, would_close: position_address, message: "DRY RUN — no transaction sent" };
   }
@@ -3386,11 +3517,11 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     log("close", `Closing position: ${position_address}`);
     const wallet = getWallet();
     const poolAddress = await lookupPoolForPosition(position_address, wallet.publicKey.toString());
-    const poolMeta = await getPoolMetadata(poolAddress);
+    const poolMeta = pro ? { address: poolAddress, name: tracked.pool_name || null } : await getPoolMetadata(poolAddress);
     // Clear cached pool so SDK loads fresh position fee state
     poolCache.delete(poolAddress.toString());
     poolConnectionCache.delete(poolAddress.toString());
-    const pool = await getPool(poolAddress);
+    const pool = pro ? proPoolView(tracked) : await getPool(poolAddress);
     const poolConnectionInfo = poolConnectionCache.get(poolAddress.toString());
     // Plan #15 item 5: SENDS go through RPC_URL (Helius, rebate-address) like every
     // other tx path; the read pool that answered getPool may be the public mainnet
@@ -3421,7 +3552,57 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     // tokens) — the after-close auto-swap waits until the wallet shows them (exit-swap-wait.js,
     // CLAUDIA-SOL 2026-10-18). Read from the position account the close itself reads below.
     let closeExpectedBase = null;
-    try {
+    // Shared by both venues: what happens when one of several close transactions landed, and
+    // whether the operator stopped the close since.
+    const onPartialClose = (landedTxs, total) => {
+      partial = { landed: landedTxs, total };
+      const noted = noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, hadMarker, reason, urgent, authority, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
+      log("close", `[CLOSE_RESUME] ${tracked?.pool_name || position_address.slice(0, 8)}: ${landedTxs} of ${total} close transactions landed`);
+      if (noted === false) stoppedByOperator = true; else if (noted) hadMarker = true;
+    };
+    // HOLD, hands-off, or the flow guard that started this close disarmed: no further transaction.
+    const closeStopped = () => {
+      const guardArmed = flowGuardMode(config.management) === "armed";
+      if (closeResumeRevoked(tracked, guardArmed, authority)) {
+        dropRevokedCloseResume(position_address, guardArmed); // tells the operator when part of it landed
+        stoppedByOperator = true;
+      }
+      stoppedByOperator ||= closeStoppedByOperator(position_address, { callStartedMs: closeStartedAtMs, hadMarker });
+      return stoppedByOperator;
+    };
+    if (pro) {
+      noteOwnPositionTx(position_address);
+      onProgress?.("withdrawing", "Withdrawing liquidity from Meteora DLMM Pro on Solana…");
+      const done = await runProClose({
+        build: ({ minContextSlot = null }) => buildProClose({ ...proTarget(tracked, wallet, closeConnection), minContextSlot }),
+        seenSlot: proSeenSlot(position_address),
+        send: async (tx, rebuild) => {
+          const { txHash, fee, feePromise, slot } = await sendCloseTx(closeConnection, tx, [wallet], "close:dlmmPro", positionPubKey, { ...closeSendOpts, rebuild });
+          if (txHash) closeTxHashes.push(txHash);
+          if (feePromise) closeFeePromises.push(feePromise); else closeGasLamports += fee;
+          lastCloseSendSlot = slot ?? null;
+          onProgress?.("confirming", `Solana confirmation received (${String(txHash || "").slice(0, 8)}…)`, { tx: txHash });
+        },
+        onPartial: onPartialClose, stopped: closeStopped,
+        log: (m) => log("close_warn", `[DLMM_PRO] ${tracked.pool_name || position_address.slice(0, 8)}: ${m}`),
+      });
+      if (done.already_closed) log("close", `Position account ${position_address} does not exist on-chain. Skipping transactions.`);
+      if (done.expected) Object.assign(pool, proPoolView(tracked, done.expected));
+      closeExpectedBase = expectedBaseOf(done.expected);
+      if (done.left_open) {
+        // Only the free liquidity came out. The capital is booked, the row stays open, and the whole
+        // close is tried again later (chain_blocked: the caller backs off).
+        const proPool = proPoolView(tracked, done.expected);
+        await bookProWithdrawal(tracked, done, { pool: proPool, txs: closeTxHashes, row: preCloseCachedPos });
+        const error = `DLMM Pro: the liquidity was withdrawn but the position stays open: ${done.left_open.why}`;
+        tellProOnce(tracked, error, `Its free liquidity was withdrawn, but the position stays open: ${done.left_open.why}. A rule that still wants it closed tries again.`);
+        return {
+          success: false, chain_blocked: true, partial: "position_left_open", error, position: position_address, pool: poolAddress,
+          pool_name: tracked.pool_name ?? null, txs: closeTxHashes, close_txs: closeTxHashes, base_mint: done.expected.token_x_mint,
+          expected_base_tokens: done.left_open.withdraws.x + (done.left_open.withdraws.fees ? done.expected.fee_x : 0), expected_base_source: "position_account", close_slot: lastCloseSendSlot,
+        };
+      }
+    } else try {
       const checkData = await pool.getPosition(positionPubKey);
       if (!checkData) {
         alreadyClosed = true;
@@ -3437,7 +3618,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       }
     }
 
-    if (!alreadyClosed) {
+    if (!pro && !alreadyClosed) {
       noteOwnPositionTx(position_address); // tx-unindexed guard: the close's transactions are the bot's own
       // ─── Step 1: Claim Fees (only when it cannot be skipped) ───
       // Step 2's removeLiquidity({shouldClaimAndClose:true}) claims the same fees
@@ -3524,22 +3705,8 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
         await runCloseTxs({
           txs: closeTxs, merged, sendOne,
           notLanded: (sendErr) => closeProvablyNotLanded(sendErr, closeConnection, positionPubKey, rawBefore),
-          onPartial: (landedTxs, total) => {
-            partial = { landed: landedTxs, total };
-            const noted = noteCloseProgress(position_address, { callStartedMs: closeStartedAtMs, hadMarker, reason, urgent, authority, landed: landedTxs, total, preCloseRow: preCloseCachedPos });
-            log("close", `[CLOSE_RESUME] ${tracked?.pool_name || position_address.slice(0, 8)}: ${landedTxs} of ${total} close transactions landed`);
-            if (noted === false) stoppedByOperator = true; else if (noted) hadMarker = true;
-          },
-          // HOLD, hands-off, or the flow guard that started this close disarmed: no further transaction.
-          stopped: () => {
-            const guardArmed = flowGuardMode(config.management) === "armed";
-            if (closeResumeRevoked(tracked, guardArmed, authority)) {
-              dropRevokedCloseResume(position_address, guardArmed); // tells the operator when part of it landed
-              stoppedByOperator = true;
-            }
-            stoppedByOperator ||= closeStoppedByOperator(position_address, { callStartedMs: closeStartedAtMs, hadMarker });
-            return stoppedByOperator;
-          },
+          onPartial: onPartialClose,
+          stopped: closeStopped,
           log: (m) => log("close_warn", `[WIDE_CLOSE] ${position_address.slice(0, 8)}: ${m}`),
         });
       } else {
@@ -3567,6 +3734,10 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     let exitRefPriceSol = null;
     const readExitRefPrice = async () => {
       try {
+        if (pro) {
+          if (String(pool.lbPair.tokenYMint) === WSOL_MINT) exitRefPriceSol = (await readProPoolState({ rpc: closeConnection, pool: poolAddress })).price;
+          return;
+        }
         const abClose = await pool.getActiveBin();
         exitRefPriceSol = exitRefPriceSolPerBase({
           activeId: abClose?.binId ?? pool.lbPair.activeId,
@@ -3757,11 +3928,15 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
       if (closedPnlHold > 0) await new Promise((r) => setTimeout(r, closedPnlHold));
       try {
         const closedUrl = `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl?user=${wallet.publicKey.toString()}&status=closed&pageSize=50&page=1`;
-        for (let attempt = 0; attempt < maxClosedAttempts; attempt++) {
+        const dlmmClosedEntry = async () => {
           const res = await observeFetch(closedUrl, fetch(closedUrl, { signal: AbortSignal.timeout(2500) }));
-          if (res.ok) {
-            const data = await res.json();
-            const posEntry = (data.positions || []).find(p => p.positionAddress === position_address);
+          return res.ok ? { ok: true, entry: ((await res.json()).positions || []).find(p => p.positionAddress === position_address) } : { ok: false };
+        };
+        const proClosedEntry = () => (async () => ({ ok: true, entry: await fetchProClosedRecord({ wallet: wallet.publicKey.toString(), pool: poolAddress, position: position_address, timeoutMs: 2500 }) }))().catch((e) => { log("close_warn", `DLMM Pro closed record failed: ${e.message}`); return { ok: false }; });
+        for (let attempt = 0; attempt < maxClosedAttempts; attempt++) {
+          const got = await (pro ? proClosedEntry() : dlmmClosedEntry());
+          if (got.ok) {
+            const posEntry = got.entry;
             if (posEntry) {
               const nextPnlUsd = safeNum(posEntry.pnlUsd);
               const nextPnlSol = getClosedPnlValue(posEntry, true);
@@ -4028,6 +4203,11 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     };
   } catch (error) {
     log("close_error", error.message);
+    if (error.chain_blocked && tracked && !tracked.closed) {
+      // The chain refuses the close: one message per reason, and the caller backs off.
+      tellProOnce(tracked, error.message, `It cannot be closed now: ${error.message.replace(/^DLMM Pro: /, "")}. A rule that still wants it closed tries again.`);
+      return { success: false, chain_blocked: true, error: error.message, position: position_address };
+    }
     // Closed (only the bookkeeping failed) or untracked: neither resumed nor stopped, the plain error.
     if (!tracked || tracked.closed) return { success: false, error: error.message };
     const half = tracked.close_in_progress;
@@ -4051,8 +4231,16 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
  * 5. Updates state tracking, carrying over fee totals and incrementing rebalance_count.
  */
 export async function rebalancePosition(args) {
+  const venueProblem = reRangeVenueProblem(args.position_address);
+  if (venueProblem) return rebalanceRefused(args, !!args.straddle, venueProblem, null);
   const inPlace = !!args.straddle && args.in_place !== false;
   return _positionOps.run(normalizeMint(args.position_address), inPlace ? "straddle" : "rebalance", () => rebalancePositionUnchecked(args), (error, kind) => rebalanceRefused(args, !!args.straddle, error, kind));
+}
+
+/** Re-ranging exists on DLMM only: why it must not start, or null. */
+function reRangeVenueProblem(address) {
+  const addr = normalizeMint(address);
+  return isProPosition(getTrackedPosition(addr)) || proSeen(addr) ? proRefusal("Rebalance") : null;
 }
 
 /** Refused because another operation runs on the position. The shape of a straddle that sent nothing: the caller keeps the position (straddleFailureNextStep). */
@@ -4646,6 +4834,8 @@ export { handleRebalanceFailure as _handleRebalanceFailureForTest, StraddleAbort
  *      Meteora's PnL.
  */
 export async function straddlePositionInPlace(args) {
+  const venueProblem = reRangeVenueProblem(args.position_address);
+  if (venueProblem) return rebalanceRefused(args, true, venueProblem, null);
   return _positionOps.run(normalizeMint(args.position_address), "straddle", () => straddlePositionInPlaceUnchecked(args), (error, kind) => rebalanceRefused(args, true, error, kind));
 }
 

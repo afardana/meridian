@@ -39,6 +39,16 @@ const isGone = (raw) => raw === null || (raw.owner === SYSTEM_PROGRAM && bytesOf
 
 // ─── Discovery ───────────────────────────────────────────────────────────────
 
+/** A node that cannot parse a token account answers base64: mint and amount from the bytes (decimals unknown). */
+function tokenAccountOf(data) {
+  if (!Array.isArray(data) || data[1] !== "base64") return null;
+  const d = Buffer.from(data[0], "base64");
+  if (d.length < 165) return null;
+  const amount = String(d.readBigUInt64LE(64));
+  // One raw unit of an ordinary token passes too; it has no position account and is left out below.
+  return { mint: new PublicKey(d.subarray(0, 32)).toBase58(), tokenAmount: { amount, decimals: 0 } };
+}
+
 const NEGATIVE_FRESH_MS = 2 * 60_000; // a just opened position can be missing on a lagging node
 const NEGATIVE_TTL_MS = 10 * 60_000;
 const _nfts = new Map(); // nft mint → { position, pool, error } | { none: true, since, at }
@@ -60,8 +70,9 @@ export async function discoverProPositions({ rpc, owner, maxAgeMs = 0, now = Dat
   if (!Array.isArray(res?.value)) throw new Error("getTokenAccountsByOwner: malformed answer");
   const nfts = new Map();
   for (const { pubkey, account } of res.value) {
-    const info = account?.data?.parsed?.info;
-    if (info?.tokenAmount?.amount === "1" && info.tokenAmount.decimals === 0) nfts.set(info.mint, pubkey);
+    const info = account?.data?.parsed?.info ?? tokenAccountOf(account?.data);
+    if (!info) throw new Error("getTokenAccountsByOwner: a token account is unreadable"); // skipping it would hide a position
+    if (info.tokenAmount?.amount === "1" && info.tokenAmount.decimals === 0) nfts.set(info.mint, pubkey);
   }
   const unknown = [...nfts.keys()].filter((mint) => {
     const c = _nfts.get(mint);
@@ -231,6 +242,7 @@ async function flatItem({ pro, client, position, decoded, side, slot }) {
       vesting_liquidity: String(locked),
       amount_x_raw: String(amountX), amount_y_raw: String(amountY),
       fee_x_raw: String(fees.slots[index].feeX), fee_y_raw: String(fees.slots[index].feeY),
+      fee_checkpoint: `${s.feeGrowthCheckpointX}:${s.feeGrowthCheckpointY}`, // moves with every claim or liquidity change
     };
   });
   const common = commonFields(side, slot);
@@ -276,12 +288,18 @@ async function neededKeys(pro, position, accounts, hint) {
  * The accounts of these positions, all from the same read. Steady state: one getMultipleAccounts.
  * When the remembered accounts do not cover a position (first read, a re-range) the whole set is
  * read again, so amounts, price and fee growth never come from different answers.
+ * `unsure`: positions the last answer does not show although that proves nothing, because an earlier
+ * answer of this read did, or came from a newer slot (the passes can reach different nodes).
  */
 async function readAccounts(pro, request, targets, { extra = [], minContextSlot = null } = {}) {
   let keys = new Set([CLOCK, CIRCUIT_BREAKER, ...extra]);
   for (const t of targets) for (const k of [t.position, ...(_deps.get(t.position) ?? poolSideKeys(t.pool ?? t.position))]) keys.add(k);
+  const seen = new Set();
+  let newest = 0;
   for (let pass = 0; ; pass++) {
     const read = await fetchRawAccounts(request, [...keys], { minContextSlot });
+    newest = Math.max(newest, read.slot_max);
+    for (const t of targets) if (!isGone(read.accounts.get(t.position))) seen.add(t.position);
     const needed = new Set();
     for (const t of targets) {
       let deps = [];
@@ -291,11 +309,15 @@ async function readAccounts(pro, request, targets, { extra = [], minContextSlot 
     }
     const missing = [...needed].filter((k) => !keys.has(k));
     // Three passes find everything from nothing; the fourth is for a re-range in between.
-    if (!missing.length || pass >= 3) return { ...read, calls: pass + 1 };
+    if (!missing.length || pass >= 3) {
+      const unsure = new Set(targets.map((t) => t.position).filter((p) => isGone(read.accounts.get(p)) && (seen.has(p) || read.slot < newest)));
+      return { ...read, calls: pass + 1, unsure };
+    }
     keys = new Set([...keys, ...missing]);
   }
 }
 
+const UNSURE = "the chain nodes disagree whether the account exists";
 const failure = (position, error, detail) => ({ position, error, detail: String(detail?.message ?? detail ?? error).slice(0, 200) });
 
 async function itemOrError({ pro, client, accounts, slot, position, owner }) {
@@ -341,6 +363,7 @@ export async function readProPositions({ rpc, positions, owner = null, minContex
   Object.assign(out, { slot: read.slot, slot_max: read.slot_max, calls: read.calls });
   const client = await createProClient({ request: offline, snapshot: read.accounts, slot: read.slot });
   for (const { position } of targets) {
+    if (read.unsure.has(position)) { out.set(position, failure(position, "rpc", UNSURE)); continue; }
     if (isGone(read.accounts.get(position))) { _deps.delete(position); continue; }
     out.set(position, (await itemOrError({ pro, client, accounts: read.accounts, slot: read.slot, position, owner })).item);
   }
@@ -350,11 +373,12 @@ const offline = async (method) => { throw new Error(`${method}: the read did not
 
 // ─── For tx.js ───────────────────────────────────────────────────────────────
 
-/** One position with its decoded accounts: { status: "ok", item, side, decoded, accounts, slot } | { status: "gone" } | { status: <error>, detail }. Throws on a failed request. */
-export async function loadProPosition({ request, position, pool = null, owner, extra = [] }) {
+/** One position with its decoded accounts: { status: "ok", item, side, decoded, accounts, slot } | { status: "gone", slot } | { status: <error>, detail }. Throws on a failed request. */
+export async function loadProPosition({ request, position, pool = null, owner, extra = [], minContextSlot = null }) {
   const { pro } = await loadProSdk();
-  const read = await readAccounts(pro, request, [{ position, pool }], { extra });
-  if (isGone(read.accounts.get(position))) return { status: "gone" };
+  const read = await readAccounts(pro, request, [{ position, pool }], { extra, minContextSlot });
+  if (read.unsure.has(position)) throw new Error(UNSURE);
+  if (isGone(read.accounts.get(position))) return { status: "gone", slot: read.slot };
   const client = await createProClient({ request: offline, snapshot: read.accounts, slot: read.slot });
   const got = await itemOrError({ pro, client, accounts: read.accounts, slot: read.slot, position, owner });
   if (got.item.error) return { status: got.item.error, detail: got.item.detail };
@@ -362,14 +386,14 @@ export async function loadProPosition({ request, position, pool = null, owner, e
 }
 
 /** A pool with its mints and gates: { info, side, accounts, slot }, or { problem } when the account is not a readable pool. Throws on a failed request. */
-export async function loadProPool({ request, pool, owner, extra = [] }) {
+export async function loadProPool({ request, pool, owner, extra = [], minContextSlot = null }) {
   const { pro } = await loadProSdk();
-  const first = await fetchRawAccounts(request, [...poolSideKeys(pool), ...extra]);
+  const first = await fetchRawAccounts(request, [...poolSideKeys(pool), ...extra], { minContextSlot });
   const raw = first.accounts.get(pool);
   if (!raw) return { problem: "the pool account does not exist" };
   let mints;
   try { const p = decodePool(pro, raw); mints = [p.tokenXMint, p.tokenYMint]; } catch (e) { return { problem: e.message }; }
-  const read = await fetchRawAccounts(request, [...first.accounts.keys(), ...mints]);
+  const read = await fetchRawAccounts(request, [...first.accounts.keys(), ...mints], { minContextSlot });
   try {
     const side = decodePoolSide(pro, { accounts: read.accounts, address: pool, owner });
     return { info: { pool, ...commonFields(side, read.slot) }, side, accounts: read.accounts, slot: read.slot };

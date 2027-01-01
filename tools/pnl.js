@@ -29,6 +29,7 @@ import {
   noteMeteoraFlowTotals,
   noteRedepositReading,
   noteTxUnindexedEpisode,
+  noteProRow,
 } from "../state.js";
 import {
   chainStampOf,
@@ -52,6 +53,12 @@ import {
 } from "./rpc.js";
 import { noteValuationRead, validSlot } from "../valuation-slot.js";
 import { notePoolBaseFee } from "../pool-base-fee.js";
+import { DLMM_PRO, isProPosition, proManaged } from "../venues/dlmm-pro/venue.js";
+import { fetchProPositions, hasProTotals } from "../venues/dlmm-pro/api.js";
+import {
+  PRO_EXTRA_WAIT_MS, PRO_RECORD_TIMEOUT_MS, judgeProReading, proFlatItem, proReportedPct, rememberProRow, unreadableProRow,
+  proSeen, proNotHeld, proDiscoveryHint, proCreatedMs, noteProReadable, noteUntrackedUnreadable, noteProPool, discoverProPositions, readProPositions,
+} from "../venues/dlmm-pro/rows.js";
 
 // ─── Public-infra PnL engine ───────────────────────────────────
 // Live position value (current liquidity + claimable fees) is read ON-CHAIN
@@ -643,17 +650,40 @@ export function hasPendingPositionHints() {
 // discovery implementation while avoiding another owner-wide RPC scan.
 export function getPositionDiscoverySnapshot() {
   const result = _positionDiscovery.lastResult;
-  if (!result) return null;
+  const pro = proManaged(config.management) && _proUntracked.rows.length ? _proUntracked : null;
+  if (!result) return pro ? { snapshot_at: pro.at, positions: pro.rows } : null;
+  const rows = Array.isArray(result.positions) ? result.positions : [];
   return {
-    snapshot_at: result.snapshot_at || null,
-    positions: Array.isArray(result.positions) ? result.positions : [],
+    // the older of the two: the reader drops a snapshot as a whole when it is stale
+    snapshot_at: (pro && pro.at < result.snapshot_at ? pro.at : result.snapshot_at) || null,
+    positions: pro ? [...rows, ...pro.rows] : rows,
   };
 }
 
 // The deposit/PnL cache is five minutes. Signature checks are the fallback for
 // external/manual mutations; normal Meridian mutations invalidate the affected
 // position immediately through invalidatePositionPnlCache().
-let _lastSignatureCheckAt = 0;
+// One per venue: where its records come from and when its signatures were last checked. The
+// signature maps, the record cache and the not-indexed guard below are keyed by address and shared.
+const DLMM_RECORDS = { lastSignatureCheckAt: 0, active: new Set(), fetch: (pool, wallet) => fetchDlmmPnlForPoolResult(pool, wallet) };
+const PRO_RECORDS = {
+  lastSignatureCheckAt: 0,
+  active: new Set(),
+  fetch: async (pool, wallet) => {
+    try {
+      const list = await fetchProPositions({ wallet, pool, status: "open", timeoutMs: PRO_RECORD_TIMEOUT_MS });
+      // Without its three totals a record has no basis; missing must not count as zero. Treated as a
+      // failed fetch: the last good record serves on, by the rules of getMeteoraData.
+      const bare = list.find((r) => !hasProTotals(r));
+      if (bare) throw new Error(`the record of ${bare.positionAddress.slice(0, 8)} has no complete totals`);
+      // its token names are mint addresses, where a DLMM record has symbols
+      return { ok: true, byAddress: Object.fromEntries(list.map(({ tokenX: _x, tokenY: _y, ...r }) => [r.positionAddress, r])) };
+    } catch (e) {
+      log("pnl_api", `DLMM Pro records for ${pool.slice(0, 8)} failed: ${e.message}`);
+      return { ok: false, byAddress: {} };
+    }
+  },
+};
 const _latestSignatureByPosition = new Map();
 const _signatureInvalidated = new Set();
 // Positions whose MOST RECENT signature read failed (getLatestSig returned undefined): the stored
@@ -861,6 +891,7 @@ export function attachSlotFields(target, source) {
  */
 export async function isPositionAccountLive(positionAddress) {
   if (!positionAddress) return null;
+  if (proManaged(config.management) && (proSeen(positionAddress) || isProPosition(getTrackedPosition(positionAddress)))) return isProPositionLive(positionAddress);
   try {
     const infos = await fetchMultipleAccountInfos([positionAddress]);
     return infos[0] != null;
@@ -1251,7 +1282,7 @@ async function getLatestSig(addr) {
   }
 }
 
-async function getMeteoraData(walletAddress, flat) {
+async function getMeteoraData(walletAddress, flat, venue = DLMM_RECORDS) {
   const ttlMs = Math.max(0, Number(config.pnl.depositCacheTtlSec ?? 300)) * 1000;
   const positionsByPool = new Map();
   for (const f of flat) {
@@ -1260,7 +1291,8 @@ async function getMeteoraData(walletAddress, flat) {
   }
 
   const positionAddresses = [...new Set(flat.map((f) => f.position).filter(Boolean))];
-  const activePositions = new Set(positionAddresses);
+  venue.active = new Set(positionAddresses);
+  const activePositions = new Set([...DLMM_RECORDS.active, ...PRO_RECORDS.active]); // what the other venue read stays
   for (const address of _signatureInvalidated) {
     if (!activePositions.has(address)) _signatureInvalidated.delete(address);
   }
@@ -1277,8 +1309,8 @@ async function getMeteoraData(walletAddress, flat) {
     if (!activePositions.has(address)) _latestSigTxFailed.delete(address);
   }
   const signatureIntervalMs = Math.max(1, Number(config.pnl.signatureCheckIntervalSec ?? 300)) * 1000;
-  const periodicRefreshDue = Date.now() - _lastSignatureCheckAt >= signatureIntervalMs;
-  const periodicRefreshBaseline = _lastSignatureCheckAt;
+  const periodicRefreshDue = Date.now() - venue.lastSignatureCheckAt >= signatureIntervalMs;
+  const periodicRefreshBaseline = venue.lastSignatureCheckAt;
   const directSignaturesFreshForPeriodicFallback = new Set(
     positionAddresses.filter((address) => (_directSignatureAt.get(address) || 0) > periodicRefreshBaseline),
   );
@@ -1302,7 +1334,7 @@ async function getMeteoraData(walletAddress, flat) {
   // satisfied this pass and no getSignaturesForAddress lookup was needed. This
   // prevents a fresh direct signature from suppressing external/manual-change
   // detection forever while still avoiding the redundant immediate lookup.
-  if (periodicRefreshDue) _lastSignatureCheckAt = Date.now();
+  if (periodicRefreshDue) venue.lastSignatureCheckAt = Date.now();
 
   // Transaction-not-indexed guard (tx-unindexed.js): judge each position's account stamp of THIS
   // read against the last one. Off: nothing below runs and the cache logic is as before.
@@ -1358,7 +1390,7 @@ async function getMeteoraData(walletAddress, flat) {
       // A failed refresh is retried after METEORA_PNL_RETRY_MS, not on every 5 s tick.
       data = meteoraFallbackRecords(cached, sigsMatch && sigsConfirmed, ttlMs);
     } else {
-      const got = await fetchDlmmPnlForPoolResult(pool, walletAddress);
+      const got = await venue.fetch(pool, walletAddress);
       if (got.ok) {
         data = got.byAddress;
         const at = Date.now();
@@ -1459,6 +1491,7 @@ export function rescalePctToCapital(pct, tracked, depositsSol, mode = redepositB
  * the market feed).
  */
 export function poolPriceUsdOfBase(f, { decX, decY, priceY } = {}) {
+  if (f?.price > 0) return Number(priceY) > 0 ? f.price * Number(priceY) : null; // the venue gives the exact price
   const active = f?.active, binStep = f?.binStep;
   if (active == null || binStep == null || !Number.isFinite(Number(active)) || !(Number(binStep) > 0)) return null;
   if (!(Number(priceY) > 0)) return null;
@@ -1615,7 +1648,8 @@ export function calculateAssetAwareValue(f, prices = {}, solUsd, meteora = null,
   const ilPct = basis > 0 ? ((totalHoldings - depositsSol) / basis) * 100 : 0;
   const effectivePnlPct = ourPct;
 
-  const reportedPct = rescalePctToCapital(maybeNum(meteora?.pnlSolPctChange), tracked, depositsSol);
+  const meteoraPct = f.venue === DLMM_PRO ? proReportedPct(meteora, solUsd > 0 ? priceX / solUsd : null) : maybeNum(meteora?.pnlSolPctChange);
+  const reportedPct = rescalePctToCapital(meteoraPct, tracked, depositsSol);
   const pnlPctDiff = reportedPct != null ? Math.abs(ourPct - reportedPct) : null;
   const holdsTokenX = xHuman > 0 || feeXHuman > 0;
   const holdsTokenY = yHuman > 0 || feeYHuman > 0;
@@ -1833,7 +1867,7 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
       ? null
       : Math.pow(1 + f.binStep / 1e4, binId) * priceFactor;
 
-  const inRange = f.active != null && f.lower != null && f.upper != null
+  const inRange = f.inRange != null ? f.inRange : f.active != null && f.lower != null && f.upper != null
     ? f.active >= f.lower && f.active <= f.upper
     : (meteora ? !meteora.isOutOfRange : true);
 
@@ -2008,7 +2042,7 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     ...netCostCardFields(resolvedTracked, {
       pnl_pct: round(ourPct, 2),
       liq_x_amount: xHuman, fee_x_amount: feeXHuman,
-      price_active: priceOfBin(f.active), token_y_mint: tokenYMint,
+      price_active: f.price ?? priceOfBin(f.active), token_y_mint: tokenYMint,
     }, config.management),
     // Market-price PnL (market-pnl.js): pnl_market_pct / _pct_usd / _sol / _true_usd,
     // value_market_sol, market_price_sol, market_vs_pool_pct, market_price_age_sec.
@@ -2042,9 +2076,9 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     fee_x_amount_raw: Number.isFinite(feeXHuman) ? feeXHuman : null,
     fee_y_amount_raw: Number.isFinite(feeYHuman) ? feeYHuman : null,
     fee_y_usd:      round(feeYUsd, 2),
-    price_lower:    priceOfBin(f.lower),
-    price_upper:    priceOfBin(f.upper),
-    price_active:   priceOfBin(f.active),
+    price_lower:    f.priceLower ?? priceOfBin(f.lower),
+    price_upper:    f.priceUpper ?? priceOfBin(f.upper),
+    price_active:   f.price ?? priceOfBin(f.active),
 
     // Per-bin liquidity histogram for the dashboard's Meteora-style bar chart.
     // v is each bin's LIQUIDITY valued at the BIN's own price (x·P_bin + y, in
@@ -2056,6 +2090,7 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     // bin chart draws. Zero-liquidity bins are KEPT (v: 0) so they render as
     // dim stubs instead of vanishing.
     bins,
+    ...(f.rowFields || {}), // another venue's own fields (venue, nft_mint, side …); none on DLMM
   };
 }
 
@@ -2221,7 +2256,7 @@ export async function computePositions(walletAddress, { discovery = false } = {}
   }
 
   const tracked = getTrackedPositions(true)
-    .filter((position) => position?.position)
+    .filter((position) => position?.position && !isProPosition(position))
     .map((position) => position.position);
   if (tracked.length === 0) {
     return {
@@ -2236,6 +2271,145 @@ export async function computePositions(walletAddress, { discovery = false } = {}
   const map = await buildPositionMapFromAccounts(tracked);
   return buildPositionsFromMap(walletAddress, map, { countTick: true });
 }
+
+// ─── DLMM Pro rows (venues/dlmm-pro/) ───────────────────────────
+// Read beside the DLMM rows and merged into the same result (tools/dlmm.js getMyPositions). The
+// chain read, the records and the prices are this venue's own requests, so a DLMM read sends what
+// it always sent. Everything after the flat item is the DLMM code above.
+
+const proRequest = (method, params) => callRpcMethod(method, params);
+const PRO_JOIN_MAX_MS = 10_000;
+const PRO_PRICE_TTL_MS = 15_000; // a SOL-quoted row's SOL figures do not depend on these prices
+let _proLoad = null; // { key, at, promise }
+let _proPrices = null; // { key, at, prices }
+let _proUntracked = { at: null, rows: [] }; // open in the wallet, not adopted yet (AUM)
+
+async function proPrices(mints) {
+  const key = [...new Set(mints)].sort().join();
+  if (_proPrices?.key === key && Date.now() - _proPrices.at < PRO_PRICE_TTL_MS) return _proPrices.prices;
+  const prices = await getValuationPrices(mints);
+  if (!priceFallbackInfo(prices) && prices[config.tokens.SOL] > 0) _proPrices = { key, at: Date.now(), prices };
+  return prices;
+}
+
+/** The network half: never throws. → { flats, problems: Map, prices, records, created: Map } */
+async function loadProReads(walletAddress, targets, discovery) {
+  const known = new Set(targets.map((t) => t.position));
+  const all = [...targets];
+  if (discovery) {
+    try {
+      for (const p of await discoverProPositions({ rpc: proRequest, owner: walletAddress })) {
+        if (known.has(p.position)) continue;
+        if (p.error) { noteUntrackedUnreadable(p.position); noteProReadable(p.position, "a position not tracked yet", { problem: p.error }); }
+        else all.push({ position: p.position, pool: p.pool });
+      }
+    } catch (e) {
+      log("pnl_warn", `[DLMM_PRO] position listing failed: ${e.message}`);
+    }
+  }
+  const out = { flats: [], problems: new Map(), prices: {}, records: {}, created: new Map() };
+  if (!all.length) return out;
+  const read = await readProPositions({ rpc: proRequest, positions: all, owner: walletAddress });
+  for (const { position } of all) {
+    const item = read.get(position);
+    let verdict = judgeProReading(position, item, read.slot);
+    if (verdict === "gone") continue;
+    if (verdict === "ok" && known.has(position) && proNotHeld(position)) verdict = { problem: "not_held" };
+    const flat = verdict === "ok" ? proFlatItem(item) : null;
+    if (verdict === "ok" && !flat) verdict = { problem: "unreadable", detail: "no usable price or range" };
+    if (flat) { noteProPool(flat.pool); out.flats.push(flat); }
+    else out.problems.set(position, verdict);
+  }
+  for (const [position, problem] of out.problems) {
+    if (known.has(position)) continue;
+    noteUntrackedUnreadable(position);
+    noteProReadable(position, "a position not tracked yet", problem);
+  }
+  if (!out.flats.length) return out;
+  [out.prices, out.records] = await Promise.all([
+    proPrices([config.tokens.SOL, ...out.flats.flatMap((f) => [f.tokenXMint, f.tokenYMint])]),
+    getMeteoraData(walletAddress, out.flats, PRO_RECORDS),
+  ]);
+  await Promise.all(out.flats.filter((f) => !known.has(f.position)).map(async (f) => {
+    out.created.set(f.position, await proCreatedMs({ rpc: proRequest, position: f.position, record: out.records[f.position] }));
+  }));
+  return out;
+}
+
+/**
+ * Start reading the wallet's Pro positions. → { rows(extraMs) }: the rows, waiting at most
+ * `extraMs` from that call. A tracked position is missing from them only when its account is gone;
+ * one that could not be read comes as a row no rule acts on.
+ */
+export function startProRead(walletAddress, { discovery = false } = {}) {
+  const tracked = getTrackedPositions(true).filter((t) => t?.position && isProPosition(t));
+  const targets = tracked.map(({ position, pool }) => ({ position, pool }));
+  for (const t of targets) noteProPool(t.pool);
+  const key = `${walletAddress}|${discovery}|${targets.map((t) => t.position).sort()}`;
+  if (!(_proLoad?.key === key && Date.now() - _proLoad.at < PRO_JOIN_MAX_MS)) {
+    const entry = { key, at: Date.now() };
+    entry.promise = (targets.length || discovery ? loadProReads(walletAddress, targets, discovery) : Promise.resolve(null))
+      .catch((e) => ({ failed: e }))
+      .finally(() => { if (_proLoad === entry) _proLoad = null; });
+    _proLoad = entry;
+  }
+  const load = _proLoad.promise;
+  return {
+    async rows(extraMs = PRO_EXTRA_WAIT_MS) {
+      let timer = null;
+      const got = await Promise.race([load, new Promise((r) => { timer = setTimeout(() => r({ slow: true }), extraMs); })]);
+      clearTimeout(timer);
+      if (!got) return [];
+      const solMode = !!config.management?.solMode;
+      const isTracked = new Set(targets.map((t) => t.position));
+      const rows = [], untracked = [];
+      for (const t of tracked) {
+        const problem = got.slow ? { problem: "slow" } : got.failed ? { problem: "unreadable", detail: got.failed.message } : got.problems.get(t.position);
+        if (!problem) continue;
+        noteProReadable(t.position, t.pool_name || t.position.slice(0, 8), problem);
+        rows.push(unreadableProRow(t, problem));
+      }
+      for (const f of got.flats || []) {
+        try {
+          const row = buildPosition(f, got.prices, got.prices[config.tokens.SOL] ?? null, got.records[f.position], solMode, null);
+          if (isTracked.has(f.position)) { rememberProRow(row); noteProRow(f.position, row); noteProReadable(f.position, row.pair, null); rows.push(row); }
+          else untracked.push({ ...row, venue_created_ms: got.created.get(f.position) ?? null });
+        } catch (e) {
+          log("pnl_warn", `[DLMM_PRO] ${f.position.slice(0, 8)}: valuation failed: ${e.message}`);
+          const t = tracked.find((x) => x.position === f.position);
+          if (t) rows.push(unreadableProRow(t, { problem: "unreadable", detail: e.message }));
+        }
+      }
+      if (got.prices) markPriceFallbackRows([...rows, ...untracked], got.prices);
+      if (discovery && !got.slow && !got.failed) _proUntracked = { at: new Date().toISOString(), rows: untracked };
+      return [...rows, ...untracked];
+    },
+  };
+}
+
+/** The DLMM result with the Pro rows added; the very same object when there are none. */
+export function mergeProRows(result, rows) {
+  if (!result || !rows.length) return result;
+  const positions = [...(result.positions || []), ...rows];
+  return attachSlotFields({ ...result, total_positions: positions.length, positions }, result);
+}
+
+async function isProPositionLive(position) {
+  const read = await readProPositions({ rpc: proRequest, positions: [{ position, pool: getTrackedPosition(position)?.pool }] });
+  const verdict = judgeProReading(position, read.get(position), read.slot);
+  if (verdict === "ok") return true;
+  if (verdict === "gone") return false;
+  log("pnl_warn", `Position liveness check failed for ${String(position).slice(0, 8)}: ${verdict.problem}${verdict.detail ? ` (${verdict.detail})` : ""}`);
+  return null;
+}
+
+/** Is there a Pro position to adopt, or a tracked one gone from the wallet? A reason for a discovery scan, or null. */
+export async function proDiscoveryReason(walletAddress) {
+  const open = getTrackedPositions(true).filter(isProPosition).map((t) => t.position);
+  const hint = await proDiscoveryHint({ rpc: proRequest, owner: walletAddress, trackedOpen: open });
+  return hint?.added.length ? "a DLMM Pro position that is not tracked" : hint?.gone.length ? "a DLMM Pro position left the wallet" : null;
+}
+export function resetProReadForTests() { _proLoad = null; _proPrices = null; _proUntracked = { at: null, rows: [] }; PRO_RECORDS.lastSignatureCheckAt = 0; PRO_RECORDS.active = new Set(); }
 
 // ─── Trailing re-read shadow: an isolated valuation read (efficiency E4, 2026-12-01) ────────────
 // trail-reread-shadow.js / docs/experiments/trailing-reread-confirm.md. LOG ONLY.
@@ -2323,10 +2497,19 @@ export async function readPositionValuationIsolated(positionAddress, { tracked =
     // `deposit` = peekDepositRecordForReread taken synchronously at the first breach (index.js), so
     // it is the state the first reading was valued on; a fallback is skipped BEFORE any request.
     if (deposit?.status === "fallback") return out("skipped", "deposit_record_fallback");
-    const map = await buildPositionMapFromAccounts([positionAddress], { countRead: false });
-    const facts = map?.readSlot ?? null;
-    const meta = { slot: facts?.snapshot_slot ?? null, slot_max: facts?.snapshot_slot_max ?? null, endpoint: facts?.slot_endpoint ?? null };
-    const flat = flattenPositionMap(map).find((f) => f.position === String(positionAddress));
+    let meta, flat;
+    if (isProPosition(tracked)) {
+      const read = await readProPositions({ rpc: proRequest, positions: [{ position: positionAddress, pool }] });
+      const item = read.get(positionAddress);
+      meta = { slot: read.slot, slot_max: read.slot_max, endpoint: null };
+      if (item?.error) return out("failed", `position ${item.error}`, meta);
+      flat = item ? proFlatItem(item) : null;
+    } else {
+      const map = await buildPositionMapFromAccounts([positionAddress], { countRead: false });
+      const facts = map?.readSlot ?? null;
+      meta = { slot: facts?.snapshot_slot ?? null, slot_max: facts?.snapshot_slot_max ?? null, endpoint: facts?.slot_endpoint ?? null };
+      flat = flattenPositionMap(map).find((f) => f.position === String(positionAddress));
+    }
     if (!flat) return out("failed", "position account not read back", meta);
     if (flat.tokenYMint !== config.tokens.SOL) return out("skipped", "pool is not SOL-quoted", meta);
     if (pool && flat.pool !== pool) return out("skipped", "pool changed", meta);
