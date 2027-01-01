@@ -49,6 +49,7 @@ import { classifyMeteoraFlowStep, currentPctBasis, decidePctBasisSwitch, preAdop
 import { graceDownsideClause, graceReleaseClause } from "./grace-rule-status.js";
 import { lowYieldGuardConfig, claimQuietMinutesAgo, advanceLowYieldStreak, ownFeeAmountsFromRow, advanceOwnFeeSamples, verifyLowYield, lowYieldProofSuffix, lowYieldUnverifiedLine } from "./low-yield-guard.js";
 import { resolveBinStep } from "./bin-step-scale.js";
+import { WIDE_ROW_FIELDS } from "./wide-for-big.js";
 import { holdTakeProfitConfig, classifyHoldTakeProfitReading, advanceHoldTakeProfit, advanceRefusedRun } from "./hold-take-profit.js";
 import { newFlowGuard, advanceFlowGuard, advanceFlowGuardShadow, flowGuardCloseSummary, flowGuardRefusal, flowGuardParamsText, FLOW_GUARD_ARMING_FACTS } from "./flow-guard.js";
 
@@ -1682,8 +1683,8 @@ export function trackPosition({ event_action = "deploy", ...fields }) {
   log("state", `${adopted ? "Adopted" : "Tracked new"} position: ${position} in pool ${pool}`);
 }
 
-const RUNUP_ROW_FIELDS = ["entry_shape", "runup_entry", "runup_entry_shadow", "expected_net_deposit_sol", "straddle_leftover"];
-/** Run-up entry fields on a deploy that was recovered after its send reported a failure. */
+const RUNUP_ROW_FIELDS = ["entry_shape", "runup_entry", "runup_entry_shadow", "expected_net_deposit_sol", "straddle_leftover", ...WIDE_ROW_FIELDS];
+/** Run-up entry and wide-range fields on a deploy that was recovered after its send reported a failure. */
 export function stampRunupEntry(position_address, fields) {
   const state = load();
   const pos = posAt(state, position_address);

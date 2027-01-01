@@ -1,6 +1,7 @@
 import { config, deployBinsBelowLimit } from "../config.js";
 import { NO_STORY } from "../token-story.js";
 import { PRO_TOOL_NOTE, proDeploys } from "../venues/dlmm-pro/screen.js";
+import { wideForBig, wideToolText } from "../wide-for-big.js";
 import { RUNUP_BOUNDS, runupEntryConfig, runupRangeOffered } from "../runup-entry.js";
 
 export const tools = [
@@ -90,6 +91,7 @@ Only call this if you need the current price to calculate a specific bin range (
       // Read per request: the limits are the live configuration's.
       get description() {
         const { minBinStep, maxBinStep } = config.screening;
+        const wide = wideForBig(config.strategy);
         return `Open a new DLMM liquidity position.
 
 PRIORITY ORDER for strategy and bins:
@@ -105,7 +107,7 @@ HARD RULES:
 ${proDeploys(config.management) ? `${PRO_TOOL_NOTE}\n` : ""}
 Guidelines (only when user hasn't specified):
 - Strategy: omit the strategy field — the system will use the configured default from config.strategy.strategy
-- Bins: choose from configured minBinsBelow/maxBinsBelow by positive volatility. The hard lower floor is 35 bins.
+- Bins: ${wide ? `${wideToolText(wide, [minBinStep, 100, maxBinStep])}; leave it out and the middle of that band is used. For a smaller deploy ` : ""}choose from configured minBinsBelow/maxBinsBelow by positive volatility. The hard lower floor is 35 bins.
 - Deposit: single-sided SOL only: set amount_y/amount_sol, keep amount_x=0.
 - The pool's own figures (token mint, bin step, volatility, fee/TVL, organic score) are read by the code: do not look for a field to pass them.
 
@@ -145,9 +147,10 @@ WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`;
             type: "number",
             // Read per request: the maximum follows maxBinsBelow once wideRangeMaxBins allows over 69.
             get description() {
-              const limit = deployBinsBelowLimit();
+              const limit = deployBinsBelowLimit(), wide = wideForBig(config.strategy);
               const max = limit > 69 ? `maximum ${limit}` : "maximum 69 to stay within Meteora's 70-bin single position account limit for 1-click rebalancing";
-              return `Number of bins below the current active bin (${max}). For single-side SOL deploys, this is the main range input: lower bin = active bin - bins_below, upper bin = active bin.`;
+              const { minBinStep, maxBinStep } = config.screening;
+              return `Number of bins below the current active bin (${max}${wide ? `, for a deploy under ◎${wide.minSol}. ${wideToolText(wide, [minBinStep, 100, maxBinStep])}` : ""}). For single-side SOL deploys, this is the main range input: lower bin = active bin - bins_below, upper bin = active bin.`;
             },
           },
           bins_above: {

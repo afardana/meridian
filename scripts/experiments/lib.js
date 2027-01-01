@@ -1591,7 +1591,34 @@ function reportDeployResearch(def, records, { now = Date.now() } = {}) {
   };
 }
 
+/** Wide ranges of bigger deploys beside the bot's other closes of the same period (docs/experiments/wide-range-big.md). Report only. */
+function reportWideBig(def, records, { now = Date.now() } = {}) {
+  const bot = records.filter((r) => !isRebalanceLeg(r) && recordOwner(r) === "bot");
+  const mine = bot.filter((r) => r.wide_for_big === true);
+  const openedAt = (r) => tsOf(r) - (num(r.minutes_held) ?? 0) * 60_000;
+  const since = mine.length ? Math.min(...mine.map(openedAt)) : null;
+  const side = (list) => {
+    const nets = list.map((r) => netSol(r) ?? 0), net = nets.reduce((a, b) => a + b, 0);
+    const pcts = list.filter((r) => num(r.amount_sol) > 0 && netSol(r) != null).map((r) => (netSol(r) / r.amount_sol) * 100);
+    const hours = list.reduce((a, r) => a + (num(r.amount_sol) ?? 0) * (num(r.minutes_held) ?? 0) / 60, 0);
+    return {
+      n: list.length, net_sol: r6(net), net_sol_without_best: list.length ? r6(net - Math.max(...nets)) : null,
+      mean_net_pct: pcts.length ? r4(pcts.reduce((a, b) => a + b, 0) / pcts.length) : null, disasters: list.filter(isDisaster).length,
+      net_per_sol_hour: hours > 0 ? r6(net / hours) : null, fell_out_below: list.filter((r) => num(r.max_bins_below) > 0).length,
+      stop_losses: list.filter((r) => r.exit_family === "stop_loss").length, recentred: list.filter((r) => num(r.straddle_count) > 0).length,
+    };
+  };
+  const firstClose = mine.length ? Math.min(...mine.map(tsOf)) : null, days = firstClose == null ? null : (now - firstClose) / DAY_MS;
+  return {
+    n: mine.length, days: days == null ? null : r4(days), wide: side(mine), others_same_period: side(since == null ? [] : bot.filter((r) => r.wide_for_big !== true && openedAt(r) >= since)),
+    entries: mine.map((r) => ({ ...recordRef(r), capital_sol: num(r.amount_sol), range_drop_pct: num(r.range_drop_pct), short_of_band: r.wide_short_of_band === true, replaced_runup: !!r.runup_entry?.fallback, net_sol: r6(netSol(r)), pnl_pct: num(r.pnl_pct) })),
+    review_due: mine.length >= 15 || (days != null && days >= 30),
+    note: "report at 15 closes of wide deploys or 30 days after the first; size and width change together, so the comparison says nothing about width alone — the operator decides, never automatic",
+  };
+}
+
 const REPORTERS = {
+  report_wide_big: reportWideBig,
   report_deploy_research: reportDeployResearch,
   report_top_lists: reportTopLists,
   report_position_agent: (def, records, { now }) => gradePositionAgent({ records, now }),
@@ -1843,6 +1870,7 @@ function keyNumbers(e) {
   if (e.id === "straddle-trend-ceiling") return `flagged ${m.ceiling_would_skip?.n}, straddled ${m.ceiling_would_skip_straddled?.n} Σ ${fmtSol(m.ceiling_would_skip_straddled?.net_sol)}`;
   if (e.id === "degen-lane") return `degen bot closes ${m.n}/20, Σ ${fmtSol(m.net_sol)}, keep ${m.keep ?? "not due"}`;
   if (e.id === "runup-entry") return `two-sided ${m.n}/20, Σ ${fmtSol(m.net_sol)}, ≤ −10 % ${m.disasters}, SOL-only ${m.sol_only.n}, shadow ${m.shadow.n}`;
+  if (e.id === "wide-range-big") return `wide closes ${m.n}/15, Σ ${fmtSol(m.wide?.net_sol)}, others ${m.others_same_period?.n} Σ ${fmtSol(m.others_same_period?.net_sol)}`;
   if (e.id === "straddle-llm-decision") return `decisions ${m.n}/20, differ ${m.differ}, graded ${m.differ_graded} Σ ${fmtSol(m.sum_delta_sol)}`;
   if (e.id === "post-stop-cooldown") return `would-skips ${m.would_skips}/${m.bot_carrying}, Σ ${fmtSol(m.would_skip_net_sol)}`;
   return "";

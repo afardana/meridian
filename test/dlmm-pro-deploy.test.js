@@ -502,3 +502,24 @@ test("the close of a bot Pro position writes a record the lanes and ledgers can 
   const rec = lessons.getAllPerformance().find((x) => x.position === r.position);
   assert.deepEqual([rec.venue, rec.adopted ?? false, rec.amount_sol, rec.first_entry, rec.owner], ["dlmm_pro", false, 2, true, "bot"]);
 });
+
+test("a bigger deploy (wideRangeForBigMode enforce): the same 60 to 70 % band in 1 % steps, as opened on chain", async () => {
+  const was = { ...config.strategy };
+  Object.assign(config.strategy, { wideRangeForBigMode: "enforce", wideRangeForBigMinSol: 3 });
+  feed.pro = [row({ tvl: 1_000_000, active_tvl: 1_000_000, volume: 700_000, pool_price_change_pct: 31 })];
+  try {
+    for (const [bins_below, steps] of [[69, 93], [100, 100], [200, 115]]) {
+      const r = await deploy({ amount_y: 4, bins_below }), t = tracked(r);
+      assert.equal(r.success, true, r.error ?? r.reason);
+      assert.equal(t.bin_range.bins_below, steps);
+      assert.ok(t.wide_for_big && t.range_drop_pct >= 60 && t.range_drop_pct <= 70.05, String(t.range_drop_pct));
+      assert.ok(Math.abs(t.range_drop_pct - r.range_coverage.downside_pct) < 0.01);
+      assert.match(t.runup_entry.fallback, /wide SOL-only range/);
+      S.recordClose(t.position, "test");
+      for (const p of world.opened.splice(0)) { world.accounts.delete(p.position); world.accounts.delete(p.nft); }
+      S.getTrackedPosition(t.position).closed_at = "2026-01-01T00:00:00Z";
+    }
+    const small = await deploy({ amount_y: 2.9 });
+    assert.deepEqual([tracked(small).bin_range.bins_below, tracked(small).wide_for_big], [69, undefined]);
+  } finally { Object.assign(config.strategy, was); }
+});

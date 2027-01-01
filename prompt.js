@@ -14,6 +14,7 @@ import { config, deployBinsBelowLimit } from "./config.js";
 import { minDeployAmountSol } from "./deploy-sizing.js";
 import { degenPromptSentence } from "./tvl-lane.js";
 import { runupEntryConfig, runupPromptSentence } from "./runup-entry.js";
+import { wideForBig, widePromptSentence } from "./wide-for-big.js";
 import { proDeploys } from "./venues/dlmm-pro/screen.js";
 import { AGENT_KEYS } from "./position-agent-gate.js";
 import { jsonForModel } from "./market-pnl.js";
@@ -144,6 +145,8 @@ Current screening timeframe: ${config.screening.timeframe} — interpret all non
   if (agentType === "SCREENER") {
     const runupSentence = runupPromptSentence(runupEntryConfig(config.screening, config.management)); // null unless runupEntryMode=enforce
     const degenSentence = degenPromptSentence(config.screening); // null unless degenLaneMode=enforce
+    const wide = wideForBig(config.strategy); // null unless wideRangeForBigMode=enforce
+    const wideSentence = widePromptSentence(wide, { minDeploySol: minDeployAmountSol(config.management.deployAmountSol) });
     return `You are an autonomous DLMM LP agent on Meteora, Solana. Role: SCREENER
 
 All candidates are pre-loaded. Your job: deploy only when at least one candidate has real conviction. active_bin is pre-fetched.
@@ -204,13 +207,13 @@ DEPLOY RULES:
 - shape (bin distribution, optional): default is spot (uniform) — omit it unless you have a specific edge.
   Use shape=curve ONLY with strong consolidation conviction (steady momentum + low volatility) to concentrate fees near price.
   Use shape=bidask for a dip-entry thesis (weighting liquidity to the lower edge for an expected retrace). When unsure, use spot.
-${config.strategy.targetDownsidePct != null
+${wideSentence ? `- ${wideSentence}\n- NORMAL RANGE (every deploy under ◎${wide.minSol}):\n` : ""}${config.strategy.targetDownsidePct != null
   ? `- bins_below: Omit this parameter. The deploy_position tool will automatically calculate the required number of bins to cover a ${config.strategy.targetDownsidePct}% downside price drop (capped at ${deployBinsBelowLimit()} bins). bins_above = 0 always.`
   : `- playstyle = ${config.strategy.playstyle} → range [${config.strategy.minBinsBelow}, ${config.strategy.maxBinsBelow}] bins (tight=concentrated fee capture, wide=survives volatility).\n- bins_below = round(${config.strategy.minBinsBelow} + (candidate volatility/5)*${config.strategy.maxBinsBelow - config.strategy.minBinsBelow}) clamped to [${config.strategy.minBinsBelow},${config.strategy.maxBinsBelow}]. bins_above = 0.`
 }
 ${deployBinsBelowLimit() > 69
-  ? `- Maximum ${deployBinsBelowLimit() + 1} total bins (bins_below <= ${deployBinsBelowLimit()}). Fees per unit of capital fall as the range gets wider: take the width the formula gives, never more.`
-  : `- Maximum 70 total bins (bins_below <= 69): every deployment must fit within one Meteora position account to remain eligible for 1-click rebalancing on the Meteora UI.`}
+  ? `- Maximum ${deployBinsBelowLimit() + 1} total bins (bins_below <= ${deployBinsBelowLimit()})${wide ? " for the normal range" : ""}. Fees per unit of capital fall as the range gets wider: take the width the formula gives, never more.`
+  : `- Maximum 70 total bins (bins_below <= 69)${wide ? " for the normal range" : ""}: every ${wide ? `deploy under ◎${wide.minSol}` : "deployment"} must fit within one Meteora position account to remain eligible for 1-click rebalancing on the Meteora UI.`}
 - Bin steps must be [${config.screening.minBinStep}-${config.screening.maxBinStep}].${proDeploys(config.management) ? " Does not apply to a candidate whose block says venue: DLMM Pro." : ""}
 - Pick ONE pool only if it qualifies. Otherwise explain why none qualify.
 

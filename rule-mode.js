@@ -143,6 +143,8 @@ export const RULE_MODE_SPECS = Object.freeze({
   runupEntryMode: spec({ allowed: OSE, fallback: "shadow", normalize: "strict" }),
   // Who picks that entry's bins (2026-12-29): absent → llm (operator), any unknown value → fixed.
   runupEntryRangeMode: spec({ allowed: Object.freeze(["fixed", "llm"]), fallback: "llm", unknown: "fixed", normalize: "strict", missing: "nullish" }),
+  // wide-for-big.js wideForBigSettings() (2027-01-01): absent and any unknown value → off.
+  wideRangeForBigMode: spec({ allowed: Object.freeze(["off", "enforce"]), fallback: "off", normalize: "strict" }),
   // same-token-pool.js sameTokenPreference() + config.js load (2026-12-28; no earlier parse).
   // Which eligible pool of a token is admitted: absent and any unknown value → fee_pct.
   sameTokenPoolPreference: spec({ allowed: Object.freeze(["fee_pct", "fee_rate"]), fallback: "fee_pct", normalize: "strict" }),

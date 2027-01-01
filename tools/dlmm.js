@@ -20,6 +20,7 @@ import {
 import BN from "bn.js";
 import bs58 from "bs58";
 import { config, computeDeployAmount, MIN_SAFE_BINS_BELOW, deployBinsBelowLimit } from "../config.js";
+import { dropOfBins, wideStamp } from "../wide-for-big.js";
 import { WIDE_RANGE, buildWideDeployTransaction, closeTxCount, oneTxClose, positionRentSol, straddleUnitsCheck } from "../wide-range.js";
 import { runCloseTxs, closeResumeRevoked, CLOSE_RESUME_HOLD_OVERRIDE } from "../close-resume.js";
 import { flowGuardMode } from "../flow-guard.js";
@@ -112,7 +113,7 @@ import { customErrorOf, runProClose, proRefusalError, expectedBaseOf } from "../
 // the bot opens Pro positions itself (dlmmProMode "deploy", plan 21 release C)
 import { proDeploys } from "../venues/dlmm-pro/screen.js";
 import { openSteps, proOpenRange, readProOpenState, runProOpen, stepsForDownside, PRICE_ERROR, PRO_ROW_FIELDS, TICK_ARRAY_RENT_SOL } from "../venues/dlmm-pro/open.js";
-import { tickToPrice } from "../venues/dlmm-pro/bins.js";
+import { sqrtPriceToPrice, tickToPrice } from "../venues/dlmm-pro/bins.js";
 import { proPositionAddress } from "../venues/dlmm-pro/read.js";
 import { forgetOwnOpen, newOwnOpensProblem, noteOwnOpen, orphanOwnOpens, ownOpenOf, ownOpensProblem, ownOpenUnknown, updateOwnOpen } from "../venues/dlmm-pro/own-opens.js";
 import { settleTx, withDeadline } from "../tx-settle.js";
@@ -1387,10 +1388,11 @@ export async function deployPosition({
   //   runup      — the token side has been bought: { plan, buy, amount_x_raw, dec_x, ref_bin, min_slot,
   //                settle, onDeposit, onDepositFailed }
   //   runupStamp — fields to store on the position of a normal deploy (shadow / fallback)
-}, { runup = null, runupStamp = null } = {}) {
+  //   wide       — the plan of a bigger deploy (wide-for-big.js planWide): lifts the 69-bin cap for this one
+}, { runup = null, runupStamp = null, wide = null } = {}) {
   await ensureStateInitialized();
   pool_address = normalizeMint(pool_address);
-  if (proDeploys(config.management) && isProPool(pool_address)) return deployProPosition({ ...arguments[0], pool_address }, { runupStamp });
+  if (proDeploys(config.management) && isProPool(pool_address)) return deployProPosition({ ...arguments[0], pool_address }, { runupStamp, wide });
   let activeStrategy = strategy || config.strategy.strategy;
   let activeBinsBelow = bins_below;
   let activeBinsAbove = bins_above;
@@ -1535,7 +1537,7 @@ export async function deployPosition({
   if (!Number.isInteger(activeBinsBelow) || !Number.isInteger(activeBinsAbove)) {
     throw new Error("Invalid bin range: bins_below and bins_above must be whole-bin integers.");
   }
-  const binsLimit = deployBinsBelowLimit(); // 69, or a higher configured maxBinsBelow (wideRangeMaxBins)
+  const binsLimit = wide ? WIDE_RANGE.deployMaxTotal - 1 : deployBinsBelowLimit(); // 69, or a higher configured maxBinsBelow (wideRangeMaxBins)
   if (activeBinsBelow > binsLimit) {
     log("deploy", `Clamping activeBinsBelow from ${activeBinsBelow} to ${binsLimit} to preserve single position account (<= ${binsLimit + 1} total bins${binsLimit > 69 ? "" : " for Meteora UI rebalance"})`);
     activeBinsBelow = binsLimit;
@@ -1653,6 +1655,8 @@ export async function deployPosition({
   const maxPrice = Number(getPriceOfBinByBinId(maxBinId, actualBinStep).toString());
   const downsideCoveragePct = activePrice > 0 ? ((activePrice - minPrice) / activePrice) * 100 : null;
   const upsideCoveragePct = activePrice > 0 ? ((maxPrice - activePrice) / activePrice) * 100 : null;
+  const wideFields = wide && wideStamp(wide, { dropPct: dropOfBins(activeBinsBelow, actualBinStep), used: activeBinsBelow });
+  if (wideFields?.wide_short_of_band) log("deploy", `[WIDE_FOR_BIG] ${pool_name || pool_address.slice(0, 8)}: bottom only ${wideFields.range_drop_pct} % under the price, short of ${wide.rule.minDropPct} %: no bin arrays further down — deploying all the same`);
   const totalWidthPct = minPrice > 0 ? ((maxPrice - minPrice) / minPrice) * 100 : null;
 
   // Read base fee directly from pool — baseFactor * binStep / 10^6 gives fee in %
@@ -1826,7 +1830,7 @@ export async function deployPosition({
       signal_snapshot: signalSnapshot,
       token_age_hours: signalSnapshot?.token_age_hours ?? null,
       gas_cost_sol: deploy_gas_sol,
-      runup_fields: runupFields,
+      runup_fields: wideFields ? { ...runupFields, ...wideFields } : runupFields,
     });
     requestPositionDiscovery("local deploy");
 
@@ -1886,6 +1890,7 @@ export async function deployPosition({
       txs: txHashes,
       gas_cost_sol: deploy_gas_sol,
       ...(rangeClipped ? { range_clipped: rangeClipped } : {}),
+      ...wideFields,
     };
   } catch (error) {
     log("deploy_error", error.message);
@@ -1929,7 +1934,7 @@ export async function deployPosition({
       },
     });
     if (recovered) {
-      if (runupStamp) stampRunupEntry(recovered.position, runupStamp);
+      if (runupStamp || wideFields) stampRunupEntry(recovered.position, { ...runupStamp, ...wideFields });
       return {
         success: true,
         recovered_after_error: true,
@@ -1944,6 +1949,7 @@ export async function deployPosition({
         amount_x: finalAmountX,
         amount_y: finalAmountY,
         note: "Deploy reported failure but the position landed on-chain — adopted into state.",
+        ...wideFields,
       };
     }
     // The program refused the deposit by the bin tolerance (simulation or on chain): the
@@ -1980,9 +1986,9 @@ function proShapeNote({ strategy, shape, volatility }) {
 }
 
 /** Depth of the range in 1 % steps, from the arguments or the settings, inside the limits every deploy has. */
-function proSteps1Pct({ bins_below, bins_above, downside_pct, upside_pct }) {
+function proSteps1Pct({ bins_below, bins_above, downside_pct, upside_pct }, wide) {
   if (Number(bins_above ?? 0) > 0 || Number(upside_pct ?? 0) > 0) throw new Error("Single-side SOL deploy cannot use bins_above or upside_pct. Use amount_y with bins_below only.");
-  const st = config.strategy, limit = deployBinsBelowLimit(), min = Math.max(MIN_SAFE_BINS_BELOW, Number(st.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
+  const st = config.strategy, limit = wide ? WIDE_RANGE.deployMaxTotal - 1 : deployBinsBelowLimit(), min = Math.max(MIN_SAFE_BINS_BELOW, Number(st.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
   const target = Number(st.targetDownsidePct);
   let steps;
   if (downside_pct != null) {
@@ -2002,14 +2008,14 @@ function proSteps1Pct({ bins_below, bins_above, downside_pct, upside_pct }) {
  * bookkeeping of a DLMM deploy; the transaction is built from the chain and its NFT keypair is made once, so
  * however often it is sent there can be one position at most.
  */
-async function deployProPosition(args, { runupStamp = null } = {}) {
+async function deployProPosition(args, { runupStamp = null, wide = null } = {}) {
   const { pool_address, volatility } = args;
   const pair = args.pool_name || pool_address.slice(0, 8);
   const say = (m) => log("deploy", `[DLMM_PRO] ${pair}: ${m}`);
   const vol = volatility == null ? null : Number(volatility);
   if (vol != null && !(vol > 0 && vol < Infinity)) throw new Error(`Invalid volatility ${volatility} — refusing deploy because the volatility feed is unusable.`);
   const shapeNote = proShapeNote(args);
-  const steps = proSteps1Pct(args);
+  const steps = proSteps1Pct(args, wide);
   const amountY = Number(args.amount_y ?? args.amount_sol ?? await fallbackDeployAmountY(args));
   if (Number(args.amount_x ?? 0) !== 0) throw new Error("Unsupported deploy amount: this agent only supports single-side SOL deploys. Use amount_y/amount_sol and keep amount_x=0.");
   if (!(amountY > 0 && amountY < Infinity)) throw new Error("Invalid deploy amount: provide a positive amount_y/amount_sol.");
@@ -2039,6 +2045,8 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
   const slippagePct = deploySlippagePctFrom(config.tx?.deploySlippagePct);
   const signals = config.darwin?.enabled ? getAndClearStagedSignals(pool_address, baseMint, { keep: true }) : null;
   const solUsd = getSolPriceUsd();
+  // The bottom as opened: the range is rounded down to the pool's own price step.
+  const wideOf = (tick, sqrtPrice) => wide && wideStamp(wide, { dropPct: (1 - priceOf(tick) / sqrtPriceToPrice(sqrtPrice, first.decimals_x, first.decimals_y)) * 100, used: steps });
   /** Everything the tracked row takes from this deploy, for a range on a price. */
   const rowFor = ({ lower_tick, upper_tick, sqrt_price, side }) => {
     const b = openSteps({ lower_tick, upper_tick, sqrt_price, side });
@@ -2050,7 +2058,7 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
       scout: args.scout || undefined, probe: args.probe || undefined, low_conviction: args.low_conviction || undefined,
       fee_efficiency: getFeeEfficiencyForPool(pool_address), organic_momentum: getOrganicMomentumForPool(pool_address),
       pro_fields: { venue: DLMM_PRO, nft_mint: nftMint, price_range: { lower: priceOf(lower_tick), upper: priceOf(upper_tick) } },
-      runup_fields: runupStamp,
+      runup_fields: wide ? { ...runupStamp, ...wideOf(lower_tick, sqrt_price) } : runupStamp,
       initial_value_usd: solUsd > 0 ? amountY * solUsd : args.initial_value_usd ?? null, signal_snapshot: signals, token_age_hours: signals?.token_age_hours ?? null,
     };
   };
@@ -2138,6 +2146,7 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
     note: `DLMM Pro: bins are 1 % price steps${shapeNote ? `; ${shapeNote}` : ""}`,
     ...(runupStamp?.runup_entry ? { runup_entry: runupStamp.runup_entry } : {}),
     ...(late ? { recovered_after_error: true, error_reported: late } : {}),
+    ...wideOf(range.lower_tick, item?.sqrt_price ?? first.sqrt_price),
     txs: [sent.txHash].filter(Boolean), gas_cost_sol: gas,
   };
 }

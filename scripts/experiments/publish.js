@@ -53,6 +53,7 @@ export const EXPORT_ALLOW = Object.freeze([
   "deployAmountSol", "maxPositions", "freshLanePollSec", "freshLaneTrackHours",
   "minTvl", "degenMinTvlUsd", "degenMaxPoolSharePct", "degenGraceMinutes",
   "runupEntryMinChangePct", "runupEntryBinsBelow", "runupEntryBinsAbove", "runupEntryMaxImpactPct",
+  "wideRangeForBigMinSol", "wideRangeForBigMinDropPct", "wideRangeForBigMaxDropPct",
 ]);
 // A camelCase word of a key that marks a secret / endpoint: such a key is never copied, whatever names it.
 const SECRET_WORDS = new Set(["key", "keys", "secret", "token", "private", "password", "passphrase", "mnemonic", "wallet", "rpc", "url", "seed", "auth"]);

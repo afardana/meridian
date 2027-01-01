@@ -15,8 +15,9 @@ import { formatSimilarDeploysLine } from "./lessons.js";
 import { formatTopLperStyle } from "./lper-signal.js";
 import { formatOrganicMomentum } from "./organic-momentum.js";
 import { formatPoolSimLine } from "./pool-simulator.js";
-import { runupCandidateLine, runupEntryConfig, runupRangeFacts } from "./runup-entry.js";
+import { runupCandidateLine, runupEntryConfig, runupQualifies, runupRangeFacts, runupRangeOffered } from "./runup-entry.js";
 import { topListsLine } from "./top-lists.js";
+import { wideBand, wideCandidateLine, wideForBig, widePromptSentence } from "./wide-for-big.js";
 import { peekPoolEntry } from "./pump-gate.js";
 import { poolChoiceLine } from "./same-token-pool.js";
 import { NO_STORY, tokenStory } from "./token-story.js";
@@ -75,6 +76,23 @@ function runupRange(pool, amountSol, now) {
 }
 
 /**
+ * The wide range this candidate gets at the size its deploy would have (wide-for-big.js), or null. Without a
+ * deploy check the size of a scout or degen candidate is not known, so nothing is claimed.
+ */
+function wideOfCandidate(pool, check, deploySol, sameWindow) {
+  const rule = wideForBig(config.strategy);
+  if (!rule) return null;
+  const amountSol = check?.amountSol ?? (pool._scoutTier || pool._degenLane ? null : deploySol);
+  const pro = isProCandidate(pool), cfg = runupEntryConfig(config.screening, config.management);
+  const rose = cfg.mode === "enforce" && sameWindow && !pro && runupQualifies(pool.price_change_pct, cfg);
+  const line = wideCandidateLine({
+    amountSol, binStep: pool.bin_step, pro, minDeploySol: minDeployAmountSol(config.management.deployAmountSol),
+    runup: rose ? { changePct: Number(pool.price_change_pct), timeframe: config.screening.timeframe, below: cfg.below, above: cfg.above, named: runupRangeOffered(cfg) } : null,
+  }, rule);
+  return line && { line, band: wideBand(rule, pool.bin_step, { pro }) };
+}
+
+/**
  * One candidate's block. ctx: { deployUsd, lpStudy, activeBin, evidence, comparable } — comparable = every
  * candidate's figures cover the same window, so the fee_efficiency ranking means something.
  */
@@ -88,7 +106,8 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
   const priceChange = ti?.stats_1h?.price_change;
   const launchpad = ti?.launchpad ?? null;
   const efficiency = comparable ? formatFeeEfficiency(pool) : null;
-  const sim = formatPoolSimLine({ ...pool, volatility_timeframe: volWindow }, { deposit_usd: deployUsd, minBinsBelow: config.strategy.minBinsBelow, maxBinsBelow: config.strategy.maxBinsBelow });
+  const wide = wideOfCandidate(pool, check, deploySol, sameWindow);
+  const sim = formatPoolSimLine({ ...pool, volatility_timeframe: volWindow }, { deposit_usd: deployUsd, minBinsBelow: wide?.band.min ?? config.strategy.minBinsBelow, maxBinsBelow: wide?.band.max ?? config.strategy.maxBinsBelow });
   const momentum = formatOrganicMomentum(pool);
   let similar = null;
   // The records it compares with hold screening-window figures: a 24h row is matched without its own.
@@ -123,8 +142,9 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
       ? `pool_price_change: ${window} ${Number(pool.price_change_pct) >= 0 ? "+" : ""}${Number(pool.price_change_pct).toFixed(1)}% (Meteora pool price)`
       : null,
     // The executor decides on the screening window's change; a row over another window cannot tell.
-    sameWindow && !isProCandidate(pool) ? runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: s.timeframe }, runupEntryConfig(s, config.management)) : null,
-    sameWindow && !isProCandidate(pool) ? runupRange(pool, check?.amountSol ?? deploySol, now) : null,
+    wide?.line,
+    !wide && sameWindow && !isProCandidate(pool) ? runupCandidateLine({ changePct: pool.price_change_pct, binStep: pool.bin_step, timeframe: s.timeframe }, runupEntryConfig(s, config.management)) : null,
+    !wide && sameWindow && !isProCandidate(pool) ? runupRange(pool, check?.amountSol ?? deploySol, now) : null,
     evidence.wallets ? `smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map((w) => w.name).join(", ")})` : ""}` : null,
     activeBin != null ? `active_bin: ${activeBin}${isProCandidate(pool) ? " (the price, counted in 1 % steps)" : ""}` : null,
     priceChange != null ? `1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${ti?.stats_1h?.net_buyers ?? "?"}` : null,
@@ -156,6 +176,8 @@ export function screeningGoal({ strategyBlock, positionsLine, sol, deployAmount,
   const { strategy: st, screening: s, management: m } = config;
   const legs = [evidence.story ? "narrative quality" : null, "strong degen/pool-metric conviction", evidence.flow ? "ACCELERATING flow with a clean safety profile" : null].filter(Boolean);
   const degen = hasDegen ? degenPromptSentence(s) : null;
+  // Sizes only go down from the cycle's amount, so a smaller cycle has no wide deploy.
+  const wideRule = wideForBig(st), wide = wideRule && deployAmount >= wideRule.minSol ? wideRule : null;
   return `
 SCREENING CYCLE
 ${strategyBlock}
@@ -172,7 +194,7 @@ STEPS:
 3. If a pool qualifies, call deploy_position with pool_address = the address after "pool_address:" in its block, never the pool's name (active_bin is pre-fetched above — no need to call get_active_bin).
    strategy = ${st.strategy} (always use this, never change it).
    shape (bin distribution, optional): default spot (uniform) — omit unless you have an edge. curve only with strong consolidation conviction (steady momentum + low volatility); bidask for a dip-entry thesis; when unsure, spot.
-${evidence.flow ? `   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE — the fee engine has restarted and the setup is fresh; judge it on current conditions. Strong ACCELERATING flow plus a clean safety profile also counts as the "exceptional case" that can clear the solo-candidate bar${evidence.wallets ? " in place of smart-wallet confirmation" : ""}. The reverse also binds: a FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.\n` : ""}   playstyle = ${st.playstyle} → range [${st.minBinsBelow}, ${st.maxBinsBelow}] bins.
+${evidence.flow ? `   RENEWED-FLOW RE-ENTRY: a low-yield close in this pool's memory is TIME-STAMPED evidence from a specific flow regime, not a permanent verdict on the pool. When a candidate's "flow:" line reads ACCELERATING (live fee velocity >=1.5x its 24h average), a prior same-pool low-yield close is STALE — the fee engine has restarted and the setup is fresh; judge it on current conditions. Strong ACCELERATING flow plus a clean safety profile also counts as the "exceptional case" that can clear the solo-candidate bar${evidence.wallets ? " in place of smart-wallet confirmation" : ""}. The reverse also binds: a FADING flow means the headline 24h fee/TVL is a rear-view mirror — do not deploy on it regardless of how good the trailing number looks. Only pools with a 24h reading have a flow line; a block without one says nothing about its flow.\n` : ""}${wide ? `   ${widePromptSentence(wide, { minDeploySol: minDeployAmountSol(m.deployAmountSol) })}\n   Normal range (every deploy under ◎${wide.minSol}):\n` : ""}   playstyle = ${st.playstyle} → range [${st.minBinsBelow}, ${st.maxBinsBelow}] bins.
    ${st.targetDownsidePct != null
      ? `bins_below: Omit this parameter. The deploy_position tool will automatically calculate the required number of bins to cover a ${st.targetDownsidePct}% downside price drop.`
      : `bins_below = round(${st.minBinsBelow} + (candidate volatility/5)*${st.maxBinsBelow - st.minBinsBelow}) clamped to [${st.minBinsBelow},${st.maxBinsBelow}].`

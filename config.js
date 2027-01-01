@@ -28,6 +28,7 @@ import { freshLaneConfig, FRESH_LANE_MODES } from "./fresh-lane.js";
 import { postCloseTrackConfig } from "./post-close-track-config.js";
 import { deploySlippagePctFrom, setDeploySlippageWarn } from "./deploy-slippage.js";
 import { wideRangeMaxTotal } from "./wide-range.js";
+import { namesWideForBig, wideForBigSettings } from "./wide-for-big.js";
 import { fallbackTimeoutFrom } from "./llm-fallback.js";
 import { GATEWAY_ROLE_ID, isGatewayRoleModel, routerConfig } from "./llm-router.js";
 import { contextMode } from "./env-snapshot.js";
@@ -935,6 +936,9 @@ export const config = {
     // opens the bound: the width comes from min / max / defaultBinsBelow. Operator only
     // (user-config.json, startup and hot reload), deliberately NOT an update_config key.
     wideRangeMaxBins: wideRangeMaxTotal(u.wideRangeMaxBins),
+    // wideRangeForBigMode / MinSol / MinDropPct / MaxDropPct (wide-for-big.js): a deploy of at least MinSol opens
+    // a range whose bottom lies between the two drops. Operator only, NOT update_config keys; off by default.
+    ...wideForBigSettings(u, warnConfig),
     dynamicVolatilityThreshold: u.dynamicVolatilityThreshold ?? 2.5,
     targetDownsidePct: u.targetDownsidePct ?? null,
     // Bin-distribution SHAPE fallback (2026-12-18, resolveDeployShape in bin-shape.js): used for
@@ -1493,6 +1497,7 @@ export function reloadScreeningThresholds(overrides = null) {
     const maxBinsBelow = numericConfig(fresh.maxBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.maxBinsBelow;
     const defaultBinsBelow = numericConfig(fresh.defaultBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.defaultBinsBelow ?? maxBinsBelow;
     if (overrides == null || fresh.wideRangeMaxBins !== undefined) config.strategy.wideRangeMaxBins = wideRangeMaxTotal(fresh.wideRangeMaxBins);
+    if (overrides == null || namesWideForBig(fresh)) Object.assign(config.strategy, wideForBigSettings(overrides == null ? fresh : { ...config.strategy, ...fresh }, warnConfig));
     config.strategy.minBinsBelow = Math.min(binsBelowCap(), Math.max(MIN_SAFE_BINS_BELOW, Math.round(minBinsBelow)));
     config.strategy.maxBinsBelow = Math.min(binsBelowCap(), Math.max(config.strategy.minBinsBelow, Math.round(maxBinsBelow)));
     config.strategy.defaultBinsBelow = Math.max(

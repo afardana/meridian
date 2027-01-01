@@ -212,6 +212,15 @@
       "on_met_kind": "operator_decision", "operator_question": null,
       "config_keys": ["topPerformersWindows", "topPerformersEnabled", "topPerformersLimit"]
     },
+    "wide-range-big": {
+      "by": "records", "recheck_days": 7,
+      "how": "grade.js on the daily export (report_wide_big). report_by = 30 days after the registration: move it to 30 days after the first wide close",
+      "need": { "metric": "bot closes of deploys opened with the wide range (wide_for_big)", "target": 15 },
+      "time_arm": null, "report_by": "2027-01-31",
+      "on_met": "report to the operator: keep the wide range for bigger deploys, or wideRangeForBigMode off (never automatic)",
+      "on_met_kind": "operator_decision", "operator_question": null,
+      "config_keys": ["wideRangeForBigMode", "wideRangeForBigMinSol", "wideRangeForBigMinDropPct", "wideRangeForBigMaxDropPct"]
+    },
     "deploy-research": {
       "by": "records", "recheck_days": 7,
       "how": "grade.js on the daily export (report_deploy_research). report_by = 30 days after the registration: move it to 30 days after the first researched deploy",

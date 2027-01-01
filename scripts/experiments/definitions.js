@@ -486,6 +486,22 @@ export const EXPERIMENTS = Object.freeze([
     tagField: "deploy_research",
   },
   {
+    id: "wide-range-big",
+    title: "Wide range (bottom 60 to 70 % under the price) for bigger deploys",
+    configKey: "wideRangeForBigMode",
+    codeDefault: "off",
+    modeKind: "mode",
+    grader: "report_wide_big",
+    enforceBuilt: true,
+    autoPromote: false, // the operator's instruction, never the grader's decision
+    kind: "report",
+    shadowSince: "2027-01-01",
+    registeredAt: "2027-01-01",
+    ruleSource: "docs/experiments/wide-range-big.md, Review rule (2027-01-01)",
+    rule: "report only, at 15 closes of wide deploys or 30 days after the first: their results beside the bot's other closes of the same period; the operator decides (never automatic).",
+    tagField: "wide_for_big",
+  },
+  {
     id: "position-agent",
     title: "Position agent (defers rule closes, closes on its own)",
     configKey: "positionAgentMode",

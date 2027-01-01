@@ -84,6 +84,7 @@ import { STRADDLE_DECISION_MODES } from "../straddle-decision.js";
 import { SAME_TOKEN_POOL_PREFERENCES, deployRefusalOf, feeTierPct, higherFeePoolNote, noteDeployRefusal, notedTokenTx, passesOnToken, sameTokenPreference, txFloorScope, MIN_OWN_TX_PER_MIN, TX_FLOOR_SCOPES } from "../same-token-pool.js";
 import { topSourceOf, topWindowsInput } from "../top-lists.js";
 import { RUNUP_NUMERIC_KEYS, isValidRunupValue, runupEntryConfig, runupEntryPlan, runupEntryText, runupRangeNoteText, runupFallbackStamp, runupShadowStamp, runupShapeText, buyTooSmall, rangeIsBotsChoice } from "../runup-entry.js";
+import { planText, planWide, wideEntryText, wideForBig, wideReplacesRunup, wideRequest } from "../wide-for-big.js";
 import { deployRunupEntry, resolvePending, runupNoticeHtml } from "../runup-entry-deploy.js";
 import { clearPending, hasPendingMint, isOpenOutcome, isSettling, newPendingProblem, pendingEntries, pendingHandle, pendingProblem } from "../runup-pending.js"; // purchases not settled yet
 import { beginMintClose, beginMintSale, isMintBeingSold, isMintReserved, waitForMint } from "../mint-reservation.js";
@@ -2379,6 +2380,10 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
       const deploy = fn;
       fn = (a) => deployWithRunup(deploy, a, safetyCheck.runup);
     }
+    if (safetyCheck.wide) { // a bigger deploy (wide-for-big.js)
+      const deploy = fn;
+      fn = (a) => deploy(a, safetyCheck.wide);
+    }
   }
 
   // ─── Execute ──────────────────────────────
@@ -2461,10 +2466,10 @@ async function executeToolInner(name, args = {}, { operatorOverride = false, def
           baseFee: result.base_fee,
           lazy: !!args.lazy,
           strategy: result.venue ? "one even range" : args.strategy || trackedNew?.strategy,
-          binCount: result.venue ? null : result.runup_entry && !result.runup_entry.fallback
+          binCount: result.venue ? null : result.wide_for_big ? result.bin_range.max - result.bin_range.min + 1 : result.runup_entry && !result.runup_entry.fallback
             ? result.runup_entry.bins_below + result.runup_entry.bins_above + 1
             : (Number(args.bins_below) || 0) + (Number(args.bins_above) || 0) + 1 || null,
-          entryShape: runupEntryText(result.runup_entry),
+          entryShape: wideEntryText(result) ?? runupEntryText(result.runup_entry),
           llmTook,
           entryMcap: trackedNew?.entry_mcap ?? null,
           feeTvl24h: trackedNew?.fee_tvl_ratio ?? null,
@@ -3004,6 +3009,10 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       delete args.runup_bins_below; delete args.runup_bins_above;
       delete args.top_source; // the executor's own (top-lists.js), never a caller's
       const botsRange = rangeIsBotsChoice(args, defaultRange, config.strategy.strategy);
+      // A bigger deploy opens a wide range (wide-for-big.js). Whether this one is big is known only once its
+      // size is final; until then a width the usual rule would refuse is held back (`rangeRefusal`).
+      const wideRule = wideForBig(config.strategy);
+      const wideAsked = wideRule && wideRequest(args, { defaultRange, botStrategy: config.strategy.strategy });
       if (modelCall) fillDeployFacts(args, modelCall.poolFacts);
       // existing_position is set only by the rebalance check below — never taken from tool args.
       const poolThresholds = await validateDeployPoolThresholds({ ...args, existing_position: false });
@@ -3055,8 +3064,11 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         log("executor", `[TOP_PERFORMER] deploy width for ${args.pool_name || args.pool_address.slice(0, 8)}: bins_below=${args.bins_below} bins_above=${args.bins_above} ${args.shape != null ? `shape=${args.shape}` : `strategy=${args.strategy} kept (no hint shape)`}`);
       }
       const binsLimit = deployBinsBelowLimit(); // 69, or a higher maxBinsBelow (wideRangeMaxBins)
+      const mayBeWide = !!wideAsked && Math.max(deployAmountY, minDeployAmountSol(config.management.deployAmountSol)) >= wideRule.minSol;
+      let rangeRefusal = null, clampLog = null;
       if (args.bins_below != null && Number(args.bins_below) > binsLimit) {
-        log("executor", `Clamping args.bins_below from ${args.bins_below} to ${binsLimit} to preserve single position account (<= ${binsLimit + 1} total bins)`);
+        if (mayBeWide) clampLog = `Clamping args.bins_below from ${args.bins_below} to ${binsLimit} to preserve single position account (<= ${binsLimit + 1} total bins)`;
+        else log("executor", `Clamping args.bins_below from ${args.bins_below} to ${binsLimit} to preserve single position account (<= ${binsLimit + 1} total bins)`);
         args.bins_below = binsLimit;
       }
       const requestedBinsBelow = Math.min(
@@ -3087,20 +3099,22 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
           requestedTotalBins < minBinsBelow
         )
       ) {
-        return {
+        rangeRefusal = {
           pass: false,
           reason: `deploy range ${requestedTotalBins} total bins is below minimum ${minBinsBelow}. Refusing 1-bin/tiny-range deploy.`,
         };
+        if (!mayBeWide) return rangeRefusal;
       }
       if (
         isSingleSidedSol &&
         args.downside_pct == null &&
         (!Number.isFinite(requestedBinsBelow) || !Number.isInteger(requestedBinsBelow) || requestedBinsBelow < minBinsBelow)
       ) {
-        return {
+        rangeRefusal ??= {
           pass: false,
           reason: `bins_below ${args.bins_below ?? "missing"} is below minimum ${minBinsBelow}. Refusing 1-bin/tiny-range deploy.`,
         };
+        if (!mayBeWide) return rangeRefusal;
       }
       if (
         isSingleSidedSol &&
@@ -3227,6 +3241,16 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
       const ownOpen = ownOpenRefusal(args.pool_address, poolThresholds.baseMint);
       if (ownOpen) return { pass: false, reason: ownOpen };
 
+      // Wide range of a bigger deploy (wide-for-big.js): on the final size.
+      const wide = mayBeWide ? planWide({ rule: wideRule, request: wideAsked, amountSol: amountY, binStep: poolThresholds.binStep, pro: !!poolThresholds.pro }) : null;
+      const pair = args.pool_name || String(args.pool_address).slice(0, 8);
+      if (wide) {
+        args.bins_below = wide.bins;
+        delete args.downside_pct;
+        log("executor", `[WIDE_FOR_BIG] ${pair}: ◎${amountY} ≥ ◎${wideRule.minSol}: ${planText(wide, poolThresholds.binStep)}`);
+      } else if (rangeRefusal) return rangeRefusal;
+      else if (clampLog) log("executor", clampLog);
+
       // Run-up entry (runup-entry.js): decided last, on the final size. The range is the executor's
       // own; a caller asking for bins above the price was refused earlier.
       const runup = botsRange
@@ -3236,6 +3260,12 @@ async function runSafetyChecks(name, args, { operatorOverride = false, defaultRa
         })
         : null;
       if (!runup && (askedRunup.below != null || askedRunup.above != null)) log("executor", `[RUNUP_ENTRY] ${args.pool_name || String(args.pool_address).slice(0, 8)}: runup_bins ignored, this deploy is not a run-up entry`);
+      if (wide) {
+        const why = runup && wideReplacesRunup(wideRule);
+        if (why) log("executor", `[RUNUP_ENTRY] ${pair}: no two-sided entry (pool +${runup.change_pct} % in ${runup.timeframe}): ${why}`);
+        const runupStamp = !why ? null : runup.mode === "enforce" ? { runup_entry: runupFallbackStamp(runup, why) } : { runup_entry_shadow: { ...runupShadowStamp(runup), fallback: why } };
+        return { pass: true, wide: { wide, runupStamp } };
+      }
       return { pass: true, ...(runup ? { runup: poolThresholds.pro ? { ...runup, pro: true } : runup } : {}) };
     }
 
