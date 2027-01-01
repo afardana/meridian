@@ -876,8 +876,9 @@ function formatSolFee(value) {
 
 /**
  * bins_below of a deploy over 70 bins, narrowed to the bin arrays that exist below the price. Never
- * under `floor` (the standard 69 or a higher configured minimum): with even those arrays missing the
- * check below refuses, as it always has.
+ * under `floor` (the standard 69 or a higher configured minimum; for a bigger deploy's wide range the
+ * configured minimum, which a normal deploy into the same pool could use): with even those arrays
+ * missing the check below refuses, as it always has.
  */
 async function wideBinsBelowInExistingArrays(pool, activeId, below, above, floor) {
   const sdk = await import("@meteora-ag/dlmm");
@@ -1614,7 +1615,7 @@ export async function deployPosition({
   let rangeClipped = null;
   if (maxBinId - (activeBin.binId - activeBinsBelow) + 1 > WIDE_RANGE.accountBins) {
     // The arrays far below the price often do not exist yet; opening one costs ◎0.07 for good.
-    const below = await wideBinsBelowInExistingArrays(pool, activeBin.binId, activeBinsBelow, maxBinId - activeBin.binId, Math.max(WIDE_RANGE.accountBins - 1, minBinsBelow));
+    const below = await wideBinsBelowInExistingArrays(pool, activeBin.binId, activeBinsBelow, maxBinId - activeBin.binId, wide ? minBinsBelow : Math.max(WIDE_RANGE.accountBins - 1, minBinsBelow));
     if (below < activeBinsBelow) {
       rangeClipped = `${activeBinsBelow} bins below narrowed to ${below} (no bin array beyond)`;
       log("deploy", `${pool_name || pool_address.slice(0, 8)}: ${rangeClipped}`);

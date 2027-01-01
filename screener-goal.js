@@ -85,6 +85,8 @@ function wideOfCandidate(pool, check, deploySol, sameWindow) {
   const amountSol = check?.amountSol ?? (pool._scoutTier || pool._degenLane ? null : deploySol);
   const pro = isProCandidate(pool), cfg = runupEntryConfig(config.screening, config.management);
   const rose = cfg.mode === "enforce" && sameWindow && !pro && runupQualifies(pool.price_change_pct, cfg);
+  // Size unknown while the rule could apply: no range is promised, the run-up one included.
+  if (amountSol == null && deploySol >= rule.minSol) return { line: null, band: null };
   const line = wideCandidateLine({
     amountSol, binStep: pool.bin_step, pro, minDeploySol: minDeployAmountSol(config.management.deployAmountSol),
     runup: rose ? { changePct: Number(pool.price_change_pct), timeframe: config.screening.timeframe, below: cfg.below, above: cfg.above, named: runupRangeOffered(cfg) } : null,
@@ -107,7 +109,7 @@ export function candidateBlock({ pool, sw, n, ti, mem }, { deployUsd = 0, deploy
   const launchpad = ti?.launchpad ?? null;
   const efficiency = comparable ? formatFeeEfficiency(pool) : null;
   const wide = wideOfCandidate(pool, check, deploySol, sameWindow);
-  const sim = formatPoolSimLine({ ...pool, volatility_timeframe: volWindow }, { deposit_usd: deployUsd, minBinsBelow: wide?.band.min ?? config.strategy.minBinsBelow, maxBinsBelow: wide?.band.max ?? config.strategy.maxBinsBelow });
+  const sim = formatPoolSimLine({ ...pool, volatility_timeframe: volWindow }, { deposit_usd: deployUsd, minBinsBelow: wide?.band?.min ?? config.strategy.minBinsBelow, maxBinsBelow: wide?.band?.max ?? config.strategy.maxBinsBelow });
   const momentum = formatOrganicMomentum(pool);
   let similar = null;
   // The records it compares with hold screening-window figures: a 24h row is matched without its own.

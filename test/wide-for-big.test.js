@@ -156,6 +156,10 @@ test("missing bin arrays: narrowed and deployed, said and recorded; a send that 
   assert.ok(clip.all.some((l) => /\[WIDE_FOR_BIG\].*bottom only 50.17 % under the price, short of 60 %/.test(l)));
   assert.match(none.result.error, /missing Meteora bin-array/, "not even the normal width has its arrays: refused as before");
   assert.equal(landed.result.recovered_after_error, true);
+  // Arrays for 60 bins only (−360 … −420): a normal deploy opens there, so the bigger one does too.
+  const [few, tooFew] = drive(ROOT, ON, [big({ bins_below: 110 }, { active: -360, missing: [-7, -8] }), big({ bins_below: 110 }, { active: -380, missing: [-7, -8] })]).cases;
+  assert.deepEqual([width(few), few.row.wide_short_of_band, few.row.wide_bins.used], [60, true, 60]);
+  assert.match(tooFew.result.error, /missing Meteora bin-array/, "40 bins is under the configured minimum of 45");
   assert.deepEqual([landed.row.wide_for_big, landed.row.range_drop_pct], [true, 66.53]);
 });
 
@@ -178,7 +182,8 @@ test("what the model reads: one rule, the band per bin step and size, no sentenc
   assert.equal(lines.length, 2);
   assert.match(lines[0], /at ◎4 a deploy here takes bins_below 93-121, a bottom 60-70 % under the price; with conviction="low" \(◎1\) the normal range applies\. The pool is up 31\.0 % in 1h: at ◎4 it still gets this SOL-only range/);
   assert.match(lines[1], /bins_below 115-151/);
-  assert.equal(pick(large, /^\s*runup_(entry|range|facts):/).length, 0, "no run-up promise at this size");
+  assert.equal(pick(large, /^\s*runup_(entry|range|facts):/).length, 0, "no run-up promise at this size, nor for a degen candidate whose size is unknown");
+  assert.equal(pick(small, /^\s*runup_entry:/).length, pick(off.goals[1], /^\s*runup_entry:/).length);
   assert.ok(large.indexOf("WIDE RANGE FROM ◎3") < large.indexOf("Normal range (every deploy under ◎3)") && large.indexOf("Normal range") < large.indexOf("bins_below = round(45"));
   assert.ok(!/wide_range/.test(off.goals[1]));
   const [scr, mgr, gen] = o.prompt;

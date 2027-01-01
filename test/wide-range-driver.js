@@ -123,7 +123,7 @@ out.tools = JSON.stringify((await imp("tools/definitions.js")).tools);
 if (fs.existsSync(path.join(root, "screener-goal.js"))) {
   const G = await imp("screener-goal.js");
   const pool = (o) => ({ name: "A-SOL", pool: POOL, bin_step: 100, fee_pct: 1, fee_active_tvl_ratio: 0.9, volume_window: 9e4, tvl: 2e5, active_tvl: 2e5, volatility: 2.1, mcap: 1e6, price_change_pct: 31, ...o });
-  const passing = [{}, { bin_step: 80, price_change_pct: 2 }].map((o) => ({ pool: pool(o), sw: null, n: null, ti: null, mem: null }));
+  const passing = [{}, { bin_step: 80, price_change_pct: 2 }, { _degenLane: true, tvl: 5e4 }].map((o) => ({ pool: pool(o), sw: null, n: null, ti: null, mem: null }));
   const evidence = G.cycleEvidence(passing);
   out.goals = [1, 4].map((deployAmount) => G.screeningGoal({ strategyBlock: "S", positionsLine: "0/3", sol: 9, deployAmount, evidence, blocks: G.candidateBlocks(passing, { deployUsd: 400, deploySol: deployAmount, evidence, now: 0 }) }));
 }
