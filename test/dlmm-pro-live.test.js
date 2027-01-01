@@ -690,6 +690,19 @@ test("an empty account that still exists is never a valid total loss before Mete
   assert.deepEqual([r.pnl_quality, r.pnl_pct], ["valid", -10]);
 });
 
+test("a wrong PnL figure of Meteora's pauses the rules until it is asked again 20 s later, as on DLMM", async () => {
+  const p = H.openPosition();
+  atPnl(-5); await adopt(p);
+  H.setRecord(p, { deposits: 2, pnlPct: 1395 }); world.skew += 6 * 60_000;
+  assert.equal((await rowOf(p)).pnl_quality, "extreme_divergence");
+  H.setRecord(p, { deposits: 2, pnlPct: -5 });
+  world.skew += 10_000;
+  assert.equal((await rowOf(p)).pnl_quality, "extreme_divergence");
+  world.skew += 11_000;
+  const r = await rowOf(p);
+  assert.deepEqual([r.pnl_quality, r.pnl_management_ready], ["valid", true]);
+});
+
 test("a missed reading keeps a counting exit signal, for 30 seconds at most", async () => {
   const once = async (skewMs) => {
     const p = H.openPosition();

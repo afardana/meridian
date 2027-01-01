@@ -40,6 +40,7 @@ import {
   TX_UNINDEXED_QUALITY,
   TX_UNINDEXED_REASON,
 } from "../tx-unindexed.js";
+import { createDivergenceRefetch, divergenceEndLine } from "../divergence-refetch.js";
 import { pctBasisSol, redepositBasisMode, meteoraFlowTotals } from "../redeposit-basis.js";
 import {
   callRpc,
@@ -476,6 +477,7 @@ let _pollCount = 0;
 // Transaction-not-indexed guard (tx-unindexed.js, 2026-12-21): per position, whether a
 // transaction on its account is not yet in the Meteora record the valuation is built on.
 const _txGuard = createTxUnindexedGuard();
+const _divergence = createDivergenceRefetch();
 const _latestSigTxFailed = new Map(); // position -> the latest signature's transaction failed (signature fallback only)
 /** The bot is sending / has sent a transaction on this position: an episode it causes is explained. */
 export function noteOwnPositionTx(positionAddress) {
@@ -1382,9 +1384,12 @@ async function getMeteoraData(walletAddress, flat, venue = DLMM_RECORDS) {
     // serving the cached one for the whole TTL (a failed refresh still waits out its back-off).
     const txRetryDue = txGuardOn && positionAddrs.some((a) => _txGuard.retryDue(a, Date.now()));
     const cacheHit = !!(ageOk && sigsMatch);
+    // The last reading on this record was extreme_divergence: ask again after 20 s, not after the TTL.
+    const divergent = cacheHit ? positionAddrs.filter((a) => _divergence.due(a, cached.at)) : [];
+    for (const a of divergent) _divergence.noteTry(a);
 
     let data;
-    if (cacheHit && !txRetryDue) {
+    if (cacheHit && !txRetryDue && !divergent.length) {
       data = cached.byPosition;
     } else if (!cacheHit && cached && Date.now() < (cached.retryAt || 0)) {
       // A failed refresh is retried after METEORA_PNL_RETRY_MS, not on every 5 s tick.
@@ -1400,12 +1405,13 @@ async function getMeteoraData(walletAddress, flat, venue = DLMM_RECORDS) {
           try { for (const a of positionAddrs) txEvents.push(..._txGuard.noteFetch(a, recordTotals(data?.[a]), at)); } catch { /* guard only */ }
         }
       } else if (cacheHit) {
-        // Only the guard's retry asked for this fetch; the cache entry is healthy (inside its
+        // Only a retry (not-indexed guard, divergence) asked for this fetch; the cache entry is healthy (inside its
         // lifetime, signatures match). A failure leaves the entry exactly as it was — no
         // retryAt, so readPositionValuationIsolated / peekDepositRecordForReread still see a
         // plain cache entry — and this read is served the cache hit it would have had without
-        // the guard. The next retry waits out the C3 back-off.
+        // the retry. The next one waits out the C3 back-off.
         data = cached.byPosition;
+        for (const a of positionAddrs) _divergence.noteFetchFailed(a, Date.now(), METEORA_PNL_RETRY_MS);
         try { for (const a of positionAddrs) _txGuard.noteFetchFailed(a, Date.now(), METEORA_PNL_RETRY_MS); } catch { /* guard only */ }
       } else {
         if (txGuardOn) { try { for (const a of positionAddrs) _txGuard.noteFetchFailed(a, Date.now()); } catch { /* guard only */ } }
@@ -1443,7 +1449,8 @@ async function getMeteoraData(walletAddress, flat, venue = DLMM_RECORDS) {
 
 /** Test hooks for the deposit-history cache (efficiency review C3). */
 export const getMeteoraDataForTests = (walletAddress, flat) => getMeteoraData(walletAddress, flat);
-export function resetMeteoraCacheForTests() { _meteoraCache.clear(); _signatureReadFailed.clear(); _txGuard.reset(); _latestSigTxFailed.clear(); }
+export function resetMeteoraCacheForTests() { _meteoraCache.clear(); _signatureReadFailed.clear(); _txGuard.reset(); _latestSigTxFailed.clear(); _divergence.reset(); }
+export const divergenceRunsForTests = () => _divergence.size();
 export const buildPositionsFromMapForTests = (walletAddress, map) => buildPositionsFromMap(walletAddress, map);
 
 function mapEntries(map) {
@@ -1780,6 +1787,19 @@ function normalizedPositionBins(f, priceOfBin) {
   return withValue.map(({ b, v, s }) => ({ b, v: round(maxValue > 0 ? v / maxValue : 0, 3), s }));
 }
 
+/** Tells divergence-refetch.js how this valuation compared, and logs the end of a run it ended. */
+function noteDivergence(position, value, meteora, tracked) {
+  try {
+    const divergent = value.quality === "extreme_divergence";
+    if (!divergent && value.quality !== "valid") return; // not comparable (no price, no basis …)
+    const end = _divergence.note(position, {
+      divergent, diffPp: value.pnlPctDiff, reportedPct: value.flowPending ? null : value.reportedPct,
+      fetchedAt: meteoraFetchedAt(meteora), totals: recordTotals(meteora),
+    });
+    if (end) log("pnl_warn", divergenceEndLine(end, tracked?.pool_name || position.slice(0, 8)));
+  } catch { /* never into a valuation */ }
+}
+
 // ─── Build the shaped position object (matches getMyPositions output) ──
 function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
   const meteoraUsd = safeNum(meteora?.allTimeFees?.total?.usd);
@@ -1806,6 +1826,7 @@ function buildPosition(f, prices, solUsd, meteora, solMode, poolDetail = null) {
     }
   }
   const value = calculateAssetAwareValue(f, prices, solUsd, meteora, solMode, tracked);
+  noteDivergence(f.position, value, meteora, tracked);
   // A transaction on the position that Meteora's record does not show yet, and that the bot did
   // not send (tx-unindexed.js): the on-chain half moved, the deposit basis did not, so the
   // reading is off by what the transaction moved. enforce: not management-ready, through the
