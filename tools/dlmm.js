@@ -43,6 +43,8 @@ import {
   updateClosedPositionPnL,
   ensureStateInitialized,
   adoptOrphanPosition,
+  trackOwnOpen,
+  flushState,
   stampRunupEntry,
   claimRunupPosition,
   recordReconciledClose,
@@ -102,7 +104,7 @@ import { runupCapitalSol, runupLandedAmounts, runupTrackedFields } from "../runu
 import { straddleStageFlow, stageCLeftover, simulatedFlowRaw } from "../straddle-flow.js"; // landed straddle flows + stage-C leftover (2026-12-18)
 import { DLMM_PRO, isProPosition, isProPool, proManaged, proRefusal } from "../venues/dlmm-pro/venue.js";
 import { mergeProRows, startProRead } from "./pnl.js";
-import { judgeProReading, proSeen, proSeenSlot, readProPositions, tellPro } from "../venues/dlmm-pro/rows.js";
+import { judgeProReading, proFlatItem, proSeen, proSeenSlot, readProPositions, tellPro } from "../venues/dlmm-pro/rows.js";
 import { fetchProClosedRecord } from "../venues/dlmm-pro/api.js";
 import { buildProClose, buildProClaim, buildProOpen } from "../venues/dlmm-pro/tx.js";
 import { readProPoolState } from "../venues/dlmm-pro/pool.js";
@@ -112,7 +114,7 @@ import { proDeploys } from "../venues/dlmm-pro/screen.js";
 import { openSteps, proOpenRange, readProOpenState, runProOpen, stepsForDownside, PRICE_ERROR, PRO_ROW_FIELDS, TICK_ARRAY_RENT_SOL } from "../venues/dlmm-pro/open.js";
 import { tickToPrice } from "../venues/dlmm-pro/bins.js";
 import { proPositionAddress } from "../venues/dlmm-pro/read.js";
-import { forgetOwnOpen, noteOwnOpen, ownOpenUnknown } from "../venues/dlmm-pro/own-opens.js";
+import { forgetOwnOpen, newOwnOpensProblem, noteOwnOpen, orphanOwnOpens, ownOpenOf, ownOpensProblem, ownOpenUnknown, updateOwnOpen } from "../venues/dlmm-pro/own-opens.js";
 import { settleTx, withDeadline } from "../tx-settle.js";
 import { isDraining } from "../tx-activity.js";
 import { canonicalShape, parseShape, resolveDeployShape, strategyTypeOf } from "../bin-shape.js"; // one shape normaliser (2026-12-18)
@@ -530,10 +532,12 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
   // `attemptSignaturesComplete` is false when an attempt's signature could not be read.
   const attemptSigs = [];
   let attemptSigsComplete = true;
+  let neverSent = true; // no attempt left the bot: nothing was signed, or the node refused it in preflight
   for (let attempt = 0; attempt <= retries; attempt++) {
     // Caller's per-attempt hook (ownTxSendOpts: the tx-unindexed guard's own-transaction note is
     // renewed at every attempt, so a send that takes several attempts is still the bot's own).
     try { opts?.onAttempt?.(attempt); } catch { /* never into a send */ }
+    let sending = false;
     try {
       if (attempt > 0) {
         // Before resubmitting, check whether the prior attempt's tx already landed.
@@ -613,6 +617,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       // Efficiency review S1: with closeResendEnabled, an exit transaction is signed once
       // with a fresh blockhash and the SAME signed bytes are sent again until it is confirmed
       // or expired (tx-resend.js). Off (default): the web3.js call, as before.
+      sending = true;
       const resend = closeResendSettings(config.tx);
       await paceSend(); // exitRulesAlwaysOn: one send per second across operations running side by side
       let txHash;
@@ -631,6 +636,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
       let sentSig = null;
       try { sentSig = tx?.signature ? bs58.encode(tx.signature) : null; } catch { /* unsigned */ }
       const e = errorFromSend(thrown, sentSig);
+      if (sending && sentSig && !/^Simulation failed(?![^]*already.{0,8}processed)/i.test(String(e?.message || ""))) neverSent = false;
       // Capture the broadcast signature so the next attempt's guard can check
       // whether it landed before resubmitting. Expiry/timeout errors carry it on
       // `.signature`; otherwise scrape it from the message ("Signature <sig> …").
@@ -664,7 +670,7 @@ async function sendAndConfirmWithRetryInner(conn, tx, signers, label, maxRetries
         e.confirmedSignature = lastSig;
       }
       if (typeof e === "object" && e) {
-        try { e.attemptSignatures = [...attemptSigs]; e.attemptSignaturesComplete = attemptSigsComplete && attemptSigs.length > 0; } catch { /* frozen error */ }
+        try { e.attemptSignatures = [...attemptSigs]; e.attemptSignaturesComplete = attemptSigsComplete && attemptSigs.length > 0; e.attemptsNeverSent = neverSent; } catch { /* frozen error */ }
       }
       const { recordError } = await import("../error-telemetry.js");
       recordError("tx_failed", `${label} failed: ${e.message}`);
@@ -1956,6 +1962,7 @@ const POSITIONS_CACHE_TTL = 5 * 60_000; // 5 minutes
 
 // ─── DLMM Pro: open (venues/dlmm-pro/open.js) ───────────────────
 const PRO_SETTLE_MS = 60_000;
+const PRO_RECHECK_MS = 30_000; // an "expired" that is not definitive is looked at once more (tx-settle.js)
 
 /** Would the chain let the bot open in this Pro pool now? → readProOpenState's answer; throws when it cannot be read. */
 export const proOpenCheck = (pool, timeoutMs = 3_000) => withDeadline(readProOpenState({ rpc: callRpcMethod, pool }), timeoutMs);
@@ -2008,6 +2015,7 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
   if (!(amountY > 0 && amountY < Infinity)) throw new Error("Invalid deploy amount: provide a positive amount_y/amount_sol.");
 
   const dryRun = process.env.DRY_RUN === "true";
+  if (!dryRun && ownOpensProblem()) { tellOwnOpensProblem(); return { success: false, error: `Deploy refused — ${ownOpensProblem()}; no new DLMM Pro position until it is repaired or deleted` }; }
   if (!dryRun && isPoolOnCooldown(pool_address)) return { success: false, error: "Pool on cooldown — was recently closed with a cooldown reason. Try a different pool." };
   const conn = getConnection();
   const readState = () => readProOpenState({ rpc: conn, pool: pool_address });
@@ -2029,6 +2037,8 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
   const nftMint = nft.publicKey.toString();
   const position = proPositionAddress(nftMint);
   const slippagePct = deploySlippagePctFrom(config.tx?.deploySlippagePct);
+  const signals = config.darwin?.enabled ? getAndClearStagedSignals(pool_address, baseMint, { keep: true }) : null;
+  const solUsd = getSolPriceUsd();
   /** Everything the tracked row takes from this deploy, for a range on a price. */
   const rowFor = ({ lower_tick, upper_tick, sqrt_price, side }) => {
     const b = openSteps({ lower_tick, upper_tick, sqrt_price, side });
@@ -2041,13 +2051,15 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
       fee_efficiency: getFeeEfficiencyForPool(pool_address), organic_momentum: getOrganicMomentumForPool(pool_address),
       pro_fields: { venue: DLMM_PRO, nft_mint: nftMint, price_range: { lower: priceOf(lower_tick), upper: priceOf(upper_tick) } },
       runup_fields: runupStamp,
+      initial_value_usd: solUsd > 0 ? amountY * solUsd : args.initial_value_usd ?? null, signal_snapshot: signals, token_age_hours: signals?.token_age_hours ?? null,
     };
   };
 
-  const build = (s) => {
+  const build = async (s) => {
     const r = rangeAt(s);
-    noteOwnOpen(position, rowFor({ ...r, sqrt_price: s.sqrt_price })); // before anything can land
-    return buildProOpen({ rpc: conn, owner, pool: pool_address, ...r, amount_y_raw: BigInt(Math.floor(amountY * 1e9)), price_band_pct: slippagePct, reference_sqrt_price: s.reference_sqrt_price, nft_keypair: nft });
+    const built = await buildProOpen({ rpc: conn, owner, pool: pool_address, ...r, amount_y_raw: BigInt(Math.floor(amountY * 1e9)), price_band_pct: slippagePct, reference_sqrt_price: s.reference_sqrt_price, nft_keypair: nft });
+    if (built.ok) noteOwnOpen(position, rowFor({ ...r, sqrt_price: s.sqrt_price })); // on disk before it can land
+    return built;
   };
   const positionKey = new PublicKey(position);
   const exists = async () => { try { return (await conn.getAccountInfo(positionKey, "confirmed")) != null; } catch { return null; } };
@@ -2064,14 +2076,16 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
     if (error.unsent) { forgetOwnOpen(position); return failed; }
     // A reported failure is not a failure: the position account and the signatures decide.
     const until = Date.now() + PRO_SETTLE_MS, o = error.open;
-    const r = await settleTx({ conn, signatures: o.signatures, complete: o.complete, lastValidBlockHeight: o.last_valid_block_height, account: positionKey, left: () => until - Date.now(), stopping: isDraining, sleep });
-    if (r.outcome === "failed" || (r.outcome === "expired" && r.definitive)) { forgetOwnOpen(position); return failed; }
-    if (r.outcome === "expired") { ownOpenUnknown(position, { blocks: false }); return failed; } // should it show up after all, it is the bot's
+    const facts = { signatures: o.signatures, complete: o.complete, last_valid_block_height: o.last_valid_block_height };
+    const r = await settleTx({ conn, ...settleArgs(facts), neverSent: o.never_sent, ...(o.never_sent ? { rounds: 2 } : {}), account: positionKey, left: () => until - Date.now(), stopping: isDraining, sleep });
+    // never_sent: no transaction left the bot, so nothing can show up later, whatever could be read.
+    if (r.outcome !== "landed" && (o.never_sent || r.outcome === "failed" || r.definitive)) { forgetOwnOpen(position); return failed; }
+    if (r.outcome === "expired") { ownOpenUnknown(position, { ...facts, blocks: false, recheck_at: Date.now() + PRO_RECHECK_MS }); return failed; }
     if (r.outcome !== "landed") {
-      ownOpenUnknown(position);
+      ownOpenUnknown(position, { ...facts, height_bound: r.height_bound, told: true });
       requestPositionDiscovery("DLMM Pro deploy with an unknown outcome");
-      tellPro({ position, pair, text: `The deploy of ◎${amountY} reported an error and it is not known whether the position was opened. If it shows up, the bot tracks it as its own; until then it does not deploy into this token for 10 minutes.` });
-      return { ...failed, error: `${failed.error} — it is not known whether the position was opened (${r.why}); the bot tracks it if it shows up` };
+      tellPro({ position, pair, own: true, text: `The deploy of ◎${amountY} was not confirmed, and it is not known yet whether the position was opened. The bot keeps checking, also after a restart. If it was opened, the bot tracks it as its own; until that is clear it deploys nothing into this token.` });
+      return { ...failed, error: `${failed.error} — it is not known yet whether the position was opened (${r.why}); the bot keeps checking, also after a restart, and tracks it if it was` };
     }
     say(`the position exists although its send failed (${error.message}) — tracked as usual`);
     const signature = r.signature ?? o.signatures.at(-1) ?? null;
@@ -2102,10 +2116,9 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
 
   markPositionsMutated();
   invalidatePositionPnlCache(position, { poolAddress: pool_address, signatures: [sent.txHash].filter(Boolean) });
-  const signals = config.darwin?.enabled ? getAndClearStagedSignals(pool_address, baseMint) : null;
-  const solUsd = getSolPriceUsd();
-  trackPosition({ ...row, initial_value_usd: solUsd > 0 ? amountY * solUsd : args.initial_value_usd ?? null, signal_snapshot: signals, token_age_hours: signals?.token_age_hours ?? null, gas_cost_sol: gas });
-  forgetOwnOpen(position);
+  if (signals) getAndClearStagedSignals(pool_address, baseMint);
+  trackPosition({ ...row, gas_cost_sol: gas });
+  await dropOwnOpenOnceStored(position);
   requestPositionDiscovery("local deploy");
 
   const [min, max] = [priceOf(range.lower_tick), priceOf(range.upper_tick)];
@@ -2127,6 +2140,63 @@ async function deployProPosition(args, { runupStamp = null } = {}) {
     ...(late ? { recovered_after_error: true, error_reported: late } : {}),
     txs: [sent.txHash].filter(Boolean), gas_cost_sol: gas,
   };
+}
+
+const settleArgs = (rec) => ({ signatures: rec.signatures ?? [], complete: rec.complete === true, lastValidBlockHeight: rec.last_valid_block_height ?? null, heightBound: rec.height_bound ?? null });
+
+/** The record goes only after the row is stored: a kill in between must leave one of the two. */
+async function dropOwnOpenOnceStored(position) {
+  try { await withDeadline(flushState(), 5_000); } catch { return; } // settlePendingProOpens removes it
+  forgetOwnOpen(position);
+}
+
+function tellOwnOpensProblem() {
+  const problem = newOwnOpensProblem();
+  if (problem) tellPro({ text: `${problem}. It lists the DLMM Pro deploys that are not settled, so the bot opens no new DLMM Pro position until the file in its data folder is repaired or deleted (no restart needed). DLMM deploys go on. A position such a deploy opened would be adopted as yours.` });
+}
+
+let _settlingProOpens = null;
+/**
+ * DLMM Pro opens an earlier send or a killed process left unsettled: at the start and at the top of every
+ * management cycle (index.js). Landed → tracked as the bot's own; provably not → forgotten, deploys into the
+ * token go on. → null when there is nothing to settle, else a promise that never rejects.
+ */
+export function settlePendingProOpens({ budgetMs = 15_000 } = {}) {
+  if (!proManaged(config.management) || process.env.DRY_RUN === "true") return null;
+  if (ownOpensProblem()) { tellOwnOpensProblem(); return null; }
+  if (!orphanOwnOpens().length) return null;
+  _settlingProOpens ??= settleProOpens(Date.now() + budgetMs).catch((e) => log("deploy_warn", `[DLMM_PRO] settling an open failed: ${e.message}`)).finally(() => { _settlingProOpens = null; });
+  return _settlingProOpens;
+}
+async function settleProOpens(until) {
+  const open = orphanOwnOpens();
+  await ensureStateInitialized();
+  const conn = getConnection(), owner = getWallet().publicKey.toString();
+  for (const { position } of [...open].sort((a, b) => (a.looked_at ?? 0) - (b.looked_at ?? 0))) {
+    if (until - Date.now() <= 0 || isDraining()) return;
+    const rec = ownOpenOf(position);
+    if (!rec) continue;
+    if (getTrackedPosition(position)) { await dropOwnOpenOnceStored(position); continue; } // adopted from the wallet listing, or booked right before a kill
+    const pair = rec.row.pool_name || rec.pool.slice(0, 8);
+    const r = await settleTx({ conn, ...settleArgs(rec), account: new PublicKey(position), rounds: 4, left: () => until - Date.now(), stopping: isDraining, sleep });
+    if (r.outcome === "landed") {
+      const read = await withDeadline(readProPositions({ rpc: conn, positions: [{ position, pool: rec.pool }], owner }), 5_000).catch(() => null);
+      const item = read?.get(position);
+      const flat = item && !item.error ? proFlatItem(item) : null;
+      if (!getTrackedPosition(position)) { // nothing is awaited from here to the write
+        judgeProReading(position, flat ? item : {}, flat ? read.slot : r.slot);
+        markPositionsMutated();
+        trackOwnOpen(rec, flat ? { lower_bin: flat.lower, upper_bin: flat.upper, active_bin: flat.active, price_lower: flat.priceLower, price_upper: flat.priceUpper } : {});
+        log("deploy", `[DLMM_PRO] ${pair}: the deploy of ◎${rec.row.amount_sol} landed after all — ${position} is tracked as the bot's own`);
+        tellPro({ position, pair, own: true, text: `The deploy of ◎${rec.row.amount_sol} that was not confirmed did open the position. It is tracked as the bot's own.` });
+      }
+      await dropOwnOpenOnceStored(position);
+    } else if (r.outcome === "failed" || r.definitive || (r.outcome === "expired" && Date.now() >= rec.recheck_at)) {
+      forgetOwnOpen(position);
+      log("deploy", `[DLMM_PRO] ${pair}: the deploy of ◎${rec.row.amount_sol} did not open a position (${position})`);
+      if (rec.told) tellPro({ position, pair, own: true, text: `The deploy of ◎${rec.row.amount_sol} did not open a position. Deploys into this token are possible again.` });
+    } else updateOwnOpen(position, { looked_at: Date.now(), height_bound: r.height_bound, ...(r.outcome === "expired" && !rec.recheck_at ? { recheck_at: Date.now() + PRO_RECHECK_MS } : {}) });
+  }
 }
 
 let _positionsCache = null;

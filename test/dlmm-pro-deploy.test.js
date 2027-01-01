@@ -3,6 +3,8 @@
 // test/pro-harness.js (real account bytes and SDK building). Off / manage: test/dlmm-pro-deploy-off.test.js.
 import { test, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import * as H from "./pro-harness.js";
 
 const { world, POOL, SOL } = H;
@@ -20,6 +22,9 @@ const scr = await import("../tools/screening.js");
 const SC = await import("../venues/dlmm-pro/screen.js");
 const OP = await import("../venues/dlmm-pro/open.js");
 const OWN = await import("../venues/dlmm-pro/own-opens.js");
+const ACT = await import("../tx-activity.js");
+const OPENS = path.join(bot.dir, "pro-opens-pending.json");
+const onDisk = () => (fs.existsSync(OPENS) ? JSON.parse(fs.readFileSync(OPENS, "utf8")).entries : []);
 const ROWS = await import("../venues/dlmm-pro/rows.js");
 const same = await import("../same-token-pool.js");
 const goal = await import("../screener-goal.js");
@@ -37,7 +42,8 @@ const dlmmRow = (o = {}) => row({ pool_address: "DLmmPoo1".padEnd(43, "x"), pool
 let feed; // what the discovery API has
 beforeEach(async () => {
   for (const t of S.getTrackedPositions(true)) S.recordClose(t.position, "test over");
-  for (const p of world.opened.splice(0)) { world.accounts.delete(p.position); world.accounts.delete(p.nft); OWN.forgetOwnOpen(p.position); }
+  for (const p of world.opened.splice(0)) { world.accounts.delete(p.position); world.accounts.delete(p.nft); }
+  fs.rmSync(OPENS, { force: true }); OWN._reloadOwnOpensForTests();
   world.records.clear();
   feed = { pro: [row()], dlmm: [], top: [], proAnswer: null, mainAnswer: null };
   Object.assign(world, { rpcDown: false, accountReadsFail: false, apiDown: false, rpcDelayMs: 0, tokenUsd: null, sims: null, sendStep: null, answer: null, dlmm: null, walletSol: 20, proceeds: 1000, fetch: answer });
@@ -315,32 +321,137 @@ test("a send that reports an error although it landed is tracked as the bot's de
   assert.deepEqual([tracked(r).adopted, tracked(r).hold_mode, tracked(r).first_entry], [false, false, true]);
 });
 
-test("outcome unknown: told, no second deploy into the token, and the position becomes the bot's when it shows up", async () => {
+// A deploy whose transaction lands while its answer is lost and nothing on chain can be read.
+async function lostAnswer() {
   const real = world.opened.push;
   world.opened.push = function (...a) { real.apply(this, a); world.opened.push = real; world.accountReadsFail = true; throw new Error("socket hang up"); };
   const r = await deploy();
   world.opened.push = real;
-  assert.equal(r.success, false);
-  assert.match(r.error, /not known whether the position was opened/);
-  assert.ok(world.messages.some((m) => /not known whether/.test(m)));
+  return r;
+}
+/** What a new process has: the files, nothing in memory. */
+function restart() {
+  ACT._resetTxActivityForTests();
+  OWN._reloadOwnOpensForTests();
+  ROWS.resetProRowsForTests(); bot.pnl.resetProReadForTests();
   world.accountReadsFail = false;
-  const again = await deploy();
-  assert.match(again.reason, /ended without proof/);
+}
+const botsOwn = (position) => { const t = S.getTrackedPosition(position); return t && [t.adopted, t.hold_mode, t.venue, t.amount_sol, t.entry_tvl, t.strategy_source, t.token_age_hours_at_deploy, t.adopted_at ?? null]; };
+const OWN_ROW = [false, false, "dlmm_pro", 2, 90_000, "bot_recovery", 5, null];
+
+test("outcome unknown: told, no second deploy into the token, and the position becomes the bot's when it shows up", async () => {
+  const r = await lostAnswer();
+  assert.equal(r.success, false);
+  assert.match(r.error, /not known yet whether the position was opened/);
+  assert.ok(world.messages.some((m) => /not known yet whether.*keeps checking, also after a restart/s.test(m)));
+  assert.match((await deploy()).reason, /not settled/);
+  world.accountReadsFail = false;
   const d = await dlmm.getMyPositions({ force: true, silent: true, discovery: true, persist: false });
   assert.equal(S.adoptOrphanPosition(d.positions[0], { reason: "poller auto-adoption (manual deploy)" }), true);
   const t = S.getTrackedPosition(world.opened[0].position);
   assert.deepEqual([t.adopted, t.hold_mode, t.venue, t.amount_sol, t.entry_tvl, t.strategy_source], [false, false, "dlmm_pro", 2, 90_000, "bot_recovery"]);
-  assert.equal(OWN.ownOpenOf(t.position), null);
+  await dlmm.settlePendingProOpens();
+  assert.deepEqual(onDisk(), []);
+});
+
+for (const how of ["the answer is lost while the bot shuts down", "the bot is killed between send and answer"]) for (const first of ["settling", "wallet listing"]) test(`${how}: after the restart (${first} first) it is the bot's own, with its stop and no operator grace`, async () => {
+  const { stageSignals } = await import("../signal-tracker.js");
+  config.darwin = { ...config.darwin, enabled: true };
+  stageSignals(POOL, { base_mint: mint, token_age_hours: 5 });
+  let onDiskAtSend = null;
+  world.sendStep = () => { onDiskAtSend = onDisk(); return undefined; };
+  if (how.startsWith("the answer")) {
+    const real = world.opened.push;
+    world.opened.push = function (...a) { real.apply(this, a); world.opened.push = real; world.accountReadsFail = true; ACT.startDraining(); throw new Error("socket hang up"); };
+    const r = await deploy();
+    world.opened.push = real;
+    assert.equal(r.success, false);
+    assert.match(world.messages.at(-1), /keeps checking, also after a restart/);
+  } else {
+    // the process stops here: the send never returns
+    world.hang = true;
+    void deploy();
+    for (let i = 0; i < 400 && !world.opened.length; i++) await new Promise((ok) => H.realTimeout(ok, 5));
+    world.hang = false;
+  }
+  assert.equal(onDiskAtSend.length, 1, "on disk before the send");
+  const { position } = world.opened[0];
+  assert.equal(S.getTrackedPosition(position), null);
+  restart();
+  assert.equal(OWN.ownOpenOf(position).state, "unknown");
+  if (first === "settling") await dlmm.settlePendingProOpens();
+  const d = await dlmm.getMyPositions({ force: true, silent: true, discovery: true, persist: false });
+  for (const p of d.positions) if (!S.getTrackedPosition(p.position)) S.adoptOrphanPosition(p, { reason: "poller auto-adoption (manual deploy)" });
+  assert.deepEqual(botsOwn(position), OWN_ROW);
+  await dlmm.settlePendingProOpens();
+  assert.deepEqual(onDisk(), []);
+  // the young-token stop acts at once
+  const t = S.getTrackedPosition(position);
+  let closed = false;
+  for (let i = 0; i < 12 && !closed; i++) {
+    world.skew += 3 * 60_000; world.slot += 10;
+    H.setPrice(t.price_range.lower * 1.3 * (1 + i * 1e-4));
+    for (const x of (await dlmm.getMyPositions({ force: true, silent: true })).positions) await I.__step(x, { confirmTicks: 2, screenFirstTick: false, tickReadSlots: { slot: null, slotMax: null, endpoint: null } });
+    closed = S.getTrackedPosition(position).closed === true;
+  }
+  world.skew = 0;
+  assert.ok(closed, "closed by the young-token stop");
+});
+
+test("killed before the transaction left: proven absent twice, then forgotten and the token is free", async () => {
+  OWN.noteOwnOpen("11111111111111111111111111111112", { position: "11111111111111111111111111111112", pool: POOL, base_mint: mint, pool_name: "SF-SOL", amount_sol: 2, pro_fields: { nft_mint: "n" } });
+  restart();
+  assert.match((await deploy()).reason, /not settled/);
+  await dlmm.settlePendingProOpens(); // only learns how far the chain must go
+  assert.equal(onDisk().length, 1);
+  world.height += 1000; world.slot += 1000;
+  await dlmm.settlePendingProOpens();
+  assert.equal(onDisk().length, 1, "looked at once more later");
+  await dlmm.settlePendingProOpens();
+  assert.equal(onDisk().length, 1, "not before 30 s");
+  world.skew += 31_000;
+  await dlmm.settlePendingProOpens();
+  world.skew = 0;
+  assert.deepEqual(onDisk(), []);
+  assert.equal((await deploy()).success, true);
+});
+
+test("a damaged file: told once, never overwritten, no new Pro open until repaired; DLMM pools and adoption go on", async () => {
+  fs.writeFileSync(OPENS, '{"entries":[{"position":'); OWN._reloadOwnOpensForTests();
+  await dlmm.settlePendingProOpens(); await dlmm.settlePendingProOpens();
+  assert.match((await deploy()).reason, /is damaged/);
+  assert.equal(world.messages.filter((m) => /pro-opens-pending\.json is damaged/.test(m)).length, 1);
+  assert.equal(sends().length, 0);
+  assert.equal(fs.readFileSync(OPENS, "utf8"), '{"entries":[{"position":');
+  feed.dlmm = [dlmmRow({ tvl: 300_000 })];
+  const pool = feed.dlmm[0].pool_address;
+  assert.equal((await executor.previewDeploys([{ pool }], { amountSol: 1, positions: [], balanceSol: 60, solPriceUsd: 60 })).get(pool).status, "ok");
+  fs.rmSync(OPENS); // no restart
+  assert.equal((await deploy()).success, true);
+});
+
+for (const [what, step] of [["refused in preflight every time", () => ({ fail: "Simulation failed. \nMessage: Transaction simulation failed: Error processing Instruction 4: custom program error: 0x1. \n" })], ["never signed: no blockhash", null]]) test(`${what}: nothing left the bot, so no alert, no block, no long wait`, async () => {
+  const blockhash = H.conn.getLatestBlockhash;
+  if (step) world.sendStep = step; else H.conn.getLatestBlockhash = async () => { throw new Error("fetch failed"); };
+  const before = Date.now();
+  const r = await deploy();
+  H.conn.getLatestBlockhash = blockhash;
+  assert.equal(r.success, false);
+  assert.doesNotMatch(r.error, /not known/);
+  assert.equal(world.messages.length, 0);
+  assert.deepEqual(onDisk(), []);
+  assert.ok(Date.now() - before < 2_000);
+  world.sendStep = null;
+  assert.equal((await deploy()).success, true);
 });
 
 test("every send expired: a plain failure, the token stays free, and a late landing is still the bot's", async () => {
   world.sendStep = () => ({ expire: true });
-  for (const p of OWN._ownOpensForTests()) OWN.forgetOwnOpen(p);
   const r = await deploy();
   assert.equal(r.success, false);
   assert.doesNotMatch(r.error, /not known/);
   assert.equal(OWN.unsettledOwnOpen({ pool: POOL, mint }), null);
-  const [position] = OWN._ownOpensForTests();
+  const [{ position }] = OWN.orphanOwnOpens();
   assert.equal(S.adoptOrphanPosition({ position, pool: POOL, venue: "dlmm_pro" }, { reason: "poller auto-adoption (manual deploy)" }), true);
   assert.deepEqual([S.getTrackedPosition(position).adopted, S.getTrackedPosition(position).hold_mode], [false, false]);
   S.recordClose(position, "test");

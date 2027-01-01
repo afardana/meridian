@@ -22,7 +22,7 @@ import {
 import { noteProPool } from "../venues/dlmm-pro/venue.js";
 import { isProRow, proDeploys, proPoolReject, rowBinStep, PRO_MAX_PRICE_STEP_PCT } from "../venues/dlmm-pro/screen.js"; // DLMM Pro pools (plan 21, release C)
 import { PRO_OPEN_RENT_SOL } from "../venues/dlmm-pro/open.js";
-import { unsettledOwnOpen } from "../venues/dlmm-pro/own-opens.js";
+import { ownOpensProblem, unsettledOwnOpen } from "../venues/dlmm-pro/own-opens.js";
 import { positionNftReason } from "../token-amount.js";
 import { getWalletBalances, swapToken, getSwapQuote, readWalletMintBalance, fetchJupiterBuildQuote, getConnection, getWallet, fetchSwapTxOutcome, tokenHistoryHas } from "./wallet.js";
 import { jupiterBuildShadowMode, createBuildShadowChain, settleBuildShadowSwap } from "../jupiter-build-shadow.js";
@@ -562,6 +562,7 @@ async function validateDeployPoolThresholds(args, { preview = false, deadline = 
     noteProPool(args.pool_address);
     const proReject = proPoolReject(detail);
     if (proReject) return { pass: false, poolRefusal, reason: `${proReject}.` };
+    if (ownOpensProblem()) return { pass: false, reason: `${ownOpensProblem()}: no new DLMM Pro position until it is repaired or deleted.` };
     try {
       const chain = await proOpenCheck(args.pool_address, deadline == null ? 5_000 : Math.max(0, deadline - Date.now()));
       if (!chain.ok) return { pass: false, ...(chain.unreadable ? { unverified: true } : { poolRefusal }), reason: `${chain.reason}.` };
@@ -2856,8 +2857,8 @@ function deployBalanceRefusal(amountY, sol, { pro = false } = {}) {
 }
 /** A DLMM Pro deploy into this pool or token whose send ended without proof: it may still show up. */
 function ownOpenRefusal(pool, mint) {
-  const open = unsettledOwnOpen({ pool, mint });
-  return open ? "An earlier DLMM Pro deploy into this token ended without proof whether it was opened; the bot waits 10 minutes for it to show up." : null;
+  const open = proManaged(config.management) ? unsettledOwnOpen({ pool, mint }) : null;
+  return open ? "An earlier DLMM Pro deploy into this token is not settled: the bot is still checking whether the position was opened." : null;
 }
 
 /** An earlier run-up entry that is not settled, or records that cannot be read (enforce writes them). */

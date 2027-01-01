@@ -60,7 +60,7 @@ export function stageSignals(poolAddress, signals) {
  * @param {string} poolAddress
  * @returns {object|null} Signal snapshot or null if not staged
  */
-export function getAndClearStagedSignals(poolAddress, baseMint = null) {
+export function getAndClearStagedSignals(poolAddress, baseMint = null, { keep = false } = {}) {
   cleanupStale();
 
   let poolKey = normalizeKey(poolAddress);
@@ -73,6 +73,7 @@ export function getAndClearStagedSignals(poolAddress, baseMint = null) {
   }
 
   if (!data) return null;
+  if (keep) { const { staged_at: _at, ...signals } = data; return signals; } // a look: the deploy may still fail
   _staged.delete(poolKey);
   if (data.base_mint && _stagedByBaseMint.get(data.base_mint) === poolKey) {
     _stagedByBaseMint.delete(data.base_mint);

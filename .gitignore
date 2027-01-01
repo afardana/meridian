@@ -86,6 +86,9 @@ screening-declines.json.tmp
 runup-pending.json
 runup-pending.json.corrupt-*
 .runup-pending.json.*.tmp
+# DLMM Pro opens that are not booked yet (venues/dlmm-pro/own-opens.js)
+pro-opens-pending.json
+.pro-opens-pending.json.*.tmp
 # Model requests and answers for offline replay (prompt-capture.js)
 prompt-capture/
 # Results of the offline prompt replay (scripts/harness/replay.mjs)

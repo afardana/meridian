@@ -240,7 +240,7 @@ function submit(tx) {
 }
 world.height = 100;
 const info = (k) => { const a = world.accounts.get(k.toBase58()); return a ? { data: bytes(a), lamports: a.lamports } : null; };
-const conn = {
+export const conn = {
   commitment: "confirmed",
   _rpcRequest: async (method, params) => ({ jsonrpc: "2.0", id: 1, result: await rpc(method, params) }),
   getAccountInfo: async (k) => { if (world.rpcDown) throw new Error("RPC down"); return info(k); },
@@ -257,7 +257,7 @@ const conn = {
   getRecentPrioritizationFees: async () => [],
   getTransaction: async () => ({ meta: { fee: 7000 } }),
   sendRawTransaction: async (wire) => submit(web3.Transaction.from(wire)),
-  sendTransaction: async (tx, signers) => { Object.assign(tx, (({ blockhash, lastValidBlockHeight }) => ({ recentBlockhash: blockhash, lastValidBlockHeight }))(await conn.getLatestBlockhash())); tx.sign(...signers); return submit(tx); },
+  sendTransaction: async (tx, signers) => { Object.assign(tx, (({ blockhash, lastValidBlockHeight }) => ({ recentBlockhash: blockhash, lastValidBlockHeight }))(await conn.getLatestBlockhash())); tx.sign(...signers); const sig = submit(tx); return world.hang ? new Promise(() => {}) : sig; }, // hang: the process dies before the answer
   confirmTransaction: async (s) => {
     const sig = s?.signature ?? s;
     if (lost.has(sig)) throw new web3.TransactionExpiredBlockheightExceededError(sig);

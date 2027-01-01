@@ -21,7 +21,7 @@ import { agentLoop, singleCompletion } from "./agent.js";
 import { log } from "./logger.js";
 import http from "node:http";
 import { recordError } from "./error-telemetry.js";
-import { getMyPositions, getActiveBin, estimateExitGasCost, setPositionDiscoveryTrigger, reconcileExternallyClosedPosition, getPoolOnChainTvlUsd, exitRefPriceSolPerBase, straddleBuyPreCheck } from "./tools/dlmm.js";
+import { settlePendingProOpens, getMyPositions, getActiveBin, estimateExitGasCost, setPositionDiscoveryTrigger, reconcileExternallyClosedPosition, getPoolOnChainTvlUsd, exitRefPriceSolPerBase, straddleBuyPreCheck } from "./tools/dlmm.js";
 import { tvlFloorExitConfig, readPoolTvlUsd, crossCheckTvlFloor, buildTvlFloorExit } from "./tvl-floor-exit.js";
 import { nonSolQuotedReason } from "./close-audit.js"; // SOL-quote test on stored mints (leaf; distress gate price leg)
 import { tvlFloorDistressConfig, readPoolVolumeUsd, evaluateTvlFloorDistress, distressPnlFromReading, distressRefBin, tvlFloorDistressGate, distressEvidenceText, distressHeldBackText, distressHeldBackAlertText, distressTriggerText } from "./tvl-floor-distress.js";
@@ -2385,6 +2385,8 @@ export async function runManagementCycle({ silent = false, quiet = false } = {})
     }
     // Run-up purchases an earlier entry left open (runup-entry-deploy.js); nothing to do = no read.
     if (alwaysOn) await atMost(settlePendingRunupEntries(), 10_000); else await settlePendingRunupEntries();
+    const proOpens = settlePendingProOpens(); // DLMM Pro opens that were not booked (own-opens.js); null = none
+    if (proOpens) await (alwaysOn ? atMost(proOpens, 10_000) : proOpens);
     // Degen lane (tvl-lane.js): stamp open positions that have an entry TVL but no lane yet.
     try { stampOpenTvlLanes(); } catch (e) { log("cron_warn", `[DEGEN_LANE] lane stamp failed: ${e.message}`); }
     const readStartedAt = Date.now();
@@ -7169,8 +7171,8 @@ async function applySettingsMenuCallback(msg) {
 
 const PRO_DISCOVERY_MS = 30_000;
 // DLMM Pro: a position that cannot be read, or whose close the chain refuses (rows.js, tools/dlmm.js).
-setProNotice(({ position, pair, text }) => {
-  sendHTML(`⚠️ <b>DLMM Pro</b> — ${tagPair(`<code>${escapeHTML(pair)}</code>`, ownerOf({ position }))}\n${escapeHTML(text)}`).catch(() => {});
+setProNotice(({ position, pair, text, own = false }) => { // own: a deploy of the bot that has no row yet
+  sendHTML(`⚠️ <b>DLMM Pro</b>${pair ? ` — ${tagPair(`<code>${escapeHTML(pair)}</code>`, own ? { adopted: false } : ownerOf({ position }))}` : ""}\n${escapeHTML(text)}`).catch(() => {});
 });
 
 /** Wait (≤ 6 s) for the adoption enricher's entry TVL so the adoption message can name the lane; no wait while the lane is off. */
@@ -9982,6 +9984,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
   noteUnmanagedPro();
   startCronJobs();
   void settlePendingRunupEntries(); // a purchase a killed process left open; never throws
+  void settlePendingProOpens(); // likewise a DLMM Pro open
   maybeRunMissedBriefing().catch(() => { });
   startPolling(handleTelegramMessage, { sanitize: skimSafeLogText }); // masks a /skim text in the backlog summary
   startCommandServer();

@@ -107,10 +107,10 @@ const refused = (r) => Object.assign(new Error(`DLMM Pro: ${r.reason}`), { code:
  * price of the FIRST read. A price that fell into the range (the deposit would need the token) and a send the
  * program refused are built again, at most twice.
  * → { sent, built }. Throws the last error with `.code` ("price_moved" = the band), `.unsent` (nothing was ever
- * sent) and, when something was, `.open` = { signatures, complete, last_valid_block_height, built } for the proof.
+ * sent) and, when something was, `.open` = { signatures, complete, never_sent, last_valid_block_height, built } for the proof.
  */
 export async function runProOpen({ state, build, send, exists, first = null, log = () => {} }) {
-  let reference = null, built = null, tx = null, complete = true;
+  let reference = null, built = null, tx = null, complete = true, neverSent = true;
   const signatures = new Set();
   const fresh = async () => {
     for (let n = 1; ; n++) {
@@ -135,9 +135,10 @@ export async function runProOpen({ state, build, send, exists, first = null, log
     } catch (e) {
       for (const sig of e.attemptSignatures ?? []) signatures.add(sig);
       if (sending && e.attemptSignaturesComplete !== true) complete = false;
+      if (sending && e.attemptsNeverSent !== true) neverSent = false;
       // A transaction the program refused changed nothing. Anything else may have landed: the caller finds out.
       if (sending && customErrorOf(e) !== null && n < MAX_TRIES) { log(`the program refused the open (${e.message}) — building it again (${n}/${MAX_TRIES - 1})`); continue; }
-      throw Object.assign(e, sentAny ? { unsent: false, open: { signatures: [...signatures], complete, last_valid_block_height: Number(tx?.lastValidBlockHeight) || null, built } } : { unsent: true });
+      throw Object.assign(e, sentAny ? { unsent: false, open: { signatures: [...signatures], complete, never_sent: neverSent, last_valid_block_height: Number(tx?.lastValidBlockHeight) || null, built } } : { unsent: true });
     }
   }
 }
