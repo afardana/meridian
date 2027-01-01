@@ -47,6 +47,7 @@ const KEYS = {
   sameTokenPoolPreference:         [["fee_pct", "fee_rate"],             "fee_pct",   "fee_pct",  false],
   txFloorScope:                    [["token", "pool"],                   "token",     "token",    false],
   runupEntryMode:                  [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
+  wideRangeForBigMode:             [["off", "enforce"],                  "off",       "off",      false],
   runupEntryRangeMode:             [["fixed", "llm"],                    "llm",       "fixed",    false],
   degenLaneMode:                   [["off", "shadow", "enforce"],        "shadow",    "shadow",   false],
   harvestStraddleDecisionMode:     [["rule", "shadow", "llm"],           "rule",      "rule",     false],
@@ -134,6 +135,8 @@ const LEGACY = {
   // added 2026-12-29 (runup-entry.js): no earlier parse; absent → llm, unknown → fixed
   runupEntryRangeMode: (x) => (x == null || x === "llm" ? "llm" : "fixed"),
   runupEntryMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
+  // added 2027-01-01 (wide-for-big.js): no earlier parse; absent and unknown → off
+  wideRangeForBigMode: (x) => (x === "enforce" ? x : "off"),
   degenLaneMode: (x) => (["off", "shadow", "enforce"].includes(x) ? x : "shadow"),
   // added 2026-11-27 (fresh-lane.js): no earlier parse; the spec IS the definition
   freshLaneMode: (x) => (x === "off" ? "off" : "shadow"),
