@@ -287,10 +287,12 @@ async function enrichPvpRisk(pools) {
  * Fetches the configured category plus one volume-ranked alternate ("top"),
  * dedupes by pool address, paging with after_key, bounded to
  * RANK_FETCH_MAX_REQUESTS requests total. Returns condensed pools (condensePool
- * shape) plus the raw universe count. Best-effort: any page
- * error just stops that category's paging.
+ * shape) plus the raw universe count. A page error stops that category's paging;
+ * one category that answered is enough. When none did, the search failed: with no
+ * pool from the other feeds either this throws, else `searchError` says why, so an
+ * outage never reads as an empty market.
  *
- * @returns {Promise<{ pools: object[], universe: number, requests: number }>}
+ * @returns {Promise<{ pools: object[], universe: number, requests: number, searchError?: string }>}
  */
 export async function discoverPoolsBroad() {
   const s = config.screening;
@@ -326,7 +328,7 @@ export async function discoverPoolsBroad() {
   if (!categories.includes("top")) categories.push("top");
 
   const byAddr = new Map();
-  let requests = 0;
+  let requests = 0, answered = false, lastError = null;
   const maxPagesPerCat = Math.max(1, Math.floor(RANK_FETCH_MAX_REQUESTS / categories.length));
 
   for (const category of categories) {
@@ -345,13 +347,16 @@ export async function discoverPoolsBroad() {
         const res = await fetchWithDeadline(url, {}, { timeoutMs: DISCOVERY_TIMEOUT_MS, label: "Pool discovery" });
         if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
         data = await res.json();
+        if (!Array.isArray(data?.data)) throw new Error("the answer has no pool list");
       } catch (err) {
+        lastError = err.message;
         log("screening", `rank broad-fetch category=${category} page ${pages + 1} error: ${err.message}`);
         break;
       }
       requests++;
       pages++;
-      const rows = Array.isArray(data.data) ? data.data : [];
+      answered = true;
+      const rows = data.data;
       for (const p of rows) {
         if (p?.pool_address && !byAddr.has(p.pool_address)) byAddr.set(p.pool_address, p);
       }
@@ -371,8 +376,11 @@ export async function discoverPoolsBroad() {
   const topExtra = await discoverTopPerformers(s, byAddr);
   requests += topExtra.requests;
 
+  const searchError = answered ? null : `pool search failed: ${lastError}`;
+  if (searchError && byAddr.size === 0) throw new Error(searchError);
+
   const rawPools = await applyVolatilityTimeframe([...byAddr.values()], s.timeframe);
-  return { pools: rawPools.map(condensePool), universe: byAddr.size, requests };
+  return { pools: rawPools.map(condensePool), universe: byAddr.size, requests, ...(searchError ? { searchError } : {}) };
 }
 
 // Steady-lane width hints removed 2026-09-26 (audit 01 §5 Q10): the lane has no special width or waivers.
@@ -966,7 +974,7 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
   const filteredOut = [];
 
   // 1) Broad universe fetch (safety/structural envelope only).
-  const { pools: universe, universe: universeCount } = await discoverPoolsBroad();
+  const { pools: universe, universe: universeCount, searchError } = await discoverPoolsBroad();
 
   // Occupied pools/mints (fresh scan).
   const { getMyPositions } = await import("./dlmm.js");
@@ -1121,6 +1129,7 @@ async function getTopCandidatesRank({ limit = 10, onOccupancy = null } = {}) {
       ...(degenAdmitted ? { admitted_degen: degenAdmitted } : {}),
     },
     all_filtered: filteredOut,
+    ...(searchError ? { search_error: searchError } : {}), // these pools came from the other feeds only
   };
 }
 

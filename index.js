@@ -3169,7 +3169,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
     });
 
     Object.assign(cycle, { all: allCandidates, passing, filteredOut });
-    funnelRan = true; // the funnel executed to completion this cycle (empty or not)
+    // The funnel executed to completion (empty or not). A cycle whose main pool search failed says nothing
+    // about the market, so it is not an empty one for the starvation counter.
+    const searchError = topCandidates?.search_error ?? null;
+    funnelRan = !searchError;
 
     // Every way out of this cycle records its funnel for the dashboard card (an early
     // return used to leave the card on the last cycle that reached the model).
@@ -3196,11 +3199,15 @@ export async function runScreeningCycle({ silent = false } = {}) {
         : combinedExamples
           ? `No candidates available.\nFiltered examples:\n${combinedExamples}`
           : `No candidates available (all filtered).\n${thresholds}`;
+      if (searchError) {
+        cycle.failed = `The main ${searchError}; no pool of the other lists passed`;
+        screenReport = `🚨 The main ${searchError}. Only the other lists were read.\n\n${screenReport}`;
+      }
       appendDecision({
         type: "no_deploy",
         actor: "SCREENER",
-        summary: "No candidates available",
-        reason: funnelBlock || combinedExamples || "All candidates filtered before deploy",
+        summary: searchError ? "Pool search failed" : "No candidates available",
+        reason: searchError || funnelBlock || combinedExamples || "All candidates filtered before deploy",
         rejected: combined.slice(0, 5).map((entry) => `${entry.name}: ${entry.reason}`),
       });
       recordFunnel({ allFiltered: funnelAllFiltered.length ? funnelAllFiltered : combined });
