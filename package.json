@@ -30,6 +30,8 @@
   },
   "dependencies": {
     "@meteora-ag/dlmm": "^1.9.14",
+    "@meteora-ag/dlmm-pro-sdk": "0.3.2",
+    "@solana/kit": "8.7.0",
     "@solana/spl-token": "^0.4.15",
     "@solana/web3.js": "^1.95.0",
     "bn.js": "^5.2.1",
