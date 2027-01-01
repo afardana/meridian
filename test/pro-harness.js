@@ -55,7 +55,7 @@ export async function loadProBot(userConfig, { root = ROOT } = {}) {
   };
   const byUrl = Object.fromEntries(Object.entries(edits).map(([f, heads]) => [pathToFileURL(path.join(root, f)).href, heads]));
   const indexUrl = pathToFileURL(path.join(root, "index.js")).href;
-  registerHooks({ load(url, ctx, next) { const r = next(url, ctx); if (url === indexUrl) return { ...r, source: `${r.source}\nexport { pollerPositionStep as __step, executeManagementActions as __execute, buildExitAction as __buildExit, renderPositionActionCard as __card, startTvlLiquidityRefCaptures as __liqRefs, captureAdoptedEntryMetrics as __enrich, trailRereadAfter as __trailReread, recordBalanceHistory as __sample, watchedPositions as __watched };` }; return byUrl[url] ? { ...r, source: byUrl[url].reduce(stub, String(r.source)) } : r; } });
+  registerHooks({ load(url, ctx, next) { const r = next(url, ctx); if (url === indexUrl) return { ...r, source: `${r.source}\nexport { pollerPositionStep as __step, executeManagementActions as __execute, buildExitAction as __buildExit, renderPositionActionCard as __card, startTvlLiquidityRefCaptures as __liqRefs, captureAdoptedEntryMetrics as __enrich, trailRereadAfter as __trailReread, recordBalanceHistory as __sample${/\bwatchedPositions =/.test(String(r.source)) ? ", watchedPositions as __watched" : ""} };` }; return byUrl[url] ? { ...r, source: byUrl[url].reduce(stub, String(r.source)) } : r; } });
   globalThis.fetch = fakeFetch;
   // Short waits; a deadline (the Pro read's 2.5 s, an HTTP timeout) still comes after the fakes answer.
   globalThis.setTimeout = (fn, ms, ...a) => realTimeout(fn, [2000, 2500, 4000, 8000, 10000, 15000].includes(ms) ? 300 : Math.min(ms ?? 0, 5), ...a);
