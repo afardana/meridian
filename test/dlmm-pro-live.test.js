@@ -226,6 +226,30 @@ test("claim: the Pro transaction, the label, the ledger and the after-claim pric
   assert.match((await dlmm.claimFees({ position_address: p.position })).error, /no unclaimed fees/);
 });
 
+test("claimed fees that Meteora's row shows before the bot books them are counted once: a claim, and a close that leaves the row open", async () => {
+  const send = globalThis.__PRO.sendAndConfirmWithRetry;
+  /** The transaction landed; before the bot hears of it the poller reads a row that has the fees. */
+  const meteoraFirst = (p, fees) => { globalThis.__PRO.sendAndConfirmWithRetry = async (...a) => { const r = await send(...a); H.setRecord(p, { fees }); pnl.resetMeteoraCacheForTests(); ROWS.resetProRowsForTests(); pnl.resetProReadForTests(); await read(); seen = S.getTrackedPosition(p.position).total_fees_claimed_sol; return r; }; };
+  let seen;
+  try {
+    const p = H.openPosition({ pending: [0n, 30_000_000n] });
+    const t = await adopt(p);
+    meteoraFirst(p, 0.03);
+    const c = await dlmm.claimFees({ position_address: p.position });
+    assert.deepEqual([c.success, seen], [true, 0.03], c.error);
+    assert.ok(Math.abs(t.total_fees_claimed_sol - 0.03) < 1e-6, `${t.total_fees_claimed_sol}`);
+
+    const q = H.openPosition({ pending: [0n, 20_000_000n] });
+    const u = await adopt(q);
+    world.sims = (names) => (names.some((n) => /^ClosePosition/.test(n)) ? { err: { InstructionError: [3, { Custom: 6053 }] }, logs: [] } : null);
+    meteoraFirst(q, 0.02);
+    const r = await bot.executor.executeTool("close_position", { position_address: q.position, reason: "Stop loss: x", urgent: true });
+    assert.equal(r.partial, "position_left_open", r.error);
+    assert.equal(seen, 0.02);
+    assert.ok(Math.abs(u.total_fees_claimed_sol - 0.02) < 1e-6, `${u.total_fees_claimed_sol}`);
+  } finally { globalThis.__PRO.sendAndConfirmWithRetry = send; }
+});
+
 test("Meteora's API down: the amounts come from chain, the last good record serves, a record without totals never counts as zero", async () => {
   const p = H.openPosition();
   atPnl(-10); const t = await adopt(p);

@@ -2809,7 +2809,23 @@ function addToClaimLedger(pos, sol, usd) {
 }
 
 /**
+ * The claim ledger as it stands now, { sol, usd }, or null when the position is not tracked. Take it
+ * before the fees of a claim are read and hand it to recordClaim once the claim landed.
+ */
+export function claimLedgerOf(position_address) {
+  const peeked = peekTrackedPosition(position_address);
+  return peeked ? { sol: Number(peeked.total_fees_claimed_sol) || 0, usd: Number(peeked.total_fees_claimed_true_usd) || 0 } : null;
+}
+
+/**
  * Record a fee claim event.
+ *
+ * `before` (claimLedgerOf) makes the claim count once: while its transaction is being confirmed the
+ * poller can read Meteora's record that already contains it and syncClaimedFeesFloor raises the
+ * ledger, so the ledger then only goes up to before + this claim, never by it again (LM-SOL
+ * 2027-01-02). If that raise was an older claim Meteora booked late, this one is short by the
+ * smaller of the two until Meteora books it: too low for that time, never too high for good.
+ * Without `before` the amount is added.
  *
  * The amount matters beyond bookkeeping: tools/pnl.js floors Meteora's lagging
  * allTimeFees with this ledger, because claimable fees are read on-chain (zero
@@ -2817,7 +2833,7 @@ function addToClaimLedger(pos, sol, usd) {
  * a recorded amount the claimed fee belongs to neither term and live pnl_pct
  * drops by the fee %, firing phantom trailing-TP / stop-loss exits.
  */
-export function recordClaim(position_address, { sol = 0, usd = 0 } = {}) {
+export function recordClaim(position_address, { sol = 0, usd = 0 } = {}, before = null) {
   const state = load();
   const pos = posAt(state, position_address);
   if (!pos) return;
@@ -2825,7 +2841,10 @@ export function recordClaim(position_address, { sol = 0, usd = 0 } = {}) {
   // A claim ends any low-yield streak; the claim quiet period (low-yield-guard.js) starts now.
   pos.low_yield_streak = null;
   pos.own_fee_samples = null; // own-fee history starts over after the claim
-  const solNum = addToClaimLedger(pos, sol, usd);
+  const solNum = Number.isFinite(Number(sol)) ? Number(sol) : 0;
+  const usdNum = Number.isFinite(Number(usd)) ? Number(usd) : 0;
+  const missing = (claimed, was, now) => (Number.isFinite(was) ? Math.min(claimed, Math.max(0, was + claimed - (Number(now) || 0))) : claimed);
+  addToClaimLedger(pos, missing(solNum, before?.sol, pos.total_fees_claimed_sol), missing(usdNum, before?.usd, pos.total_fees_claimed_true_usd));
   pos.notes.push(`Claimed ~◎${solNum.toFixed(6)} fees at ${pos.last_claim_at}`);
   save(state);
 }

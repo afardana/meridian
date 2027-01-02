@@ -34,6 +34,7 @@ import {
   markOutOfRange,
   markInRange,
   recordClaim,
+  claimLedgerOf,
   recordClose,
   getTrackedPosition,
   getTrackedPositions,
@@ -3527,6 +3528,7 @@ async function claimFeesUnchecked({ position_address }) {
     poolConnectionCache.delete(poolAddress.toString());
     const pool = await getPool(poolAddress);
 
+    const ledgerBefore = claimLedgerOf(position_address); // before the send: Meteora may book the claim first
     const positionData = await pool.getPosition(new PublicKey(position_address));
     // Value the fees BEFORE claiming — claimSwapFee zeroes them out.
     const claimed = await valueClaimableFees(pool, positionData?.positionData, position_address);
@@ -3554,7 +3556,7 @@ async function claimFeesUnchecked({ position_address }) {
       poolAddress,
       signatures: txHashes,
     });
-    recordClaim(position_address, claimed);
+    recordClaim(position_address, claimed, ledgerBefore);
 
     // Pool reference price of the base token (SOL per whole token at the active bin) for the
     // after-claim swap: a claimed token the price feed has no price for is then valued here and
@@ -3622,14 +3624,14 @@ function tellProOnce(tracked, code, text) {
  * our own flow, so the valuation counts it at once and Meteora's later figure is not taken for the
  * operator's withdrawal. Amounts are the position's own, never a wallet balance difference.
  */
-async function bookProWithdrawal(tracked, done, { pool, txs, row }) {
+async function bookProWithdrawal(tracked, done, { pool, txs, row, ledgerBefore }) {
   const { withdraws } = done.left_open;
   const item = done.expected;
   const outSol = withdraws.x * item.price + withdraws.y;
   const before = Number(tracked.expected_net_deposit_sol ?? row?.net_deposit_sol ?? tracked.amount_sol) || 0;
   const solUsd = getSolPriceUsd();
   const beforeUsd = Number(row?.net_deposit_usd ?? before * solUsd) || 0;
-  if (withdraws.fees) recordClaim(tracked.position, await valueClaimableFees(pool, { feeX: item.fee_x_raw, feeY: item.fee_y_raw }, tracked.position));
+  if (withdraws.fees) recordClaim(tracked.position, await valueClaimableFees(pool, { feeX: item.fee_x_raw, feeY: item.fee_y_raw }, tracked.position), ledgerBefore);
   recordPendingFlow(tracked.position, { net_sol_expected: before - outSol, net_usd_expected: beforeUsd - outSol * solUsd, reason: `close left the position open: −◎${outSol.toFixed(4)}` });
   endCloseProgress(tracked.position);
   markPositionsMutated();
@@ -3643,6 +3645,7 @@ async function claimProFees(tracked) {
     log("claim", `Claiming fees for DLMM Pro position: ${position_address}`);
     const wallet = getWallet();
     const conn = getConnection();
+    const ledgerBefore = claimLedgerOf(position_address);
     const built = await buildProClaim(proTarget(tracked, wallet, conn));
     if (!built.ok) throw proRefusalError(built);
     const item = built.expected;
@@ -3659,7 +3662,7 @@ async function claimProFees(tracked) {
     log("claim", `SUCCESS txs: ${txHashes.join(", ")} | gas: ${(gas / 1e9).toFixed(6)} SOL | claimed: ◎${claimed.sol.toFixed(6)}`);
     markPositionsMutated();
     invalidatePositionPnlCache(position_address, { poolAddress: tracked.pool, signatures: txHashes });
-    recordClaim(position_address, claimed);
+    recordClaim(position_address, claimed, ledgerBefore);
     return {
       success: true, position: position_address, txs: txHashes, base_mint: item.token_x_mint,
       asset_mints: [item.token_x_mint, item.token_y_mint], gas_cost_sol: gas / 1e9,
@@ -3848,6 +3851,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
     if (pro) {
       noteOwnPositionTx(position_address);
       onProgress?.("withdrawing", "Withdrawing liquidity from Meteora DLMM Pro on Solana…");
+      const ledgerBefore = claimLedgerOf(position_address);
       const done = await runProClose({
         build: ({ minContextSlot = null }) => buildProClose({ ...proTarget(tracked, wallet, closeConnection), minContextSlot }),
         seenSlot: proSeenSlot(position_address),
@@ -3868,7 +3872,7 @@ async function closePositionUnchecked({ position_address, reason, urgent = false
         // Only the free liquidity came out. The capital is booked, the row stays open, and the whole
         // close is tried again later (chain_blocked: the caller backs off).
         const proPool = proPoolView(tracked, done.expected);
-        await bookProWithdrawal(tracked, done, { pool: proPool, txs: closeTxHashes, row: preCloseCachedPos });
+        await bookProWithdrawal(tracked, done, { pool: proPool, txs: closeTxHashes, row: preCloseCachedPos, ledgerBefore });
         const error = `DLMM Pro: the liquidity was withdrawn but the position stays open: ${done.left_open.why}`;
         _proRefusals.delete(position_address);
         tellProOnce(tracked, "left_open", `Its free liquidity was withdrawn, but the position stays open: ${done.left_open.why}. A rule that still wants it closed tries again.`);
@@ -5229,6 +5233,7 @@ async function straddlePositionInPlaceUnchecked({
     // claimed fees are counted twice (CLAUDIA-SOL 2026-10-04: +◎0.0177 → recorded 19.28 %
     // for a real 16.89 %; CRAWL-SOL +◎0.0083 → 2.25 % for 0.36 %).
     let claimedFeesSol = 0;
+    let ledgerBefore = null; // claim ledger when the stage's fees were read (claimLedgerOf)
     const noteClaimableFees = (positionData, solPerBase) => {
       claimedFeesSol = unclaimedFeesSolOf(positionData, decX, solPerBase);
     };
@@ -5257,7 +5262,7 @@ async function straddlePositionInPlaceUnchecked({
       if (claimedFeesSol > 0) {
         try {
           const pxNow = getSolPriceUsd();
-          recordClaim(position_address, { sol: claimedFeesSol, usd: pxNow > 0 ? claimedFeesSol * pxNow : 0 });
+          recordClaim(position_address, { sol: claimedFeesSol, usd: pxNow > 0 ? claimedFeesSol * pxNow : 0 }, ledgerBefore);
         } catch { /* ledger only — the indexer floor catches up */ }
       }
       claimedFeesSol = 0;
@@ -5268,6 +5273,7 @@ async function straddlePositionInPlaceUnchecked({
     };
 
     // ── A: withdraw `ratio` of the SOL, re-centre the rest (same account)
+    ledgerBefore = claimLedgerOf(position_address);
     let pos = await pool.getPosition(posPk);
     let pd = pos?.positionData;
     if (!pd) return { success: false, in_place: true, error: "Position account not found on-chain." };
@@ -5438,7 +5444,7 @@ async function straddlePositionInPlaceUnchecked({
         if (verdict.fees_claimed && claimedFeesSol > 0) {
           try {
             const pxNow = getSolPriceUsd();
-            recordClaim(position_address, { sol: claimedFeesSol, usd: pxNow > 0 ? claimedFeesSol * pxNow : 0 });
+            recordClaim(position_address, { sol: claimedFeesSol, usd: pxNow > 0 ? claimedFeesSol * pxNow : 0 }, ledgerBefore);
           } catch { /* ledger only — the indexer floor catches up */ }
         }
         claimedFeesSol = 0;
@@ -5452,12 +5458,14 @@ async function straddlePositionInPlaceUnchecked({
           : { retry: false, reason: `outcome ${verdict.outcome}, our transaction ${ourTx}` };
         if (!gate.retry && attemptA < 2) log("rebalance", `[STRADDLE] ${label}: A not retried — ${gate.reason}`);
         if (gate.retry) {
+          const ledgerRetry = claimLedgerOf(position_address);
           const pdRetry = (await pool.getPosition(posPk).catch(() => null))?.positionData;
           const rawRetry = pdRetry ? await rawPositionNow() : null;
           if (pdRetry && rawRetry) {
             rawBeforeA = rawRetry;
             headroomA = Math.min(500, headroomA * 2 || 100);
             pd = pdRetry;
+            ledgerBefore = ledgerRetry;
             const abRetry = await pool.getActiveBin().catch(() => null);
             const pxRetry = Number(abRetry?.pricePerToken ?? abRetry?.price);
             if (pxRetry > 0) solPerBaseA = pxRetry;
@@ -5525,6 +5533,7 @@ async function straddlePositionInPlaceUnchecked({
     stage = "C";
     let respC = null;
     for (let attempt = 1; ; attempt++) {
+      ledgerBefore = claimLedgerOf(position_address);
       pos = await pool.getPosition(posPk);
       pd = pos.positionData;
       const topUpRaw = straddleTopUpRaw(straddleX, decX, headroomBps, feeBpsX);
